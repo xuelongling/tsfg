@@ -17617,6 +17617,1011 @@ void hoistOuterSieveLoopFuelAndBoundsInFn(llvm::Function &F) {
   }
 }
 
+void unrollConstSmallFuelLoopInFn(llvm::Function &F) {
+  if (F.isDeclaration() || F.empty() || F.hasFnAttribute(llvm::Attribute::OptimizeNone)) return;
+  if (F.getName().ends_with(".rf") || F.getName().ends_with(".nofuel") ||
+      F.getName().ends_with(".hanoi_fast") || F.getName().ends_with(".rf_nb")) {
+    return;
+  }
+
+  llvm::LLVMContext &ctx = F.getContext();
+  llvm::Type *i64Ty = llvm::Type::getInt64Ty(ctx);
+  llvm::Type *i32Ty = llvm::Type::getInt32Ty(ctx);
+  llvm::MDNode *hotW = llvm::MDBuilder(ctx).createBranchWeights(1024, 1);
+
+  auto stripIntExtLocal = [](llvm::Value *v) -> llvm::Value * {
+    while (true) {
+      if (auto *ze = llvm::dyn_cast<llvm::ZExtInst>(v)) v = ze->getOperand(0);
+      else if (auto *se = llvm::dyn_cast<llvm::SExtInst>(v)) v = se->getOperand(0);
+      else if (auto *tr = llvm::dyn_cast<llvm::TruncInst>(v)) v = tr->getOperand(0);
+      else break;
+    }
+    return v;
+  };
+
+  auto isAddConst1 = [&](llvm::Value *v, llvm::PHINode *phi) -> bool {
+    v = stripIntExtLocal(v);
+    if (auto *ab = llvm::dyn_cast<llvm::BinaryOperator>(v); ab && ab->getOpcode() == llvm::Instruction::And) {
+      if (auto *mc = llvm::dyn_cast<llvm::ConstantInt>(ab->getOperand(1));
+          mc && mc->getZExtValue() == 0xFFFFFFFFULL) {
+        v = stripIntExtLocal(ab->getOperand(0));
+      }
+    }
+    auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(v);
+    if (!bo || bo->getOpcode() != llvm::Instruction::Add) return false;
+    llvm::Value *lhs = stripIntExtLocal(bo->getOperand(0));
+    llvm::Value *rhs = stripIntExtLocal(bo->getOperand(1));
+    if (auto *c = llvm::dyn_cast<llvm::ConstantInt>(rhs); c && lhs == phi && c->getSExtValue() == 1) return true;
+    if (auto *c = llvm::dyn_cast<llvm::ConstantInt>(lhs); c && rhs == phi && c->getSExtValue() == 1) return true;
+    return false;
+  };
+
+  auto isColdExitBlock = [](const llvm::BasicBlock *BB) -> bool {
+    if (BB->isEHPad()) return true;
+    for (const llvm::Instruction &I : *BB) {
+      if (llvm::isa<llvm::UnreachableInst>(&I)) return true;
+      if (const auto *cb = llvm::dyn_cast<llvm::CallBase>(&I)) {
+        if (cb->hasFnAttr(llvm::Attribute::Cold) || cb->hasFnAttr(llvm::Attribute::NoInline)) return true;
+        if (const llvm::Function *ce = cb->getCalledFunction()) {
+          llvm::StringRef cn = ce->getName();
+          if (cn == "tsfg_rt_fuel_step" || cn == "tsfg_rt_record_aot_frame" ||
+              cn == "tsfg_rt_set_trap" || cn == "tsfg_rt_get_trap" ||
+              cn == "__tsfg_rt_fuel_loop_commit" || cn.starts_with("__tsfg_cold_")) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
+
+  auto isAllowedPureHelperOrIntrinsic = [](const llvm::Function *ce) -> bool {
+    if (!ce) return false;
+    if (!ce->isIntrinsic()) {
+      llvm::StringRef cn = ce->getName();
+      return cn == "__tsfg_rt_obj_set_scalar_compact8" ||
+             cn == "__tsfg_rt_obj_get_scalar_compact8" ||
+             cn == "__tsfg_rt_obj_get_ref_compact8" ||
+             cn == "__tsfg_rt_obj_set_scalar_compact16" ||
+             cn == "__tsfg_rt_obj_get_scalar_compact16" ||
+             cn == "__tsfg_rt_obj_get_ref_compact16";
+    }
+    switch (ce->getIntrinsicID()) {
+      case llvm::Intrinsic::smax:
+      case llvm::Intrinsic::smin:
+      case llvm::Intrinsic::umax:
+      case llvm::Intrinsic::umin:
+      case llvm::Intrinsic::abs:
+      case llvm::Intrinsic::ctlz:
+      case llvm::Intrinsic::cttz:
+      case llvm::Intrinsic::ctpop:
+      case llvm::Intrinsic::fshl:
+      case llvm::Intrinsic::fshr:
+      case llvm::Intrinsic::bswap:
+      case llvm::Intrinsic::bitreverse:
+      case llvm::Intrinsic::expect:
+      case llvm::Intrinsic::sadd_with_overflow:
+      case llvm::Intrinsic::ssub_with_overflow:
+      case llvm::Intrinsic::smul_with_overflow:
+      case llvm::Intrinsic::uadd_with_overflow:
+      case llvm::Intrinsic::usub_with_overflow:
+      case llvm::Intrinsic::umul_with_overflow:
+      case llvm::Intrinsic::sadd_sat:
+      case llvm::Intrinsic::ssub_sat:
+      case llvm::Intrinsic::uadd_sat:
+      case llvm::Intrinsic::usub_sat:
+        return true;
+      default:
+        return false;
+    }
+  };
+
+  auto matchRemGeConst = [](llvm::Value *cond, llvm::PHINode *remPhi, uint64_t &costOut,
+                            bool &swapOut) -> bool {
+    auto *ic = llvm::dyn_cast<llvm::ICmpInst>(cond);
+    if (!ic) return false;
+    llvm::Value *op0 = ic->getOperand(0);
+    llvm::Value *op1 = ic->getOperand(1);
+    auto pred = ic->getPredicate();
+    if (op0 == remPhi) {
+      if (auto *c = llvm::dyn_cast<llvm::ConstantInt>(op1)) {
+        uint64_t v = c->getZExtValue();
+        if (pred == llvm::ICmpInst::ICMP_UGE && v >= 1 && v <= 64) {
+          costOut = v; swapOut = false; return true;
+        }
+        if (pred == llvm::ICmpInst::ICMP_ULT && v >= 1 && v <= 64) {
+          costOut = v; swapOut = true; return true;
+        }
+        if (pred == llvm::ICmpInst::ICMP_NE && v == 0) {
+          costOut = 1; swapOut = false; return true;
+        }
+        if (pred == llvm::ICmpInst::ICMP_EQ && v == 0) {
+          costOut = 1; swapOut = true; return true;
+        }
+      }
+    } else if (op1 == remPhi) {
+      if (auto *c = llvm::dyn_cast<llvm::ConstantInt>(op0)) {
+        uint64_t v = c->getZExtValue();
+        if (pred == llvm::ICmpInst::ICMP_ULE && v >= 1 && v <= 64) {
+          costOut = v; swapOut = false; return true;
+        }
+        if (pred == llvm::ICmpInst::ICMP_UGT && v >= 1 && v <= 64) {
+          costOut = v; swapOut = true; return true;
+        }
+        if (pred == llvm::ICmpInst::ICMP_NE && v == 0) {
+          costOut = 1; swapOut = false; return true;
+        }
+        if (pred == llvm::ICmpInst::ICMP_EQ && v == 0) {
+          costOut = 1; swapOut = true; return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  auto computeTripCount = [&](llvm::ICmpInst *ic, llvm::PHINode *iPhi, int64_t cStart,
+                              bool exitOnTrue, uint64_t &tripOut) -> bool {
+    llvm::Value *op0 = ic->getOperand(0);
+    llvm::Value *op1 = ic->getOperand(1);
+    auto pred = ic->getPredicate();
+    llvm::ConstantInt *ci = nullptr;
+    if (stripIntExtLocal(op0) == iPhi) {
+      ci = llvm::dyn_cast<llvm::ConstantInt>(op1);
+    } else if (stripIntExtLocal(op1) == iPhi) {
+      ci = llvm::dyn_cast<llvm::ConstantInt>(op0);
+      pred = llvm::ICmpInst::getSwappedPredicate(pred);
+    } else {
+      return false;
+    }
+    if (!ci) return false;
+    if (exitOnTrue) pred = llvm::ICmpInst::getInversePredicate(pred);
+    // Now `pred` means "CONTINUE body" while `i <pred> cEnd`.
+    const unsigned bw = iPhi->getType()->getIntegerBitWidth();
+    if (bw != 32 && bw != 64) return false;
+    auto isSignedPred = [](llvm::ICmpInst::Predicate p) {
+      return p == llvm::ICmpInst::ICMP_SLT || p == llvm::ICmpInst::ICMP_SLE;
+    };
+    auto isUnsignedPred = [](llvm::ICmpInst::Predicate p) {
+      return p == llvm::ICmpInst::ICMP_ULT || p == llvm::ICmpInst::ICMP_ULE;
+    };
+    int64_t cEndS = ci->getSExtValue();
+    uint64_t cEndU = ci->getZExtValue();
+    if (pred == llvm::ICmpInst::ICMP_NE) {
+      if (cEndS <= cStart || cEndS - cStart < 2 || cEndS - cStart > 8) return false;
+      tripOut = static_cast<uint64_t>(cEndS - cStart);
+      return true;
+    }
+    if (isSignedPred(pred)) {
+      int64_t last = (pred == llvm::ICmpInst::ICMP_SLT) ? (cEndS - 1) : cEndS;
+      if (last < cStart) return false;
+      int64_t n = last - cStart + 1;
+      if (n < 2 || n > 8) return false;
+      tripOut = static_cast<uint64_t>(n);
+      return true;
+    }
+    if (isUnsignedPred(pred) && cStart >= 0) {
+      uint64_t cStartU = static_cast<uint64_t>(cStart);
+      if (cEndU == 0 && pred == llvm::ICmpInst::ICMP_ULT) return false;
+      uint64_t last = (pred == llvm::ICmpInst::ICMP_ULT) ? (cEndU - 1) : cEndU;
+      if (last < cStartU) return false;
+      uint64_t n = last - cStartU + 1;
+      if (n < 2 || n > 8) return false;
+      tripOut = n;
+      return true;
+    }
+    return false;
+  };
+
+  for (unsigned iter = 0; iter < 4; ++iter) {
+    llvm::DominatorTree DT(F);
+    llvm::LoopInfo LI(DT);
+    if (LI.empty()) return;
+
+    llvm::SmallVector<llvm::Loop *, 16> innerLoops;
+    std::function<void(llvm::Loop *)> collectInner = [&](llvm::Loop *L) {
+      if (L->getSubLoops().empty()) {
+        innerLoops.push_back(L);
+        return;
+      }
+      for (llvm::Loop *sub : L->getSubLoops()) collectInner(sub);
+    };
+    for (llvm::Loop *top : LI) collectInner(top);
+
+    bool changed = false;
+    for (llvm::Loop *L : innerLoops) {
+      llvm::BasicBlock *PH = L->getLoopPreheader();
+      llvm::BasicBlock *hdr = L->getHeader();
+      llvm::BasicBlock *latch = L->getLoopLatch();
+      if (!PH || !hdr || !latch) continue;
+      auto *phBr = llvm::dyn_cast<llvm::BranchInst>(PH->getTerminator());
+      if (!phBr || !phBr->isUnconditional() || phBr->getSuccessor(0) != hdr) continue;
+
+      llvm::PHINode *remPhi = nullptr;
+      llvm::PHINode *iPhi = nullptr;
+      llvm::SmallVector<llvm::PHINode *, 8> otherHdrPhis;
+      bool hdrPhisOk = true;
+      int64_t cStart = 0;
+      for (llvm::PHINode &pn : hdr->phis()) {
+        if (pn.getNumIncomingValues() != 2) { hdrPhisOk = false; break; }
+        llvm::Value *initV = pn.getIncomingValueForBlock(PH);
+        llvm::Value *latchV = pn.getIncomingValueForBlock(latch);
+        if (!remPhi && pn.getType()->isIntegerTy(64) && pn.getName().starts_with("tsfg.fn.fuel.rem")) {
+          remPhi = &pn;
+        } else if (!iPhi && (pn.getType()->isIntegerTy(32) || pn.getType()->isIntegerTy(64)) &&
+                   llvm::isa<llvm::ConstantInt>(initV) && isAddConst1(latchV, &pn)) {
+          auto *ci = llvm::cast<llvm::ConstantInt>(initV);
+          if (ci->getSExtValue() >= -1024 && ci->getSExtValue() <= 1024) {
+            iPhi = &pn;
+            cStart = ci->getSExtValue();
+          } else {
+            otherHdrPhis.push_back(&pn);
+          }
+        } else {
+          otherHdrPhis.push_back(&pn);
+        }
+      }
+      if (!hdrPhisOk || !remPhi || !iPhi) continue;
+
+      llvm::Value *initRem = remPhi->getIncomingValueForBlock(PH);
+      // Trace linear hot path from `hdr` back to `hdr`.
+      struct SideExitInfo {
+        llvm::BasicBlock *srcBB = nullptr;
+        llvm::BasicBlock *destBB = nullptr;
+        bool exitOnTrue = false;
+      };
+      llvm::SmallVector<llvm::BasicBlock *, 8> fastChain;
+      llvm::SmallPtrSet<llvm::BasicBlock *, 8> fuelTrapExits;
+      llvm::SmallPtrSet<llvm::BasicBlock *, 8> fastSet;
+      llvm::SmallVector<SideExitInfo, 4> sideExits;
+      llvm::SmallPtrSet<llvm::Instruction *, 8> skipInsts;
+      llvm::BasicBlock *cmpBB = nullptr;
+      llvm::BasicBlock *hotExit = nullptr;
+      llvm::BasicBlock *fuelCondBB = nullptr;
+      llvm::BasicBlock *fastFuelBB = nullptr;
+      llvm::BasicBlock *contFuelBB = nullptr;
+      llvm::Value *remDecInst = nullptr;
+      llvm::PHINode *remNextPhi = nullptr;
+      llvm::PHINode *resPhi = nullptr;
+      uint64_t stepCost = 0;
+      uint64_t tripN = 0;
+      bool seenFuel = false;
+      bool fuelBeforeExitCmp = false;
+      bool traceOk = true;
+      unsigned totalBodyInsts = 0;
+
+      llvm::BasicBlock *cur = hdr;
+      llvm::BasicBlock *prev = nullptr;
+      while (true) {
+        if (cur == hdr && prev != nullptr) break;
+        if (fastChain.size() >= 10 || !L->contains(cur) || !fastSet.insert(cur).second) {
+          traceOk = false;
+          break;
+        }
+        fastChain.push_back(cur);
+
+        for (llvm::Instruction &I : *cur) {
+          if (llvm::isa<llvm::PHINode>(&I) || I.isTerminator()) continue;
+          if (auto *cb = llvm::dyn_cast<llvm::CallBase>(&I)) {
+            if (cb->isInlineAsm() || !isAllowedPureHelperOrIntrinsic(cb->getCalledFunction())) {
+              traceOk = false;
+              break;
+            }
+          } else if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+            if (ld->isVolatile() || ld->isAtomic()) { traceOk = false; break; }
+          } else if (auto *st = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+            if (st->isVolatile() || st->isAtomic()) { traceOk = false; break; }
+          } else if (llvm::isa<llvm::AllocaInst>(&I)) {
+            traceOk = false;
+            break;
+          }
+          ++totalBodyInsts;
+        }
+        if (!traceOk) break;
+
+        // Track `remDecInst` and `remNextPhi` / `resPhi` on the fast fuel edge.
+        if (seenFuel && fastFuelBB == cur) {
+          for (llvm::Instruction &I : *cur) {
+            auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(&I);
+            if (!bo) continue;
+            if ((bo->getOpcode() == llvm::Instruction::Sub && bo->getOperand(0) == remPhi &&
+                 llvm::isa<llvm::ConstantInt>(bo->getOperand(1)) &&
+                 llvm::cast<llvm::ConstantInt>(bo->getOperand(1))->getZExtValue() == stepCost) ||
+                (bo->getOpcode() == llvm::Instruction::Add && bo->getOperand(0) == remPhi &&
+                 llvm::isa<llvm::ConstantInt>(bo->getOperand(1)) &&
+                 llvm::cast<llvm::ConstantInt>(bo->getOperand(1))->getSExtValue() ==
+                     -static_cast<int64_t>(stepCost))) {
+              remDecInst = bo;
+              skipInsts.insert(bo);
+              break;
+            }
+          }
+          if (!remDecInst) { traceOk = false; break; }
+        }
+        if (seenFuel && !remNextPhi && prev == fastFuelBB && remDecInst) {
+          contFuelBB = cur;
+          for (llvm::PHINode &pn : cur->phis()) {
+            llvm::Value *fv = pn.getIncomingValueForBlock(prev);
+            if (fv == remDecInst) remNextPhi = &pn;
+            else if (auto *ci = llvm::dyn_cast<llvm::ConstantInt>(fv);
+                     ci && ((pn.getType()->isIntegerTy(32) && ci->isZero()) ||
+                            (pn.getType()->isIntegerTy(1) && ci->isOne()))) {
+              resPhi = &pn;
+            }
+          }
+        }
+
+        auto *br = llvm::dyn_cast<llvm::BranchInst>(cur->getTerminator());
+        if (!br) { traceOk = false; break; }
+        if (br->isUnconditional()) {
+          prev = cur;
+          cur = br->getSuccessor(0);
+          continue;
+        }
+        llvm::Value *cond = br->getCondition();
+        llvm::BasicBlock *sT = br->getSuccessor(0);
+        llvm::BasicBlock *sF = br->getSuccessor(1);
+
+        uint64_t candCost = 0;
+        bool swap = false;
+        if (!seenFuel && matchRemGeConst(cond, remPhi, candCost, swap)) {
+          llvm::BasicBlock *fB = swap ? sF : sT;
+          llvm::BasicBlock *eB = swap ? sT : sF;
+          if (!L->contains(fB) || fB == hdr || !isColdExitBlock(eB) && !L->contains(eB)) {
+            traceOk = false;
+            break;
+          }
+          // Ensure cold exhaustion block contains no direct fast-chain loop edge back except into `contFuelBB`.
+          seenFuel = true;
+          fuelCondBB = cur;
+          fastFuelBB = fB;
+          stepCost = candCost;
+          if (auto *ci = llvm::dyn_cast<llvm::Instruction>(cond)) skipInsts.insert(ci);
+          prev = cur;
+          cur = fB;
+          continue;
+        }
+        if (resPhi && !llvm::isa<llvm::Constant>(cond)) {
+          if (resPhi->getType()->isIntegerTy(1) && cond == resPhi) {
+            if (L->contains(sT) && !L->contains(sF) && isColdExitBlock(sF)) {
+              skipInsts.insert(br);
+              fuelTrapExits.insert(sF);
+              prev = cur;
+              cur = sT;
+              continue;
+            }
+          }
+          if (auto *ic = llvm::dyn_cast<llvm::ICmpInst>(cond);
+              ic && (ic->getOperand(0) == resPhi || ic->getOperand(1) == resPhi)) {
+            llvm::Value *other = (ic->getOperand(0) == resPhi) ? ic->getOperand(1) : ic->getOperand(0);
+            if (auto *zc = llvm::dyn_cast<llvm::ConstantInt>(other); zc && zc->isZero()) {
+              bool okOnTrue = (ic->getPredicate() == llvm::ICmpInst::ICMP_EQ);
+              bool okOnFalse = (ic->getPredicate() == llvm::ICmpInst::ICMP_NE);
+              if (okOnTrue || okOnFalse) {
+                llvm::BasicBlock *okB = okOnTrue ? sT : sF;
+                llvm::BasicBlock *trB = okOnTrue ? sF : sT;
+                if (L->contains(okB) && !L->contains(trB) && isColdExitBlock(trB)) {
+                  skipInsts.insert(ic);
+                  skipInsts.insert(br);
+                  fuelTrapExits.insert(trB);
+                  prev = cur;
+                  cur = okB;
+                  continue;
+                }
+              }
+            }
+          }
+        }
+        if (!cmpBB && L->contains(sT) != L->contains(sF)) {
+          bool exitOnTrue = !L->contains(sT);
+          llvm::BasicBlock *exB = exitOnTrue ? sT : sF;
+          llvm::BasicBlock *inB = exitOnTrue ? sF : sT;
+          if (auto *ic = llvm::dyn_cast<llvm::ICmpInst>(cond)) {
+            uint64_t n = 0;
+            if (!isColdExitBlock(exB) && computeTripCount(ic, iPhi, cStart, exitOnTrue, n)) {
+              cmpBB = cur;
+              hotExit = exB;
+              tripN = n;
+              fuelBeforeExitCmp = seenFuel;
+              skipInsts.insert(ic);
+              prev = cur;
+              cur = inB;
+              continue;
+            }
+          }
+        }
+        if (L->contains(sT) != L->contains(sF)) {
+          bool exitOnTrue = !L->contains(sT);
+          llvm::BasicBlock *exB = exitOnTrue ? sT : sF;
+          llvm::BasicBlock *inB = exitOnTrue ? sF : sT;
+          if (isColdExitBlock(exB)) {
+            sideExits.push_back({cur, exB, exitOnTrue});
+            prev = cur;
+            cur = inB;
+            continue;
+          }
+        }
+        traceOk = false;
+        break;
+      }
+
+      if (!traceOk || !seenFuel || !remDecInst || !cmpBB || !hotExit || tripN < 2 || tripN > 8) continue;
+      if (prev != latch) continue;
+      if (totalBodyInsts > 48 || tripN * totalBodyInsts > 240) continue;
+
+      // Verify `remPhi` latch incoming value matches `remNextPhi` (if present) or `remDecInst`.
+      llvm::Value *remLatch = remPhi->getIncomingValueForBlock(latch);
+      if (remNextPhi) {
+        if (remLatch != remNextPhi) continue;
+      } else {
+        if (remLatch != remDecInst) continue;
+      }
+
+      // Ensure `remDecInst` / `remNextPhi` / `resPhi` / `remPhi` are never used directly in hot body
+      // (cold exits and `hotExit` are rewritten safely below).
+      bool badRemUse = false;
+      for (llvm::Value *rv : {static_cast<llvm::Value *>(remPhi), remDecInst,
+                              static_cast<llvm::Value *>(remNextPhi), static_cast<llvm::Value *>(resPhi)}) {
+        if (!rv) continue;
+        for (const llvm::Use &u : rv->uses()) {
+          auto *ui = llvm::dyn_cast<llvm::Instruction>(u.getUser());
+          if (!ui) { badRemUse = true; break; }
+          if (skipInsts.contains(ui) || llvm::isa<llvm::PHINode>(ui)) continue;
+          if (fastSet.contains(ui->getParent()) && ui->getParent() != fuelCondBB) {
+            badRemUse = true;
+            break;
+          }
+        }
+        if (badRemUse) break;
+      }
+      if (badRemUse) continue;
+
+      // Verify `hotExit` and `sideExits` only have safe incoming edges / non-PHI uses.
+      llvm::SmallPtrSet<llvm::BasicBlock *, 8> safeExits;
+      safeExits.insert(hotExit);
+      bool sideOk = true;
+      for (const SideExitInfo &se : sideExits) {
+        if (se.destBB == hotExit) { sideOk = false; break; }
+        safeExits.insert(se.destBB);
+      }
+      if (!sideOk) continue;
+
+      // Verify any external non-PHI use of a value defined in `fastSet` is dominated by `hotExit`
+      // (if `hotExit->getSinglePredecessor() == cmpBB`) or a `sideExit` (if single pred `se.srcBB`),
+      // and check all `hotExit` PHIs only expect `cmpBB` as the incoming block from `L`.
+      llvm::SmallVector<std::pair<llvm::Instruction *, unsigned>, 16> hotExitLcssaUses;
+      llvm::SmallSetVector<llvm::Value *, 8> hotExitLcssaVals;
+      llvm::SmallDenseMap<llvm::BasicBlock *, llvm::SmallVector<std::pair<llvm::Instruction *, unsigned>, 8>, 4>
+          sideLcssaUses;
+      llvm::SmallDenseMap<llvm::BasicBlock *, llvm::SmallSetVector<llvm::Value *, 4>, 4> sideLcssaVals;
+
+      auto isInLoopVal = [&](llvm::Value *v) -> bool {
+        auto *vi = llvm::dyn_cast<llvm::Instruction>(v);
+        return vi && L->contains(vi->getParent());
+      };
+
+      bool usesOk = true;
+      for (llvm::BasicBlock *fb : fastChain) {
+        for (llvm::Instruction &I : *fb) {
+          if (I.use_empty()) continue;
+          for (llvm::Use &u : I.uses()) {
+            auto *ui = llvm::dyn_cast<llvm::Instruction>(u.getUser());
+            if (!ui) { usesOk = false; break; }
+            llvm::BasicBlock *ubb = ui->getParent();
+            if (L->contains(ubb)) continue;
+            auto *upn = llvm::dyn_cast<llvm::PHINode>(ui);
+            llvm::BasicBlock *domBB = upn ? upn->getIncomingBlock(u) : ubb;
+            if (upn) {
+              if (ubb == hotExit && domBB == cmpBB) continue;
+              bool matchedSide = false;
+              for (const SideExitInfo &se : sideExits) {
+                if (ubb == se.destBB && domBB == se.srcBB) { matchedSide = true; break; }
+              }
+              if (matchedSide) continue;
+              if (fuelTrapExits.contains(ubb) || isColdExitBlock(ubb)) continue;
+            }
+            if (hotExit->getSinglePredecessor() == cmpBB && DT.dominates(hotExit, domBB)) {
+              hotExitLcssaVals.insert(&I);
+              hotExitLcssaUses.push_back({ui, u.getOperandNo()});
+              continue;
+            }
+            bool matchedSideDom = false;
+            for (const SideExitInfo &se : sideExits) {
+              if (se.destBB->getSinglePredecessor() == se.srcBB && DT.dominates(se.destBB, domBB)) {
+                sideLcssaVals[se.destBB].insert(&I);
+                sideLcssaUses[se.destBB].push_back({ui, u.getOperandNo()});
+                matchedSideDom = true;
+                break;
+              }
+            }
+            if (!matchedSideDom) {
+              bool domByFuelTrap = false;
+              for (llvm::BasicBlock *ft : fuelTrapExits) {
+                if (DT.dominates(ft, domBB)) { domByFuelTrap = true; break; }
+              }
+              if (domByFuelTrap) continue;
+              // Also safe if `domBB` is strictly not dominated by any fast-chain block (only reached via cold path).
+              bool domByNonFast = true;
+              for (llvm::BasicBlock *fcb : fastChain) {
+                if (DT.dominates(fcb, domBB)) { domByNonFast = false; break; }
+              }
+              if (!domByNonFast) { usesOk = false; break; }
+            }
+          }
+          if (!usesOk) break;
+        }
+        if (!usesOk) break;
+      }
+      if (!usesOk) continue;
+
+      // Ensure `remPhi` / `extraHdrPhis` / `fastChain` values used in `hotExit` PHIs come from `cmpBB`.
+      for (llvm::PHINode &ep : hotExit->phis()) {
+        for (unsigned k = 0; k < ep.getNumIncomingValues(); ++k) {
+          if (ep.getIncomingBlock(k) == cmpBB) {
+            llvm::Value *iv = ep.getIncomingValue(k);
+            if (isInLoopVal(iv)) {
+              auto *ivI = llvm::cast<llvm::Instruction>(iv);
+              if (!fastSet.contains(ivI->getParent())) usesOk = false;
+            }
+          }
+        }
+      }
+      if (!usesOk) continue;
+
+      // Check `sideExits` PHIs similarly.
+      for (const SideExitInfo &se : sideExits) {
+        for (llvm::PHINode &ep : se.destBB->phis()) {
+          for (unsigned k = 0; k < ep.getNumIncomingValues(); ++k) {
+            if (ep.getIncomingBlock(k) == se.srcBB) {
+              llvm::Value *iv = ep.getIncomingValue(k);
+              if (isInLoopVal(iv) && !fastSet.contains(llvm::cast<llvm::Instruction>(iv)->getParent())) {
+                usesOk = false;
+              }
+            }
+          }
+        }
+      }
+      if (!usesOk) continue;
+
+      // Build the unrolled fast path!
+      const uint64_t totalSteps = fuelBeforeExitCmp ? (tripN + 1) : tripN;
+      const uint64_t totalFuelCost = totalSteps * stepCost;
+
+      auto *fastPH = llvm::BasicBlock::Create(ctx, "uf.fast.ph", &F, hdr);
+      llvm::IRBuilder<> gb(phBr);
+      gb.CreateCondBr(gb.CreateICmpUGE(initRem, gb.getInt64(totalFuelCost)), fastPH, hdr, hotW);
+      phBr->eraseFromParent();
+
+      llvm::BasicBlock *curBB = fastPH;
+      llvm::IRBuilder<> b(curBB);
+
+      // Carry `otherHdrPhis` values across unrolled copies (`k = 0..tripN`).
+      llvm::SmallDenseMap<llvm::PHINode *, llvm::Value *, 8> curOtherVals;
+      for (llvm::PHINode *pn : otherHdrPhis) {
+        curOtherVals[pn] = pn->getIncomingValueForBlock(PH);
+      }
+
+      llvm::SmallVector<std::pair<llvm::BasicBlock *, llvm::DenseMap<const llvm::Value *, llvm::Value *>>, 8>
+          sideExitRecords[8];
+      llvm::DenseMap<const llvm::Value *, llvm::Value *> exitVMap;
+      bool needBreak = false;
+      for (uint64_t k = 0; k <= tripN; ++k) {
+        llvm::ValueToValueMapTy vmap;
+        const uint64_t remBeforeCost = k * stepCost;
+        const uint64_t remAfterCost = (k + 1) * stepCost;
+        llvm::Value *remBeforeV = (remBeforeCost == 0)
+                                      ? initRem
+                                      : b.CreateSub(initRem, b.getInt64(remBeforeCost), "uf.rem");
+        llvm::Value *remAfterV = b.CreateSub(initRem, b.getInt64(remAfterCost), "uf.rem.d");
+        vmap[remPhi] = remBeforeV;
+        vmap[remDecInst] = remAfterV;
+        if (remNextPhi) vmap[remNextPhi] = remAfterV;
+        if (resPhi) {
+          vmap[resPhi] = resPhi->getType()->isIntegerTy(1) ? llvm::ConstantInt::getTrue(ctx)
+                                                           : llvm::ConstantInt::get(i32Ty, 0);
+        }
+        vmap[iPhi] = llvm::ConstantInt::get(iPhi->getType(), static_cast<uint64_t>(cStart) + k,
+                                            /*isSigned=*/true);
+        for (llvm::PHINode *pn : otherHdrPhis) {
+          vmap[pn] = curOtherVals[pn];
+        }
+
+        for (unsigned fbi = 0; fbi < fastChain.size(); ++fbi) {
+          llvm::BasicBlock *fb = fastChain[fbi];
+          if (fbi > 0) {
+            llvm::BasicBlock *fastPrev = fastChain[fbi - 1];
+            for (llvm::PHINode &pn : fb->phis()) {
+              if (vmap.count(&pn)) continue;
+              int pidx = pn.getBasicBlockIndex(fastPrev);
+              if (pidx >= 0) {
+                llvm::Value *pv = pn.getIncomingValue(static_cast<unsigned>(pidx));
+                if (auto it = vmap.find(pv); it != vmap.end()) pv = it->second;
+                vmap[&pn] = pv;
+              }
+            }
+          }
+          for (llvm::Instruction &I : *fb) {
+            if (llvm::isa<llvm::PHINode>(&I) || I.isTerminator()) continue;
+            if (skipInsts.contains(&I)) continue;
+            llvm::Instruction *cl = I.clone();
+            llvm::RemapInstruction(cl, vmap, llvm::RF_NoModuleLevelChanges | llvm::RF_IgnoreMissingLocals);
+            b.Insert(cl);
+            vmap[&I] = cl;
+          }
+          for (unsigned si = 0; si < sideExits.size() && si < 8; ++si) {
+            if (sideExits[si].srcBB == fb) {
+              auto *origBr = llvm::cast<llvm::BranchInst>(fb->getTerminator());
+              llvm::Value *mappedCond = origBr->getCondition();
+              if (auto it = vmap.find(mappedCond); it != vmap.end()) mappedCond = it->second;
+              auto *contBB = llvm::BasicBlock::Create(ctx, "uf.cont", &F, hdr);
+              if (sideExits[si].exitOnTrue) {
+                b.CreateCondBr(mappedCond, sideExits[si].destBB, contBB);
+              } else {
+                b.CreateCondBr(mappedCond, contBB, sideExits[si].destBB);
+              }
+              llvm::DenseMap<const llvm::Value *, llvm::Value *> snap;
+              for (const auto &kv : vmap) snap.insert({kv.first, kv.second});
+              sideExitRecords[si].push_back({curBB, std::move(snap)});
+              curBB = contBB;
+              b.SetInsertPoint(curBB);
+              break;
+            }
+          }
+          if (fb == cmpBB && k == tripN) {
+            for (const auto &kv : vmap) exitVMap.insert({kv.first, kv.second});
+            needBreak = true;
+            break;
+          }
+        }
+        if (needBreak) break;
+
+        for (llvm::PHINode *pn : otherHdrPhis) {
+          llvm::Value *lv = pn->getIncomingValueForBlock(latch);
+          if (auto it = vmap.find(lv); it != vmap.end()) curOtherVals[pn] = it->second;
+          else curOtherVals[pn] = lv;
+        }
+      }
+
+      llvm::BasicBlock *fastExitBB = curBB;
+      llvm::Value *remFinal = b.CreateSub(initRem, b.getInt64(totalFuelCost), "uf.rem.end");
+      // Ensure exact mapped values for `hotExit`.
+      exitVMap[remPhi] = (totalSteps == tripN) ? remFinal
+                                               : b.CreateSub(initRem, b.getInt64(tripN * stepCost));
+      exitVMap[remDecInst] = remFinal;
+      if (remNextPhi) exitVMap[remNextPhi] = remFinal;
+      exitVMap[iPhi] = llvm::ConstantInt::get(iPhi->getType(), static_cast<uint64_t>(cStart) + tripN,
+                                              /*isSigned=*/true);
+
+      auto resolveExitVal = [&](llvm::Value *origV, llvm::Type *dstTy) -> llvm::Value * {
+        llvm::Value *res = exitVMap.lookup(origV);
+        if (!res) res = origV;
+        if (res->getType() != dstTy && res->getType()->isIntegerTy() && dstTy->isIntegerTy()) {
+          return b.CreateZExtOrTrunc(res, dstTy);
+        }
+        return res;
+      };
+
+      // Update `hotExit` PHIs.
+      for (llvm::PHINode &ep : hotExit->phis()) {
+        for (unsigned k = 0; k < ep.getNumIncomingValues(); ++k) {
+          if (ep.getIncomingBlock(k) == cmpBB) {
+            ep.addIncoming(resolveExitVal(ep.getIncomingValue(k), ep.getType()), fastExitBB);
+            break;
+          }
+        }
+      }
+      if (!hotExitLcssaVals.empty()) {
+        llvm::DenseMap<llvm::Value *, llvm::PHINode *> created;
+        llvm::IRBuilder<> eb(&*hotExit->begin());
+        for (llvm::Value *ov : hotExitLcssaVals) {
+          auto *lp = eb.CreatePHI(ov->getType(), 2, "uf.lcssa");
+          lp->addIncoming(ov, cmpBB);
+          lp->addIncoming(resolveExitVal(ov, ov->getType()), fastExitBB);
+          created[ov] = lp;
+        }
+        for (auto [ui, opNo] : hotExitLcssaUses) {
+          llvm::Value *ov = ui->getOperand(opNo);
+          if (auto *lp = created.lookup(ov)) ui->setOperand(opNo, lp);
+        }
+      }
+      b.CreateBr(hotExit);
+
+      // Update cold `sideExits` PHIs and single-pred LCSSA PHIs.
+      for (unsigned si = 0; si < sideExits.size() && si < 8; ++si) {
+        llvm::BasicBlock *seDest = sideExits[si].destBB;
+        llvm::BasicBlock *seOrigSrc = sideExits[si].srcBB;
+        const auto &recs = sideExitRecords[si];
+        if (recs.empty()) continue;
+        for (llvm::PHINode &ep : seDest->phis()) {
+          int idx = ep.getBasicBlockIndex(seOrigSrc);
+          if (idx < 0) continue;
+          llvm::Value *origIv = ep.getIncomingValue(static_cast<unsigned>(idx));
+          for (const auto &[predB, rm] : recs) {
+            llvm::Value *mv = rm.lookup(origIv);
+            ep.addIncoming(mv ? mv : origIv, predB);
+          }
+        }
+        if (auto itVals = sideLcssaVals.find(seDest); itVals != sideLcssaVals.end() && !itVals->second.empty()) {
+          llvm::DenseMap<llvm::Value *, llvm::PHINode *> created;
+          llvm::IRBuilder<> eb(&*seDest->begin());
+          for (llvm::Value *ov : itVals->second) {
+            auto *lp = eb.CreatePHI(ov->getType(), static_cast<unsigned>(recs.size() + 1), "uf.slcssa");
+            lp->addIncoming(ov, seOrigSrc);
+            for (const auto &[predB, rm] : recs) {
+              llvm::Value *mv = rm.lookup(ov);
+              lp->addIncoming(mv ? mv : ov, predB);
+            }
+            created[ov] = lp;
+          }
+          for (auto [ui, opNo] : sideLcssaUses[seDest]) {
+            llvm::Value *ov = ui->getOperand(opNo);
+            if (auto *lp = created.lookup(ov)) ui->setOperand(opNo, lp);
+          }
+        }
+      }
+
+      changed = true;
+      break; // Rebuild DominatorTree / LoopInfo before considering another loop.
+    }
+    if (!changed) break;
+  }
+}
+
+void splitColdRecordAotFrameLinePhisInFn(llvm::Function &F) {
+  if (F.isDeclaration() || F.empty() || F.hasFnAttribute(llvm::Attribute::OptimizeNone)) return;
+  if (F.arg_size() == 0 || !F.getArg(0)->getType()->isPointerTy()) return;
+  llvm::Value *engArg = F.getArg(0);
+  llvm::LLVMContext &ctx = F.getContext();
+
+  for (unsigned round = 0; round < 3; ++round) {
+    llvm::SmallVector<llvm::BasicBlock *, 16> cands;
+    for (llvm::BasicBlock &BB : F) {
+      if (&BB == &F.getEntryBlock() || BB.isEHPad()) continue;
+      auto *br = llvm::dyn_cast<llvm::BranchInst>(BB.getTerminator());
+      if (!br || !br->isUnconditional()) continue;
+      llvm::BasicBlock *succB = br->getSuccessor(0);
+      if (succB == &BB) continue;
+
+      llvm::CallInst *rc = nullptr;
+      bool onlyRecord = true;
+      for (llvm::Instruction &I : BB) {
+        if (llvm::isa<llvm::PHINode>(&I) || I.isTerminator()) continue;
+        auto *ci = llvm::dyn_cast<llvm::CallInst>(&I);
+        if (!ci || rc || ci->arg_size() != 5 || ci->getArgOperand(0) != engArg ||
+            !ci->getCalledFunction() || ci->getCalledFunction()->getName() != "tsfg_rt_record_aot_frame" ||
+            !llvm::isa<llvm::Constant>(ci->getArgOperand(1)) ||
+            !llvm::isa<llvm::Constant>(ci->getArgOperand(4))) {
+          onlyRecord = false;
+          break;
+        }
+        rc = ci;
+      }
+      if (!onlyRecord || !rc) continue;
+
+      auto *lineArg = rc->getArgOperand(2);
+      auto *colArg = rc->getArgOperand(3);
+      auto *linePhi = llvm::dyn_cast<llvm::PHINode>(lineArg);
+      auto *colPhi = llvm::dyn_cast<llvm::PHINode>(colArg);
+      if (linePhi && (linePhi->getParent() != &BB || !linePhi->hasOneUse())) continue;
+      if (colPhi && (colPhi->getParent() != &BB || !colPhi->hasOneUse())) continue;
+      if (!linePhi && !colPhi) continue;
+      if (!linePhi && !llvm::isa<llvm::ConstantInt>(lineArg)) continue;
+      if (!colPhi && !llvm::isa<llvm::ConstantInt>(colArg)) continue;
+
+      llvm::SmallPtrSet<llvm::BasicBlock *, 16> predSet;
+      llvm::SmallVector<llvm::BasicBlock *, 16> uniquePreds;
+      for (llvm::BasicBlock *pred : llvm::predecessors(&BB)) {
+        if (predSet.insert(pred).second) uniquePreds.push_back(pred);
+      }
+      if (uniquePreds.size() < 2) continue;
+
+      // Ensure non-(line, col) PHIs only feed `succB`'s PHIs (or `succB` has single pred `BB`).
+      llvm::SmallVector<llvm::PHINode *, 4> otherPhis;
+      bool otherOk = true;
+      const bool succSinglePred = (succB->getSinglePredecessor() == &BB);
+      for (llvm::PHINode &pn : BB.phis()) {
+        if (&pn == linePhi || &pn == colPhi) continue;
+        for (const llvm::Use &u : pn.uses()) {
+          auto *ui = llvm::dyn_cast<llvm::Instruction>(u.getUser());
+          if (!ui) { otherOk = false; break; }
+          if (auto *upn = llvm::dyn_cast<llvm::PHINode>(ui);
+              upn && upn->getParent() == succB && upn->getIncomingBlock(u) == &BB) {
+            continue;
+          }
+          if (!succSinglePred) { otherOk = false; break; }
+        }
+        if (!otherOk) break;
+        otherPhis.push_back(&pn);
+      }
+      if (!otherOk) continue;
+
+      // Check we actually have >= 2 distinct groups (constant `(line, col)` pairs, plus optional dynamic bucket).
+      struct PadKey {
+        bool isConst = false;
+        uint64_t lineV = 0;
+        uint64_t colV = 0;
+        bool operator==(const PadKey &o) const {
+          return isConst == o.isConst && lineV == o.lineV && colV == o.colV;
+        }
+      };
+      llvm::SmallVector<std::pair<PadKey, llvm::SmallVector<llvm::BasicBlock *, 8>>, 8> groups;
+      unsigned constGroupCount = 0;
+      for (llvm::BasicBlock *pred : uniquePreds) {
+        llvm::Value *lv = linePhi ? linePhi->getIncomingValueForBlock(pred) : lineArg;
+        llvm::Value *cv = colPhi ? colPhi->getIncomingValueForBlock(pred) : colArg;
+        auto *lc = llvm::dyn_cast<llvm::ConstantInt>(lv);
+        auto *cc = llvm::dyn_cast<llvm::ConstantInt>(cv);
+        PadKey key;
+        if (lc && cc) {
+          key.isConst = true;
+          key.lineV = lc->getZExtValue();
+          key.colV = cc->getZExtValue();
+        }
+        int found = -1;
+        for (unsigned gi = 0; gi < groups.size(); ++gi) {
+          if (groups[gi].first == key) { found = static_cast<int>(gi); break; }
+        }
+        if (found >= 0) {
+          groups[static_cast<unsigned>(found)].second.push_back(pred);
+        } else {
+          if (key.isConst) ++constGroupCount;
+          groups.push_back({key, {pred}});
+        }
+      }
+      if (groups.size() < 2 || constGroupCount == 0) continue;
+      cands.push_back(&BB);
+    }
+
+    if (cands.empty()) break;
+    bool changed = false;
+    for (llvm::BasicBlock *coldB : cands) {
+      auto *br = llvm::cast<llvm::BranchInst>(coldB->getTerminator());
+      llvm::BasicBlock *succB = br->getSuccessor(0);
+      llvm::CallInst *rc = nullptr;
+      for (llvm::Instruction &I : *coldB) {
+        if (auto *ci = llvm::dyn_cast<llvm::CallInst>(&I)) { rc = ci; break; }
+      }
+      if (!rc) continue;
+      auto *lineArg = rc->getArgOperand(2);
+      auto *colArg = rc->getArgOperand(3);
+      auto *linePhi = llvm::dyn_cast<llvm::PHINode>(lineArg);
+      auto *colPhi = llvm::dyn_cast<llvm::PHINode>(colArg);
+      llvm::SmallVector<llvm::PHINode *, 4> otherPhis;
+      for (llvm::PHINode &pn : coldB->phis()) {
+        if (&pn != linePhi && &pn != colPhi) otherPhis.push_back(&pn);
+      }
+      const bool succSinglePred = (succB->getSinglePredecessor() == coldB);
+
+      struct PadGroup {
+        bool isConst = false;
+        uint64_t lineV = 0;
+        uint64_t colV = 0;
+        llvm::SmallVector<llvm::BasicBlock *, 8> preds;
+        llvm::BasicBlock *padBB = nullptr;
+        llvm::SmallDenseMap<llvm::PHINode *, llvm::Value *, 4> forwarded;
+      };
+      llvm::SmallPtrSet<llvm::BasicBlock *, 16> predSet;
+      llvm::SmallVector<PadGroup, 8> groups;
+      for (llvm::BasicBlock *pred : llvm::predecessors(coldB)) {
+        if (!predSet.insert(pred).second) continue;
+        llvm::Value *lv = linePhi ? linePhi->getIncomingValueForBlock(pred) : lineArg;
+        llvm::Value *cv = colPhi ? colPhi->getIncomingValueForBlock(pred) : colArg;
+        auto *lc = llvm::dyn_cast<llvm::ConstantInt>(lv);
+        auto *cc = llvm::dyn_cast<llvm::ConstantInt>(cv);
+        bool isConst = (lc && cc);
+        uint64_t lineV = isConst ? lc->getZExtValue() : 0;
+        uint64_t colV = isConst ? cc->getZExtValue() : 0;
+        int found = -1;
+        for (unsigned gi = 0; gi < groups.size(); ++gi) {
+          if (groups[gi].isConst == isConst && groups[gi].lineV == lineV && groups[gi].colV == colV) {
+            found = static_cast<int>(gi);
+            break;
+          }
+        }
+        if (found >= 0) groups[static_cast<unsigned>(found)].preds.push_back(pred);
+        else {
+          PadGroup g;
+          g.isConst = isConst;
+          g.lineV = lineV;
+          g.colV = colV;
+          g.preds.push_back(pred);
+          groups.push_back(std::move(g));
+        }
+      }
+
+      // Create one tiny cold pad per `(line, col)` pair (plus optional dynamic fallback pad).
+      for (PadGroup &g : groups) {
+        g.padBB = llvm::BasicBlock::Create(ctx, "aot.dbg.pad", &F, coldB);
+        llvm::IRBuilder<> pb(g.padBB);
+        auto addGroupIncoming = [&](llvm::PHINode *origP, llvm::PHINode *dstP) {
+          for (unsigned k = 0; k < origP->getNumIncomingValues(); ++k) {
+            llvm::BasicBlock *incB = origP->getIncomingBlock(k);
+            if (std::find(g.preds.begin(), g.preds.end(), incB) != g.preds.end()) {
+              dstP->addIncoming(origP->getIncomingValue(k), incB);
+            }
+          }
+        };
+        llvm::Value *newLine = nullptr;
+        llvm::Value *newCol = nullptr;
+        if (g.isConst) {
+          newLine = llvm::ConstantInt::get(lineArg->getType(), g.lineV);
+          newCol = llvm::ConstantInt::get(colArg->getType(), g.colV);
+        } else {
+          if (linePhi) {
+            if (g.preds.size() == 1) {
+              newLine = linePhi->getIncomingValueForBlock(g.preds[0]);
+            } else {
+              auto *lp = pb.CreatePHI(linePhi->getType(), static_cast<unsigned>(g.preds.size()), "dbg.l");
+              addGroupIncoming(linePhi, lp);
+              newLine = lp;
+            }
+          } else {
+            newLine = lineArg;
+          }
+          if (colPhi) {
+            if (g.preds.size() == 1) {
+              newCol = colPhi->getIncomingValueForBlock(g.preds[0]);
+            } else {
+              auto *cp = pb.CreatePHI(colPhi->getType(), static_cast<unsigned>(g.preds.size()), "dbg.c");
+              addGroupIncoming(colPhi, cp);
+              newCol = cp;
+            }
+          } else {
+            newCol = colArg;
+          }
+        }
+        for (llvm::PHINode *op : otherPhis) {
+          if (g.preds.size() == 1) {
+            g.forwarded[op] = op->getIncomingValueForBlock(g.preds[0]);
+          } else {
+            auto *np = pb.CreatePHI(op->getType(), static_cast<unsigned>(g.preds.size()), op->getName() + ".p");
+            addGroupIncoming(op, np);
+            g.forwarded[op] = np;
+          }
+        }
+        auto *nc = pb.CreateCall(rc->getFunctionType(), rc->getCalledOperand(),
+                                 {engArg, rc->getArgOperand(1), newLine, newCol, rc->getArgOperand(4)});
+        nc->setCallingConv(rc->getCallingConv());
+        nc->setAttributes(rc->getAttributes());
+        nc->copyMetadata(*rc);
+        pb.CreateBr(succB);
+
+        for (llvm::BasicBlock *pred : g.preds) {
+          pred->getTerminator()->replaceSuccessorWith(coldB, g.padBB);
+        }
+      }
+
+      // Rewrite `succB` PHIs referencing `coldB`.
+      for (llvm::PHINode &sp : succB->phis()) {
+        int idx = sp.getBasicBlockIndex(coldB);
+        if (idx < 0) continue;
+        llvm::Value *origIv = sp.getIncomingValue(static_cast<unsigned>(idx));
+        auto *origPhi = llvm::dyn_cast<llvm::PHINode>(origIv);
+        const bool isOtherPhi = (origPhi && origPhi->getParent() == coldB);
+        for (PadGroup &g : groups) {
+          llvm::Value *nv = isOtherPhi ? g.forwarded[origPhi] : origIv;
+          sp.addIncoming(nv, g.padBB);
+        }
+        sp.removeIncomingValue(coldB, /*DeletePHIIfEmpty=*/false);
+      }
+
+      // If `succB` had `coldB` as its single predecessor, merge any direct non-PHI uses of `otherPhis`.
+      if (succSinglePred && !otherPhis.empty()) {
+        llvm::IRBuilder<> sb(&*succB->begin());
+        for (llvm::PHINode *op : otherPhis) {
+          if (op->use_empty()) continue;
+          auto *mp = sb.CreatePHI(op->getType(), static_cast<unsigned>(groups.size()), op->getName() + ".m");
+          for (PadGroup &g : groups) mp->addIncoming(g.forwarded[op], g.padBB);
+          op->replaceAllUsesWith(mp);
+        }
+      }
+
+      coldB->eraseFromParent();
+      changed = true;
+    }
+    if (!changed) break;
+  }
+}
+
 void optimizePostInlineShadowFramesAndFuel(llvm::Module &llvmMod,
                                            llvm::FunctionAnalysisManager &fam,
                                            const AotEmitOptions &opts,
@@ -17770,6 +18775,7 @@ void optimizePostInlineShadowFramesAndFuel(llvm::Module &llvmMod,
       hoistLoopFuelToRegInFn(F, allowDistinctFuelTraps);
       promoteFunctionFuelToSsaRegInFn(F, fam);
       hoistOuterSieveLoopFuelAndBoundsInFn(F);
+      unrollConstSmallFuelLoopInFn(F);
       hoistZeroGcLoopShadowLoadsInFn(F);
       vectorizeByteScanLoopsInFn(F, opts.targetIsa == "avx2");
       coalesceContiguousCompactAllocsInFn(F, useFastAotHdr);
@@ -17783,6 +18789,7 @@ void optimizePostInlineShadowFramesAndFuel(llvm::Module &llvmMod,
     if (useFastAotHdr) {
       hoistLoopFuelToRegInFn(*recF, allowDistinctFuelTraps);
       promoteFunctionFuelToSsaRegInFn(*recF, fam);
+      unrollConstSmallFuelLoopInFn(*recF);
       hoistZeroGcLoopShadowLoadsInFn(*recF);
       vectorizeByteScanLoopsInFn(*recF, opts.targetIsa == "avx2");
       coalesceContiguousCompactAllocsInFn(*recF, useFastAotHdr);
@@ -18543,6 +19550,9 @@ bool runStrictLoopSimdOptPipeline(llvm::Module &llvmMod, llvm::TargetMachine *tm
       hoistStaticNonEntryAllocasInFn(f);
       postInlineFpm.run(f, fam);
       clearAllFastMathFlags(f);
+      if (opts.aotProfile != AotProfile::DevHotreload && opts.optLevel >= 2) {
+        splitColdRecordAotFrameLinePhisInFn(f);
+      }
     }
 
     if (opts.aotProfile != AotProfile::DevHotreload && opts.optLevel >= 2) {
