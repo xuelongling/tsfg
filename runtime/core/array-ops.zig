@@ -242,7 +242,7 @@ inline fn canStoreInPackedRef(val: TsfgVal) bool {
 
 /// Transparently promotes an `ARRAY_FLAG_PACKED_REF (12)` array in place to `.boxed (0)`
 /// if dynamic/untyped code ever stores a non-`TAG_REF`/non-`TAG_NULL` value (e.g. `undefined` or a primitive).
-fn promotePackedRefToBoxed(rt: *R06Runtime, arr_slot: *?*GcObject, val_pin: *?*GcObject, min_cap: usize) RuntimeError!*GcObject {
+noinline fn promotePackedRefToBoxed(rt: *R06Runtime, arr_slot: *?*GcObject, val_pin: *?*GcObject, min_cap: usize) RuntimeError!*GcObject {
     const arr0 = arr_slot.* orelse return error.InvalidObject;
     var cap = @max(arr0.edges.len, @max(@as(usize, arr0.aux_u32), @max(min_cap, 4)));
     if (cap < min_cap) cap = min_cap;
@@ -274,7 +274,7 @@ fn promotePackedRefToBoxed(rt: *R06Runtime, arr_slot: *?*GcObject, val_pin: *?*G
     return arr;
 }
 
-fn ensureRefArrayCap(rt: *R06Runtime, arr_slot: *?*GcObject, val_pin: *?*GcObject, min_cap: usize) RuntimeError!*GcObject {
+noinline fn ensureRefArrayCap(rt: *R06Runtime, arr_slot: *?*GcObject, val_pin: *?*GcObject, min_cap: usize) RuntimeError!*GcObject {
     const arr0 = arr_slot.* orelse return error.InvalidObject;
     if (arr0.edges.len >= min_cap) return arr0;
     var new_cap = @max(arr0.edges.len * 2, 10);
@@ -294,12 +294,28 @@ fn ensureRefArrayCap(rt: *R06Runtime, arr_slot: *?*GcObject, val_pin: *?*GcObjec
     return pin[0].ptr.?;
 }
 
+inline fn writeEdgeChecked(rt: *R06Runtime, parent: *GcObject, edge_idx: usize, child: ?*GcObject) RuntimeError!void {
+    if (!rt.gc.writeEdgeFast(parent, edge_idx, child)) return error.OutOfMemory;
+}
+
+inline fn writeBoxedElemFast(rt: *R06Runtime, arr: *GcObject, idx: usize, val: TsfgVal) RuntimeError!void {
+    arr.scalars[2 * idx] = packMeta(val.tag, val.flags, val.aux);
+    if (val.isManaged()) {
+        const child = val.asGcPtr();
+        arr.scalars[2 * idx + 1] = if (child) |c| c.getExistingStableId() else 0;
+        try writeEdgeChecked(rt, arr, idx, child);
+    } else {
+        arr.scalars[2 * idx + 1] = val.payload;
+        if (arr.edges[idx] != null) try writeEdgeChecked(rt, arr, idx, null);
+    }
+}
+
 fn writeArraySlot(rt: *R06Runtime, arr_slot: *?*GcObject, idx: usize, val: TsfgVal) RuntimeError!void {
     var arr = arr_slot.* orelse return error.InvalidObject;
     if (arr.aux_u64 == ARRAY_FLAG_PACKED_REF) {
         if (canStoreInPackedRef(val)) {
             const child = if (val.tag == values.TAG_REF) val.asGcPtr() else null;
-            try rt.gc.writeEdge(arr, idx, child);
+            try writeEdgeChecked(rt, arr, idx, child);
             return;
         }
         var val_gc: ?*GcObject = val.asGcPtr();
@@ -312,18 +328,10 @@ fn writeArraySlot(rt: *R06Runtime, arr_slot: *?*GcObject, idx: usize, val: TsfgV
         writePackedElem(arr, kind, idx, val);
         return;
     }
-    arr.scalars[2 * idx] = packMeta(val.tag, val.flags, val.aux);
-    if (val.isManaged()) {
-        const child = val.asGcPtr();
-        arr.scalars[2 * idx + 1] = if (child) |c| c.getExistingStableId() else 0;
-        try rt.gc.writeEdge(arr, idx, child);
-    } else {
-        arr.scalars[2 * idx + 1] = val.payload;
-        if (arr.edges[idx] != null) try rt.gc.writeEdge(arr, idx, null);
-    }
+    try writeBoxedElemFast(rt, arr, idx, val);
 }
 
-fn ensurePackedArrayCap(rt: *R06Runtime, arr_slot: *?*GcObject, kind: PackedArrayKind, min_elems: usize) RuntimeError!*GcObject {
+noinline fn ensurePackedArrayCap(rt: *R06Runtime, arr_slot: *?*GcObject, kind: PackedArrayKind, min_elems: usize) RuntimeError!*GcObject {
     const arr0 = arr_slot.* orelse return error.InvalidObject;
     const stride = kind.elemSize();
     const min_bytes = std.math.mul(usize, min_elems, stride) catch return error.OutOfMemory;
@@ -349,7 +357,7 @@ fn ensurePackedArrayCap(rt: *R06Runtime, arr_slot: *?*GcObject, kind: PackedArra
     return pin[0].ptr.?;
 }
 
-fn ensureArrayCap(rt: *R06Runtime, arr_slot: *?*GcObject, val_pin: *?*GcObject, min_cap: usize) RuntimeError!*GcObject {
+noinline fn ensureArrayCap(rt: *R06Runtime, arr_slot: *?*GcObject, val_pin: *?*GcObject, min_cap: usize) RuntimeError!*GcObject {
     const arr0 = arr_slot.* orelse return error.InvalidObject;
     if (arr0.edges.len >= min_cap) return arr0;
     var new_cap = @max(arr0.edges.len * 2, 4);
@@ -379,18 +387,21 @@ pub fn arraySet(rt: *R06Runtime, arr_slot: *?*GcObject, idx: u32, val_in: TsfgVa
             var val_gc: ?*GcObject = val_in.asGcPtr();
             const arr = try promotePackedRefToBoxed(rt, arr_slot, &val_gc, @as(usize, idx) + 1);
             const val = if (val_in.isManaged()) val_in.withGcPtr(val_gc) else val_in;
-            try writeArraySlot(rt, arr_slot, idx, val);
+            try writeBoxedElemFast(rt, arr, idx, val);
             if (idx == arr.aux_u32) arr.aux_u32 += 1;
             return;
         }
         var val_gc: ?*GcObject = if (val_in.tag == values.TAG_REF) val_in.asGcPtr() else null;
         if (idx == arr0.aux_u32) {
             if (arr0.aux_u32_2 > 0) return error.BorrowConflict;
-            const arr = try ensureRefArrayCap(rt, arr_slot, &val_gc, @as(usize, idx) + 1);
-            try rt.gc.writeEdge(arr, idx, val_gc);
+            const arr = if (@as(usize, idx) < arr0.edges.len)
+                arr0
+            else
+                try ensureRefArrayCap(rt, arr_slot, &val_gc, @as(usize, idx) + 1);
+            try writeEdgeChecked(rt, arr, idx, val_gc);
             arr.aux_u32 += 1;
         } else {
-            try rt.gc.writeEdge(arr0, idx, val_gc);
+            try writeEdgeChecked(rt, arr0, idx, val_gc);
         }
         return;
     }
@@ -398,7 +409,11 @@ pub fn arraySet(rt: *R06Runtime, arr_slot: *?*GcObject, idx: u32, val_in: TsfgVa
     if (kind != .boxed) {
         if (idx == arr0.aux_u32) {
             if (arr0.aux_u32_2 > 0) return error.BorrowConflict;
-            const arr = try ensurePackedArrayCap(rt, arr_slot, kind, @as(usize, idx) + 1);
+            const min_bytes = std.math.mul(usize, @as(usize, idx) + 1, kind.elemSize()) catch return error.OutOfMemory;
+            const arr = if (min_bytes <= arr0.bytes.len)
+                arr0
+            else
+                try ensurePackedArrayCap(rt, arr_slot, kind, @as(usize, idx) + 1);
             writePackedElem(arr, kind, idx, val_in);
             arr.aux_u32 += 1;
         } else {
@@ -406,16 +421,19 @@ pub fn arraySet(rt: *R06Runtime, arr_slot: *?*GcObject, idx: u32, val_in: TsfgVa
         }
         return;
     }
-    var val_gc: ?*GcObject = val_in.asGcPtr();
     if (idx == arr0.aux_u32) {
         // ADR-0020: forbid structural growth during active Span/ReadSpan borrow!
         if (arr0.aux_u32_2 > 0) return error.BorrowConflict;
-        const arr = try ensureArrayCap(rt, arr_slot, &val_gc, @as(usize, idx) + 1);
+        var val_gc: ?*GcObject = val_in.asGcPtr();
+        const arr = if (@as(usize, idx) < arr0.edges.len)
+            arr0
+        else
+            try ensureArrayCap(rt, arr_slot, &val_gc, @as(usize, idx) + 1);
         const val = if (val_in.isManaged()) val_in.withGcPtr(val_gc) else val_in;
-        try writeArraySlot(rt, arr_slot, idx, val);
+        try writeBoxedElemFast(rt, arr, idx, val);
         arr.aux_u32 += 1;
     } else {
-        try writeArraySlot(rt, arr_slot, idx, val_in);
+        try writeBoxedElemFast(rt, arr0, idx, val_in);
     }
 }
 
@@ -429,27 +447,39 @@ pub fn arrayPush(rt: *R06Runtime, arr_slot: *?*GcObject, val_in: TsfgVal) Runtim
             var val_gc: ?*GcObject = val_in.asGcPtr();
             const arr = try promotePackedRefToBoxed(rt, arr_slot, &val_gc, @as(usize, idx) + 1);
             const val = if (val_in.isManaged()) val_in.withGcPtr(val_gc) else val_in;
-            try writeArraySlot(rt, arr_slot, idx, val);
+            try writeBoxedElemFast(rt, arr, idx, val);
             arr.aux_u32 = idx + 1;
             return arr.aux_u32;
         }
         var val_gc: ?*GcObject = if (val_in.tag == values.TAG_REF) val_in.asGcPtr() else null;
-        const arr = try ensureRefArrayCap(rt, arr_slot, &val_gc, @as(usize, idx) + 1);
-        try rt.gc.writeEdge(arr, idx, val_gc);
+        const arr = if (@as(usize, idx) < arr0.edges.len)
+            arr0
+        else
+            try ensureRefArrayCap(rt, arr_slot, &val_gc, @as(usize, idx) + 1);
+        try writeEdgeChecked(rt, arr, idx, val_gc);
         arr.aux_u32 = idx + 1;
         return arr.aux_u32;
     }
     const kind = PackedArrayKind.fromU64(arr0.aux_u64);
     if (kind != .boxed) {
-        const arr = try ensurePackedArrayCap(rt, arr_slot, kind, @as(usize, idx) + 1);
+        const min_bytes = std.math.mul(usize, @as(usize, idx) + 1, kind.elemSize()) catch return error.OutOfMemory;
+        const arr = if (min_bytes <= arr0.bytes.len)
+            arr0
+        else
+            try ensurePackedArrayCap(rt, arr_slot, kind, @as(usize, idx) + 1);
         writePackedElem(arr, kind, idx, val_in);
         arr.aux_u32 = idx + 1;
         return arr.aux_u32;
     }
+    if (@as(usize, idx) < arr0.edges.len) {
+        try writeBoxedElemFast(rt, arr0, idx, val_in);
+        arr0.aux_u32 = idx + 1;
+        return arr0.aux_u32;
+    }
     var val_gc: ?*GcObject = val_in.asGcPtr();
     const arr = try ensureArrayCap(rt, arr_slot, &val_gc, @as(usize, idx) + 1);
     const val = if (val_in.isManaged()) val_in.withGcPtr(val_gc) else val_in;
-    try writeArraySlot(rt, arr_slot, idx, val);
+    try writeBoxedElemFast(rt, arr, idx, val);
     arr.aux_u32 = idx + 1;
     return arr.aux_u32;
 }
@@ -461,7 +491,7 @@ pub fn arrayPop(rt: *R06Runtime, arr: *GcObject) RuntimeError!TsfgVal {
     const last = arr.aux_u32 - 1;
     if (arr.aux_u64 == ARRAY_FLAG_PACKED_REF) {
         const out = readPackedRefElem(arr, last);
-        if (arr.edges[last] != null) try rt.gc.writeEdge(arr, last, null);
+        if (arr.edges[last] != null) try writeEdgeChecked(rt, arr, last, null);
         arr.aux_u32 = last;
         return out;
     }
@@ -476,7 +506,7 @@ pub fn arrayPop(rt: *R06Runtime, arr: *GcObject) RuntimeError!TsfgVal {
     const out = unpackVal(arr.scalars[2 * last], arr.scalars[2 * last + 1], arr.edges[last]);
     arr.scalars[2 * last] = 0;
     arr.scalars[2 * last + 1] = 0;
-    if (arr.edges[last] != null) try rt.gc.writeEdge(arr, last, null);
+    if (arr.edges[last] != null) try writeEdgeChecked(rt, arr, last, null);
     arr.aux_u32 = last;
     return out;
 }
@@ -494,7 +524,7 @@ pub fn arrayResize(rt: *R06Runtime, arr_slot: *?*GcObject, new_len: u32, fill_op
                 const arr = try promotePackedRefToBoxed(rt, arr_slot, &fill_gc, new_len);
                 const fill = if (fill_in.isManaged()) fill_in.withGcPtr(fill_gc) else fill_in;
                 for (old_len..new_len) |i| {
-                    try writeArraySlot(rt, arr_slot, i, fill);
+                    try writeBoxedElemFast(rt, arr, i, fill);
                 }
                 arr.aux_u32 = new_len;
                 return;
@@ -502,12 +532,12 @@ pub fn arrayResize(rt: *R06Runtime, arr_slot: *?*GcObject, new_len: u32, fill_op
             var fill_gc: ?*GcObject = if (fill_in.tag == values.TAG_REF) fill_in.asGcPtr() else null;
             const arr = try ensureRefArrayCap(rt, arr_slot, &fill_gc, new_len);
             for (old_len..new_len) |i| {
-                try rt.gc.writeEdge(arr, i, fill_gc);
+                try writeEdgeChecked(rt, arr, i, fill_gc);
             }
             arr.aux_u32 = new_len;
         } else if (new_len < old_len) {
             for (new_len..old_len) |i| {
-                if (arr0.edges[i] != null) try rt.gc.writeEdge(arr0, i, null);
+                if (arr0.edges[i] != null) try writeEdgeChecked(rt, arr0, i, null);
             }
             arr0.aux_u32 = new_len;
         }
@@ -537,14 +567,14 @@ pub fn arrayResize(rt: *R06Runtime, arr_slot: *?*GcObject, new_len: u32, fill_op
         const arr = try ensureArrayCap(rt, arr_slot, &fill_gc, new_len);
         const fill = if (fill_in.isManaged()) fill_in.withGcPtr(fill_gc) else fill_in;
         for (old_len..new_len) |i| {
-            try writeArraySlot(rt, arr_slot, i, fill);
+            try writeBoxedElemFast(rt, arr, i, fill);
         }
         arr.aux_u32 = new_len;
     } else if (new_len < old_len) {
         for (new_len..old_len) |i| {
             arr0.scalars[2 * i] = 0;
             arr0.scalars[2 * i + 1] = 0;
-            if (arr0.edges[i] != null) try rt.gc.writeEdge(arr0, i, null);
+            if (arr0.edges[i] != null) try writeEdgeChecked(rt, arr0, i, null);
         }
         arr0.aux_u32 = new_len;
     }
@@ -705,10 +735,10 @@ pub fn envSet(rt: *R06Runtime, env: *GcObject, depth: u16, slot_idx: u32, val: T
     if (val.isManaged()) {
         const child = val.asGcPtr();
         cur.scalars[2 * i + 1] = if (child) |c| c.getExistingStableId() else 0;
-        try rt.gc.writeEdge(cur, 1 + i, child);
+        try writeEdgeChecked(rt, cur, 1 + i, child);
     } else {
         cur.scalars[2 * i + 1] = val.payload;
-        try rt.gc.writeEdge(cur, 1 + i, null);
+        if (cur.edges[1 + i] != null) try writeEdgeChecked(rt, cur, 1 + i, null);
     }
 }
 

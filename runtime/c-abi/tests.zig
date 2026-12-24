@@ -2928,3 +2928,205 @@ test "iOS/restricted dynamic native library capability gate fails closed with di
     try std.testing.expectEqual(rt.TRAP_CAPABILITY_DENIED, batch_info.trap_code);
     try std.testing.expectEqualStrings("tsfg_engine_stage_batch_reload", std.mem.span(batch_info.function_name.?));
 }
+
+test "Track C Map/Set: single-pass collisions, tombstone reuse, in-place compaction, drain reset, SameValueZero, and GC stress" {
+    const alloc = std.testing.allocator;
+    const rt_inst = try core_rt.R06Runtime.create(alloc, 4 * 1024 * 1024, 4096);
+    defer rt_inst.destroy();
+    const col = core_rt.collection_ops;
+
+    const m0 = try col.allocMap(rt_inst);
+    const s0 = try col.allocSet(rt_inst);
+    var slots = [_]gc.RootSlot{
+        .{ .kind = .live_ref, .ptr = m0 },
+        .{ .kind = .live_ref, .ptr = s0 },
+        .{ .kind = .nullable_ref, .ptr = null },
+        .{ .kind = .nullable_ref, .ptr = null },
+    };
+    var rf = gc.RootFrame{ .slots = &slots };
+    rt_inst.gc.pushRootFrame(&rf);
+    defer rt_inst.gc.popRootFrame(&rf);
+
+    // 1. Insert 200 i32 keys to guarantee collisions & multiple grows (4->8->...->256), then delete 150 creating tombstones
+    for (0..200) |i| {
+        const ki: i32 = @intCast(i);
+        try col.mapSetI32(rt_inst, &slots[0].ptr, ki, TsfgVal.fromI32(ki * 7 + 1));
+        try col.setAddI32(rt_inst, &slots[1].ptr, ki);
+    }
+    try std.testing.expectEqual(@as(u32, 200), col.mapSize(slots[0].ptr.?));
+    try std.testing.expectEqual(@as(u32, 200), col.setSize(slots[1].ptr.?));
+
+    for (0..150) |i| {
+        const ki: i32 = @intCast(i);
+        try std.testing.expect(try col.mapDelete(rt_inst, slots[0].ptr.?, TsfgVal.fromI32(ki)));
+        try std.testing.expect(!try col.mapDelete(rt_inst, slots[0].ptr.?, TsfgVal.fromI32(ki)));
+        try std.testing.expect(try col.setDelete(rt_inst, slots[1].ptr.?, TsfgVal.fromI32(ki)));
+        try std.testing.expect(!try col.setDelete(rt_inst, slots[1].ptr.?, TsfgVal.fromI32(ki)));
+    }
+    try std.testing.expectEqual(@as(u32, 50), col.mapSize(slots[0].ptr.?));
+    try std.testing.expectEqual(@as(u32, 50), col.setSize(slots[1].ptr.?));
+
+    // Re-insert 400 churn cycles (forces in-place tombstone-only compaction without unbounded growth)
+    const cap_before = slots[0].ptr.?.edges.len / 2;
+    const set_cap_before = slots[1].ptr.?.edges.len;
+    for (0..400) |round| {
+        const add_k: i32 = @intCast(1000 + round);
+        const del_k: i32 = @intCast(1000 + round - 1);
+        try col.mapSetI32(rt_inst, &slots[0].ptr, add_k, TsfgVal.fromI32(add_k + 3));
+        try col.setAddI32(rt_inst, &slots[1].ptr, add_k);
+        if (round > 0) {
+            try std.testing.expect(try col.mapDelete(rt_inst, slots[0].ptr.?, TsfgVal.fromI32(del_k)));
+            try std.testing.expect(try col.setDelete(rt_inst, slots[1].ptr.?, TsfgVal.fromI32(del_k)));
+        }
+    }
+    // Live size stays 51 -> capacity must stay bounded (never doubled on pure tombstone churn!)
+    try std.testing.expectEqual(@as(u32, 51), col.mapSize(slots[0].ptr.?));
+    try std.testing.expectEqual(@as(u32, 51), col.setSize(slots[1].ptr.?));
+    try std.testing.expectEqual(cap_before, slots[0].ptr.?.edges.len / 2);
+    try std.testing.expectEqual(set_cap_before, slots[1].ptr.?.edges.len);
+
+    // Remaining keys 150..200 and 1399 must all be intact; deleted keys must miss
+    for (150..200) |i| {
+        const ki: i32 = @intCast(i);
+        try std.testing.expectEqual(ki * 7 + 1, (try col.mapGetI32(slots[0].ptr.?, ki)).asI32());
+        try std.testing.expect(try col.setHasI32(slots[1].ptr.?, ki));
+    }
+    try std.testing.expectEqual(@as(i32, 1402), (try col.mapGetI32(slots[0].ptr.?, 1399)).asI32());
+    try std.testing.expect(try col.setHasI32(slots[1].ptr.?, 1399));
+    try std.testing.expect(!try col.mapHasI32(slots[0].ptr.?, 0));
+    try std.testing.expect(!try col.setHasI32(slots[1].ptr.?, 0));
+
+    // Drain to zero -> buckets & tombstones must fully reset to 0!
+    for (150..200) |i| {
+        const ki: i32 = @intCast(i);
+        try std.testing.expect(try col.mapDelete(rt_inst, slots[0].ptr.?, TsfgVal.fromI32(ki)));
+        try std.testing.expect(try col.setDelete(rt_inst, slots[1].ptr.?, TsfgVal.fromI32(ki)));
+    }
+    try std.testing.expect(try col.mapDelete(rt_inst, slots[0].ptr.?, TsfgVal.fromI32(1399)));
+    try std.testing.expect(try col.setDelete(rt_inst, slots[1].ptr.?, TsfgVal.fromI32(1399)));
+    try std.testing.expectEqual(@as(u32, 0), slots[0].ptr.?.aux_u32);
+    try std.testing.expectEqual(@as(u32, 0), slots[0].ptr.?.aux_u32_2);
+    try std.testing.expectEqual(@as(u64, 0), slots[0].ptr.?.aux_u64);
+    try std.testing.expectEqual(@as(u32, 0), slots[1].ptr.?.aux_u32);
+    try std.testing.expectEqual(@as(u32, 0), slots[1].ptr.?.aux_u32_2);
+    try std.testing.expectEqual(@as(u64, 0), slots[1].ptr.?.aux_u64);
+
+    // 2. SameValueZero: f64 3.0 key found & updated by mapSetI32(3) and setHasI32(3)
+    const f3 = TsfgVal.fromF64Bits(@bitCast(@as(f64, 3.0)));
+    try col.mapSet(rt_inst, &slots[0].ptr, f3, TsfgVal.fromI32(30));
+    try col.setAdd(rt_inst, &slots[1].ptr, f3);
+    try std.testing.expect(try col.mapHasI32(slots[0].ptr.?, 3));
+    try std.testing.expect(try col.setHasI32(slots[1].ptr.?, 3));
+    try col.mapSetI32(rt_inst, &slots[0].ptr, 3, TsfgVal.fromI32(300));
+    try std.testing.expectEqual(@as(u32, 1), col.mapSize(slots[0].ptr.?));
+    try std.testing.expectEqual(@as(i32, 300), (try col.mapGet(slots[0].ptr.?, f3)).asI32());
+    try col.mapClear(rt_inst, slots[0].ptr.?);
+    try col.setClear(rt_inst, slots[1].ptr.?);
+
+    // 3. Old-gen Map/Set with young CompactObj8 keys & values under gc_stress_mode + incremental major mark
+    try rt_inst.gc.collectMinor();
+    try rt_inst.gc.collectMinor(); // Promote containers to old gen
+    try std.testing.expectEqual(gc.Generation.old, slots[0].ptr.?.getGeneration());
+    try std.testing.expectEqual(gc.Generation.old, slots[1].ptr.?.getGeneration());
+
+    const obj_a = try rt_inst.gc.allocCompact8(5, false, 1, 0);
+    obj_a.getScalars()[0] = 111;
+    slots[2].ptr = obj_a;
+    // Lazy id29==0 fast-miss must NOT assign an id
+    try std.testing.expect(!try col.mapHasRef(slots[0].ptr.?, core_rt.TAG_REF, slots[2].ptr));
+    try std.testing.expect(!try col.setHasRef(slots[1].ptr.?, core_rt.TAG_REF, slots[2].ptr));
+    try std.testing.expectEqual(@as(u64, 0), slots[2].ptr.?.getExistingStableId());
+
+    const obj_b = try rt_inst.gc.allocCompact8(5, false, 1, 0);
+    obj_b.getScalars()[0] = 222;
+    slots[3].ptr = obj_b;
+
+    rt_inst.gc.gc_stress_mode = true;
+    defer rt_inst.gc.gc_stress_mode = false;
+    try rt_inst.gc.beginMajorMark();
+    try col.mapSetRef(rt_inst, &slots[0].ptr, core_rt.TAG_REF, slots[2].ptr, TsfgVal.fromManaged(core_rt.TAG_REF, slots[3].ptr.?));
+    try col.setAddRef(rt_inst, &slots[1].ptr, core_rt.TAG_REF, slots[2].ptr);
+    try rt_inst.gc.collectMinor();
+    var steps: usize = 0;
+    while (!(try rt_inst.gc.incrementalMarkStep(1))) : (steps += 1) {
+        try std.testing.expect(steps < 10000);
+    }
+    try std.testing.expect(try col.setHasRef(slots[1].ptr.?, core_rt.TAG_REF, slots[2].ptr));
+    const got_b = try col.mapGetRef(slots[0].ptr.?, core_rt.TAG_REF, slots[2].ptr);
+    try std.testing.expectEqual(@as(u64, 222), got_b.asGcPtr().?.getScalarsConst()[0]);
+    try std.testing.expect(try col.mapDelete(rt_inst, slots[0].ptr.?, TsfgVal.fromManaged(core_rt.TAG_REF, slots[2].ptr.?)));
+    try std.testing.expect(try col.setDelete(rt_inst, slots[1].ptr.?, TsfgVal.fromManaged(core_rt.TAG_REF, slots[2].ptr.?)));
+    try std.testing.expectEqual(@as(u32, 0), col.mapSize(slots[0].ptr.?));
+    try std.testing.expectEqual(@as(u32, 0), col.setSize(slots[1].ptr.?));
+}
+
+test "Track C Array fast paths: packed i32, packed ref, promotion to boxed, borrow guard, and old->young GC stress" {
+    const alloc = std.testing.allocator;
+    const rt_inst = try core_rt.R06Runtime.create(alloc, 4 * 1024 * 1024, 4096);
+    defer rt_inst.destroy();
+    const arr_ops = core_rt.array_ops;
+
+    const a_i32 = try arr_ops.allocPackedArray(rt_inst, @intFromEnum(arr_ops.PackedArrayKind.i32), 0, 0);
+    const a_ref = try arr_ops.allocPackedArray(rt_inst, @intCast(arr_ops.ARRAY_FLAG_PACKED_REF), 0, 0);
+    const a_box = try arr_ops.allocArray(rt_inst, 0, 0);
+    const elem0 = try rt_inst.gc.allocCompact8(9, false, 1, 0);
+    elem0.getScalars()[0] = 42;
+    var slots = [_]gc.RootSlot{
+        .{ .kind = .live_ref, .ptr = a_i32 },
+        .{ .kind = .live_ref, .ptr = a_ref },
+        .{ .kind = .live_ref, .ptr = a_box },
+        .{ .kind = .live_ref, .ptr = elem0 },
+        .{ .kind = .nullable_ref, .ptr = null },
+    };
+    var rf = gc.RootFrame{ .slots = &slots };
+    rt_inst.gc.pushRootFrame(&rf);
+    defer rt_inst.gc.popRootFrame(&rf);
+
+    // 1. Packed i32 push/set/get/pop across growth boundaries
+    for (0..64) |i| {
+        const len = try arr_ops.arrayPush(rt_inst, &slots[0].ptr, TsfgVal.fromI32(@intCast(i * 3)));
+        try std.testing.expectEqual(@as(u32, @intCast(i + 1)), len);
+    }
+    try arr_ops.arraySet(rt_inst, &slots[0].ptr, 10, TsfgVal.fromI32(-77));
+    try std.testing.expectEqual(@as(i32, -77), (try arr_ops.arrayGet(slots[0].ptr.?, 10)).asI32());
+    try std.testing.expectEqual(@as(i32, 63 * 3), (try arr_ops.arrayPop(rt_inst, slots[0].ptr.?)).asI32());
+    try std.testing.expectEqual(@as(u32, 63), arr_ops.arrayLen(slots[0].ptr.?));
+
+    // Active span borrow blocks growth (BorrowConflict)
+    const sp = try arr_ops.allocSpan(rt_inst, &slots[0].ptr, 0, 4, false);
+    slots[4].ptr = sp;
+    try std.testing.expectError(error.BorrowConflict, arr_ops.arrayPush(rt_inst, &slots[0].ptr, TsfgVal.fromI32(1)));
+    arr_ops.spanRelease(slots[4].ptr.?);
+    slots[4].ptr = null;
+
+    // 2. Promote containers to old gen, push young CompactObj8 under minor GC + major mark, then test PACKED_REF -> boxed promotion
+    try rt_inst.gc.collectMinor();
+    try rt_inst.gc.collectMinor();
+    try std.testing.expectEqual(gc.Generation.old, slots[1].ptr.?.getGeneration());
+    try std.testing.expectEqual(gc.Generation.old, slots[2].ptr.?.getGeneration());
+
+    for (0..20) |i| {
+        const y = try rt_inst.gc.allocCompact8(9, false, 1, 0);
+        y.getScalars()[0] = 1000 + i;
+        slots[4].ptr = y;
+        _ = try arr_ops.arrayPush(rt_inst, &slots[1].ptr, TsfgVal.fromManaged(core_rt.TAG_REF, slots[4].ptr.?));
+        _ = try arr_ops.arrayPush(rt_inst, &slots[2].ptr, TsfgVal.fromManaged(core_rt.TAG_REF, slots[4].ptr.?));
+    }
+    try rt_inst.gc.collectMinor();
+    for (0..20) |i| {
+        const r1 = try arr_ops.arrayGet(slots[1].ptr.?, @intCast(i));
+        const r2 = try arr_ops.arrayGet(slots[2].ptr.?, @intCast(i));
+        try std.testing.expectEqual(@as(u64, 1000 + i), r1.asGcPtr().?.getScalarsConst()[0]);
+        try std.testing.expectEqual(@as(u64, 1000 + i), r2.asGcPtr().?.getScalarsConst()[0]);
+    }
+    // Store scalar i32 into PACKED_REF -> transparent promotion to .boxed preserving all prior refs!
+    _ = try arr_ops.arrayPush(rt_inst, &slots[1].ptr, TsfgVal.fromI32(999));
+    try std.testing.expectEqual(@as(u64, 0), slots[1].ptr.?.aux_u64);
+    try std.testing.expectEqual(@as(u32, 21), arr_ops.arrayLen(slots[1].ptr.?));
+    try std.testing.expectEqual(@as(u64, 1000), (try arr_ops.arrayGet(slots[1].ptr.?, 0)).asGcPtr().?.getScalarsConst()[0]);
+    try std.testing.expectEqual(@as(i32, 999), (try arr_ops.arrayGet(slots[1].ptr.?, 20)).asI32());
+    // Overwrite boxed ref slot with scalar clears stale edge safely
+    try arr_ops.arraySet(rt_inst, &slots[2].ptr, 0, TsfgVal.fromI32(7));
+    try std.testing.expectEqual(@as(?*gc.GcObject, null), slots[2].ptr.?.edges[0]);
+    try std.testing.expectEqual(@as(i32, 7), (try arr_ops.arrayGet(slots[2].ptr.?, 0)).asI32());
+}

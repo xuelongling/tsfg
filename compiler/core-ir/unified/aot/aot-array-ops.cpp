@@ -59,17 +59,28 @@ BoxedVal FnLowerer::lowerArrOpExpr(const HirExpr *e) {
 
         mb.b.setInsertionPointToStart(spillB);
         LocalSlot evSlot = rootVal(ev, sv->elemTy);
-        BoxedVal newHeapArr = emitAllocEmptyArrayForType(sv->arrTy);
-        storeSlot(sv->spillSlot, newHeapArr);
+        mlir::Value spillLen = mb.cI32(static_cast<int32_t>(sv->inlineCap + 1));
+        uint32_t spillKind = arrayFastKindForElemTypeAot(unwrapArrayElemTypeAot(sv->arrTy), mb.prog);
+        mlir::Value spillPtr;
+        if (spillKind == 1u) {
+          spillPtr = mb.callRet("tsfg_rt_alloc_byte_array", mb.ptrTy, {engArg, spillLen});
+        } else if (spillKind >= 2u) {
+          spillPtr = mb.callRet("tsfg_rt_alloc_packed_array", mb.ptrTy,
+                                {engArg, mb.cI32(static_cast<int32_t>(spillKind)), spillLen});
+        } else {
+          spillPtr = mb.callRet("tsfg_rt_alloc_array", mb.ptrTy, {engArg, spillLen});
+        }
+        emitCheckTrapOnly();
+        storeSlot(sv->spillSlot, {mb.cI16(TAG_ARRAY), mb.ptrToPay(spillPtr)});
         for (uint32_t k = 0; k < sv->inlineCap; ++k) {
           auto kp = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, sv->inlineBufPtr,
                                               llvm::ArrayRef<mlir::LLVM::GEPArg>{static_cast<int32_t>(k)});
           BoxedVal kv = mb.loadTsfgVal(kp);
           mb.storeTsfgVal(kp, {mb.cI16(TAG_UNDEF), mb.cI64(0)});
-          emitArrayPushSlot(sv->spillSlot, kv);
+          emitArraySetSlot(sv->spillSlot, mb.cI32(static_cast<int32_t>(k)), kv);
         }
-        mlir::Value spLen = emitArrayPushSlot(sv->spillSlot, loadSlot(evSlot));
-        mlir::LLVM::StoreOp::create(mb.b, loc(), spLen, resLenAlloca);
+        emitArraySetSlot(sv->spillSlot, mb.cI32(static_cast<int32_t>(sv->inlineCap)), loadSlot(evSlot));
+        mlir::LLVM::StoreOp::create(mb.b, loc(), spillLen, resLenAlloca);
         if (!isTerminated()) mlir::cf::BranchOp::create(mb.b, loc(), doneB);
 
         mb.b.setInsertionPointToStart(heapPushB);
@@ -920,8 +931,11 @@ BoxedVal FnLowerer::lowerArrOpExpr(const HirExpr *e) {
       auto lenSlot = rootVal({mb.cI16(TAG_I32), mb.i32ToPay(len32)}, "i32");
       auto trivial = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::sle, len32, mb.cI32(1));
       auto *allocInit = createBlock();
-      auto *allocHdr = createBlock();
-      auto *allocBody = createBlock();
+      auto *allocFastFuelB = createBlock();
+      auto *allocSlowFuelInit = createBlock();
+      auto *allocSlowFuelHdr = createBlock();
+      auto *allocSlowFuelStep = createBlock();
+      auto *allocDoB = createBlock();
       auto *wInit = createBlock();
       auto *wHdr = createBlock();
       auto *lInit = createBlock();
@@ -939,7 +953,10 @@ BoxedVal FnLowerer::lowerArrOpExpr(const HirExpr *e) {
       auto *lStep = createBlock();
       auto *wStep = createBlock();
       auto *doneB = createBlock();
-      auto tmpSlot = rootVal(emitAllocEmptyArray());
+      const bool tmpIsTypedArr = !isSpanType(recvBaseTy) && !isUnionType(recvBaseTy) && isArrayType(recvBaseTy);
+      const std::string tmpArrTy = tmpIsTypedArr ? recvBaseTy : "";
+      const uint32_t tmpKind = tmpIsTypedArr ? arrayFastKindForElemTypeAot(arrElemTy, mb.prog) : 0u;
+      auto tmpSlot = allocLocalSlot(tmpArrTy);
       auto wSlot = rootVal({mb.cI16(TAG_I32), mb.cI64(1)}, "i32");
       auto lSlot = rootVal({mb.cI16(TAG_I32), mb.cI64(0)}, "i32");
       auto midSlot = rootVal({mb.cI16(TAG_I32), mb.cI64(0)}, "i32");
@@ -953,19 +970,51 @@ BoxedVal FnLowerer::lowerArrOpExpr(const HirExpr *e) {
       mlir::cf::CondBranchOp::create(mb.b, loc(), trivial, doneB, allocInit);
 
       mb.b.setInsertionPointToStart(allocInit);
+      auto alInit = mb.payToI32(loadSlot(lenSlot).pay);
+      auto fuelNeeded64 = mlir::arith::AddIOp::create(
+          mb.b, loc(), mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i64Ty, alInit), mb.cI64(1));
+      mb.declareExtern("tsfg_rt_get_fuel", mb.i64Ty, {mb.ptrTy});
+      auto curFuel64 = mb.callRet("tsfg_rt_get_fuel", mb.i64Ty, {engArg});
+      auto hasFuel = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::uge, curFuel64, fuelNeeded64);
+      auto fitsU32 = mlir::arith::CmpIOp::create(
+          mb.b, loc(), mlir::arith::CmpIPredicate::ule, fuelNeeded64, mb.cI64(0xFFFFFFFFLL));
+      mlir::cf::CondBranchOp::create(
+          mb.b, loc(), mlir::arith::AndIOp::create(mb.b, loc(), hasFuel, fitsU32),
+          allocFastFuelB, allocSlowFuelInit);
+
+      mb.b.setInsertionPointToStart(allocFastFuelB);
+      auto batchCost32 = mlir::arith::AddIOp::create(mb.b, loc(), alInit, mb.cI32(1));
+      auto batchSt = mb.callRet("tsfg_rt_fuel_step", mb.i32Ty, {engArg, batchCost32});
+      auto batchTrapped = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ne, batchSt, mb.cI32(0));
+      mlir::cf::CondBranchOp::create(mb.b, loc(), batchTrapped, trapExitBlk ? trapExitBlk : exitBlk, allocDoB);
+
+      // Cold path preserves exact VM single-step r01-t-fuel trap & total_fuel_consumed parity (`bc-lower-array.cpp:746-751`).
+      mb.b.setInsertionPointToStart(allocSlowFuelInit);
       storeSlot(kSlot, {mb.cI16(TAG_I32), mb.cI64(0)});
-      mlir::cf::BranchOp::create(mb.b, loc(), allocHdr);
-      mb.b.setInsertionPointToStart(allocHdr);
+      mlir::cf::BranchOp::create(mb.b, loc(), allocSlowFuelHdr);
+      mb.b.setInsertionPointToStart(allocSlowFuelHdr);
       emitFuelCheck(2);
       auto ak = mb.payToI32(loadSlot(kSlot).pay);
-      auto al = mb.payToI32(loadSlot(lenSlot).pay);
-      mlir::cf::CondBranchOp::create(
-          mb.b, loc(), mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, ak, al),
-          allocBody, wInit);
-      mb.b.setInsertionPointToStart(allocBody);
-      emitArrayPushSlot(tmpSlot, {mb.cI16(TAG_UNDEF), mb.cI64(0)});
+      auto contFuel = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, ak, alInit);
+      mlir::cf::CondBranchOp::create(mb.b, loc(), contFuel, allocSlowFuelStep, allocDoB);
+      mb.b.setInsertionPointToStart(allocSlowFuelStep);
       storeSlot(kSlot, {mb.cI16(TAG_I32), mb.i32ToPay(mlir::arith::AddIOp::create(mb.b, loc(), ak, mb.cI32(1)))});
-      mlir::cf::BranchOp::create(mb.b, loc(), allocHdr);
+      mlir::cf::BranchOp::create(mb.b, loc(), allocSlowFuelHdr);
+
+      mb.b.setInsertionPointToStart(allocDoB);
+      auto al = mb.payToI32(loadSlot(lenSlot).pay);
+      mlir::Value tmpPtr;
+      if (tmpKind == 1u) {
+        tmpPtr = mb.callRet("tsfg_rt_alloc_byte_array", mb.ptrTy, {engArg, al});
+      } else if (tmpKind >= 2u) {
+        tmpPtr = mb.callRet("tsfg_rt_alloc_packed_array", mb.ptrTy,
+                            {engArg, mb.cI32(static_cast<int32_t>(tmpKind)), al});
+      } else {
+        tmpPtr = mb.callRet("tsfg_rt_alloc_array", mb.ptrTy, {engArg, al});
+      }
+      emitCheckTrapOnly();
+      storeSlot(tmpSlot, {mb.cI16(TAG_ARRAY), mb.ptrToPay(tmpPtr)});
+      mlir::cf::BranchOp::create(mb.b, loc(), wInit);
 
       mb.b.setInsertionPointToStart(wInit);
       storeSlot(wSlot, {mb.cI16(TAG_I32), mb.cI64(1)});
@@ -1166,7 +1215,7 @@ BoxedVal FnLowerer::lowerArrOpExpr(const HirExpr *e) {
           mb.b, loc(), mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, cpk, mb.payToI32(loadSlot(rightSlot).pay)),
           cpBody, lStep);
       mb.b.setInsertionPointToStart(cpBody);
-      auto cpv = emitContainerGetVal(loadSlot(tmpSlot), cpk, "");
+      auto cpv = emitContainerGetVal(loadSlot(tmpSlot), cpk, tmpArrTy);
       emitArraySetSlot(arrSlot, cpk, cpv);
       storeSlot(kSlot, {mb.cI16(TAG_I32), mb.i32ToPay(mlir::arith::AddIOp::create(mb.b, loc(), cpk, mb.cI32(1)))});
       mlir::cf::BranchOp::create(mb.b, loc(), cpHdr);

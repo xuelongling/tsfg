@@ -107,6 +107,160 @@ pub inline fn hashRefKey(key_tag: u16, key_obj: ?*const GcObject) u64 {
     return values.hashU64(key_tag);
 }
 
+const ProbeResult = union(enum) {
+    found: usize,
+    insert: usize,
+    full,
+};
+
+inline fn writeEdgeChecked(rt: *R06Runtime, parent: *GcObject, edge_idx: usize, child: ?*GcObject) RuntimeError!void {
+    if (!rt.gc.writeEdgeFast(parent, edge_idx, child)) return error.OutOfMemory;
+}
+
+inline fn findEmptyBucket(bytes: []const u8, full_hash: u64) ?usize {
+    const bcount = bytes.len / 4;
+    if (bcount == 0) return null;
+    const mask = bcount - 1;
+    var h: usize = @intCast(full_hash & mask);
+    var probes: usize = 0;
+    while (probes < bcount) : (probes += 1) {
+        const b = readBucket(bytes, h);
+        if (b == BUCKET_EMPTY or b == BUCKET_TOMB) return h;
+        h = (h + 1) & mask;
+    }
+    return null;
+}
+
+inline fn clearBucketOnDelete(bytes: []u8, h: usize, mask: usize) bool {
+    // If the next bucket is EMPTY, no linear-probe chain crosses `h`, so restoring EMPTY avoids a tombstone.
+    if (readBucket(bytes, (h + 1) & mask) == BUCKET_EMPTY) {
+        writeBucket(bytes, h, BUCKET_EMPTY);
+        return false;
+    }
+    writeBucket(bytes, h, BUCKET_TOMB);
+    return true;
+}
+
+inline fn hashMapEntryForRehash(m: *const GcObject, r: usize) u64 {
+    const meta = m.scalars[4 * r];
+    const ktag: u16 = @truncate(meta);
+    if (ktag == values.TAG_I32) {
+        return hashI32Key(@bitCast(@as(u32, @truncate(m.scalars[4 * r + 1]))));
+    }
+    if (ktag != values.TAG_STRING and gc_mod.isManagedValTag(ktag)) {
+        if (m.edges[2 * r] != null) {
+            return values.hashU64(m.scalars[4 * r + 1] ^ (@as(u64, ktag) << 56));
+        }
+        return values.hashU64(ktag);
+    }
+    return hashTsfgVal(unpackVal(meta, m.scalars[4 * r + 1], m.edges[2 * r]));
+}
+
+inline fn hashSetEntryForRehash(s: *const GcObject, r: usize) u64 {
+    const meta = s.scalars[2 * r];
+    const etag: u16 = @truncate(meta);
+    if (etag == values.TAG_I32) {
+        return hashI32Key(@bitCast(@as(u32, @truncate(s.scalars[2 * r + 1]))));
+    }
+    if (etag != values.TAG_STRING and gc_mod.isManagedValTag(etag)) {
+        if (s.edges[r] != null) {
+            return values.hashU64(s.scalars[2 * r + 1] ^ (@as(u64, etag) << 56));
+        }
+        return values.hashU64(etag);
+    }
+    return hashTsfgVal(unpackVal(meta, s.scalars[2 * r + 1], s.edges[r]));
+}
+
+inline fn mapProbeRef(map_obj: *const GcObject, key_tag: u16, target_id: u64, full_hash: u64) ProbeResult {
+    const bcount = map_obj.bytes.len / 4;
+    if (bcount == 0) return .full;
+    const mask = bcount - 1;
+    const h2 = h2FromHash(full_hash);
+    var h: usize = @intCast(full_hash & mask);
+    var first_tomb: ?usize = null;
+    var probes: usize = 0;
+    const sc = map_obj.scalars;
+    while (probes < bcount) : (probes += 1) {
+        const b = readBucket(map_obj.bytes, h);
+        if (b == BUCKET_EMPTY) return .{ .insert = first_tomb orelse h };
+        if (b == BUCKET_TOMB) {
+            if (first_tomb == null) first_tomb = h;
+        } else if (bucketH2Matches(b, h2)) {
+            const slot: usize = bucketSlotIndex(b);
+            const ktag: u16 = @truncate(sc[4 * slot]);
+            if (ktag == key_tag and sc[4 * slot + 1] == target_id) return .{ .found = slot };
+        }
+        h = (h + 1) & mask;
+    }
+    return if (first_tomb) |t| .{ .insert = t } else .full;
+}
+
+inline fn mapProbeI32(map_obj: *const GcObject, key_i32: i32, full_hash: u64) ProbeResult {
+    const bcount = map_obj.bytes.len / 4;
+    if (bcount == 0) return .full;
+    const mask = bcount - 1;
+    const h2 = h2FromHash(full_hash);
+    var h: usize = @intCast(full_hash & mask);
+    var first_tomb: ?usize = null;
+    var probes: usize = 0;
+    const sc = map_obj.scalars;
+    while (probes < bcount) : (probes += 1) {
+        const b = readBucket(map_obj.bytes, h);
+        if (b == BUCKET_EMPTY) return .{ .insert = first_tomb orelse h };
+        if (b == BUCKET_TOMB) {
+            if (first_tomb == null) first_tomb = h;
+        } else if (bucketH2Matches(b, h2)) {
+            const slot: usize = bucketSlotIndex(b);
+            const meta = sc[4 * slot];
+            const ktag: u16 = @truncate(meta);
+            if (ktag == values.TAG_I32) {
+                if (@as(i32, @bitCast(@as(u32, @truncate(sc[4 * slot + 1])))) == key_i32) return .{ .found = slot };
+            } else if (ktag != TAG_DELETED_SLOT) {
+                const k = unpackVal(meta, sc[4 * slot + 1], map_obj.edges[2 * slot]);
+                if (sameValueZero(k, TsfgVal.fromI32(key_i32))) return .{ .found = slot };
+            }
+        }
+        h = (h + 1) & mask;
+    }
+    return if (first_tomb) |t| .{ .insert = t } else .full;
+}
+
+inline fn mapProbeGeneric(map_obj: *const GcObject, key: TsfgVal, full_hash: u64) ProbeResult {
+    const bcount = map_obj.bytes.len / 4;
+    if (bcount == 0) return .full;
+    const mask = bcount - 1;
+    const h2 = h2FromHash(full_hash);
+    var h: usize = @intCast(full_hash & mask);
+    var first_tomb: ?usize = null;
+    var probes: usize = 0;
+    const sc = map_obj.scalars;
+    while (probes < bcount) : (probes += 1) {
+        const b = readBucket(map_obj.bytes, h);
+        if (b == BUCKET_EMPTY) return .{ .insert = first_tomb orelse h };
+        if (b == BUCKET_TOMB) {
+            if (first_tomb == null) first_tomb = h;
+        } else if (bucketH2Matches(b, h2)) {
+            const slot: usize = bucketSlotIndex(b);
+            const k = unpackVal(sc[4 * slot], sc[4 * slot + 1], map_obj.edges[2 * slot]);
+            if (k.tag != TAG_DELETED_SLOT and sameValueZero(k, key)) return .{ .found = slot };
+        }
+        h = (h + 1) & mask;
+    }
+    return if (first_tomb) |t| .{ .insert = t } else .full;
+}
+
+inline fn writeMapValueSlot(rt: *R06Runtime, m: *GcObject, slot: usize, val_in: TsfgVal) RuntimeError!void {
+    m.scalars[4 * slot + 2] = packMeta(val_in.tag, val_in.flags, val_in.aux);
+    if (val_in.isManaged()) {
+        const vc = val_in.asGcPtr();
+        m.scalars[4 * slot + 3] = if (vc) |c| c.getExistingStableId() else 0;
+        try writeEdgeChecked(rt, m, 2 * slot + 1, vc);
+    } else {
+        m.scalars[4 * slot + 3] = val_in.payload;
+        if (m.edges[2 * slot + 1] != null) try writeEdgeChecked(rt, m, 2 * slot + 1, null);
+    }
+}
+
 pub inline fn mapFindSlotRef(map_obj: *const GcObject, key_tag: u16, key_obj: *const GcObject) ?usize {
     const bcount = map_obj.bytes.len / 4;
     if (bcount == 0 or map_obj.aux_u32 == 0) return null;
@@ -161,13 +315,11 @@ pub inline fn mapFindSlotI32(map_obj: *const GcObject, key_i32: i32) ?usize {
 
 fn mapFindSlot(map_obj: *const GcObject, key: TsfgVal) ?usize {
     if (key.tag == values.TAG_I32) return mapFindSlotI32(map_obj, key.asI32());
+    if (key.tag != values.TAG_STRING and key.isManaged()) {
+        if (key.asGcPtr()) |ko| return mapFindSlotRef(map_obj, key.tag, ko);
+    }
     const bcount = map_obj.bytes.len / 4;
     if (bcount == 0 or map_obj.aux_u32 == 0) return null;
-    if (key.tag != values.TAG_STRING and key.isManaged()) {
-        if (key.asGcPtr()) |ko| {
-            if (ko.getExistingStableId() == 0) return null;
-        }
-    }
     const mask = bcount - 1;
     const full_hash = hashTsfgVal(key);
     const h2 = h2FromHash(full_hash);
@@ -200,53 +352,40 @@ pub fn mapHasI32(map_obj: *const GcObject, key_i32: i32) RuntimeError!bool {
 pub fn mapSetI32(rt: *R06Runtime, map_slot: *?*GcObject, key_i32: i32, val_in: TsfgVal) RuntimeError!void {
     var m = map_slot.* orelse return error.InvalidObject;
     if (m.kind != .map_obj) return error.InvalidObject;
-    if (mapFindSlotI32(m, key_i32)) |slot| {
-        m.scalars[4 * slot + 2] = packMeta(val_in.tag, val_in.flags, val_in.aux);
-        if (val_in.isManaged()) {
-            const vc = val_in.asGcPtr();
-            m.scalars[4 * slot + 3] = if (vc) |c| c.getExistingStableId() else 0;
-            try rt.gc.writeEdge(m, 2 * slot + 1, vc);
-        } else {
-            m.scalars[4 * slot + 3] = val_in.payload;
-            if (m.edges[2 * slot + 1] != null) try rt.gc.writeEdge(m, 2 * slot + 1, null);
-        }
-        return;
-    }
-    const cap = m.edges.len / 2;
+    const full_hash = hashI32Key(key_i32);
+    const h2 = h2FromHash(full_hash);
     const bcount = m.bytes.len / 4;
+    const cap = m.edges.len / 2;
+
+    var ins_bucket: ?usize = null;
+    if (bcount > 0) {
+        if (m.aux_u32 == 0 and m.aux_u64 == 0) {
+            ins_bucket = @intCast(full_hash & (bcount - 1));
+        } else switch (mapProbeI32(m, key_i32, full_hash)) {
+            .found => |slot| {
+                try writeMapValueSlot(rt, m, slot, val_in);
+                return;
+            },
+            .insert => |b_idx| ins_bucket = b_idx,
+            .full => ins_bucket = null,
+        }
+    }
+
     var k_gc: ?*GcObject = null;
     var v_gc = val_in.asGcPtr();
-    if (m.aux_u32_2 >= cap or (@as(u64, m.aux_u32) + m.aux_u64 + 1) * 10 >= @as(u64, bcount) * 7) {
+    if (ins_bucket == null or m.aux_u32_2 >= cap or (@as(u64, m.aux_u32) + m.aux_u64 + 1) * 10 >= @as(u64, bcount) * 7) {
         m = try mapRehashAndGrow(rt, map_slot, &k_gc, &v_gc);
+        ins_bucket = findEmptyBucket(m.bytes, full_hash) orelse return error.OutOfMemory;
     }
     const val = if (val_in.isManaged()) val_in.withGcPtr(v_gc) else val_in;
     const slot: usize = m.aux_u32_2;
     m.scalars[4 * slot + 0] = values.TAG_I32;
     m.scalars[4 * slot + 1] = @as(u32, @bitCast(key_i32));
-    if (m.edges[2 * slot] != null) try rt.gc.writeEdge(m, 2 * slot, null);
-    m.scalars[4 * slot + 2] = packMeta(val.tag, val.flags, val.aux);
-    if (val.isManaged()) {
-        const vc = val.asGcPtr();
-        m.scalars[4 * slot + 3] = if (vc) |c| c.getExistingStableId() else 0;
-        try rt.gc.writeEdge(m, 2 * slot + 1, vc);
-    } else {
-        m.scalars[4 * slot + 3] = val.payload;
-        if (m.edges[2 * slot + 1] != null) try rt.gc.writeEdge(m, 2 * slot + 1, null);
-    }
-    const cur_bcount = m.bytes.len / 4;
-    const mask = cur_bcount - 1;
-    const ins_hash = hashI32Key(key_i32);
-    const h2 = h2FromHash(ins_hash);
-    var h: usize = @intCast(ins_hash & mask);
-    while (true) {
-        const b = readBucket(m.bytes, h);
-        if (b == BUCKET_EMPTY or b == BUCKET_TOMB) {
-            if (b == BUCKET_TOMB and m.aux_u64 > 0) m.aux_u64 -= 1;
-            writeBucket(m.bytes, h, packBucket(h2, slot));
-            break;
-        }
-        h = (h + 1) & mask;
-    }
+    if (m.edges[2 * slot] != null) try writeEdgeChecked(rt, m, 2 * slot, null);
+    try writeMapValueSlot(rt, m, slot, val);
+    const b_idx = ins_bucket.?;
+    if (readBucket(m.bytes, b_idx) == BUCKET_TOMB and m.aux_u64 > 0) m.aux_u64 -= 1;
+    writeBucket(m.bytes, b_idx, packBucket(h2, slot));
     m.aux_u32 += 1;
     m.aux_u32_2 += 1;
 }
@@ -277,55 +416,45 @@ pub fn mapSetRef(rt: *R06Runtime, map_slot: *?*GcObject, key_tag: u16, key_obj_i
         const kv: TsfgVal = if (key_obj_in) |o| TsfgVal.fromManaged(key_tag, o) else .{ .tag = if (key_tag == values.TAG_NULL) values.TAG_NULL else values.TAG_UNDEFINED };
         return mapSet(rt, map_slot, kv, val_in);
     }
-    if (mapFindSlotRef(m, key_tag, key_obj_in.?)) |slot| {
-        m.scalars[4 * slot + 2] = packMeta(val_in.tag, val_in.flags, val_in.aux);
-        if (val_in.isManaged()) {
-            const vc = val_in.asGcPtr();
-            m.scalars[4 * slot + 3] = if (vc) |c| c.getExistingStableId() else 0;
-            try rt.gc.writeEdge(m, 2 * slot + 1, vc);
-        } else {
-            m.scalars[4 * slot + 3] = val_in.payload;
-            if (m.edges[2 * slot + 1] != null) try rt.gc.writeEdge(m, 2 * slot + 1, null);
-        }
-        return;
-    }
-    const cap = m.edges.len / 2;
     const bcount = m.bytes.len / 4;
+    const cap = m.edges.len / 2;
+    const existing_id = key_obj_in.?.getExistingStableId();
+    var full_hash: u64 = 0;
+    var ins_bucket: ?usize = null;
+    if (existing_id != 0 and bcount > 0) {
+        full_hash = values.hashU64(existing_id ^ (@as(u64, key_tag) << 56));
+        if (m.aux_u32 == 0 and m.aux_u64 == 0) {
+            ins_bucket = @intCast(full_hash & (bcount - 1));
+        } else switch (mapProbeRef(m, key_tag, existing_id, full_hash)) {
+            .found => |slot| {
+                try writeMapValueSlot(rt, m, slot, val_in);
+                return;
+            },
+            .insert => |b_idx| ins_bucket = b_idx,
+            .full => ins_bucket = null,
+        }
+    }
+
     var k_gc: ?*GcObject = key_obj_in;
     var v_gc = val_in.asGcPtr();
-    if (m.aux_u32_2 >= cap or (@as(u64, m.aux_u32) + m.aux_u64 + 1) * 10 >= @as(u64, bcount) * 7) {
+    if (bcount == 0 or m.aux_u32_2 >= cap or (@as(u64, m.aux_u32) + m.aux_u64 + 1) * 10 >= @as(u64, bcount) * 7 or (existing_id != 0 and ins_bucket == null)) {
         m = try mapRehashAndGrow(rt, map_slot, &k_gc, &v_gc);
+        ins_bucket = null;
     }
     const kc = k_gc.?;
-    const kc_id = rt.gc.getOrAssignStableId(kc);
+    const kc_id = if (existing_id != 0) existing_id else rt.gc.getOrAssignStableId(kc);
+    if (existing_id == 0) {
+        full_hash = values.hashU64(kc_id ^ (@as(u64, key_tag) << 56));
+    }
+    const b_idx = ins_bucket orelse (findEmptyBucket(m.bytes, full_hash) orelse return error.OutOfMemory);
     const val = if (val_in.isManaged()) val_in.withGcPtr(v_gc) else val_in;
     const slot: usize = m.aux_u32_2;
     m.scalars[4 * slot + 0] = key_tag;
     m.scalars[4 * slot + 1] = kc_id;
-    try rt.gc.writeEdge(m, 2 * slot, kc);
-    m.scalars[4 * slot + 2] = packMeta(val.tag, val.flags, val.aux);
-    if (val.isManaged()) {
-        const vc = val.asGcPtr();
-        m.scalars[4 * slot + 3] = if (vc) |c| c.getExistingStableId() else 0;
-        try rt.gc.writeEdge(m, 2 * slot + 1, vc);
-    } else {
-        m.scalars[4 * slot + 3] = val.payload;
-        if (m.edges[2 * slot + 1] != null) try rt.gc.writeEdge(m, 2 * slot + 1, null);
-    }
-    const cur_bcount = m.bytes.len / 4;
-    const mask = cur_bcount - 1;
-    const ins_hash = values.hashU64(kc_id ^ (@as(u64, key_tag) << 56));
-    const h2 = h2FromHash(ins_hash);
-    var h: usize = @intCast(ins_hash & mask);
-    while (true) {
-        const b = readBucket(m.bytes, h);
-        if (b == BUCKET_EMPTY or b == BUCKET_TOMB) {
-            if (b == BUCKET_TOMB and m.aux_u64 > 0) m.aux_u64 -= 1;
-            writeBucket(m.bytes, h, packBucket(h2, slot));
-            break;
-        }
-        h = (h + 1) & mask;
-    }
+    try writeEdgeChecked(rt, m, 2 * slot, kc);
+    try writeMapValueSlot(rt, m, slot, val);
+    if (readBucket(m.bytes, b_idx) == BUCKET_TOMB and m.aux_u64 > 0) m.aux_u64 -= 1;
+    writeBucket(m.bytes, b_idx, packBucket(h2FromHash(full_hash), slot));
     m.aux_u32 += 1;
     m.aux_u32_2 += 1;
 }
@@ -345,32 +474,54 @@ pub fn mapDelete(rt: *R06Runtime, map_obj: *GcObject, key: TsfgVal) RuntimeError
     if (map_obj.kind != .map_obj) return error.InvalidObject;
     const bcount = map_obj.bytes.len / 4;
     if (bcount == 0 or map_obj.aux_u32 == 0) return false;
-    if (key.tag != values.TAG_STRING and key.isManaged()) {
-        if (key.asGcPtr()) |ko| {
-            if (ko.getExistingStableId() == 0) return false;
-        }
-    }
     const mask = bcount - 1;
-    const del_hash = hashTsfgVal(key);
+    const del_hash = blk: {
+        if (key.tag == values.TAG_I32) break :blk hashI32Key(key.asI32());
+        if (key.tag != values.TAG_STRING and key.isManaged()) {
+            if (key.asGcPtr()) |ko| {
+                const tid = ko.getExistingStableId();
+                if (tid == 0) return false;
+                break :blk values.hashU64(tid ^ (@as(u64, key.tag) << 56));
+            }
+        }
+        break :blk hashTsfgVal(key);
+    };
     const h2 = h2FromHash(del_hash);
     var h: usize = @intCast(del_hash & mask);
     var probes: usize = 0;
+    const sc = map_obj.scalars;
     while (probes < bcount) : (probes += 1) {
         const b = readBucket(map_obj.bytes, h);
         if (b == BUCKET_EMPTY) return false;
         if (b != BUCKET_TOMB and bucketH2Matches(b, h2)) {
             const slot: usize = bucketSlotIndex(b);
-            const k = unpackVal(map_obj.scalars[4 * slot], map_obj.scalars[4 * slot + 1], map_obj.edges[2 * slot]);
-            if (k.tag != TAG_DELETED_SLOT and sameValueZero(k, key)) {
-                writeBucket(map_obj.bytes, h, BUCKET_TOMB);
-                map_obj.scalars[4 * slot] = packMeta(TAG_DELETED_SLOT, 0, 0);
-                map_obj.scalars[4 * slot + 1] = 0;
-                map_obj.scalars[4 * slot + 2] = 0;
-                map_obj.scalars[4 * slot + 3] = 0;
-                try rt.gc.writeEdge(map_obj, 2 * slot, null);
-                try rt.gc.writeEdge(map_obj, 2 * slot + 1, null);
+            const meta = sc[4 * slot];
+            const ktag: u16 = @truncate(meta);
+            const matched = blk: {
+                if (ktag == TAG_DELETED_SLOT) break :blk false;
+                if (key.tag == values.TAG_I32 and ktag == values.TAG_I32) {
+                    break :blk @as(i32, @bitCast(@as(u32, @truncate(sc[4 * slot + 1])))) == key.asI32();
+                }
+                if (key.tag != values.TAG_STRING and key.isManaged() and ktag == key.tag) {
+                    if (key.asGcPtr()) |ko| break :blk sc[4 * slot + 1] == ko.getExistingStableId();
+                }
+                const k = unpackVal(meta, sc[4 * slot + 1], map_obj.edges[2 * slot]);
+                break :blk sameValueZero(k, key);
+            };
+            if (matched) {
+                if (clearBucketOnDelete(map_obj.bytes, h, mask)) map_obj.aux_u64 += 1;
+                sc[4 * slot] = packMeta(TAG_DELETED_SLOT, 0, 0);
+                sc[4 * slot + 1] = 0;
+                sc[4 * slot + 2] = 0;
+                sc[4 * slot + 3] = 0;
+                if (map_obj.edges[2 * slot] != null) try writeEdgeChecked(rt, map_obj, 2 * slot, null);
+                if (map_obj.edges[2 * slot + 1] != null) try writeEdgeChecked(rt, map_obj, 2 * slot + 1, null);
                 map_obj.aux_u32 -= 1;
-                map_obj.aux_u64 += 1;
+                if (map_obj.aux_u32 == 0) {
+                    zeroBytesFast(map_obj.bytes);
+                    map_obj.aux_u32_2 = 0;
+                    map_obj.aux_u64 = 0;
+                }
                 return true;
             }
         }
@@ -384,36 +535,40 @@ pub fn mapClear(rt: *R06Runtime, map_obj: *GcObject) RuntimeError!void {
     zeroBytesFast(map_obj.bytes);
     @memset(map_obj.scalars, 0);
     for (0..map_obj.edges.len) |i| {
-        try rt.gc.writeEdge(map_obj, i, null);
+        if (map_obj.edges[i] != null) try writeEdgeChecked(rt, map_obj, i, null);
     }
     map_obj.aux_u32 = 0;
     map_obj.aux_u32_2 = 0;
     map_obj.aux_u64 = 0;
 }
 
-fn mapRehashAndGrow(rt: *R06Runtime, map_slot: *?*GcObject, k_pin: *?*GcObject, v_pin: *?*GcObject) RuntimeError!*GcObject {
+noinline fn mapRehashAndGrow(rt: *R06Runtime, map_slot: *?*GcObject, k_pin: *?*GcObject, v_pin: *?*GcObject) RuntimeError!*GcObject {
     const m0 = map_slot.* orelse return error.InvalidObject;
     const old_cap = m0.edges.len / 2;
+    const old_buckets = m0.bytes.len / 4;
     const live = m0.aux_u32;
     var new_cap = @max(old_cap, 4);
     if (live * 2 >= new_cap) new_cap *= 2;
     var new_buckets: usize = 8;
     while (new_buckets < new_cap * 2) new_buckets *= 2;
 
-    var pin = [_]RootSlot{
-        .{ .kind = .live_ref, .ptr = m0 },
-        .{ .kind = .nullable_ref, .ptr = k_pin.* },
-        .{ .kind = .nullable_ref, .ptr = v_pin.* },
-    };
-    var frame = RootFrame{ .slots = &pin };
-    rt.gc.pushRootFrame(&frame);
-    defer rt.gc.popRootFrame(&frame);
+    var m: *GcObject = m0;
+    if (new_cap != old_cap or new_buckets != old_buckets) {
+        var pin = [_]RootSlot{
+            .{ .kind = .live_ref, .ptr = m0 },
+            .{ .kind = .nullable_ref, .ptr = k_pin.* },
+            .{ .kind = .nullable_ref, .ptr = v_pin.* },
+        };
+        var frame = RootFrame{ .slots = &pin };
+        rt.gc.pushRootFrame(&frame);
+        defer rt.gc.popRootFrame(&frame);
 
-    _ = try rt.gc.resizePayload(&pin[0].ptr, new_cap * 4, new_cap * 2, new_buckets * 4);
-    const m = pin[0].ptr.?;
-    map_slot.* = m;
-    k_pin.* = pin[1].ptr;
-    v_pin.* = pin[2].ptr;
+        _ = try rt.gc.resizePayload(&pin[0].ptr, new_cap * 4, new_cap * 2, new_buckets * 4);
+        m = pin[0].ptr.?;
+        map_slot.* = m;
+        k_pin.* = pin[1].ptr;
+        v_pin.* = pin[2].ptr;
+    }
 
     // Compact live entries in-place & rebuild open-addressing hash buckets
     zeroBytesFast(m.bytes);
@@ -421,8 +576,9 @@ fn mapRehashAndGrow(rt: *R06Runtime, map_slot: *?*GcObject, k_pin: *?*GcObject, 
     var write_slot: usize = 0;
     const old_used: usize = m.aux_u32_2;
     for (0..old_used) |r| {
-        const k = unpackVal(m.scalars[4 * r], m.scalars[4 * r + 1], m.edges[2 * r]);
-        if (k.tag == TAG_DELETED_SLOT) continue;
+        const ktag: u16 = @truncate(m.scalars[4 * r]);
+        if (ktag == TAG_DELETED_SLOT) continue;
+        const rh = hashMapEntryForRehash(m, r);
         if (write_slot != r) {
             m.scalars[4 * write_slot + 0] = m.scalars[4 * r + 0];
             m.scalars[4 * write_slot + 1] = m.scalars[4 * r + 1];
@@ -430,16 +586,15 @@ fn mapRehashAndGrow(rt: *R06Runtime, map_slot: *?*GcObject, k_pin: *?*GcObject, 
             m.scalars[4 * write_slot + 3] = m.scalars[4 * r + 3];
             const ke = m.edges[2 * r];
             const ve = m.edges[2 * r + 1];
-            try rt.gc.writeEdge(m, 2 * write_slot, ke);
-            try rt.gc.writeEdge(m, 2 * write_slot + 1, ve);
+            if (m.edges[2 * write_slot] != ke) try writeEdgeChecked(rt, m, 2 * write_slot, ke);
+            if (m.edges[2 * write_slot + 1] != ve) try writeEdgeChecked(rt, m, 2 * write_slot + 1, ve);
             m.scalars[4 * r] = 0;
             m.scalars[4 * r + 1] = 0;
             m.scalars[4 * r + 2] = 0;
             m.scalars[4 * r + 3] = 0;
-            try rt.gc.writeEdge(m, 2 * r, null);
-            try rt.gc.writeEdge(m, 2 * r + 1, null);
+            if (ke != null) try writeEdgeChecked(rt, m, 2 * r, null);
+            if (ve != null) try writeEdgeChecked(rt, m, 2 * r + 1, null);
         }
-        const rh = hashTsfgVal(k);
         var h: usize = @intCast(rh & mask);
         while (readBucket(m.bytes, h) != BUCKET_EMPTY) h = (h + 1) & mask;
         writeBucket(m.bytes, h, packBucket(h2FromHash(rh), write_slot));
@@ -454,27 +609,34 @@ fn mapRehashAndGrow(rt: *R06Runtime, map_slot: *?*GcObject, k_pin: *?*GcObject, 
 pub fn mapSet(rt: *R06Runtime, map_slot: *?*GcObject, key_in: TsfgVal, val_in: TsfgVal) RuntimeError!void {
     var m = map_slot.* orelse return error.InvalidObject;
     if (m.kind != .map_obj) return error.InvalidObject;
-
-    // Fast update if key already exists
-    if (mapFindSlot(m, key_in)) |slot| {
-        m.scalars[4 * slot + 2] = packMeta(val_in.tag, val_in.flags, val_in.aux);
-        if (val_in.isManaged()) {
-            const vc = val_in.asGcPtr();
-            m.scalars[4 * slot + 3] = if (vc) |c| c.getExistingStableId() else 0;
-            try rt.gc.writeEdge(m, 2 * slot + 1, vc);
-        } else {
-            m.scalars[4 * slot + 3] = val_in.payload;
-            try rt.gc.writeEdge(m, 2 * slot + 1, null);
-        }
-        return;
+    if (key_in.tag == values.TAG_I32) return mapSetI32(rt, map_slot, key_in.asI32(), val_in);
+    if (key_in.tag != values.TAG_STRING and key_in.isManaged()) {
+        if (key_in.asGcPtr()) |ko| return mapSetRef(rt, map_slot, key_in.tag, ko, val_in);
     }
 
     const cap = m.edges.len / 2;
     const bcount = m.bytes.len / 4;
+    const ins_hash0 = hashTsfgVal(key_in);
+    var ins_bucket: ?usize = null;
+    if (bcount > 0) {
+        if (m.aux_u32 == 0 and m.aux_u64 == 0) {
+            ins_bucket = @intCast(ins_hash0 & (bcount - 1));
+        } else switch (mapProbeGeneric(m, key_in, ins_hash0)) {
+            .found => |slot| {
+                try writeMapValueSlot(rt, m, slot, val_in);
+                return;
+            },
+            .insert => |b_idx| ins_bucket = b_idx,
+            .full => ins_bucket = null,
+        }
+    }
+
     var k_gc = key_in.asGcPtr();
     var v_gc = val_in.asGcPtr();
-    if (m.aux_u32_2 >= cap or (@as(u64, m.aux_u32) + m.aux_u64 + 1) * 10 >= @as(u64, bcount) * 7) {
+    var did_grow = false;
+    if (ins_bucket == null or m.aux_u32_2 >= cap or (@as(u64, m.aux_u32) + m.aux_u64 + 1) * 10 >= @as(u64, bcount) * 7) {
         m = try mapRehashAndGrow(rt, map_slot, &k_gc, &v_gc);
+        did_grow = true;
     }
     const key = if (key_in.isManaged()) key_in.withGcPtr(k_gc) else key_in;
     const val = if (val_in.isManaged()) val_in.withGcPtr(v_gc) else val_in;
@@ -484,35 +646,17 @@ pub fn mapSet(rt: *R06Runtime, map_slot: *?*GcObject, key_in: TsfgVal, val_in: T
     if (key.isManaged()) {
         const kc = key.asGcPtr();
         m.scalars[4 * slot + 1] = if (kc) |c| rt.gc.getOrAssignStableId(c) else 0;
-        try rt.gc.writeEdge(m, 2 * slot, kc);
+        try writeEdgeChecked(rt, m, 2 * slot, kc);
     } else {
         m.scalars[4 * slot + 1] = key.payload;
-        try rt.gc.writeEdge(m, 2 * slot, null);
+        if (m.edges[2 * slot] != null) try writeEdgeChecked(rt, m, 2 * slot, null);
     }
-    m.scalars[4 * slot + 2] = packMeta(val.tag, val.flags, val.aux);
-    if (val.isManaged()) {
-        const vc = val.asGcPtr();
-        m.scalars[4 * slot + 3] = if (vc) |c| c.getExistingStableId() else 0;
-        try rt.gc.writeEdge(m, 2 * slot + 1, vc);
-    } else {
-        m.scalars[4 * slot + 3] = val.payload;
-        try rt.gc.writeEdge(m, 2 * slot + 1, null);
-    }
+    try writeMapValueSlot(rt, m, slot, val);
 
-    const cur_bcount = m.bytes.len / 4;
-    const mask = cur_bcount - 1;
-    const ins_hash = hashTsfgVal(key);
-    const h2 = h2FromHash(ins_hash);
-    var h: usize = @intCast(ins_hash & mask);
-    while (true) {
-        const b = readBucket(m.bytes, h);
-        if (b == BUCKET_EMPTY or b == BUCKET_TOMB) {
-            if (b == BUCKET_TOMB and m.aux_u64 > 0) m.aux_u64 -= 1;
-            writeBucket(m.bytes, h, packBucket(h2, slot));
-            break;
-        }
-        h = (h + 1) & mask;
-    }
+    const ins_hash = if (did_grow) hashTsfgVal(key) else ins_hash0;
+    const b_idx = if (!did_grow and ins_bucket != null) ins_bucket.? else (findEmptyBucket(m.bytes, ins_hash) orelse return error.OutOfMemory);
+    if (readBucket(m.bytes, b_idx) == BUCKET_TOMB and m.aux_u64 > 0) m.aux_u64 -= 1;
+    writeBucket(m.bytes, b_idx, packBucket(h2FromHash(ins_hash), slot));
     m.aux_u32 += 1;
     m.aux_u32_2 += 1;
 }
@@ -579,6 +723,84 @@ pub fn setSize(set_obj: *const GcObject) u32 {
     return set_obj.aux_u32;
 }
 
+inline fn setProbeRef(set_obj: *const GcObject, val_tag: u16, target_id: u64, full_hash: u64) ProbeResult {
+    const bcount = set_obj.bytes.len / 4;
+    if (bcount == 0) return .full;
+    const mask = bcount - 1;
+    const h2 = h2FromHash(full_hash);
+    var h: usize = @intCast(full_hash & mask);
+    var first_tomb: ?usize = null;
+    var probes: usize = 0;
+    const sc = set_obj.scalars;
+    while (probes < bcount) : (probes += 1) {
+        const b = readBucket(set_obj.bytes, h);
+        if (b == BUCKET_EMPTY) return .{ .insert = first_tomb orelse h };
+        if (b == BUCKET_TOMB) {
+            if (first_tomb == null) first_tomb = h;
+        } else if (bucketH2Matches(b, h2)) {
+            const slot: usize = bucketSlotIndex(b);
+            const etag: u16 = @truncate(sc[2 * slot]);
+            if (etag == val_tag and sc[2 * slot + 1] == target_id) return .{ .found = slot };
+        }
+        h = (h + 1) & mask;
+    }
+    return if (first_tomb) |t| .{ .insert = t } else .full;
+}
+
+inline fn setProbeI32(set_obj: *const GcObject, val_i32: i32, full_hash: u64) ProbeResult {
+    const bcount = set_obj.bytes.len / 4;
+    if (bcount == 0) return .full;
+    const mask = bcount - 1;
+    const h2 = h2FromHash(full_hash);
+    var h: usize = @intCast(full_hash & mask);
+    var first_tomb: ?usize = null;
+    var probes: usize = 0;
+    const sc = set_obj.scalars;
+    while (probes < bcount) : (probes += 1) {
+        const b = readBucket(set_obj.bytes, h);
+        if (b == BUCKET_EMPTY) return .{ .insert = first_tomb orelse h };
+        if (b == BUCKET_TOMB) {
+            if (first_tomb == null) first_tomb = h;
+        } else if (bucketH2Matches(b, h2)) {
+            const slot: usize = bucketSlotIndex(b);
+            const meta = sc[2 * slot];
+            const etag: u16 = @truncate(meta);
+            if (etag == values.TAG_I32) {
+                if (@as(i32, @bitCast(@as(u32, @truncate(sc[2 * slot + 1])))) == val_i32) return .{ .found = slot };
+            } else if (etag != TAG_DELETED_SLOT) {
+                const elem = unpackVal(meta, sc[2 * slot + 1], set_obj.edges[slot]);
+                if (sameValueZero(elem, TsfgVal.fromI32(val_i32))) return .{ .found = slot };
+            }
+        }
+        h = (h + 1) & mask;
+    }
+    return if (first_tomb) |t| .{ .insert = t } else .full;
+}
+
+inline fn setProbeGeneric(set_obj: *const GcObject, val: TsfgVal, full_hash: u64) ProbeResult {
+    const bcount = set_obj.bytes.len / 4;
+    if (bcount == 0) return .full;
+    const mask = bcount - 1;
+    const h2 = h2FromHash(full_hash);
+    var h: usize = @intCast(full_hash & mask);
+    var first_tomb: ?usize = null;
+    var probes: usize = 0;
+    const sc = set_obj.scalars;
+    while (probes < bcount) : (probes += 1) {
+        const b = readBucket(set_obj.bytes, h);
+        if (b == BUCKET_EMPTY) return .{ .insert = first_tomb orelse h };
+        if (b == BUCKET_TOMB) {
+            if (first_tomb == null) first_tomb = h;
+        } else if (bucketH2Matches(b, h2)) {
+            const slot: usize = bucketSlotIndex(b);
+            const elem = unpackVal(sc[2 * slot], sc[2 * slot + 1], set_obj.edges[slot]);
+            if (elem.tag != TAG_DELETED_SLOT and sameValueZero(elem, val)) return .{ .found = slot };
+        }
+        h = (h + 1) & mask;
+    }
+    return if (first_tomb) |t| .{ .insert = t } else .full;
+}
+
 pub inline fn setFindSlotI32(set_obj: *const GcObject, val_i32: i32) ?usize {
     const bcount = set_obj.bytes.len / 4;
     if (bcount == 0 or set_obj.aux_u32 == 0) return null;
@@ -609,13 +831,11 @@ pub inline fn setFindSlotI32(set_obj: *const GcObject, val_i32: i32) ?usize {
 
 fn setFindSlot(set_obj: *const GcObject, val: TsfgVal) ?usize {
     if (val.tag == values.TAG_I32) return setFindSlotI32(set_obj, val.asI32());
+    if (val.tag != values.TAG_STRING and val.isManaged()) {
+        if (val.asGcPtr()) |vo| return setFindSlotRef(set_obj, val.tag, vo);
+    }
     const bcount = set_obj.bytes.len / 4;
     if (bcount == 0 or set_obj.aux_u32 == 0) return null;
-    if (val.tag != values.TAG_STRING and val.isManaged()) {
-        if (val.asGcPtr()) |vo| {
-            if (vo.getExistingStableId() == 0) return null;
-        }
-    }
     const mask = bcount - 1;
     const full_hash = hashTsfgVal(val);
     const h2 = h2FromHash(full_hash);
@@ -642,31 +862,34 @@ pub fn setHasI32(set_obj: *const GcObject, val_i32: i32) RuntimeError!bool {
 pub fn setAddI32(rt: *R06Runtime, set_slot: *?*GcObject, val_i32: i32) RuntimeError!void {
     var s = set_slot.* orelse return error.InvalidObject;
     if (s.kind != .set_obj) return error.InvalidObject;
-    if (setFindSlotI32(s, val_i32) != null) return;
-    const cap = s.edges.len;
+    const full_hash = hashI32Key(val_i32);
+    const h2 = h2FromHash(full_hash);
     const bcount = s.bytes.len / 4;
+    const cap = s.edges.len;
+
+    var ins_bucket: ?usize = null;
+    if (bcount > 0) {
+        if (s.aux_u32 == 0 and s.aux_u64 == 0) {
+            ins_bucket = @intCast(full_hash & (bcount - 1));
+        } else switch (setProbeI32(s, val_i32, full_hash)) {
+            .found => return,
+            .insert => |b_idx| ins_bucket = b_idx,
+            .full => ins_bucket = null,
+        }
+    }
+
     var v_gc: ?*GcObject = null;
-    if (s.aux_u32_2 >= cap or (@as(u64, s.aux_u32) + s.aux_u64 + 1) * 10 >= @as(u64, bcount) * 7) {
+    if (ins_bucket == null or s.aux_u32_2 >= cap or (@as(u64, s.aux_u32) + s.aux_u64 + 1) * 10 >= @as(u64, bcount) * 7) {
         s = try setRehashAndGrow(rt, set_slot, &v_gc);
+        ins_bucket = findEmptyBucket(s.bytes, full_hash) orelse return error.OutOfMemory;
     }
     const slot: usize = s.aux_u32_2;
     s.scalars[2 * slot + 0] = values.TAG_I32;
     s.scalars[2 * slot + 1] = @as(u32, @bitCast(val_i32));
-    if (s.edges[slot] != null) try rt.gc.writeEdge(s, slot, null);
-    const cur_bcount = s.bytes.len / 4;
-    const mask = cur_bcount - 1;
-    const ins_hash = hashI32Key(val_i32);
-    const h2 = h2FromHash(ins_hash);
-    var h: usize = @intCast(ins_hash & mask);
-    while (true) {
-        const b = readBucket(s.bytes, h);
-        if (b == BUCKET_EMPTY or b == BUCKET_TOMB) {
-            if (b == BUCKET_TOMB and s.aux_u64 > 0) s.aux_u64 -= 1;
-            writeBucket(s.bytes, h, packBucket(h2, slot));
-            break;
-        }
-        h = (h + 1) & mask;
-    }
+    if (s.edges[slot] != null) try writeEdgeChecked(rt, s, slot, null);
+    const b_idx = ins_bucket.?;
+    if (readBucket(s.bytes, b_idx) == BUCKET_TOMB and s.aux_u64 > 0) s.aux_u64 -= 1;
+    writeBucket(s.bytes, b_idx, packBucket(h2, slot));
     s.aux_u32 += 1;
     s.aux_u32_2 += 1;
 }
@@ -711,33 +934,39 @@ pub fn setAddRef(rt: *R06Runtime, set_slot: *?*GcObject, val_tag: u16, val_obj_i
         const vv: TsfgVal = if (val_obj_in) |o| TsfgVal.fromManaged(val_tag, o) else .{ .tag = if (val_tag == values.TAG_NULL) values.TAG_NULL else values.TAG_UNDEFINED };
         return setAdd(rt, set_slot, vv);
     }
-    if (setFindSlotRef(s, val_tag, val_obj_in.?) != null) return;
-    const cap = s.edges.len;
     const bcount = s.bytes.len / 4;
+    const cap = s.edges.len;
+    const existing_id = val_obj_in.?.getExistingStableId();
+    var full_hash: u64 = 0;
+    var ins_bucket: ?usize = null;
+    if (existing_id != 0 and bcount > 0) {
+        full_hash = values.hashU64(existing_id ^ (@as(u64, val_tag) << 56));
+        if (s.aux_u32 == 0 and s.aux_u64 == 0) {
+            ins_bucket = @intCast(full_hash & (bcount - 1));
+        } else switch (setProbeRef(s, val_tag, existing_id, full_hash)) {
+            .found => return,
+            .insert => |b_idx| ins_bucket = b_idx,
+            .full => ins_bucket = null,
+        }
+    }
+
     var v_gc: ?*GcObject = val_obj_in;
-    if (s.aux_u32_2 >= cap or (@as(u64, s.aux_u32) + s.aux_u64 + 1) * 10 >= @as(u64, bcount) * 7) {
+    if (bcount == 0 or s.aux_u32_2 >= cap or (@as(u64, s.aux_u32) + s.aux_u64 + 1) * 10 >= @as(u64, bcount) * 7 or (existing_id != 0 and ins_bucket == null)) {
         s = try setRehashAndGrow(rt, set_slot, &v_gc);
+        ins_bucket = null;
     }
     const vc = v_gc.?;
-    const vc_id = rt.gc.getOrAssignStableId(vc);
+    const vc_id = if (existing_id != 0) existing_id else rt.gc.getOrAssignStableId(vc);
+    if (existing_id == 0) {
+        full_hash = values.hashU64(vc_id ^ (@as(u64, val_tag) << 56));
+    }
+    const b_idx = ins_bucket orelse (findEmptyBucket(s.bytes, full_hash) orelse return error.OutOfMemory);
     const slot: usize = s.aux_u32_2;
     s.scalars[2 * slot + 0] = val_tag;
     s.scalars[2 * slot + 1] = vc_id;
-    try rt.gc.writeEdge(s, slot, vc);
-    const cur_bcount = s.bytes.len / 4;
-    const mask = cur_bcount - 1;
-    const ins_hash = values.hashU64(vc_id ^ (@as(u64, val_tag) << 56));
-    const h2 = h2FromHash(ins_hash);
-    var h: usize = @intCast(ins_hash & mask);
-    while (true) {
-        const b = readBucket(s.bytes, h);
-        if (b == BUCKET_EMPTY or b == BUCKET_TOMB) {
-            if (b == BUCKET_TOMB and s.aux_u64 > 0) s.aux_u64 -= 1;
-            writeBucket(s.bytes, h, packBucket(h2, slot));
-            break;
-        }
-        h = (h + 1) & mask;
-    }
+    try writeEdgeChecked(rt, s, slot, vc);
+    if (readBucket(s.bytes, b_idx) == BUCKET_TOMB and s.aux_u64 > 0) s.aux_u64 -= 1;
+    writeBucket(s.bytes, b_idx, packBucket(h2FromHash(full_hash), slot));
     s.aux_u32 += 1;
     s.aux_u32_2 += 1;
 }
@@ -751,29 +980,51 @@ pub fn setDelete(rt: *R06Runtime, set_obj: *GcObject, val: TsfgVal) RuntimeError
     if (set_obj.kind != .set_obj) return error.InvalidObject;
     const bcount = set_obj.bytes.len / 4;
     if (bcount == 0 or set_obj.aux_u32 == 0) return false;
-    if (val.tag != values.TAG_STRING and val.isManaged()) {
-        if (val.asGcPtr()) |vo| {
-            if (vo.getExistingStableId() == 0) return false;
-        }
-    }
     const mask = bcount - 1;
-    const del_hash = hashTsfgVal(val);
+    const del_hash = blk: {
+        if (val.tag == values.TAG_I32) break :blk hashI32Key(val.asI32());
+        if (val.tag != values.TAG_STRING and val.isManaged()) {
+            if (val.asGcPtr()) |vo| {
+                const tid = vo.getExistingStableId();
+                if (tid == 0) return false;
+                break :blk values.hashU64(tid ^ (@as(u64, val.tag) << 56));
+            }
+        }
+        break :blk hashTsfgVal(val);
+    };
     const h2 = h2FromHash(del_hash);
     var h: usize = @intCast(del_hash & mask);
     var probes: usize = 0;
+    const sc = set_obj.scalars;
     while (probes < bcount) : (probes += 1) {
         const b = readBucket(set_obj.bytes, h);
         if (b == BUCKET_EMPTY) return false;
         if (b != BUCKET_TOMB and bucketH2Matches(b, h2)) {
             const slot: usize = bucketSlotIndex(b);
-            const elem = unpackVal(set_obj.scalars[2 * slot], set_obj.scalars[2 * slot + 1], set_obj.edges[slot]);
-            if (elem.tag != TAG_DELETED_SLOT and sameValueZero(elem, val)) {
-                writeBucket(set_obj.bytes, h, BUCKET_TOMB);
-                set_obj.scalars[2 * slot] = packMeta(TAG_DELETED_SLOT, 0, 0);
-                set_obj.scalars[2 * slot + 1] = 0;
-                try rt.gc.writeEdge(set_obj, slot, null);
+            const meta = sc[2 * slot];
+            const etag: u16 = @truncate(meta);
+            const matched = blk: {
+                if (etag == TAG_DELETED_SLOT) break :blk false;
+                if (val.tag == values.TAG_I32 and etag == values.TAG_I32) {
+                    break :blk @as(i32, @bitCast(@as(u32, @truncate(sc[2 * slot + 1])))) == val.asI32();
+                }
+                if (val.tag != values.TAG_STRING and val.isManaged() and etag == val.tag) {
+                    if (val.asGcPtr()) |vo| break :blk sc[2 * slot + 1] == vo.getExistingStableId();
+                }
+                const elem = unpackVal(meta, sc[2 * slot + 1], set_obj.edges[slot]);
+                break :blk sameValueZero(elem, val);
+            };
+            if (matched) {
+                if (clearBucketOnDelete(set_obj.bytes, h, mask)) set_obj.aux_u64 += 1;
+                sc[2 * slot] = packMeta(TAG_DELETED_SLOT, 0, 0);
+                sc[2 * slot + 1] = 0;
+                if (set_obj.edges[slot] != null) try writeEdgeChecked(rt, set_obj, slot, null);
                 set_obj.aux_u32 -= 1;
-                set_obj.aux_u64 += 1;
+                if (set_obj.aux_u32 == 0) {
+                    zeroBytesFast(set_obj.bytes);
+                    set_obj.aux_u32_2 = 0;
+                    set_obj.aux_u64 = 0;
+                }
                 return true;
             }
         }
@@ -787,52 +1038,56 @@ pub fn setClear(rt: *R06Runtime, set_obj: *GcObject) RuntimeError!void {
     zeroBytesFast(set_obj.bytes);
     @memset(set_obj.scalars, 0);
     for (0..set_obj.edges.len) |i| {
-        try rt.gc.writeEdge(set_obj, i, null);
+        if (set_obj.edges[i] != null) try writeEdgeChecked(rt, set_obj, i, null);
     }
     set_obj.aux_u32 = 0;
     set_obj.aux_u32_2 = 0;
     set_obj.aux_u64 = 0;
 }
 
-fn setRehashAndGrow(rt: *R06Runtime, set_slot: *?*GcObject, v_pin: *?*GcObject) RuntimeError!*GcObject {
+noinline fn setRehashAndGrow(rt: *R06Runtime, set_slot: *?*GcObject, v_pin: *?*GcObject) RuntimeError!*GcObject {
     const s0 = set_slot.* orelse return error.InvalidObject;
     const old_cap = s0.edges.len;
+    const old_buckets = s0.bytes.len / 4;
     const live = s0.aux_u32;
     var new_cap = @max(old_cap, 4);
     if (live * 2 >= new_cap) new_cap *= 2;
     var new_buckets: usize = 8;
     while (new_buckets < new_cap * 2) new_buckets *= 2;
 
-    var pin = [_]RootSlot{
-        .{ .kind = .live_ref, .ptr = s0 },
-        .{ .kind = .nullable_ref, .ptr = v_pin.* },
-    };
-    var frame = RootFrame{ .slots = &pin };
-    rt.gc.pushRootFrame(&frame);
-    defer rt.gc.popRootFrame(&frame);
+    var s: *GcObject = s0;
+    if (new_cap != old_cap or new_buckets != old_buckets) {
+        var pin = [_]RootSlot{
+            .{ .kind = .live_ref, .ptr = s0 },
+            .{ .kind = .nullable_ref, .ptr = v_pin.* },
+        };
+        var frame = RootFrame{ .slots = &pin };
+        rt.gc.pushRootFrame(&frame);
+        defer rt.gc.popRootFrame(&frame);
 
-    _ = try rt.gc.resizePayload(&pin[0].ptr, new_cap * 2, new_cap, new_buckets * 4);
-    const s = pin[0].ptr.?;
-    set_slot.* = s;
-    v_pin.* = pin[1].ptr;
+        _ = try rt.gc.resizePayload(&pin[0].ptr, new_cap * 2, new_cap, new_buckets * 4);
+        s = pin[0].ptr.?;
+        set_slot.* = s;
+        v_pin.* = pin[1].ptr;
+    }
 
     zeroBytesFast(s.bytes);
     const mask = new_buckets - 1;
     var write_slot: usize = 0;
     const old_used: usize = s.aux_u32_2;
     for (0..old_used) |r| {
-        const elem = unpackVal(s.scalars[2 * r], s.scalars[2 * r + 1], s.edges[r]);
-        if (elem.tag == TAG_DELETED_SLOT) continue;
+        const etag: u16 = @truncate(s.scalars[2 * r]);
+        if (etag == TAG_DELETED_SLOT) continue;
+        const rh = hashSetEntryForRehash(s, r);
         if (write_slot != r) {
             s.scalars[2 * write_slot + 0] = s.scalars[2 * r + 0];
             s.scalars[2 * write_slot + 1] = s.scalars[2 * r + 1];
             const ve = s.edges[r];
-            try rt.gc.writeEdge(s, write_slot, ve);
+            if (s.edges[write_slot] != ve) try writeEdgeChecked(rt, s, write_slot, ve);
             s.scalars[2 * r] = 0;
             s.scalars[2 * r + 1] = 0;
-            try rt.gc.writeEdge(s, r, null);
+            if (ve != null) try writeEdgeChecked(rt, s, r, null);
         }
-        const rh = hashTsfgVal(elem);
         var h: usize = @intCast(rh & mask);
         while (readBucket(s.bytes, h) != BUCKET_EMPTY) h = (h + 1) & mask;
         writeBucket(s.bytes, h, packBucket(h2FromHash(rh), write_slot));
@@ -847,13 +1102,30 @@ fn setRehashAndGrow(rt: *R06Runtime, set_slot: *?*GcObject, v_pin: *?*GcObject) 
 pub fn setAdd(rt: *R06Runtime, set_slot: *?*GcObject, val_in: TsfgVal) RuntimeError!void {
     var s = set_slot.* orelse return error.InvalidObject;
     if (s.kind != .set_obj) return error.InvalidObject;
-    if (setFindSlot(s, val_in) != null) return;
+    if (val_in.tag == values.TAG_I32) return setAddI32(rt, set_slot, val_in.asI32());
+    if (val_in.tag != values.TAG_STRING and val_in.isManaged()) {
+        if (val_in.asGcPtr()) |vo| return setAddRef(rt, set_slot, val_in.tag, vo);
+    }
 
     const cap = s.edges.len;
     const bcount = s.bytes.len / 4;
+    const ins_hash0 = hashTsfgVal(val_in);
+    var ins_bucket: ?usize = null;
+    if (bcount > 0) {
+        if (s.aux_u32 == 0 and s.aux_u64 == 0) {
+            ins_bucket = @intCast(ins_hash0 & (bcount - 1));
+        } else switch (setProbeGeneric(s, val_in, ins_hash0)) {
+            .found => return,
+            .insert => |b_idx| ins_bucket = b_idx,
+            .full => ins_bucket = null,
+        }
+    }
+
     var v_gc = val_in.asGcPtr();
-    if (s.aux_u32_2 >= cap or (@as(u64, s.aux_u32) + s.aux_u64 + 1) * 10 >= @as(u64, bcount) * 7) {
+    var did_grow = false;
+    if (ins_bucket == null or s.aux_u32_2 >= cap or (@as(u64, s.aux_u32) + s.aux_u64 + 1) * 10 >= @as(u64, bcount) * 7) {
         s = try setRehashAndGrow(rt, set_slot, &v_gc);
+        did_grow = true;
     }
     const val = if (val_in.isManaged()) val_in.withGcPtr(v_gc) else val_in;
 
@@ -862,26 +1134,16 @@ pub fn setAdd(rt: *R06Runtime, set_slot: *?*GcObject, val_in: TsfgVal) RuntimeEr
     if (val.isManaged()) {
         const vc = val.asGcPtr();
         s.scalars[2 * slot + 1] = if (vc) |c| rt.gc.getOrAssignStableId(c) else 0;
-        try rt.gc.writeEdge(s, slot, vc);
+        try writeEdgeChecked(rt, s, slot, vc);
     } else {
         s.scalars[2 * slot + 1] = val.payload;
-        try rt.gc.writeEdge(s, slot, null);
+        if (s.edges[slot] != null) try writeEdgeChecked(rt, s, slot, null);
     }
 
-    const cur_bcount = s.bytes.len / 4;
-    const mask = cur_bcount - 1;
-    const ins_hash = hashTsfgVal(val);
-    const h2 = h2FromHash(ins_hash);
-    var h: usize = @intCast(ins_hash & mask);
-    while (true) {
-        const b = readBucket(s.bytes, h);
-        if (b == BUCKET_EMPTY or b == BUCKET_TOMB) {
-            if (b == BUCKET_TOMB and s.aux_u64 > 0) s.aux_u64 -= 1;
-            writeBucket(s.bytes, h, packBucket(h2, slot));
-            break;
-        }
-        h = (h + 1) & mask;
-    }
+    const ins_hash = if (did_grow) hashTsfgVal(val) else ins_hash0;
+    const b_idx = if (!did_grow and ins_bucket != null) ins_bucket.? else (findEmptyBucket(s.bytes, ins_hash) orelse return error.OutOfMemory);
+    if (readBucket(s.bytes, b_idx) == BUCKET_TOMB and s.aux_u64 > 0) s.aux_u64 -= 1;
+    writeBucket(s.bytes, b_idx, packBucket(h2FromHash(ins_hash), slot));
     s.aux_u32 += 1;
     s.aux_u32_2 += 1;
 }
