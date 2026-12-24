@@ -1141,8 +1141,8 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
           nullB = createBlock();
           mlir::cf::CondBranchOp::create(mb.b, loc(), nonNull, loadTidB, nullB);
           mb.b.setInsertionPointToStart(nullB);
-          mlir::cf::BranchOp::create(mb.b, loc(), doneB,
-                                     mlir::ValueRange{mb.cI16(TAG_UNDEF), mb.cI64(0)});
+          // Match dev-hotreload/release-patchable/release null-receiver dispatch (`tid32 == 0` -> `groups.back().blk`)
+          mlir::cf::BranchOp::create(mb.b, loc(), groups.back().blk);
           mb.b.setInsertionPointToStart(loadTidB);
         }
 
