@@ -9,8 +9,11 @@
 - **Wave 2a merged HEAD (Track B + Track A passes)**: `c536b1d550126a5cdba243a1913f0e17a9f27aef` (docs `0842551f`)
 - **Wave 1b+2 merged HEAD (Track C)**: `39f521c1c385a13f9b4529837cf364d6c04312dd` (`1,199/1,199` Zig tests, 0 leaks, pushed to `origin/dev`)
 - **Wave 2b (C) + Win64 stack**: `0fceae213808fa324fe3b4a692ac19463c64baf6` (docs `dbe66a95`)
-- **Wave 3 merged HEAD (A+B+C+D)**: `2a05680e88681f13ee5d185ec7b766120acc64d5` (`1,205/1,205` Zig tests, `22/22` 4-profile gates, **`aotTotal: 0`**, pushed to `origin/dev`)
-- **Current status**: Wave 3 (`2a05680e`) lowered overall Best to **`1.157 ms` (`1.27x` vs live C++)**, CLBG **`0.89x`**, AWFY Macro **`1.39x`**, AWFY Micro **`1.51x`**, Game **`1.05x`** (`7/22` winning/tying C++). Tracks A/B/C/D advancing Wave 4!
+- **Wave 3 merged HEAD (A+B+C+D)**: `2a05680e88681f13ee5d185ec7b766120acc64d5` (docs `3f9f6bc3`)
+- **Wave 4a (D+B)**: `08d67fc816bb562e96501d62190b0982db12c26a` (Game `0.96x`, CLBG `0.90x`, Overall `1.088 ms / 1.22x`)
+- **Wave 4c (C)**: `253635ac3ab72bd1e9be5294b8a9c3fcf0bfd544` (`1,211/1,211` Zig tests)
+- **Wave 4 FULL (A+B+C+D)**: `a85c78253aa48878acf4daed9ea39ca3bf98744f` (`1,211/1,211` Zig tests, `22/22` 4-profile gates, **`aotTotal: 0`**, pushed to `origin/dev`)
+- **Current status**: Wave 4 FULL (`a85c7825`) crashed overall Best to **`0.963 ms` (`1.081x` vs live C++ `0.891 ms` — only 8.1% away from surpassing C++20 `-O2`!)**, CLBG **`0.63x`**, Game **`0.96x`**, AWFY Macro **`1.26x`**, AWFY Micro **`1.27x`**. Wave 4b/5 tracks actively closing the final `0.081x`!
 
 ## Commit & Gate Log
 
@@ -23,17 +26,19 @@
 | Wave 1b+2 (C) | `39f521c1` | `a3f172f6` (`ext_c8_ids`, SIMD strings, `min_cap=4`) | `1,199/1,199` | — | — | — | — | Redlines 1-4 PASS; pushed to `origin/dev` |
 | Wave 2b (B+A) | `3345e7d3` | `234f0ef1` + `4854179f` (post-SROA inliner, TBAA, RegionArena/Perceus) | `1,199/1,199` | `1 / 45` | `1.268` | `0.895` | `1.42x` | Macro `1.50x`, `havlak 256.0 (1.08x)`, `json 0.667 (1.00x)`, `richards 1.204 (2.58x)`, `deltablue 0.277 (1.58x)`; `clbg-binary-trees` jittered `0.142` vs `orig 0.125` |
 | Wave 2b (C) + Win64 stack | `0fceae21` (`dc60ed11`) | `1d915373` (SwissTable multi-probe, `min_cap=10`) + `/STACK:8388608` | `1,199/1,199` | `1 / 45` | `1.271` | `0.890` | `1.43x` | `22/22` `Idio <= Orig (+10%)` PASS; CLBG `0.95x`, `json 0.650 (0.99x!)`, `havlak v2 255.7 (1.11x)`, `binary-trees 0.48x`, `storage 0.67x`, `raycast 0.54x`, `mandelbrot 0.88x`, `host-c-abi 1.00x`; `dev-hotreload` `0xC00000FD` resolved |
-| Wave 3 (A+B+C+D) | `2a05680e` | `79f8b2b4` + `8387d161` + `a9cf3614` + `3087e4c0` | `1,205/1,205` | **`0 / 45`** | **`1.157`** | `0.912` | **`1.27x`** | **`22/22` `verify-all22-gates.mjs` PASS** (4-profile + exact `r01-t-fuel` + `FMA=0` + `0` `CompactObj8` `0x98`), **`22/22` `Idio <= Orig (+10%)` PASS**; CLBG `0.89x`, `havlak 0.86x`, `json 0.96x`, `permute 1.16x`, `fannkuch 1.16x`, `binary-trees 0.46x` |
+| Wave 3 (A+B+C+D) | `2a05680e` | `79f8b2b4` + `8387d161` + `a9cf3614` + `3087e4c0` | `1,205/1,205` | `0 / 45` | `1.157` | `0.912` | `1.27x` | `22/22` `verify-all22-gates.mjs` PASS, `22/22` `Idio <= Orig (+10%)` PASS; CLBG `0.89x`, `havlak 0.86x`, `json 0.96x`, `permute 1.16x`, `fannkuch 1.16x`, `binary-trees 0.46x` |
+| Wave 4a (D+B) | `08d67fc8` | `f6f5d39e` + `20e0aa0d` (`X86_64_SysV`, `nullCmp`, `f32->i32`, binary CHA) | `1,205/1,205` | `0 / 45` | `1.088` | `0.891` | `1.22x` | Game `0.96x`, CLBG `0.90x`, `boids 0.95x`, `json 0.93x`, `richards 1.83x`, `list 1.98x`, `deltablue 1.54x` |
+| Wave 4 FULL (A+B+C+D) | `a85c7825` | + `033f6546` (C) + `d960a084` (A) | **`1,211/1,211`** | **`0 / 45`** | **`0.963`** | `0.891` | **`1.08x`** | **`22/22` `verify-all22-gates.mjs` PASS (`GATES_RC=0`), `22/22` `Idio <= Orig (+10%)` PASS**; CLBG `0.63x`, Game `0.96x`, `trees 0.16x`, `storage 0.20x`, `raycast 0.53x`, `mandelbrot 0.88x`, `json 0.92x`, `boids 0.93x`, `host-c-abi 1.00x`, `deltablue 1.20x`, `cd 1.43x` |
 
-## Wave 3 Category GeoMeans (`2a05680e`, Win64 Tier-6, CPU-0 Pinned)
+## Wave 4 FULL Category GeoMeans (`a85c7825`, Win64 Tier-6, CPU-0 Pinned)
 
 | Category | Orig AVX2 (ms) | Idio v2 (ms) | Idio AVX2 (ms) | Idio `@fast_math` (ms) | Idio Best (ms) | Live C++ O2 (ms) | Best / C++ |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Game (5) | `3.453` | `1.076` | `0.833` | `0.881` | `0.792` | `0.753` | `1.05x` |
-| CLBG (3) | `2.409` | `2.567` | `1.822` | `1.958` | `1.808` | `2.035` | **`0.89x`** |
-| AWFY Micro (9) | `1.650` | `1.191` | `0.999` | `0.933` | `0.931` | `0.618` | `1.51x` |
-| AWFY Macro (5) | `2.018` | `2.734` | `1.913` | `2.069` | `1.913` | `1.379` | `1.39x` |
-| **Overall (22)** | **`2.151`** | **`1.561`** | **`1.206`** | **`1.221`** | **`1.157`** | **`0.912`** | **`1.27x`** |
+| Game (5) | `2.492` | `0.960` | `0.766` | `0.807` | `0.724` | `0.755` | **`0.96x`** |
+| CLBG (3) | `1.679` | `2.564` | `1.289` | `1.928` | `1.283` | `2.033` | **`0.63x`** |
+| AWFY Micro (9) | `1.369` | `1.101` | `0.824` | `0.776` | `0.775` | `0.609` | `1.27x` |
+| AWFY Macro (5) | `1.801` | `2.518` | `1.614` | `1.678` | `1.593` | `1.270` | `1.26x` |
+| **Overall (22)** | **`1.717`** | **`1.445`** | **`1.004`** | **`1.056`** | **`0.963`** | **`0.891`** | **`1.08x`** |
 
 ## Round 16a Category GeoMeans (`f49e521b`, Win64 Tier-6, CPU-0 Pinned)
 
