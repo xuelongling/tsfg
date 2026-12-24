@@ -517,6 +517,19 @@ pub export fn tsfg_rt_region_alloc_obj(handle: ?*anyopaque, type_id: u64, scalar
     return obj;
 }
 
+pub export fn tsfg_rt_region_alloc_packed_array(handle: ?*anyopaque, elem_kind: u32) callconv(.c) ?*anyopaque {
+    const eng = unwrapEngine(handle) orelse return null;
+    if (eng.aot.trap_code != TRAP_NONE) return null;
+    if (elem_kind == 0 or elem_kind > 12) {
+        return c_coll.alloc_packed_array(handle, elem_kind, 0);
+    }
+    const obj = eng.rt.gc.allocRegionPackedArray(elem_kind) catch {
+        eng.aot.setTrap(TRAP_OOM);
+        return null;
+    };
+    return obj;
+}
+
 pub export fn tsfg_rt_reuse_compact8(handle: ?*anyopaque, dead_obj_raw: ?*anyopaque, type_id: u64, scalar_fields: u32, ref_fields: u32) callconv(.c) ?*anyopaque {
     const eng = unwrapEngine(handle) orelse return null;
     if (eng.aot.trap_code != TRAP_NONE) return null;
@@ -866,12 +879,45 @@ test "Track A C-ABI Region Arena (+256/+264/+272), Perceus reuse, and TRAP_OOM=1
     try std.testing.expectEqual(@as(u64, 10), tsfg_rt_obj_type_id(c8));
     try std.testing.expect(eng.rt.gc.stats.live_bytes > 0);
 
+    // Verify GcObject offsets 104..111 match inline region packed-array 8B header store.
+    comptime {
+        if (@offsetOf(gc.GcObject, "kind") != 104) @compileError("GcObject.kind != 104");
+        if (@offsetOf(gc.GcObject, "generation") != 105) @compileError("GcObject.generation != 105");
+        if (@offsetOf(gc.GcObject, "age") != 106) @compileError("GcObject.age != 106");
+        if (@offsetOf(gc.GcObject, "color") != 107) @compileError("GcObject.color != 107");
+        if (@offsetOf(gc.GcObject, "in_remembered_set") != 108) @compileError("GcObject.in_remembered_set != 108");
+        if (@offsetOf(gc.GcObject, "alloc_mode") != 109) @compileError("GcObject.alloc_mode != 109");
+        if (@offsetOf(gc.GcObject, "detached_mask") != 110) @compileError("GcObject.detached_mask != 110");
+        if (@offsetOf(gc.GcObject, "in_heap_backed_list") != 111) @compileError("GcObject.in_heap_backed_list != 111");
+    }
+
+    const rpa = tsfg_rt_region_alloc_packed_array(h, 12).?;
+    const rpa_obj = unwrapObj(rpa).?;
+    try std.testing.expectEqual(gc.ObjectKind.array_backing, rpa_obj.kind);
+    try std.testing.expectEqual(gc.Generation.old, rpa_obj.generation);
+    try std.testing.expectEqual(gc.MarkColor.black, rpa_obj.color);
+    try std.testing.expect(rpa_obj.in_remembered_set);
+    try std.testing.expectEqual(gc.AllocMode.single_block, rpa_obj.alloc_mode);
+    try std.testing.expectEqual(@as(usize, 10), rpa_obj.edges.len);
+    try std.testing.expectEqual(@as(usize, 192), rpa_obj.block_bytes);
+    // Attach a young object, grow past cap=10 to detach edges, relocate via minor GC, then rewind cleanly.
+    const young_elem = tsfg_rt_alloc_obj(h, 12, 1, 0).?;
+    const young_addr_before = @intFromPtr(young_elem);
+    try std.testing.expectEqual(@as(u32, 1), tsfg_rt_array_push(h, rpa, TsfgVal.fromManaged(core_rt.TAG_REF, unwrapObj(young_elem).?)));
+    var rpa_slot: ?*gc.GcObject = rpa_obj;
+    _ = try eng.rt.gc.resizePayload(&rpa_slot, 0, 20, 0);
+    try std.testing.expectEqual(@as(usize, 20), rpa_obj.edges.len);
+    try std.testing.expect(rpa_obj.detached_mask != 0);
+    try eng.rt.gc.collectMinor();
+    try std.testing.expect(@intFromPtr(rpa_obj.edges[0].?) != young_addr_before);
+
     // Oversized allocation exceeding max_heap_bytes triggers exact TRAP_OOM (12).
     try std.testing.expect(tsfg_rt_region_alloc_obj(h, 11, 8192, 0) == null);
     try std.testing.expectEqual(TRAP_OOM, tsfg_rt_get_trap(h));
     tsfg_rt_clear_trap_if_idle(h);
 
     tsfg_rt_region_rewind(h, m0, null);
+    try eng.rt.gc.collectMinor();
     try std.testing.expectEqual(@as(usize, 0), eng.rt.gc.stats.live_bytes);
 }
 

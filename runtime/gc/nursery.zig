@@ -902,6 +902,9 @@ pub fn resizePayload(
         self.stats.live_bytes -|= diff;
         if (obj.generation == .young) self.young_bytes -|= diff;
     }
+    if (obj.generation == .old and obj.detached_mask != 0) {
+        self.region.markDetachedIfContains(obj);
+    }
     return obj;
 }
 
@@ -1259,6 +1262,7 @@ pub const RegionChunk = struct {
     buf: []align(16) u8,
     used_bytes: usize = 0,
     has_edges: bool = true,
+    has_detached: bool = false,
 };
 
 pub const RegionMark = struct {
@@ -1282,7 +1286,20 @@ pub const RegionArena = struct {
     next_chunk_size: usize = REGION_INIT_CHUNK_BYTES,
 
     pub fn deinit(self: *RegionArena, allocator: std.mem.Allocator) void {
-        for (self.active_chunks.items) |ch| allocator.free(ch.buf);
+        const count = self.active_chunks.items.len;
+        for (self.active_chunks.items, 0..) |ch, ci| {
+            if (ch.has_detached) {
+                const base_addr = @intFromPtr(ch.buf.ptr);
+                const end_off: usize = if (ci + 1 < count)
+                    ch.used_bytes
+                else blk: {
+                    const cur_addr = if (self.cur_ptr) |p| @intFromPtr(p) else base_addr;
+                    break :blk if (cur_addr >= base_addr) cur_addr - base_addr else 0;
+                };
+                _ = freeDetachedInRange(allocator, null, ch.buf, 0, end_off);
+            }
+            allocator.free(ch.buf);
+        }
         for (self.spare_chunks.items) |ch| allocator.free(ch.buf);
         self.active_chunks.deinit(allocator);
         self.spare_chunks.deinit(allocator);
@@ -1291,6 +1308,53 @@ pub const RegionArena = struct {
         self.mark_ptr = null;
         self.prev_chunks_used = 0;
         self.synced_bytes = 0;
+    }
+
+    pub fn markDetachedIfContains(self: *RegionArena, obj: *const GcObject) void {
+        const addr = @intFromPtr(obj);
+        for (self.active_chunks.items) |*ch| {
+            const base = @intFromPtr(ch.buf.ptr);
+            if (addr >= base and addr < base + ch.buf.len) {
+                ch.has_detached = true;
+                return;
+            }
+        }
+    }
+
+    fn freeDetachedInRange(
+        allocator: std.mem.Allocator,
+        live_bytes: ?*usize,
+        buf: []align(16) u8,
+        start_off: usize,
+        end_off: usize,
+    ) bool {
+        var any_kept_detached = false;
+        var off: usize = 0;
+        while (off < end_off) {
+            const obj: *GcObject = @ptrCast(@alignCast(buf.ptr + off));
+            const step: usize = if (obj.isCompact8())
+                obj.asCompact8Const().totalBlockBytes()
+            else if (obj.isCompact16())
+                obj.asCompactConst().totalBlockBytes()
+            else
+                obj.block_bytes;
+            if (step == 0 or off + step > end_off) break;
+            if (!obj.isCompact() and obj.detached_mask != 0) {
+                if (off >= start_off) {
+                    freeDetachedSlices(allocator, obj);
+                    if (live_bytes) |lb| {
+                        if (obj.approx_bytes > obj.block_bytes) {
+                            lb.* -|= (obj.approx_bytes - obj.block_bytes);
+                        }
+                    }
+                    obj.approx_bytes = obj.block_bytes;
+                } else {
+                    any_kept_detached = true;
+                }
+            }
+            off += step;
+        }
+        return any_kept_detached;
     }
 
     pub inline fn currentLiveBytes(self: *const RegionArena) usize {
@@ -1433,17 +1497,35 @@ pub const RegionArena = struct {
         if (saved_cur == null) {
             // Keep chunk 0 mounted when not in stress mode so repeated top-level loop iterations
             // reuse the same bump pointer with zero C-ABI slow-path reallocations.
-            const keep_one = self.active_chunks.items.len >= 1 and !gc.gc_stress_mode and gc.max_heap_bytes > 0;
+            const orig_len = self.active_chunks.items.len;
+            const keep_one = orig_len >= 1 and !gc.gc_stress_mode and gc.max_heap_bytes > 0;
             const keep_count: usize = if (keep_one) 1 else 0;
             while (self.active_chunks.items.len > keep_count) {
-                const popped = self.active_chunks.pop().?;
+                const popped_idx = self.active_chunks.items.len - 1;
+                var popped = self.active_chunks.pop().?;
                 const base = @intFromPtr(popped.buf.ptr);
+                if (popped.has_detached) {
+                    const end_off: usize = if (popped_idx + 1 == orig_len) blk: {
+                        const cur_addr = if (self.cur_ptr) |p| @intFromPtr(p) else base;
+                        break :blk if (cur_addr >= base) cur_addr - base else 0;
+                    } else popped.used_bytes;
+                    _ = freeDetachedInRange(gc.allocator, &gc.stats.live_bytes, popped.buf, 0, end_off);
+                    popped.has_detached = false;
+                }
                 pruneExtIdsInRange(gc, base, base + popped.buf.len);
                 self.recycleChunk(gc.allocator, popped);
             }
             if (keep_one) {
                 const ch0 = &self.active_chunks.items[0];
                 const base0 = @intFromPtr(ch0.buf.ptr);
+                if (ch0.has_detached) {
+                    const end_off0: usize = if (orig_len == 1) blk: {
+                        const cur_addr = if (self.cur_ptr) |p| @intFromPtr(p) else base0;
+                        break :blk if (cur_addr >= base0) cur_addr - base0 else 0;
+                    } else ch0.used_bytes;
+                    _ = freeDetachedInRange(gc.allocator, &gc.stats.live_bytes, ch0.buf, 0, end_off0);
+                    ch0.has_detached = false;
+                }
                 pruneExtIdsInRange(gc, base0, base0 + ch0.buf.len);
                 ch0.used_bytes = 0;
                 self.cur_ptr = @alignCast(ch0.buf.ptr);
@@ -1458,9 +1540,10 @@ pub const RegionArena = struct {
             return;
         }
 
+        const orig_len = self.active_chunks.items.len;
         const target_addr = @intFromPtr(saved_cur.?);
         var found_idx: ?usize = null;
-        var i = self.active_chunks.items.len;
+        var i = orig_len;
         while (i > 0) {
             i -= 1;
             const ch = self.active_chunks.items[i];
@@ -1474,13 +1557,30 @@ pub const RegionArena = struct {
         const keep_idx = found_idx orelse return error.InvalidObject;
 
         while (self.active_chunks.items.len > keep_idx + 1) {
-            const popped = self.active_chunks.pop().?;
+            const popped_idx = self.active_chunks.items.len - 1;
+            var popped = self.active_chunks.pop().?;
             const base = @intFromPtr(popped.buf.ptr);
+            if (popped.has_detached) {
+                const end_off: usize = if (popped_idx + 1 == orig_len) blk: {
+                    const cur_addr = if (self.cur_ptr) |p| @intFromPtr(p) else base;
+                    break :blk if (cur_addr >= base) cur_addr - base else 0;
+                } else popped.used_bytes;
+                _ = freeDetachedInRange(gc.allocator, &gc.stats.live_bytes, popped.buf, 0, end_off);
+                popped.has_detached = false;
+            }
             pruneExtIdsInRange(gc, base, base + popped.buf.len);
             self.recycleChunk(gc.allocator, popped);
         }
         const kept = &self.active_chunks.items[keep_idx];
-        const kept_end = @intFromPtr(kept.buf.ptr) + kept.buf.len;
+        const kept_base = @intFromPtr(kept.buf.ptr);
+        const kept_end = kept_base + kept.buf.len;
+        if (kept.has_detached) {
+            const end_off: usize = if (keep_idx + 1 == orig_len) blk: {
+                const cur_addr = if (self.cur_ptr) |p| @intFromPtr(p) else kept_base;
+                break :blk if (cur_addr >= kept_base) cur_addr - kept_base else 0;
+            } else kept.used_bytes;
+            kept.has_detached = freeDetachedInRange(gc.allocator, &gc.stats.live_bytes, kept.buf, target_addr - kept_base, end_off);
+        }
         pruneExtIdsInRange(gc, target_addr, kept_end);
         kept.used_bytes = 0;
 
@@ -1650,6 +1750,19 @@ pub fn allocRegionFull(
         .forward_ptr = null,
     };
     self.next_id += 1;
+    return obj;
+}
+
+/// Allocates a packed scalar (`1..11`, 64B inline buffer = 176B) or packed-ref (`12`, 10 inline
+/// edges = 192B) array backing inside the lexical Region Arena (`.old, .black, in_remembered_set,
+/// .single_block`). Growing past inline capacity detaches cleanly via `resizePayload` and is
+/// reclaimed on `rewind` / `deinit`.
+pub fn allocRegionPackedArray(self: *GenGc, elem_kind: u32) GcError!*GcObject {
+    const is_ref = (elem_kind == 12);
+    const obj = try allocRegionFull(self, 0, .array_backing, 0, if (is_ref) 10 else 0, if (is_ref) 0 else 64);
+    obj.aux_u32 = 0;
+    obj.aux_u32_2 = 0;
+    obj.aux_u64 = elem_kind;
     return obj;
 }
 

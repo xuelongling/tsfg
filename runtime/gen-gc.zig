@@ -825,6 +825,10 @@ pub const GenGc = struct {
         return nursery_mod.allocRegionFull(self, type_id, kind, scalar_count, edge_count, byte_len);
     }
 
+    pub fn allocRegionPackedArray(self: *GenGc, elem_kind: u32) GcError!*GcObject {
+        return nursery_mod.allocRegionPackedArray(self, elem_kind);
+    }
+
     pub fn reuseCompact8InPlace(self: *GenGc, dead_obj: ?*GcObject, type_id: u16, is_value_box: bool, scalar_count: u8, edge_count: u8, zero_scalars: bool) GcError!*GcObject {
         return nursery_mod.reuseCompact8InPlace(self, dead_obj, type_id, is_value_box, scalar_count, edge_count, zero_scalars);
     }
