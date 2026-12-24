@@ -5,7 +5,9 @@
 - **Base commit**: `f864b3fdd2579b908a31e6238bfc18129a369c8e`
 - **Checked-`toF32` hotfix**: `bcfa66de342c49f98001cf23ffcb802b0593e530` (pushed to `origin/dev`)
 - **Wave 1 merged HEAD (Tracks A + C + B)**: `1c2a7be8e5dc469f9d54c7913375c153750a6b7e` (pushed to `origin/dev`)
-- **Current status**: Wave 1 (A+C+B) merged and verified (`1,187/1,187` Zig tests, 0 leaks, Redlines 1-4 PASS). Track D Wave 1a Win64 Tier-6 unlock running CPU-0 benchmark verification. Tracks A/B/C advancing Wave 1b/2.
+- **Wave 1a merged HEAD (Track D Win64 Tier-6 unlock)**: `c10f96b65546d36a143644930bd8e238613816b5` (`1,187/1,187` Zig tests, `.windows` comptime assertions active)
+- **Wave 2a merged HEAD (Track B + Track A passes)**: `c536b1d550126a5cdba243a1913f0e17a9f27aef`
+- **Current status**: Wave 1 + 1a + 2a (A/B/C/D) merged on `dev`. Combined 22/22 CPU-0 benchmark + 20/20 `--assert-opt-goals` running next. Track C advancing Wave 1b+2 (`ext_c8_ids`, SIMD string scan, `min_cap=4`).
 
 ## Commit & Gate Log
 
@@ -13,6 +15,45 @@
 | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | :--- |
 | Baseline (Win64 pre-Wave-1a) | `bcfa66de` | `f864b3fd` + `aot-cast-arith.cpp:366-367` fix | `1,161/1,161` | `479 / 45` | `10.502` | `0.914` | `11.49x` | 22/22 MLIR verify pass; `mandelbrot` fastmath checksum `-1` and 5/22 `Idio <= Orig` fail prior to Wave 1a |
 | Wave 1 (A+C+B) | `1c2a7be8` | `1ee6aed9` + `18950591` + `1d05d215` | `1,187/1,187` | pending Wave 1a | pending Wave 1a | pending Wave 1a | pending Wave 1a | Redlines 1-4 PASS; pushed to `origin/dev` |
+| Round 16a (Wave 1a Win64 Tier-6) | `c10f96b6` (`f49e521b`) | Win64 Tier-6 unlock + `dirC8`/`probe.vchk`/`fp-contract=off` | `1,187/1,187` | `1 / 45` | `1.295` | `0.884` | `1.47x` | `22/22` `Idio <= Orig (+10%)` PASS; `20/20` `--assert-opt-goals` PASS; CLBG beats C++ (`0.96x`); `mandelbrot` checksum `191` restored |
+| Wave 2a (B+A) | `c536b1d5` | `9d447620` + `eea48441` | `1,187/1,187` | pending run | pending run | pending run | pending run | Subclass `CompactClassLayout`, byte-offset TBAA, value-box inlining, region mutators |
+
+## Round 16a Category GeoMeans (`f49e521b`, Win64 Tier-6, CPU-0 Pinned)
+
+| Category | Orig AVX2 (ms) | Idio v2 (ms) | Idio AVX2 (ms) | Idio `@fast_math` (ms) | Idio Best (ms) | Live C++ O2 (ms) | Best / C++ |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Game (5) | `3.443` | `1.083` | `0.833` | `0.875` | `0.802` | `0.754` | `1.06x` |
+| CLBG (3) | `2.379` | `2.747` | `1.953` | `2.077` | `1.944` | `2.027` | **`0.96x`** |
+| AWFY Micro (9) | `1.911` | `1.303` | `1.177` | `1.107` | `1.106` | `0.603` | `1.83x` |
+| AWFY Macro (5) | `2.313` | `2.730` | `2.218` | `2.267` | `2.180` | `1.251` | `1.74x` |
+| **Overall (22)** | **`2.350`** | **`1.636`** | **`1.346`** | **`1.346`** | **`1.295`** | **`0.884`** | **`1.47x`** |
+
+## Round 16a Per-Workload Matrix (`f49e521b`, Win64 Tier-6, CPU-0 Pinned, ms)
+
+| Benchmark | Suite | Checksum | Orig AVX2 | v2 | AVX2 | `@fast_math` | Best | Live C++ O2 | Best / C++ |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `awfy-bounce` | awfy-micro | `13310` | 0.342 | 0.239 | 0.239 | 0.241 | **0.239** | 0.112 | `2.13x` |
+| `awfy-cd` | awfy-macro | `42` | 0.510 | 0.829 | 0.471 | 0.494 | **0.471** | 0.270 | `1.74x` |
+| `awfy-deltablue` | awfy-macro | `227449` | 0.344 | 0.386 | 0.337 | 0.338 | **0.337** | 0.180 | `1.87x` |
+| `awfy-havlak` | awfy-macro | `16055213` | 300.152 | 260.768 | 283.293 | 286.929 | **260.768** | 207.464 | `1.26x` |
+| `awfy-json` | awfy-macro | `2022701561` | 0.720 | 0.964 | 0.677 | 0.675 | **0.675** | 0.650 | `1.04x` |
+| `awfy-list` | awfy-micro | `100` | 0.583 | 0.654 | 0.582 | 0.581 | **0.581** | 0.219 | `2.65x` |
+| `awfy-mandelbrot` | awfy-micro | `191` | 44.461 | 44.796 | 44.458 | 38.902 | **38.902** | 44.601 | **`0.87x`** |
+| `awfy-nbody` | awfy-micro | `-169085989` | 135.934 | 27.005 | 27.346 | 18.700 | **18.700** | 16.374 | `1.14x` |
+| `awfy-permute` | awfy-micro | `86600` | 1.028 | 1.065 | 1.023 | 1.024 | **1.023** | 0.219 | `4.67x` |
+| `awfy-queens` | awfy-micro | `10` | 0.673 | 0.276 | 0.257 | 0.249 | **0.249** | 0.129 | `1.94x` |
+| `awfy-richards` | awfy-macro | `729923` | 1.747 | 1.887 | 1.767 | 1.854 | **1.767** | 0.468 | `3.77x` |
+| `awfy-sieve` | awfy-micro | `6690` | 0.599 | 0.153 | 0.152 | 0.150 | **0.150** | 0.078 | `1.92x` |
+| `awfy-storage` | awfy-micro | `5461` | 0.714 | 0.894 | 0.671 | 0.672 | **0.671** | 1.008 | **`0.67x`** |
+| `awfy-towers` | awfy-micro | `81910` | 0.953 | 1.422 | 0.956 | 0.952 | **0.952** | 0.267 | `3.57x` |
+| `clbg-binary-trees` | clbg | `4398` | 0.128 | 0.354 | 0.126 | 0.152 | **0.126** | 0.259 | **`0.49x`** |
+| `clbg-fannkuch-redux` | clbg | `8629030` | 57.828 | 32.493 | 32.846 | 32.879 | **32.493** | 23.774 | `1.37x` |
+| `clbg-spectral-norm` | clbg | `127422287` | 1.825 | 1.801 | 1.802 | 1.797 | **1.797** | 1.354 | `1.33x` |
+| `game-aabb-raycast` | game | `-2001084677` | 2.062 | 0.831 | 0.796 | 1.226 | **0.796** | 1.476 | **`0.54x`** |
+| `game-ecs-boids` | game | `-1705226659` | 2.346 | 1.525 | 1.352 | 1.136 | **1.136** | 0.789 | `1.44x` |
+| `game-grid-astar` | game | `1952325420` | 77.874 | 8.900 | 8.652 | 8.667 | **8.652** | 6.153 | `1.41x` |
+| `game-host-c-abi` | game | `-357437796` | 0.199 | 0.338 | 0.110 | 0.110 | **0.110** | 0.110 | **`1.00x`** |
+| `game-packet-codec` | game | `1033396843` | 6.439 | 0.392 | 0.392 | 0.387 | **0.387** | 0.310 | `1.25x` |
 
 ## Baseline Category GeoMeans (`bcfa66de`, Win64 pre-Wave-1a, CPU-0 Pinned)
 
@@ -26,5 +67,5 @@
 
 ## Next Handoff
 
-1. Audit and merge Track D Wave 1a (Win64 Tier-6 unlock) once its CPU-0 benchmark and verifier pass complete.
-2. Rebase Tracks A/B/C onto Wave 1a, wire Track A `runRegionArenaAndPerceusPass` in `aot-llvm-emit.cpp`, and execute full 22/22 post-Wave-1a CPU-0 benchmark + `Idio <= Orig` + 20/20 `--assert-opt-goals` gate.
+1. Run combined 22/22 CPU-0 locked benchmark + 20/20 `--assert-opt-goals` on `c536b1d5` (Wave 1 + 1a + 2a).
+2. Wire Track A `runRegionArenaAndPerceusPass` in `aot-llvm-emit.cpp` (with verifier #46 hardening note), Track C Wave 2b bounded multi-probe SwissTable loops in `aot-llvm-emit.cpp:4871-5669`, Track B Wave 2b TBAA + `richards` jump threading, and Track D Wave 2 (`permute`/`richards`/`towers`/`list`/`bounce`/`queens`/`sieve`).
