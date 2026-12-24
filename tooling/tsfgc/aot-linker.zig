@@ -994,6 +994,7 @@ fn linkWindowsPe(
     }
 
     try argv.appendSlice(allocator, &.{ "/MACHINE:X64", "/NODEFAULTLIB" });
+    if (!is_shared and !is_hot) try argv.append(allocator, "/STACK:8388608");
     const out_flag = try std.fmt.allocPrint(allocator, "/OUT:{s}", .{out_path});
     try owned.append(allocator, out_flag);
     try argv.append(allocator, out_flag);

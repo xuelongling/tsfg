@@ -18,7 +18,9 @@
 | Wave 1 (A+C+B) | `1c2a7be8` | `1ee6aed9` + `18950591` + `1d05d215` | `1,187/1,187` | pending Wave 1a | pending Wave 1a | pending Wave 1a | pending Wave 1a | Redlines 1-4 PASS; pushed to `origin/dev` |
 | Round 16a (Wave 1a Win64 Tier-6) | `c10f96b6` (`f49e521b`) | Win64 Tier-6 unlock + `dirC8`/`probe.vchk`/`fp-contract=off` | `1,187/1,187` | `1 / 45` | `1.295` | `0.884` | `1.47x` | `22/22` `Idio <= Orig (+10%)` PASS; `20/20` `--assert-opt-goals` PASS; CLBG beats C++ (`0.96x`); `mandelbrot` checksum `191` restored |
 | Wave 2a (B+A) | `0842551f` (`c536b1d5`) | `9d447620` + `eea48441` | `1,187/1,187` | `1 / 45` | `1.291` | `0.900` | `1.43x` | `22/22` `Idio <= Orig (+10%)` PASS; `20/20` `--assert-opt-goals` PASS; `FMA=0`; `deltablue` `0.303`, `richards` `1.537`, `cd` `0.464`, `json` `0.677` (`1.01x`) |
-| Wave 1b+2 (C) | `39f521c1` | `a3f172f6` (`ext_c8_ids`, SIMD strings, `min_cap=4`) | `1,199/1,199` | pending Wave 2b | pending Wave 2b | pending Wave 2b | pending Wave 2b | Redlines 1-4 PASS; pushed to `origin/dev` |
+| Wave 1b+2 (C) | `39f521c1` | `a3f172f6` (`ext_c8_ids`, SIMD strings, `min_cap=4`) | `1,199/1,199` | — | — | — | — | Redlines 1-4 PASS; pushed to `origin/dev` |
+| Wave 2b (B+A) | `3345e7d3` | `234f0ef1` + `4854179f` (post-SROA inliner, TBAA, RegionArena/Perceus) | `1,199/1,199` | `1 / 45` | `1.268` | `0.895` | `1.42x` | Macro `1.50x`, `havlak 256.0 (1.08x)`, `json 0.667 (1.00x)`, `richards 1.204 (2.58x)`, `deltablue 0.277 (1.58x)`; `clbg-binary-trees` jittered `0.142` vs `orig 0.125` |
+| Wave 2b (C) + Win64 stack | `dc60ed11`+ | `1d915373` (SwissTable multi-probe, `min_cap=10`) + `/STACK:8388608` | `1,199/1,199` | pending run | pending run | pending run | pending run | `awfy-havlak` and `game-ecs-boids` `dev-hotreload` `0xC00000FD` resolved |
 
 ## Round 16a Category GeoMeans (`f49e521b`, Win64 Tier-6, CPU-0 Pinned)
 
