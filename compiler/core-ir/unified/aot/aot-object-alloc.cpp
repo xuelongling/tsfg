@@ -492,13 +492,22 @@ bool isBenignShadowOrLifetime(llvm::StringRef name) {
 // `safeParents`: optional set of values already known to live in the same/inner region.
 // `nonEscapingCalleeArg`: predicate returning true if passing a value as arg `k` of callee `C`
 // never lets the value escape `C` (unless returned by `C` when `calleeReturnsArg` reports it).
+bool isGetRefAccessor(llvm::StringRef name) {
+  return name == "__tsfg_rt_obj_get_ref_compact8" ||
+         name == "__tsfg_rt_obj_get_ref_compact16" ||
+         name == "__tsfg_rt_obj_get_ref_direct" ||
+         name == "__tsfg_rt_obj_get_ref_gc112" ||
+         name == "tsfg_rt_obj_get_ref";
+}
+
 bool valueEscapesFn(
     llvm::Value *root,
     llvm::Function &F,
     bool allowReturn,
     const llvm::SmallPtrSetImpl<const llvm::Value *> *safeParents,
     const std::function<bool(llvm::Function *, unsigned, bool &)> &calleeArgSafe,
-    llvm::SmallVectorImpl<llvm::Value *> *escapeOutValues = nullptr) {
+    llvm::SmallVectorImpl<llvm::Value *> *escapeOutValues = nullptr,
+    bool traceGetRefLoads = false) {
   const llvm::DataLayout &DL = F.getParent()->getDataLayout();
   llvm::SmallVector<llvm::Value *, 32> wl{root};
   llvm::SmallPtrSet<const llvm::Value *, 32> seen{root};
@@ -593,7 +602,12 @@ bool valueEscapesFn(
         const unsigned argIdx = u.getOperandNo();
         if (argIdx >= ci->arg_size()) return true;
         if (isBenignShadowOrLifetime(cn)) continue;
-        if (isReadOnlyObjAccessor(cn) && argIdx == 0) continue;
+        if (isReadOnlyObjAccessor(cn) && argIdx == 0) {
+          if (traceGetRefLoads && isGetRefAccessor(cn) && seen.insert(ci).second) {
+            wl.push_back(ci);
+          }
+          continue;
+        }
         if (isObjScalarSetter(cn) && argIdx == 0) continue;
         unsigned pIdx = 0, cIdx = 0;
         if (isObjRefSetter(cn, pIdx, cIdx)) {
@@ -749,12 +763,13 @@ void emitRegionEnterAndRewinds(llvm::Module &M, llvm::Function &F, llvm::Value *
 }
 
 bool isReadOnlyNonEscapingParam(llvm::Function *G, unsigned argIdx, bool &mayReturnArg,
-                                llvm::SmallPtrSetImpl<llvm::Function *> &visiting) {
+                                llvm::SmallPtrSetImpl<llvm::Function *> &visiting,
+                                bool traceGetRefLoads = false) {
   mayReturnArg = false;
   if (!G || G->isDeclaration() || G->empty() || argIdx >= G->arg_size()) return false;
   if (!visiting.insert(G).second) {
-    // Allow simple recursion only conservatively: assume mayReturnArg if G returns a ptr.
-    mayReturnArg = G->getReturnType()->isPointerTy() || G->getReturnType()->isIntegerTy(64);
+    // Allow simple recursion only conservatively: assume mayReturnArg if G returns any value.
+    mayReturnArg = !G->getReturnType()->isVoidTy();
     return true;
   }
   struct PopGuard {
@@ -767,14 +782,15 @@ bool isReadOnlyNonEscapingParam(llvm::Function *G, unsigned argIdx, bool &mayRet
   for (llvm::Use &u : a->uses()) {
     if (llvm::isa<llvm::ReturnInst>(u.getUser())) mayReturnArg = true;
   }
+  if (traceGetRefLoads && !G->getReturnType()->isVoidTy()) mayReturnArg = true;
   auto rec = [&](llvm::Function *c, unsigned k, bool &retArg) -> bool {
     if (c == G) {
-      retArg = true;
+      retArg = !c->getReturnType()->isVoidTy();
       return true;
     }
-    return isReadOnlyNonEscapingParam(c, k, retArg, visiting);
+    return isReadOnlyNonEscapingParam(c, k, retArg, visiting, traceGetRefLoads);
   };
-  return !valueEscapesFn(a, *G, /*allowReturn=*/true, nullptr, rec);
+  return !valueEscapesFn(a, *G, /*allowReturn=*/true, nullptr, rec, nullptr, traceGetRefLoads);
 }
 
 bool isRegionSafeFactory(llvm::Function &F,
@@ -1087,8 +1103,8 @@ bool resolveConstCleanTid(llvm::Value *v, const llvm::DataLayout &DL,
                           uint64_t &outTid, bool &hasTid) {
   if (!v || !seen.insert(v).second) return true;
   v = v->stripPointerCasts();
-  if (llvm::isa<llvm::ConstantPointerNull>(v)) return true;
-  if (auto *ci0 = llvm::dyn_cast<llvm::ConstantInt>(v); ci0 && ci0->isZero()) return true;
+  if (llvm::isa<llvm::ConstantPointerNull>(v)) return false;
+  if (auto *ci0 = llvm::dyn_cast<llvm::ConstantInt>(v); ci0 && ci0->isZero()) return false;
   if (auto *itp = llvm::dyn_cast<llvm::IntToPtrInst>(v)) {
     return resolveConstCleanTid(itp->getOperand(0), DL, seen, outTid, hasTid);
   }
@@ -1320,6 +1336,37 @@ void tryInlinePureScalarChildValueBoxesInModule(llvm::Module &M) {
     }
     if (!readsInBounds) continue;
 
+    // Verify no child allocation is mutated after `ew.ci` (or escapes to any unknown write).
+    for (const auto &ew : allWrites) {
+      llvm::SmallVector<llvm::Value *, 8> cwl{ew.childAlloc};
+      llvm::SmallPtrSet<const llvm::Value *, 16> cseen{ew.childAlloc};
+      while (!cwl.empty() && hostEligible) {
+        llvm::Value *cv = cwl.pop_back_val();
+        for (llvm::Use &cu : cv->uses()) {
+          auto *cui = llvm::dyn_cast<llvm::Instruction>(cu.getUser());
+          if (!cui) { hostEligible = false; break; }
+          if (cui == ew.ci) continue;
+          if (llvm::isa<llvm::BitCastInst>(cui) || llvm::isa<llvm::PtrToIntInst>(cui) ||
+              llvm::isa<llvm::IntToPtrInst>(cui)) {
+            if (cseen.insert(cui).second) cwl.push_back(cui);
+            continue;
+          }
+          if (auto *cci = llvm::dyn_cast<llvm::CallInst>(cui); cci && cci->getCalledFunction()) {
+            llvm::StringRef ccn = cci->getCalledFunction()->getName();
+            if (ccn == "__tsfg_rt_obj_get_scalar_compact8" && cu.getOperandNo() == 0) continue;
+            if (ccn == "__tsfg_rt_obj_set_scalar_compact8" && cu.getOperandNo() == 0 &&
+                cci->getParent() == ew.ci->getParent() && cci->comesBefore(ew.ci)) {
+              continue;
+            }
+          }
+          hostEligible = false;
+          break;
+        }
+      }
+      if (!hostEligible) break;
+    }
+    if (!hostEligible) continue;
+
     // Rewrite host allocations to `(scH + extraSc, 0)` (zero GC edges, zero write barriers!).
     const uint64_t newSc = scH + extraSc;
     for (auto &h : hosts) {
@@ -1380,7 +1427,8 @@ bool isReceiverOwnedRegionMutator(llvm::Function &F,
   llvm::SmallPtrSet<const llvm::Value *, 32> ownedGraph;
   ownedGraph.insert(F.getArg(ownedArgIdx));
 
-  // Collect allocations and calls to known mutators on `ownedArg`.
+  // Collect allocations, self-calls, and calls to known mutators on `ownedArg`.
+  llvm::SmallDenseSet<uint64_t, 8> allocTids;
   for (auto &BB : F) {
     for (auto &I : BB) {
       auto *ci = llvm::dyn_cast<llvm::CallInst>(&I);
@@ -1391,6 +1439,14 @@ bool isReceiverOwnedRegionMutator(llvm::Function &F,
         if (!parseConstCompactAlloc(ci, sp)) return false;
         if (ci->getArgOperand(0) != F.getArg(0)) return false;
         allocsOut.push_back(sp);
+        allocTids.insert(sp.rawTid & ~(0xE000000000000000ULL));
+        ownedGraph.insert(ci);
+      } else if (callee == &F) {
+        if (ci->arg_size() <= ownedArgIdx || ci->getArgOperand(0) != F.getArg(0) ||
+            ci->getArgOperand(ownedArgIdx)->stripPointerCasts() != F.getArg(ownedArgIdx)) {
+          return false;
+        }
+        subMutCallsOut.push_back({ci, ownedArgIdx});
         ownedGraph.insert(ci);
       } else if (auto mit = knownMutators.find(callee); mit != knownMutators.end()) {
         if (ci->arg_size() > mit->second && ci->getArgOperand(0) == F.getArg(0) &&
@@ -1403,19 +1459,61 @@ bool isReceiverOwnedRegionMutator(llvm::Function &F,
   }
   if (allocsOut.empty() && subMutCallsOut.empty()) return false;
 
-  // Grow `ownedGraph` with any node loaded from `ownedGraph` (e.g., `y = x.left`, `xp = x.parent`).
+  // Compute constant edge byte offsets across the module that strictly hold ONLY `null` or
+  // objects whose clean `type_id` belongs to `allocTids` (never external escaping payloads!).
+  llvm::SmallDenseSet<uint64_t, 8> safeInternalOffs;
+  if (!allocTids.empty() && F.getParent()) {
+    llvm::SmallDenseSet<uint64_t, 8> candidateOffs, taintedOffs;
+    bool hasDynamicOff = false;
+    llvm::Module &M = *F.getParent();
+    for (const char *srName : {"__tsfg_rt_obj_set_ref_compact8", "__tsfg_rt_obj_set_ref_compact16",
+                               "__tsfg_rt_obj_set_ref_direct"}) {
+      auto *srFn = M.getFunction(srName);
+      if (!srFn) continue;
+      for (llvm::User *u : srFn->users()) {
+        auto *sci = llvm::dyn_cast<llvm::CallInst>(u);
+        if (!sci || sci->arg_size() != 5) continue;
+        auto *offC = llvm::dyn_cast<llvm::ConstantInt>(sci->getArgOperand(3));
+        if (!offC) { hasDynamicOff = true; break; }
+        const uint64_t offV = offC->getZExtValue();
+        llvm::Value *child = sci->getArgOperand(4)->stripPointerCasts();
+        if (llvm::isa<llvm::ConstantPointerNull>(child)) {
+          candidateOffs.insert(offV);
+          continue;
+        }
+        if (auto *aci = llvm::dyn_cast<llvm::CallInst>(child)) {
+          RegionAllocSpec csp;
+          if (parseConstCompactAlloc(aci, csp) &&
+              allocTids.count(csp.rawTid & ~(0xE000000000000000ULL))) {
+            candidateOffs.insert(offV);
+            continue;
+          }
+        }
+        taintedOffs.insert(offV);
+      }
+      if (hasDynamicOff) break;
+    }
+    if (!hasDynamicOff) {
+      for (uint64_t offV : candidateOffs) {
+        if (!taintedOffs.count(offV)) safeInternalOffs.insert(offV);
+      }
+    }
+  }
+
+  // Grow `ownedGraph` ONLY across constant offsets verified to contain strictly internal nodes.
   bool grew = true;
-  for (unsigned iter = 0; iter < 6 && grew; ++iter) {
+  for (unsigned iter = 0; iter < 6 && grew && !safeInternalOffs.empty(); ++iter) {
     grew = false;
     for (auto &BB : F) {
       for (auto &I : BB) {
         auto *ci = llvm::dyn_cast<llvm::CallInst>(&I);
-        if (!ci || !ci->getCalledFunction()) continue;
+        if (!ci || !ci->getCalledFunction() || ci->arg_size() != 2) continue;
         llvm::StringRef cn = ci->getCalledFunction()->getName();
         if (cn == "__tsfg_rt_obj_get_ref_compact8" || cn == "__tsfg_rt_obj_get_ref_compact16" ||
-            cn == "__tsfg_rt_obj_get_ref_direct" || cn == "__tsfg_rt_obj_get_ref_gc112" ||
-            cn == "tsfg_rt_obj_get_ref") {
-          if (ci->arg_size() >= 1 && ownedGraph.count(ci->getArgOperand(0)->stripPointerCasts())) {
+            cn == "__tsfg_rt_obj_get_ref_direct") {
+          auto *offC = llvm::dyn_cast<llvm::ConstantInt>(ci->getArgOperand(1));
+          if (offC && safeInternalOffs.count(offC->getZExtValue()) &&
+              ownedGraph.count(ci->getArgOperand(0)->stripPointerCasts())) {
             if (ownedGraph.insert(ci).second) grew = true;
           }
         }
@@ -1425,8 +1523,12 @@ bool isReceiverOwnedRegionMutator(llvm::Function &F,
 
   llvm::SmallPtrSet<llvm::Function *, 8> visiting;
   auto calleeSafe = [&](llvm::Function *c, unsigned k, bool &retArg) -> bool {
+    if (c == &F && k == ownedArgIdx) {
+      retArg = !c->getReturnType()->isVoidTy();
+      return true;
+    }
     if (auto mit = knownMutators.find(c); mit != knownMutators.end() && k == mit->second) {
-      retArg = c->getReturnType()->isPointerTy() || c->getReturnType()->isIntegerTy(64);
+      retArg = !c->getReturnType()->isVoidTy();
       return true;
     }
     return isReadOnlyNonEscapingParam(c, k, retArg, visiting);
@@ -1576,7 +1678,10 @@ void runRegionArenaAndPerceusPass(llvm::Module &llvmMod, const char *targetCpu,
           RegionAllocSpec sp;
           if (parseConstCompactAlloc(ci, sp)) cAllocs.push_back(sp);
         } else if (cal == origF) {
-          cSubCalls.push_back({ci, ownedIdx});
+          if (ci->arg_size() > ownedIdx &&
+              ci->getArgOperand(ownedIdx)->stripPointerCasts() == cloneF->getArg(ownedIdx)) {
+            cSubCalls.push_back({ci, ownedIdx});
+          }
         } else if (auto smit = mutatorOwnedArg.find(cal); smit != mutatorOwnedArg.end()) {
           if (ci->arg_size() > smit->second &&
               ci->getArgOperand(smit->second)->stripPointerCasts() == cloneF->getArg(ownedIdx)) {
@@ -1645,7 +1750,7 @@ void runRegionArenaAndPerceusPass(llvm::Module &llvmMod, const char *targetCpu,
     };
     auto calleeSafe = [&](llvm::Function *c, unsigned k, bool &retArg) -> bool {
       if (auto mit = mutatorOwnedArg.find(c); mit != mutatorOwnedArg.end() && k == mit->second) {
-        retArg = c->getReturnType()->isPointerTy() || c->getReturnType()->isIntegerTy(64);
+        retArg = !c->getReturnType()->isVoidTy();
         return true;
       }
       return isReadOnlyNonEscapingParam(c, k, retArg, visiting);
@@ -1759,7 +1864,15 @@ void runRegionArenaAndPerceusPass(llvm::Module &llvmMod, const char *targetCpu,
 
     // Collect every return instruction in F (after tsfg_rt_pop_shadow_frame so GC never sees dead region refs).
     // Also redirect any receiver-owned mutator calls whose `ownedArg` is a proven non-escaping
-    // local region object in `F` (e.g., `seen.putBool` / `voxelMap.putMotions` in `awfy-cd`).
+    // local region object in `F` AND none of its transitive `get_ref` payload loads escape `F`
+    // (prevents dangling pointers to region-allocated children pushed into returned arrays).
+    auto traceCalleeSafe = [&](llvm::Function *c, unsigned k, bool &retArg) -> bool {
+      if (auto mit = mutatorOwnedArg.find(c); mit != mutatorOwnedArg.end() && k == mit->second) {
+        retArg = !c->getReturnType()->isVoidTy();
+        return true;
+      }
+      return isReadOnlyNonEscapingParam(c, k, retArg, visiting, /*traceGetRefLoads=*/true);
+    };
     llvm::SmallVector<std::pair<llvm::CallInst *, llvm::Function *>, 8> fnMutatorCalls;
     if (!mutatorOwnedArg.empty() && !nonEscapingLocal.empty()) {
       for (auto &BB : F) {
@@ -1768,9 +1881,13 @@ void runRegionArenaAndPerceusPass(llvm::Module &llvmMod, const char *targetCpu,
           if (!ci || !ci->getCalledFunction()) continue;
           auto mit = mutatorOwnedArg.find(ci->getCalledFunction());
           if (mit == mutatorOwnedArg.end()) continue;
-          if (ci->arg_size() > mit->second && ci->getArgOperand(0) == F.getArg(0) &&
-              nonEscapingLocal.count(ci->getArgOperand(mit->second)->stripPointerCasts())) {
-            fnMutatorCalls.push_back({ci, ci->getCalledFunction()});
+          if (ci->arg_size() > mit->second && ci->getArgOperand(0) == F.getArg(0)) {
+            llvm::Value *ownedArgV = ci->getArgOperand(mit->second)->stripPointerCasts();
+            if (nonEscapingLocal.count(ownedArgV) &&
+                !valueEscapesFn(ownedArgV, F, /*allowReturn=*/false, &nonEscapingLocal,
+                                traceCalleeSafe, nullptr, /*traceGetRefLoads=*/true)) {
+              fnMutatorCalls.push_back({ci, ci->getCalledFunction()});
+            }
           }
         }
       }
