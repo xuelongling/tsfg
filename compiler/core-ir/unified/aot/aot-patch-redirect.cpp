@@ -9,6 +9,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/InlineCost.h"
+#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/IR/Attributes.h"
@@ -1386,8 +1387,9 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
   if (opts.aotProfile == AotProfile::DevHotreload || opts.optLevel < 2) return;
 
   llvm::InlineParams params = llvm::getInlineParams(/*OptLevel=*/3, /*SizeOptLevel=*/0);
-  params.DefaultThreshold = 3500;
-  params.HintThreshold = 4500;
+  const bool isLtoProfile = (opts.aotProfile == AotProfile::ReleaseLto);
+  params.DefaultThreshold = isLtoProfile ? 9500 : 3500;
+  params.HintThreshold = isLtoProfile ? 11000 : 4500;
   constexpr unsigned maxRounds = 6u;
   const size_t kMaxCallerInsts = (opts.aotProfile == AotProfile::ReleaseLto) ? 8192u : 4096u;
   const unsigned kMaxInlinesPerCallerRound = (opts.aotProfile == AotProfile::ReleaseLto) ? 64u : 32u;
@@ -1479,8 +1481,39 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
         if (!llvm::isInlineViable(*callee).isSuccess()) continue;
 
         const uint64_t calleeAllocaBytes = sumEntryStaticAllocaBytes(*callee);
-        if (calleeAllocaBytes >= 128 && countFnInstructions(*callee) > 160 &&
-            (countFnInstructions(caller) > 500 || sumEntryStaticAllocaBytes(caller) >= 1024)) {
+        const uint64_t callerAllocaBytes = sumEntryStaticAllocaBytes(caller);
+        const size_t calleeInsts = countFnInstructions(*callee);
+        const size_t callerInsts = countFnInstructions(caller);
+        const bool isLto = (opts.aotProfile == AotProfile::ReleaseLto);
+        // Keep hot loop-bearing callees out of large non-loop setup callers under release-lto
+        // so cold setup frames (e.g. createTask/alloc setup) don't swallow the hot loop before
+        // its inner callees inline and blow L1i / caller frame budgets.
+        if (isLto && calleeInsts > 250 && callerAllocaBytes >= 1024u) {
+          auto &calleeLI = fam.getResult<llvm::LoopAnalysis>(*callee);
+          if (!calleeLI.empty()) {
+            auto &callerLI = fam.getResult<llvm::LoopAnalysis>(caller);
+            if (!callerLI.getLoopFor(cb->getParent())) {
+              bool calleeHasInternalCall = false;
+              for (auto &cbb : *callee) {
+                for (auto &ci : cbb) {
+                  if (auto *ccb = llvm::dyn_cast<llvm::CallBase>(&ci)) {
+                    if (auto *cce = ccb->getCalledFunction(); cce && !cce->isDeclaration()) {
+                      calleeHasInternalCall = true;
+                      break;
+                    }
+                  }
+                }
+                if (calleeHasInternalCall) break;
+              }
+              if (calleeHasInternalCall) continue;
+            }
+          }
+        }
+        const uint64_t allocaCalleeCap = isLto ? 768u : 128u;
+        const uint64_t allocaCallerCap = isLto ? 4096u : 1024u;
+        if ((calleeAllocaBytes >= allocaCalleeCap && calleeInsts > 160 &&
+             (callerInsts > 500 || callerAllocaBytes >= allocaCallerCap)) ||
+            (isLto && callerAllocaBytes + calleeAllocaBytes >= 4096u && calleeInsts > 160)) {
           continue;
         }
 
