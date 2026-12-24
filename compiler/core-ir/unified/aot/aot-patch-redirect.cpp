@@ -22,6 +22,7 @@
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/IR/ValueHandle.h"
+#include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 
 #include <algorithm>
@@ -2077,6 +2078,718 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
     if (f.isDeclaration() || f.hasFnAttribute(llvm::Attribute::OptimizeNone)) continue;
     if (foldConstPhiSelectSccsInFn(f)) {
       fam.invalidate(f, llvm::PreservedAnalyses::none());
+    }
+  }
+
+  // Promote read+written monomorphic CompactObj8/CompactObj16 fields of a loop-invariant
+  // receiver (e.g. `Scheduler.{currentTask,holdCount,queuePacketCount,currentTaskIdentity}` in
+  // `awfy-richards` `fn_27`) into entry `alloca` slots across allocation-free loops.
+  // Eliminates in-loop write barriers and heap reloads on `this.currentTask = cur`, flushing
+  // back through the original helper on every loop exit edge.
+  if (isLtoProfile) {
+    // Extract the root-class scope tagged under non-aliasing domain "tsfg_cls_dom".
+    // Never carries !noalias, so LLVM AliasAnalysis ignores it; sound here strictly
+    // because `loopOk` proves the loop has zero allocations, frees, or unknown calls.
+    auto getTsfgRootCls = [](const llvm::Instruction *inst) -> llvm::StringRef {
+      const llvm::MDNode *scopes = inst->getMetadata(llvm::LLVMContext::MD_alias_scope);
+      if (!scopes) return {};
+      for (const llvm::MDOperand &op : scopes->operands()) {
+        const auto *sc = llvm::dyn_cast_or_null<llvm::MDNode>(op.get());
+        if (!sc || sc->getNumOperands() < 2) continue;
+        const auto *dom = llvm::dyn_cast_or_null<llvm::MDNode>(sc->getOperand(1).get());
+        if (!dom || dom->getNumOperands() < 1) continue;
+        const auto *domStr = dom->getNumOperands() >= 2
+                                 ? llvm::dyn_cast_or_null<llvm::MDString>(dom->getOperand(1).get())
+                                 : nullptr;
+        if (!domStr) domStr = llvm::dyn_cast_or_null<llvm::MDString>(dom->getOperand(0).get());
+        if (!domStr || domStr->getString() != "tsfg_cls_dom") continue;
+        const auto *scStr = sc->getNumOperands() >= 3
+                                ? llvm::dyn_cast_or_null<llvm::MDString>(sc->getOperand(2).get())
+                                : llvm::dyn_cast_or_null<llvm::MDString>(sc->getOperand(0).get());
+        if (scStr && scStr->getString().starts_with("cls_")) return scStr->getString();
+      }
+      return {};
+    };
+
+    auto parseCompactObjCall = [](llvm::CallBase *cb, bool &isSetOut, bool &isRefOut,
+                                  bool &isC8Out, llvm::Value *&engOut, llvm::Value *&objOut,
+                                  llvm::Value *&slotOrOffOut, llvm::Value *&valOut,
+                                  int64_t &byteOffOut) -> bool {
+      llvm::Function *cf = cb->getCalledFunction();
+      if (!cf) return false;
+      llvm::StringRef nm = cf->getName();
+      if (nm == "__tsfg_rt_obj_get_scalar_compact8" ||
+          nm == "__tsfg_rt_obj_get_scalar_compact16") {
+        if (cb->arg_size() != 2) return false;
+        isSetOut = false;
+        isRefOut = false;
+        isC8Out = nm.ends_with("8");
+        engOut = nullptr;
+        objOut = cb->getArgOperand(0);
+        slotOrOffOut = cb->getArgOperand(1);
+        valOut = nullptr;
+      } else if (nm == "__tsfg_rt_obj_set_scalar_compact8" ||
+                 nm == "__tsfg_rt_obj_set_scalar_compact16") {
+        if (cb->arg_size() != 3) return false;
+        isSetOut = true;
+        isRefOut = false;
+        isC8Out = nm.ends_with("8");
+        engOut = nullptr;
+        objOut = cb->getArgOperand(0);
+        slotOrOffOut = cb->getArgOperand(1);
+        valOut = cb->getArgOperand(2);
+      } else if (nm == "__tsfg_rt_obj_get_ref_compact8" ||
+                 nm == "__tsfg_rt_obj_get_ref_compact16") {
+        if (cb->arg_size() != 2) return false;
+        isSetOut = false;
+        isRefOut = true;
+        isC8Out = nm.ends_with("8");
+        engOut = nullptr;
+        objOut = cb->getArgOperand(0);
+        slotOrOffOut = cb->getArgOperand(1);
+        valOut = nullptr;
+      } else if (nm == "__tsfg_rt_obj_set_ref_compact8" ||
+                 nm == "__tsfg_rt_obj_set_ref_compact16") {
+        if (cb->arg_size() != 5) return false;
+        isSetOut = true;
+        isRefOut = true;
+        isC8Out = nm.ends_with("8");
+        engOut = cb->getArgOperand(0);
+        objOut = cb->getArgOperand(1);
+        slotOrOffOut = cb->getArgOperand(3);
+        valOut = cb->getArgOperand(4);
+      } else {
+        return false;
+      }
+      auto *ci = llvm::dyn_cast<llvm::ConstantInt>(slotOrOffOut);
+      if (!ci) return false;
+      int64_t hdr = isC8Out ? 8 : 16;
+      byteOffOut = isRefOut ? ci->getSExtValue() : (hdr + 8 * ci->getSExtValue());
+      return byteOffOut >= hdr && byteOffOut < 256;
+    };
+
+    auto isLocalAllocaPtr = [](const llvm::Value *p) -> bool {
+      llvm::SmallVector<const llvm::Value *, 16> wl{p};
+      llvm::SmallPtrSet<const llvm::Value *, 32> seen{p};
+      while (!wl.empty()) {
+        const llvm::Value *cur = wl.pop_back_val();
+        if (wl.size() > 24 || seen.size() > 32) return false;
+        if (llvm::isa<llvm::AllocaInst>(cur)) continue;
+        if (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(cur)) {
+          const llvm::Value *bp = gep->getPointerOperand();
+          if (seen.insert(bp).second) wl.push_back(bp);
+          continue;
+        }
+        if (auto *bc = llvm::dyn_cast<llvm::BitCastOperator>(cur)) {
+          const llvm::Value *bp = bc->getOperand(0);
+          if (seen.insert(bp).second) wl.push_back(bp);
+          continue;
+        }
+        if (auto *asc = llvm::dyn_cast<llvm::AddrSpaceCastOperator>(cur)) {
+          const llvm::Value *bp = asc->getOperand(0);
+          if (seen.insert(bp).second) wl.push_back(bp);
+          continue;
+        }
+        if (auto *pn = llvm::dyn_cast<llvm::PHINode>(cur)) {
+          for (const llvm::Value *iv : pn->incoming_values()) {
+            if (seen.insert(iv).second) wl.push_back(iv);
+          }
+          continue;
+        }
+        if (auto *si = llvm::dyn_cast<llvm::SelectInst>(cur)) {
+          for (const llvm::Value *sv : {si->getTrueValue(), si->getFalseValue()}) {
+            if (seen.insert(sv).second) wl.push_back(sv);
+          }
+          continue;
+        }
+        return false;
+      }
+      return true;
+    };
+
+    auto getConstByteOff = [](const llvm::Value *p, const llvm::DataLayout &DL,
+                              const llvm::Value *&baseOut, int64_t &offOut) -> bool {
+      llvm::APInt off(DL.getIndexSizeInBits(p->getType()->getPointerAddressSpace()), 0);
+      const llvm::Value *cur = p->stripAndAccumulateConstantOffsets(DL, off, /*AllowNonInbounds=*/true);
+      if (cur == p && llvm::isa<llvm::GEPOperator>(p)) return false;
+      baseOut = cur;
+      offOut = off.getSExtValue();
+      return true;
+    };
+
+    auto isSafeLoopHelper = [&isLocalAllocaPtr](llvm::CallBase *cb) -> bool {
+      llvm::Function *cf = cb->getCalledFunction();
+      if (!cf) return false;
+      llvm::StringRef nm = cf->getName();
+      if (cf->isIntrinsic()) {
+        switch (cf->getIntrinsicID()) {
+        case llvm::Intrinsic::memset:
+          return cb->arg_size() >= 1 && isLocalAllocaPtr(cb->getArgOperand(0));
+        case llvm::Intrinsic::sadd_sat:
+        case llvm::Intrinsic::uadd_sat:
+        case llvm::Intrinsic::ssub_sat:
+        case llvm::Intrinsic::usub_sat:
+        case llvm::Intrinsic::sadd_with_overflow:
+        case llvm::Intrinsic::uadd_with_overflow:
+        case llvm::Intrinsic::ssub_with_overflow:
+        case llvm::Intrinsic::usub_with_overflow:
+        case llvm::Intrinsic::smul_with_overflow:
+        case llvm::Intrinsic::umul_with_overflow:
+        case llvm::Intrinsic::expect:
+        case llvm::Intrinsic::assume:
+        case llvm::Intrinsic::lifetime_start:
+        case llvm::Intrinsic::lifetime_end:
+        case llvm::Intrinsic::cttz:
+        case llvm::Intrinsic::ctlz:
+        case llvm::Intrinsic::ctpop:
+        case llvm::Intrinsic::abs:
+        case llvm::Intrinsic::smin:
+        case llvm::Intrinsic::smax:
+        case llvm::Intrinsic::umin:
+        case llvm::Intrinsic::umax:
+        case llvm::Intrinsic::bswap:
+        case llvm::Intrinsic::fshl:
+        case llvm::Intrinsic::fshr:
+          return true;
+        default:
+          return cf->getName().starts_with("llvm.dbg.");
+        }
+      }
+      if (nm == "tsfg_rt_fuel_step" || nm == "tsfg_rt_record_aot_frame" ||
+          nm == "tsfg_rt_set_trap" || nm == "tsfg_rt_get_trap" ||
+          nm == "tsfg_rt_has_exc" || nm == "tsfg_rt_clear_trap" ||
+          nm == "tsfg_rt_push_shadow_frame" || nm == "tsfg_rt_pop_shadow_frame") {
+        return true;
+      }
+      return nm == "__tsfg_rt_obj_get_scalar_compact8" ||
+             nm == "__tsfg_rt_obj_get_scalar_compact16" ||
+             nm == "__tsfg_rt_obj_set_scalar_compact8" ||
+             nm == "__tsfg_rt_obj_set_scalar_compact16" ||
+             nm == "__tsfg_rt_obj_get_ref_compact8" ||
+             nm == "__tsfg_rt_obj_get_ref_compact16" ||
+             nm == "__tsfg_rt_obj_set_ref_compact8" ||
+             nm == "__tsfg_rt_obj_set_ref_compact16";
+    };
+
+    auto canonicalObjKey = [](llvm::Value *p, llvm::Value *&keyOut) -> bool {
+      llvm::Value *cur = p->stripPointerCasts();
+      if (auto *itp = llvm::dyn_cast<llvm::IntToPtrInst>(cur)) {
+        keyOut = itp->getOperand(0);
+        return true;
+      }
+      keyOut = cur;
+      return false;
+    };
+
+    const llvm::DataLayout &DL = llvmMod.getDataLayout();
+    auto resolveInvSlotKey = [&](llvm::Value *rawObj, llvm::Loop *L,
+                                 const llvm::SmallPtrSetImpl<const llvm::BasicBlock *> &loopBBs,
+                                 llvm::Value *&loadPtrOut, llvm::Value *&keyOut,
+                                 bool &isIntOut, llvm::Type *&loadTyOut,
+                                 const llvm::Value *&slotBaseOut, int64_t &slotOffOut) -> bool {
+      slotBaseOut = nullptr;
+      slotOffOut = -1;
+      llvm::Value *curVal = rawObj;
+      bool sawIntToPtr = false;
+      for (int depth = 0; depth < 6; ++depth) {
+        llvm::Value *k = nullptr;
+        if (canonicalObjKey(curVal, k)) sawIntToPtr = true;
+        if (L->isLoopInvariant(k) && !llvm::isa<llvm::ConstantPointerNull>(k) &&
+            !(sawIntToPtr && llvm::isa<llvm::ConstantInt>(k) &&
+              llvm::cast<llvm::ConstantInt>(k)->isZero())) {
+          loadPtrOut = nullptr;
+          keyOut = k;
+          isIntOut = sawIntToPtr;
+          loadTyOut = nullptr;
+          return true;
+        }
+        auto *li = llvm::dyn_cast<llvm::LoadInst>(k);
+        if (!li || !isLocalAllocaPtr(li->getPointerOperand())) return false;
+        const llvm::Value *slotBase = nullptr;
+        int64_t slotOff = 0;
+        if (!getConstByteOff(li->getPointerOperand(), DL, slotBase, slotOff)) return false;
+        auto *ai = llvm::dyn_cast<llvm::AllocaInst>(slotBase);
+        if (!ai || !ai->isStaticAlloca()) return false;
+        int64_t loadBytes = DL.getTypeStoreSize(li->getType()).getFixedValue();
+        // Backward CFG walk from `li` (up to 64 blocks inside `L`) across diamonds (e.g.
+        // `fuel.step` checks and CHA arms) to forward a unique dominating store to `(ai, slotOff)`.
+        llvm::Value *fwdVal = nullptr;
+        bool aborted = false;
+        llvm::SmallVector<std::pair<llvm::BasicBlock *, llvm::Instruction *>, 16> bw;
+        llvm::SmallPtrSet<llvm::BasicBlock *, 32> seenBW;
+        bw.push_back({li->getParent(), li});
+        while (!bw.empty() && !aborted) {
+          auto [curBB, startBefore] = bw.pop_back_val();
+          bool hitStore = false;
+          llvm::BasicBlock::iterator it = startBefore ? startBefore->getIterator() : curBB->end();
+          while (it != curBB->begin()) {
+            --it;
+            llvm::Instruction &ins = *it;
+            if (auto *si = llvm::dyn_cast<llvm::StoreInst>(&ins)) {
+              const llvm::Value *sb = nullptr;
+              int64_t so = 0;
+              if (!getConstByteOff(si->getPointerOperand(), DL, sb, so)) {
+                if (isLocalAllocaPtr(si->getPointerOperand())) { aborted = true; break; }
+                continue;
+              }
+              if (sb == ai) {
+                int64_t sBytes = DL.getTypeStoreSize(si->getValueOperand()->getType()).getFixedValue();
+                if (so == slotOff && sBytes == loadBytes &&
+                    si->getValueOperand()->getType() == li->getType()) {
+                  if (!fwdVal) fwdVal = si->getValueOperand();
+                  else if (fwdVal != si->getValueOperand()) { aborted = true; break; }
+                  hitStore = true;
+                  break;
+                }
+                if (so < slotOff + loadBytes && slotOff < so + sBytes) {
+                  aborted = true;
+                  break;
+                }
+              }
+            } else if (auto *cb = llvm::dyn_cast<llvm::CallBase>(&ins)) {
+              if (auto *cf = cb->getCalledFunction();
+                  cf && cf->isIntrinsic() && cf->getIntrinsicID() == llvm::Intrinsic::memset) {
+                const llvm::Value *mb = nullptr;
+                int64_t mo = 0;
+                if (!getConstByteOff(cb->getArgOperand(0), DL, mb, mo) || mb == ai) {
+                  aborted = true;
+                  break;
+                }
+              }
+            }
+          }
+          if (hitStore || aborted) continue;
+          if (!loopBBs.count(curBB) || seenBW.size() >= 64) { aborted = true; break; }
+          if (llvm::pred_empty(curBB)) { aborted = true; break; }
+          for (llvm::BasicBlock *pBB : llvm::predecessors(curBB)) {
+            if (seenBW.insert(pBB).second) bw.push_back({pBB, nullptr});
+          }
+        }
+        if (fwdVal && !aborted) {
+          curVal = fwdVal;
+          continue;
+        }
+        // Otherwise accept `(ai, slotOff)` only if no store/memset inside `L` overwrites it.
+        for (const llvm::BasicBlock *bb : loopBBs) {
+          for (const llvm::Instruction &ins : *bb) {
+            if (auto *si = llvm::dyn_cast<llvm::StoreInst>(&ins)) {
+              const llvm::Value *sb = nullptr;
+              int64_t so = 0;
+              if (!getConstByteOff(si->getPointerOperand(), DL, sb, so)) {
+                if (isLocalAllocaPtr(si->getPointerOperand())) return false;
+                continue;
+              }
+              if (sb == ai) {
+                int64_t sBytes = DL.getTypeStoreSize(si->getValueOperand()->getType()).getFixedValue();
+                if (so < slotOff + loadBytes && slotOff < so + sBytes) return false;
+              }
+            } else if (auto *cb = llvm::dyn_cast<llvm::CallBase>(&ins)) {
+              if (auto *cf = cb->getCalledFunction();
+                  cf && cf->isIntrinsic() && cf->getIntrinsicID() == llvm::Intrinsic::memset) {
+                const llvm::Value *mb = nullptr;
+                int64_t mo = 0;
+                if (!getConstByteOff(cb->getArgOperand(0), DL, mb, mo) || mb == ai) {
+                  return false;
+                }
+              }
+            }
+          }
+        }
+        loadPtrOut = li->getPointerOperand();
+        keyOut = li->getPointerOperand();
+        slotBaseOut = ai;
+        slotOffOut = slotOff;
+        isIntOut = sawIntToPtr;
+        loadTyOut = li->getType();
+        return true;
+      }
+      return false;
+    };
+    llvm::IntegerType *i64Ty = llvm::Type::getInt64Ty(llvmMod.getContext());
+    llvm::PointerType *ptrTy = llvm::PointerType::getUnqual(llvmMod.getContext());
+    llvm::ConstantPointerNull *nullPtr = llvm::ConstantPointerNull::get(ptrTy);
+
+    for (auto &f : llvmMod) {
+      if (f.isDeclaration() || f.empty() || f.hasFnAttribute(llvm::Attribute::OptimizeNone)) continue;
+      auto &LI = fam.getResult<llvm::LoopAnalysis>(f);
+      if (LI.empty()) continue;
+
+      bool fnChanged = false;
+      llvm::SmallVector<llvm::Loop *, 8> outerLoops(LI.begin(), LI.end());
+      for (llvm::Loop *L : outerLoops) {
+        llvm::BasicBlock *PH = L->getLoopPreheader();
+        if (!PH) continue;
+        llvm::SmallVector<llvm::BasicBlock *, 16> exitBBs;
+        L->getExitBlocks(exitBBs);
+        if (exitBBs.empty()) continue;
+        bool hasEhExit = false;
+        for (llvm::BasicBlock *exBB : exitBBs) {
+          if (exBB->isEHPad()) { hasEhExit = true; break; }
+        }
+        if (hasEhExit) continue;
+
+        llvm::SmallPtrSet<const llvm::BasicBlock *, 32> loopBBs;
+        for (llvm::BasicBlock *bb : L->blocks()) loopBBs.insert(bb);
+
+        bool loopOk = true;
+        struct CandField {
+          llvm::Value *base = nullptr;
+          llvm::Value *baseKey = nullptr;
+          llvm::Value *loadPtr = nullptr;
+          llvm::Type *loadTy = nullptr;
+          const llvm::Value *slotBase = nullptr;
+          int64_t slotOff = -1;
+          bool keyIsInt = false;
+          int64_t byteOff = -1;
+          bool isRef = false;
+          bool isC8 = false;
+          llvm::Value *eng = nullptr;
+          llvm::Value *slotArg = nullptr;
+          llvm::Value *eSlotArg = nullptr;
+          llvm::Function *getFn = nullptr;
+          llvm::Function *setFn = nullptr;
+          llvm::StringRef rootCls;
+          unsigned sets = 0;
+          unsigned gets = 0;
+          bool conflict = false;
+          llvm::SmallVector<llvm::CallBase *, 8> directGets;
+          llvm::SmallVector<llvm::CallBase *, 8> directSets;
+        };
+        llvm::SmallVector<CandField, 8> cands;
+        llvm::SmallVector<llvm::CallBase *, 32> helperCalls;
+        llvm::SmallVector<llvm::Instruction *, 32> rawNonLocalMem;
+
+        for (llvm::BasicBlock *bb : L->blocks()) {
+          llvm::Instruction *term = bb->getTerminator();
+          if (llvm::isa<llvm::ReturnInst>(term) || llvm::isa<llvm::ResumeInst>(term) ||
+              llvm::isa<llvm::UnreachableInst>(term) || llvm::isa<llvm::InvokeInst>(term) ||
+              llvm::isa<llvm::IndirectBrInst>(term)) {
+            loopOk = false;
+            break;
+          }
+          for (llvm::Instruction &inst : *bb) {
+            if (inst.isAtomic() || inst.isVolatile()) {
+              loopOk = false;
+              break;
+            }
+            if (auto *cb = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+              if (cb->isInlineAsm() || !isSafeLoopHelper(cb)) {
+                loopOk = false;
+                break;
+              }
+              bool isSet = false, isRef = false, isC8 = false;
+              llvm::Value *eng = nullptr, *obj = nullptr, *slotOrOff = nullptr, *val = nullptr;
+              int64_t byteOff = -1;
+              if (parseCompactObjCall(cb, isSet, isRef, isC8, eng, obj, slotOrOff, val, byteOff)) {
+                helperCalls.push_back(cb);
+                llvm::Value *loadPtr = nullptr, *objKey = nullptr;
+                llvm::Type *loadTy = nullptr;
+                const llvm::Value *sb = nullptr;
+                int64_t so = -1;
+                bool keyIsInt = false;
+                if (resolveInvSlotKey(obj, L, loopBBs, loadPtr, objKey, keyIsInt, loadTy, sb, so)) {
+                  // Encode `(base, byteOff)` using `(slotBase, slotOff)` match on existing cands.
+                  size_t foundIdx = cands.size();
+                  for (size_t ci = 0; ci < cands.size(); ++ci) {
+                    if (cands[ci].byteOff != byteOff) continue;
+                    if (loadPtr && cands[ci].loadPtr) {
+                      if (cands[ci].slotBase == sb && cands[ci].slotOff == so) { foundIdx = ci; break; }
+                    } else if (!loadPtr && !cands[ci].loadPtr && cands[ci].baseKey == objKey) {
+                      foundIdx = ci;
+                      break;
+                    }
+                  }
+                  if (foundIdx == cands.size()) {
+                    CandField cf;
+                    cf.base = obj;
+                    cf.baseKey = objKey;
+                    cf.loadPtr = loadPtr;
+                    cf.loadTy = loadTy;
+                    cf.slotBase = sb;
+                    cf.slotOff = so;
+                    cf.keyIsInt = keyIsInt;
+                    cf.byteOff = byteOff;
+                    cf.isRef = isRef;
+                    cf.isC8 = isC8;
+                    cf.eng = eng;
+                    cf.slotArg = slotOrOff;
+                    cf.eSlotArg = (isSet && isRef) ? cb->getArgOperand(2) : nullptr;
+                    cf.getFn = isSet ? nullptr : cb->getCalledFunction();
+                    cf.setFn = isSet ? cb->getCalledFunction() : nullptr;
+                    cf.rootCls = getTsfgRootCls(cb);
+                    cands.push_back(std::move(cf));
+                  }
+                  CandField &cf = cands[foundIdx];
+                  if (getTsfgRootCls(cb) != cf.rootCls) cf.rootCls = {};
+                  if (cf.isRef != isRef || cf.isC8 != isC8) {
+                    cf.conflict = true;
+                  } else if (isSet) {
+                    if (!cf.setFn) {
+                      cf.setFn = cb->getCalledFunction();
+                      cf.eng = eng;
+                      cf.eSlotArg = isRef ? cb->getArgOperand(2) : nullptr;
+                      cf.slotArg = slotOrOff;
+                    } else if (cf.setFn != cb->getCalledFunction() || cf.eng != eng ||
+                               cf.slotArg != slotOrOff ||
+                               (isRef && cf.eSlotArg != cb->getArgOperand(2))) {
+                      cf.conflict = true;
+                    }
+                    if (isRef && (!eng || !L->isLoopInvariant(eng))) cf.conflict = true;
+                    cf.sets++;
+                    cf.directSets.push_back(cb);
+                  } else {
+                    if (!cf.getFn) cf.getFn = cb->getCalledFunction();
+                    else if (cf.getFn != cb->getCalledFunction() || cf.slotArg != slotOrOff) {
+                      cf.conflict = true;
+                    }
+                    cf.gets++;
+                    cf.directGets.push_back(cb);
+                  }
+                }
+              }
+              continue;
+            }
+            if (auto *li = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+              if (!isLocalAllocaPtr(li->getPointerOperand())) rawNonLocalMem.push_back(li);
+            } else if (auto *si = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+              if (!isLocalAllocaPtr(si->getPointerOperand())) rawNonLocalMem.push_back(si);
+            }
+          }
+          if (!loopOk) break;
+        }
+        if (!loopOk || cands.empty()) continue;
+
+        // Reject candidates that may alias other same-offset helper calls or raw non-local memory.
+        for (llvm::CallBase *cb : helperCalls) {
+          bool isSet = false, isRef = false, isC8 = false;
+          llvm::Value *eng = nullptr, *obj = nullptr, *slotOrOff = nullptr, *val = nullptr;
+          int64_t byteOff = -1;
+          if (!parseCompactObjCall(cb, isSet, isRef, isC8, eng, obj, slotOrOff, val, byteOff)) {
+            continue;
+          }
+          llvm::StringRef otherCls = getTsfgRootCls(cb);
+          for (CandField &cf : cands) {
+            if (cf.conflict || cf.sets == 0 || cf.gets == 0) continue;
+            llvm::Value *lp = nullptr, *objKey = nullptr;
+            llvm::Type *lt = nullptr;
+            const llvm::Value *sb = nullptr;
+            int64_t so = -1;
+            bool ki = false;
+            bool sameBase = false;
+            if (resolveInvSlotKey(obj, L, loopBBs, lp, objKey, ki, lt, sb, so)) {
+              if (cf.loadPtr && lp) {
+                if (sb == cf.slotBase && so == cf.slotOff) {
+                  sameBase = true;
+                }
+              } else if (!cf.loadPtr && !lp && objKey == cf.baseKey) {
+                sameBase = true;
+              }
+            }
+            if (sameBase && byteOff == cf.byteOff) continue;
+            if (byteOff == cf.byteOff) {
+              if (!cf.rootCls.empty() && !otherCls.empty() && otherCls != cf.rootCls) continue;
+              cf.conflict = true;
+            }
+          }
+        }
+        auto isOffsetZeroBase = [&](const llvm::Value *p) -> bool {
+          const llvm::Value *cur = p->stripPointerCasts();
+          if (auto *itp = llvm::dyn_cast<llvm::IntToPtrInst>(cur)) {
+            cur = itp->getOperand(0);
+          }
+          if (llvm::isa<llvm::Argument>(cur)) return true;
+          if (auto *cb = llvm::dyn_cast<llvm::CallBase>(cur)) {
+            llvm::Function *cf = cb->getCalledFunction();
+            if (!cf) return false;
+            llvm::StringRef nm = cf->getName();
+            return nm.starts_with("__tsfg_rt_obj_get_ref_") ||
+                   nm == "tsfg_rt_obj_get_ref" ||
+                   nm.starts_with("__tsfg_rt_alloc_");
+          }
+          if (auto *li = llvm::dyn_cast<llvm::LoadInst>(cur)) {
+            if (isLocalAllocaPtr(li->getPointerOperand())) return true;
+            const llvm::Value *lb = nullptr;
+            int64_t lo = 0;
+            if (!f.arg_empty() && getConstByteOff(li->getPointerOperand(), DL, lb, lo) &&
+                lb->stripPointerCasts() == f.getArg(0)) {
+              return true;
+            }
+          }
+          return false;
+        };
+        for (llvm::Instruction *mi : rawNonLocalMem) {
+          llvm::Value *ptr = llvm::isa<llvm::LoadInst>(mi)
+                                 ? llvm::cast<llvm::LoadInst>(mi)->getPointerOperand()
+                                 : llvm::cast<llvm::StoreInst>(mi)->getPointerOperand();
+          llvm::StringRef rawCls = getTsfgRootCls(mi);
+          const llvm::Value *rawBase = nullptr;
+          int64_t rawOff = 0;
+          const bool hasConstOff = getConstByteOff(ptr, DL, rawBase, rawOff);
+          llvm::Type *memTy = llvm::isa<llvm::LoadInst>(mi)
+                                  ? mi->getType()
+                                  : llvm::cast<llvm::StoreInst>(mi)->getValueOperand()->getType();
+          int64_t memBytes = DL.getTypeStoreSize(memTy).getFixedValue();
+          for (CandField &cf : cands) {
+            if (cf.conflict) continue;
+            if (!cf.rootCls.empty() && !rawCls.empty() && rawCls != cf.rootCls) continue;
+            if (hasConstOff) {
+              // Constant-offset accesses on the same or untagged objects are safe
+              // only if based on a genuine offset-0 pointer and byte ranges do not overlap.
+              if (!isOffsetZeroBase(rawBase) ||
+                  (rawOff < cf.byteOff + 8 && cf.byteOff < rawOff + memBytes)) {
+                cf.conflict = true;
+              }
+            } else {
+              // Allow non-negative indexed accesses whose base offset is strictly past
+              // `cf.byteOff` (e.g. `taskTable[i]` at `+48 + 8*i` or `Packet.data[i]` at `+32 + 8*i`).
+              bool provenPast = false;
+              const llvm::Value *curPtr = ptr;
+              int64_t accumConst = 0;
+              bool allNonNeg = true;
+              for (int step = 0; step < 4; ++step) {
+                auto *gep = llvm::dyn_cast<llvm::GEPOperator>(curPtr);
+                if (!gep || gep->getNumIndices() != 1) break;
+                llvm::Value *idx = gep->getOperand(1);
+                if (auto *ci = llvm::dyn_cast<llvm::ConstantInt>(idx)) {
+                  int64_t scale = DL.getTypeAllocSize(gep->getSourceElementType()).getFixedValue();
+                  accumConst += ci->getSExtValue() * scale;
+                  curPtr = gep->getPointerOperand();
+                  continue;
+                }
+                if (gep->getSourceElementType()->isIntegerTy(8) && gep->isInBounds()) {
+                  if (auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(idx);
+                      bo && bo->getOpcode() == llvm::Instruction::Shl &&
+                      bo->hasNoUnsignedWrap() && bo->hasNoSignedWrap()) {
+                    if (auto *kci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
+                        kci && !kci->isZero()) {
+                      curPtr = gep->getPointerOperand();
+                      continue;
+                    }
+                  }
+                  if (auto *ze = llvm::dyn_cast<llvm::ZExtInst>(idx);
+                      ze && ze->getSrcTy()->getIntegerBitWidth() <= 32u) {
+                    curPtr = gep->getPointerOperand();
+                    continue;
+                  }
+                }
+                allNonNeg = false;
+                break;
+              }
+              if (allNonNeg && accumConst >= cf.byteOff + 8 && isOffsetZeroBase(curPtr)) {
+                provenPast = true;
+              }
+              if (!provenPast) cf.conflict = true;
+            }
+          }
+        }
+
+        llvm::SmallVector<CandField *, 4> active;
+        for (CandField &cf : cands) {
+          if (cf.conflict || cf.sets == 0 || cf.gets == 0) continue;
+          if (!cf.setFn || !cf.getFn) continue;
+          active.push_back(&cf);
+        }
+        if (active.empty()) continue;
+
+        // Collect unique (insidePred -> exitBB) edges before mutating blocks inside `L`.
+        llvm::SmallVector<std::pair<llvm::BasicBlock *, llvm::BasicBlock *>, 16> exitEdges;
+        llvm::SmallPtrSet<llvm::BasicBlock *, 16> seenExits;
+        for (llvm::BasicBlock *exBB : exitBBs) {
+          if (!seenExits.insert(exBB).second) continue;
+          llvm::SmallPtrSet<llvm::BasicBlock *, 8> seenPreds;
+          for (llvm::BasicBlock *pred : llvm::predecessors(exBB)) {
+            if (loopBBs.count(pred) && seenPreds.insert(pred).second) {
+              exitEdges.push_back({pred, exBB});
+            }
+          }
+        }
+        if (exitEdges.empty()) continue;
+
+        // Split exit edges before mutating `L` so every exit edge gets a flush block.
+        llvm::SmallVector<llvm::BasicBlock *, 16> edgeBBs;
+        bool allEdgesSplit = true;
+        for (auto [pred, exBB] : exitEdges) {
+          llvm::BasicBlock *edgeBB = llvm::SplitEdge(pred, exBB);
+          if (!edgeBB) {
+            allEdgesSplit = false;
+            break;
+          }
+          edgeBBs.push_back(edgeBB);
+        }
+        if (!allEdgesSplit) continue;
+
+        llvm::IRBuilder<> entryB(&*f.getEntryBlock().getFirstInsertionPt());
+        llvm::IRBuilder<> phB(PH->getTerminator());
+        llvm::SmallVector<llvm::AllocaInst *, 4> slots;
+        for (CandField *cf : active) {
+          if (cf->loadPtr && cf->slotBase) {
+            llvm::Value *gepPtr = phB.CreateConstGEP1_64(
+                llvm::Type::getInt8Ty(llvmMod.getContext()),
+                const_cast<llvm::Value *>(cf->slotBase), cf->slotOff, "tsfg.lf.slot");
+            llvm::Value *lv = phB.CreateLoad(cf->loadTy, gepPtr, "tsfg.lf.ld");
+            cf->base = cf->keyIsInt ? phB.CreateIntToPtr(lv, ptrTy, "tsfg.lf.base") : lv;
+          } else if (cf->keyIsInt) {
+            cf->base = phB.CreateIntToPtr(cf->baseKey, ptrTy, "tsfg.lf.base");
+          } else {
+            cf->base = cf->baseKey;
+          }
+          llvm::Type *valTy = cf->isRef ? static_cast<llvm::Type *>(ptrTy) : static_cast<llvm::Type *>(i64Ty);
+          auto *slot = entryB.CreateAlloca(valTy, nullptr, "tsfg.lfield");
+          slots.push_back(slot);
+          llvm::Value *initVal = phB.CreateCall(cf->getFn, {cf->base, cf->slotArg});
+          phB.CreateStore(initVal, slot);
+        }
+
+        for (llvm::BasicBlock *edgeBB : edgeBBs) {
+          llvm::Instruction *insertPt = edgeBB->getTerminator();
+          for (size_t ci = 0; ci < active.size(); ++ci) {
+            CandField *cf = active[ci];
+            llvm::Type *valTy = cf->isRef ? static_cast<llvm::Type *>(ptrTy) : static_cast<llvm::Type *>(i64Ty);
+            // Skip exit flush when `cf->base == null` so 0-write null-receiver exits
+            // never invoke `__tsfg_rt_obj_set_*` and trigger `TRAP_INVALID_HANDLE`.
+            llvm::IRBuilder<> db(insertPt);
+            llvm::Value *isNonNull = db.CreateICmpNE(cf->base, nullPtr, "tsfg.lf.nonnull");
+            llvm::Instruction *thenTerm = llvm::SplitBlockAndInsertIfThen(
+                isNonNull, insertPt, /*Unreachable=*/false);
+            llvm::IRBuilder<> fb(thenTerm);
+            llvm::Value *curVal = fb.CreateLoad(valTy, slots[ci]);
+            if (cf->isRef) {
+              fb.CreateCall(cf->setFn, {cf->eng, cf->base, cf->eSlotArg, cf->slotArg, curVal});
+            } else {
+              fb.CreateCall(cf->setFn, {cf->base, cf->slotArg, curVal});
+            }
+          }
+        }
+
+        for (size_t ci = 0; ci < active.size(); ++ci) {
+          CandField *cf = active[ci];
+          llvm::AllocaInst *slot = slots[ci];
+          llvm::Type *valTy = cf->isRef ? static_cast<llvm::Type *>(ptrTy) : static_cast<llvm::Type *>(i64Ty);
+          for (llvm::CallBase *cb : cf->directGets) {
+            llvm::IRBuilder<> b(cb);
+            cb->replaceAllUsesWith(b.CreateLoad(valTy, slot));
+            cb->eraseFromParent();
+          }
+          for (llvm::CallBase *cb : cf->directSets) {
+            llvm::Value *newVal = cf->isRef ? cb->getArgOperand(4) : cb->getArgOperand(2);
+            llvm::IRBuilder<> b(cb);
+            llvm::Value *isNonNull = b.CreateICmpNE(cf->base, nullPtr);
+            llvm::Value *curVal = b.CreateLoad(valTy, slot);
+            llvm::Value *nextVal = b.CreateSelect(isNonNull, newVal, curVal);
+            b.CreateStore(nextVal, slot);
+            cb->eraseFromParent();
+          }
+        }
+
+        fnChanged = true;
+        break; // Re-run cleanly per function if another outer loop exists.
+      }
+      if (fnChanged) {
+        clearFastMathFlagsInFn(f);
+        fam.invalidate(f, llvm::PreservedAnalyses::none());
+        preInlineFpm.run(f, fam);
+        clearFastMathFlagsInFn(f);
+      }
     }
   }
 }
