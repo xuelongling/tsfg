@@ -1766,6 +1766,18 @@ pub fn allocRegionPackedArray(self: *GenGc, elem_kind: u32) GcError!*GcObject {
     return obj;
 }
 
+/// Allocates a generic boxed-value array backing (`cap = 10`, `sc = 20, ec = 10`, 352B) inside
+/// the lexical Region Arena (`.old, .black, in_remembered_set, .single_block`).
+pub fn allocRegionArray(self: *GenGc, initial_len: u32) GcError!*GcObject {
+    const min_cap: usize = if (initial_len == 0) 10 else 4;
+    const cap: usize = @max(@as(usize, initial_len), min_cap);
+    const obj = try allocRegionFull(self, 0, .array_backing, cap * 2, cap, 0);
+    obj.aux_u32 = initial_len;
+    obj.aux_u32_2 = 0;
+    obj.aux_u64 = 0;
+    return obj;
+}
+
 /// Perceus immediate dead-slot reuse for uniquely-owned `CompactObj8` (16B/24B/...) slots.
 /// Reuses the dead slot in place when size matches, `id29 == 0`, not forwarded, not under active
 /// major marking or GC stress mode, and slot is either `.young` or a Region Arena slot

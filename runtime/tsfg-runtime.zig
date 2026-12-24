@@ -530,6 +530,16 @@ pub export fn tsfg_rt_region_alloc_packed_array(handle: ?*anyopaque, elem_kind: 
     return obj;
 }
 
+pub export fn tsfg_rt_region_alloc_array(handle: ?*anyopaque, initial_len: u32) callconv(.c) ?*anyopaque {
+    const eng = unwrapEngine(handle) orelse return null;
+    if (eng.aot.trap_code != TRAP_NONE) return null;
+    const obj = eng.rt.gc.allocRegionArray(initial_len) catch {
+        eng.aot.setTrap(TRAP_OOM);
+        return null;
+    };
+    return obj;
+}
+
 pub export fn tsfg_rt_reuse_compact8(handle: ?*anyopaque, dead_obj_raw: ?*anyopaque, type_id: u64, scalar_fields: u32, ref_fields: u32) callconv(.c) ?*anyopaque {
     const eng = unwrapEngine(handle) orelse return null;
     if (eng.aot.trap_code != TRAP_NONE) return null;
@@ -910,6 +920,18 @@ test "Track A C-ABI Region Arena (+256/+264/+272), Perceus reuse, and TRAP_OOM=1
     try std.testing.expect(rpa_obj.detached_mask != 0);
     try eng.rt.gc.collectMinor();
     try std.testing.expect(@intFromPtr(rpa_obj.edges[0].?) != young_addr_before);
+
+    const ra = tsfg_rt_region_alloc_array(h, 0).?;
+    const ra_obj = unwrapObj(ra).?;
+    try std.testing.expectEqual(gc.ObjectKind.array_backing, ra_obj.kind);
+    try std.testing.expectEqual(gc.Generation.old, ra_obj.generation);
+    try std.testing.expectEqual(gc.MarkColor.black, ra_obj.color);
+    try std.testing.expect(ra_obj.in_remembered_set);
+    try std.testing.expectEqual(gc.AllocMode.single_block, ra_obj.alloc_mode);
+    try std.testing.expectEqual(@as(usize, 20), ra_obj.scalars.len);
+    try std.testing.expectEqual(@as(usize, 10), ra_obj.edges.len);
+    try std.testing.expectEqual(@as(usize, 352), ra_obj.block_bytes);
+    try std.testing.expectEqual(@as(u64, 0), ra_obj.aux_u64);
 
     // Oversized allocation exceeding max_heap_bytes triggers exact TRAP_OOM (12).
     try std.testing.expect(tsfg_rt_region_alloc_obj(h, 11, 8192, 0) == null);
