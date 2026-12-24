@@ -1388,7 +1388,11 @@ void MlirModuleBuilder::computeWholeProgramTier5Facts(bool hasMixedTier) {
     }
     if (e->kind == "new") {
       std::string nt = !e->name.empty() ? stripNullish(e->name) : stripNullish(e->type);
-      if (const auto *ntd = prog.findType(nt); ntd && ntd->numericTypeId >= 1) {
+      const HirTypeDecl *ntd = prog.findType(nt);
+      if (!ntd && !e->ownerType.empty()) {
+        ntd = prog.findType(stripNullish(e->ownerType));
+      }
+      if (ntd && ntd->numericTypeId >= 1) {
         instantiatedTypeIds.insert(ntd->numericTypeId);
       }
     }
