@@ -614,12 +614,14 @@ BoxedVal FnLowerer::emitObjCloneIfValue(BoxedVal v, llvm::StringRef type, const 
                                          mb.cI64(static_cast<int64_t>(1ULL << 63)))
                   .getResult()
             : srcTid;
-    const uint32_t nEdges = mb.isPureScalarZeroEdgesType(td) ? 0u : nFields;
+    const auto *cl = td ? mb.findCompactClassLayout(td->id) : nullptr;
+    const uint32_t nScalars = cl ? cl->numScalars : (1u + 2u * nFields);
+    const uint32_t nEdges = cl ? cl->numEdges : (mb.isPureScalarZeroEdgesType(td) ? 0u : nFields);
     const bool useC8 = (td && mb.isCompact8Type(td->id)) &&
-                       (1u + 2u * nFields <= 15u) && (nEdges <= 15u) &&
+                       (nScalars <= 15u) && (nEdges <= 15u) &&
                        (td->numericTypeId >= 1 && td->numericTypeId <= 0xFFFF);
     const bool useC16 = !useC8 && (mb.allObjectsCompact16 || (td && mb.isCompact16Type(td->id))) &&
-                        (1u + 2u * nFields <= 250u) && (nEdges <= 250u);
+                        (nScalars <= 250u) && (nEdges <= 250u);
     if (useC8) {
       allocTid = mlir::arith::OrIOp::create(
           mb.b, loc(), allocTid, mb.cI64(static_cast<int64_t>(1ULL << 61))).getResult();
@@ -629,7 +631,7 @@ BoxedVal FnLowerer::emitObjCloneIfValue(BoxedVal v, llvm::StringRef type, const 
     }
     const char *allocSym = (useC8 || useC16) ? "__tsfg_rt_alloc_compact_obj" : "tsfg_rt_alloc_obj";
     mlir::Value dstPtr = mb.callRet(allocSym, mb.ptrTy,
-                                    {engArg, allocTid, mb.cI32(1 + 2 * nFields), mb.cI32(nEdges)});
+                                    {engArg, allocTid, mb.cI32(nScalars), mb.cI32(nEdges)});
     FnLowerer::emitCheckTrapOnly();
     mlir::Value srcPtr = mb.payToPtr(loadSlot(srcSlot).pay);
     const bool directCopy = mb.useLinuxX64FastIntrinsics() && isValueBox;
@@ -641,17 +643,28 @@ BoxedVal FnLowerer::emitObjCloneIfValue(BoxedVal v, llvm::StringRef type, const 
                                ? (useC8 ? "__tsfg_rt_obj_set_scalar_compact8"
                                         : (useC16 ? "__tsfg_rt_obj_set_scalar_compact16" : "__tsfg_rt_obj_set_scalar_direct"))
                                : "tsfg_rt_obj_set_scalar";
-    for (uint32_t i = 0; i < nFields; ++i) {
-      auto sTag = mb.callRet(getScSym, mb.i64Ty, {srcPtr, mb.cI32(1 + 2 * i)});
-      auto sPay = mb.callRet(getScSym, mb.i64Ty, {srcPtr, mb.cI32(1 + 2 * i + 1)});
-      mb.callVoid(setScSym, {dstPtr, mb.cI32(1 + 2 * i), sTag});
-      mb.callVoid(setScSym, {dstPtr, mb.cI32(1 + 2 * i + 1), sPay});
-      bool fieldNonGc = (nEdges == 0) ||
-                        (td && i < td->fields.size() && !td->fields[i].type.empty() &&
-                         !mayHoldGcPtrTypeAot(td->fields[i].type));
-      if (!fieldNonGc) {
-        auto sRef = mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {srcPtr, mb.cI32(i)});
-        mb.callVoid("tsfg_rt_obj_set_ref", {engArg, dstPtr, mb.cI32(i), sRef});
+    if (cl) {
+      for (uint32_t i = 0; i < nScalars; ++i) {
+        auto sVal = mb.callRet(getScSym, mb.i64Ty, {srcPtr, mb.cI32(i)});
+        mb.callVoid(setScSym, {dstPtr, mb.cI32(i), sVal});
+      }
+      for (uint32_t eIdx = 0; eIdx < nEdges; ++eIdx) {
+        auto sRef = mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {srcPtr, mb.cI32(eIdx)});
+        mb.callVoid("tsfg_rt_obj_set_ref", {engArg, dstPtr, mb.cI32(eIdx), sRef});
+      }
+    } else {
+      for (uint32_t i = 0; i < nFields; ++i) {
+        auto sTag = mb.callRet(getScSym, mb.i64Ty, {srcPtr, mb.cI32(1 + 2 * i)});
+        auto sPay = mb.callRet(getScSym, mb.i64Ty, {srcPtr, mb.cI32(1 + 2 * i + 1)});
+        mb.callVoid(setScSym, {dstPtr, mb.cI32(1 + 2 * i), sTag});
+        mb.callVoid(setScSym, {dstPtr, mb.cI32(1 + 2 * i + 1), sPay});
+        bool fieldNonGc = (nEdges == 0) ||
+                          (td && i < td->fields.size() && !td->fields[i].type.empty() &&
+                           !mayHoldGcPtrTypeAot(td->fields[i].type));
+        if (!fieldNonGc) {
+          auto sRef = mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {srcPtr, mb.cI32(i)});
+          mb.callVoid("tsfg_rt_obj_set_ref", {engArg, dstPtr, mb.cI32(i), sRef});
+        }
       }
     }
     return {mb.cI16(TAG_REF), mb.ptrToPay(dstPtr)};
