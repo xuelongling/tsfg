@@ -9938,8 +9938,40 @@ bool tryHoistOneInnerLoopFuel(llvm::Function &F, bool allowObjSetRef) {
       auto *slowPreB = llvm::BasicBlock::Create(ctx, "fuel.slow.ph", &F, cloneHdr);
 
       auto *phTerm = PH->getTerminator();
+      llvm::BasicBlock *origPH = PH;
       llvm::IRBuilder<> b(phTerm);
-      llvm::Value *initFuel = b.CreateCall(fuelBeginFn, {eng}, "fuel.init");
+      auto isProvenU32Val = [](llvm::Value *v) -> bool {
+        if (!v) return false;
+        if (auto *c = llvm::dyn_cast<llvm::ConstantInt>(v)) return c->getZExtValue() <= 0xFFFFFFFFULL;
+        if (auto *ze = llvm::dyn_cast<llvm::ZExtInst>(v)) return ze->getSrcTy()->getIntegerBitWidth() <= 32;
+        if (auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(v); bo && bo->getOpcode() == llvm::Instruction::And) {
+          if (auto *m = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1)); m && m->getZExtValue() <= 0xFFFFFFFFULL) return true;
+          if (auto *m = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0)); m && m->getZExtValue() <= 0xFFFFFFFFULL) return true;
+        }
+        return false;
+      };
+      // Emit `hasT ? (udiv(diff, safeSt) + 1) : 0` behind a branch so strided loops (`awfy-sieve`)
+      // skip hardware `divl` completely when `init > bound` (all primes > size/2)!
+      auto emitCondTripDiv = [&](llvm::Value *hasT, llvm::Value *diff, llvm::Value *safeSt, bool u32Div) -> llvm::Value * {
+        auto *divB = llvm::BasicBlock::Create(ctx, "fuel.trip.div", &F, fastCommitB);
+        auto *mergeB = llvm::BasicBlock::Create(ctx, "fuel.trip.merge", &F, fastCommitB);
+        llvm::BasicBlock *curB = b.GetInsertBlock();
+        b.CreateCondBr(hasT, divB, mergeB);
+        llvm::IRBuilder<> db(divB);
+        llvm::Value *qVal = u32Div
+            ? db.CreateZExt(db.CreateUDiv(db.CreateTrunc(diff, db.getInt32Ty()), db.CreateTrunc(safeSt, db.getInt32Ty())), i64Ty)
+            : db.CreateUDiv(diff, safeSt);
+        llvm::Value *qPlus1 = db.CreateAdd(qVal, db.getInt64(1));
+        db.CreateBr(mergeB);
+        llvm::IRBuilder<> mb(mergeB);
+        auto *phi = mb.CreatePHI(i64Ty, 2, "fuel.trip.cnt");
+        phi->addIncoming(mb.getInt64(0), curB);
+        phi->addIncoming(qPlus1, divB);
+        phTerm->moveBefore(*mergeB, mergeB->end());
+        PH = mergeB;
+        b.SetInsertPoint(phTerm);
+        return phi;
+      };
 
       llvm::Value *safeBounds = b.getTrue();
       llvm::Value *tripCount = b.getInt64(0);
@@ -9962,8 +9994,9 @@ bool tryHoistOneInnerLoopFuel(llvm::Function &F, bool allowObjSetRef) {
         if (bulkPlan.strideVal != nullptr) {
           llvm::Value *i64St = (bw == 32) ? b.CreateSExt(bulkPlan.strideVal, i64Ty) : bulkPlan.strideVal;
           const auto *constBnd = llvm::dyn_cast<llvm::ConstantInt>(boundVal);
-          const bool narrowU32Div = (bw == 64 && constBnd && constBnd->getSExtValue() >= 0 &&
-                                     constBnd->getSExtValue() <= 0x3FFFFFFFLL);
+          const bool narrowU32Div = (bw == 64 &&
+                                     ((constBnd && constBnd->getSExtValue() >= 0 && constBnd->getSExtValue() <= 0x3FFFFFFFLL) ||
+                                      isProvenU32Val(boundVal)));
           const int64_t maxS = (bw == 32) ? 0x7FFFFFFFLL : (narrowU32Div ? 0x3FFFFFFFLL : (1LL << 60));
           llvm::Value *stPos = b.CreateAnd(b.CreateICmpSGT(i64St, b.getInt64(0)),
                                            b.CreateICmpSLE(i64St, b.getInt64(maxS)));
@@ -9977,11 +10010,8 @@ bool tryHoistOneInnerLoopFuel(llvm::Function &F, bool allowObjSetRef) {
             safeBounds = b.CreateAnd(safeBounds, b.CreateAnd(b.CreateAnd(stPos, initOk), b.CreateOr(b.CreateNot(hasT),
                                                        b.CreateICmpSLE(b.CreateAdd(b.CreateSub(i64Bnd, b.getInt64(1)), safeSt),
                                                                        b.getInt64(maxS)))));
-            llvm::Value *diff = b.CreateSelect(hasT, b.CreateSub(b.CreateSub(i64Bnd, b.getInt64(1)), i64Init), b.getInt64(0));
-            llvm::Value *qVal = narrowU32Div
-                ? b.CreateZExt(b.CreateUDiv(b.CreateTrunc(diff, b.getInt32Ty()), b.CreateTrunc(safeSt, b.getInt32Ty())), i64Ty)
-                : b.CreateUDiv(diff, safeSt);
-            tripCount = b.CreateSelect(hasT, b.CreateAdd(qVal, b.getInt64(1)), b.getInt64(0));
+            llvm::Value *diff = b.CreateSub(b.CreateSub(i64Bnd, b.getInt64(1)), i64Init);
+            tripCount = emitCondTripDiv(hasT, diff, safeSt, narrowU32Div);
             if (narrowU32Div) tripFitsU32Guaranteed = true;
           } else { // ICMP_SLE
             llvm::Value *hasT = b.CreateICmpSLE(i64Init, i64Bnd);
@@ -9991,11 +10021,8 @@ bool tryHoistOneInnerLoopFuel(llvm::Function &F, bool allowObjSetRef) {
             safeBounds = b.CreateAnd(safeBounds, b.CreateAnd(b.CreateAnd(stPos, initOk), b.CreateOr(b.CreateNot(hasT),
                                                        b.CreateICmpSLE(b.CreateAdd(i64Bnd, safeSt),
                                                                        b.getInt64(maxS)))));
-            llvm::Value *diff = b.CreateSelect(hasT, b.CreateSub(i64Bnd, i64Init), b.getInt64(0));
-            llvm::Value *qVal = narrowU32Div
-                ? b.CreateZExt(b.CreateUDiv(b.CreateTrunc(diff, b.getInt32Ty()), b.CreateTrunc(safeSt, b.getInt32Ty())), i64Ty)
-                : b.CreateUDiv(diff, safeSt);
-            tripCount = b.CreateSelect(hasT, b.CreateAdd(qVal, b.getInt64(1)), b.getInt64(0));
+            llvm::Value *diff = b.CreateSub(i64Bnd, i64Init);
+            tripCount = emitCondTripDiv(hasT, diff, safeSt, narrowU32Div);
             if (narrowU32Div) tripFitsU32Guaranteed = true;
           }
         } else if (bulkPlan.stepDir == +1) {
@@ -10028,7 +10055,9 @@ bool tryHoistOneInnerLoopFuel(llvm::Function &F, bool allowObjSetRef) {
         if (bulkPlan.strideVal != nullptr) {
           llvm::Value *u64St = (bw == 32) ? b.CreateZExt(bulkPlan.strideVal, i64Ty) : bulkPlan.strideVal;
           const auto *constBnd = llvm::dyn_cast<llvm::ConstantInt>(boundVal);
-          const bool narrowU32Div = (bw == 64 && constBnd && constBnd->getZExtValue() <= 0x3FFFFFFFULL);
+          const bool narrowU32Div = (bw == 64 &&
+                                     ((constBnd && constBnd->getZExtValue() <= 0x3FFFFFFFULL) ||
+                                      isProvenU32Val(boundVal)));
           const uint64_t maxU = (bw == 32) ? 0xFFFFFFFFULL : (narrowU32Div ? 0x3FFFFFFFULL : (1ULL << 61));
           llvm::Value *uRangeOk = (bw == 64)
               ? b.CreateAnd(b.CreateICmpULE(u64Init, b.getInt64(maxU)), b.CreateICmpULE(u64Bnd, b.getInt64(maxU)))
@@ -10042,22 +10071,16 @@ bool tryHoistOneInnerLoopFuel(llvm::Function &F, bool allowObjSetRef) {
             safeBounds = b.CreateAnd(stPos, b.CreateOr(b.CreateNot(hasT),
                                                        b.CreateICmpULE(b.CreateAdd(b.CreateSub(u64Bnd, b.getInt64(1)), safeSt),
                                                                        b.getInt64(maxU))));
-            llvm::Value *diff = b.CreateSelect(hasT, b.CreateSub(b.CreateSub(u64Bnd, b.getInt64(1)), u64Init), b.getInt64(0));
-            llvm::Value *qVal = narrowU32Div
-                ? b.CreateZExt(b.CreateUDiv(b.CreateTrunc(diff, b.getInt32Ty()), b.CreateTrunc(safeSt, b.getInt32Ty())), i64Ty)
-                : b.CreateUDiv(diff, safeSt);
-            tripCount = b.CreateSelect(hasT, b.CreateAdd(qVal, b.getInt64(1)), b.getInt64(0));
+            llvm::Value *diff = b.CreateSub(b.CreateSub(u64Bnd, b.getInt64(1)), u64Init);
+            tripCount = emitCondTripDiv(hasT, diff, safeSt, narrowU32Div);
             if (narrowU32Div) tripFitsU32Guaranteed = true;
           } else { // ICMP_ULE
             llvm::Value *hasT = b.CreateICmpULE(u64Init, u64Bnd);
             safeBounds = b.CreateAnd(stPos, b.CreateOr(b.CreateNot(hasT),
                                                        b.CreateICmpULE(b.CreateAdd(u64Bnd, safeSt),
                                                                        b.getInt64(maxU))));
-            llvm::Value *diff = b.CreateSelect(hasT, b.CreateSub(u64Bnd, u64Init), b.getInt64(0));
-            llvm::Value *qVal = narrowU32Div
-                ? b.CreateZExt(b.CreateUDiv(b.CreateTrunc(diff, b.getInt32Ty()), b.CreateTrunc(safeSt, b.getInt32Ty())), i64Ty)
-                : b.CreateUDiv(diff, safeSt);
-            tripCount = b.CreateSelect(hasT, b.CreateAdd(qVal, b.getInt64(1)), b.getInt64(0));
+            llvm::Value *diff = b.CreateSub(u64Bnd, u64Init);
+            tripCount = emitCondTripDiv(hasT, diff, safeSt, narrowU32Div);
             if (narrowU32Div) tripFitsU32Guaranteed = true;
           }
         } else if (bulkPlan.stepDir == +1) {
@@ -10149,6 +10172,7 @@ bool tryHoistOneInnerLoopFuel(llvm::Function &F, bool allowObjSetRef) {
       llvm::Value *bulkCost = (stepCost == 1)
           ? totalChecks
           : b.CreateMul(totalChecks, b.getInt64(stepCost), "fuel.bulk.cost");
+      llvm::Value *initFuel = b.CreateCall(fuelBeginFn, {eng}, "fuel.init");
       llvm::Value *hasEnoughFuel = b.CreateICmpUGE(initFuel, bulkCost);
       llvm::Value *canTakeFast = b.CreateAnd(b.CreateAnd(safeBounds, noMulOv), hasEnoughFuel, "fuel.can.bulk");
       b.CreateCondBr(canTakeFast, fastCommitB, slowPreB, hotBulkWeights);
@@ -10164,8 +10188,8 @@ bool tryHoistOneInnerLoopFuel(llvm::Function &F, bool allowObjSetRef) {
         llvm::IRBuilder<> sb(slowPreB);
         sb.CreateBr(cloneHdr);
       }
-      for (llvm::PHINode &pn : Hdr->phis()) pn.replaceIncomingBlockWith(PH, fastCommitB);
-      for (llvm::PHINode &cpn : cloneHdr->phis()) cpn.replaceIncomingBlockWith(PH, slowPreB);
+      for (llvm::PHINode &pn : Hdr->phis()) pn.replaceIncomingBlockWith(origPH, fastCommitB);
+      for (llvm::PHINode &cpn : cloneHdr->phis()) cpn.replaceIncomingBlockWith(origPH, slowPreB);
 
       // Fold proven in-loop bounds checks in the fast loop `L` (`fuel.slow.*` keeps exact trap checks)!
       for (const auto &bg : bulkPlan.boundsGuards) {
@@ -13263,6 +13287,139 @@ void optimizeSelfRecursiveFuelInFn(llvm::Function &F,
   llvm::BasicBlock *wCallNoFuel = nullptr;
   llvm::CallInst *nfCallInst = nullptr;
   llvm::Value *nfExactRem = nullptr;
+  bool hasInductiveTriPile = false;
+  unsigned triPileA = 0, triPileB = 0;
+  llvm::SmallVector<std::pair<llvm::ICmpInst *, bool>, 8> triPileCmps;
+  if (noFuelFn && boundedDepthArgIdx >= 1) {
+    auto stripIntCasts = [](llvm::Value *v) -> llvm::Value * {
+      while (v) {
+        if (auto *ci = llvm::dyn_cast<llvm::CastInst>(v);
+            ci && (llvm::isa<llvm::TruncInst>(ci) || llvm::isa<llvm::ZExtInst>(ci) || llvm::isa<llvm::SExtInst>(ci))) {
+          v = ci->getOperand(0);
+          continue;
+        }
+        if (auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(v); bo && bo->getOpcode() == llvm::Instruction::And) {
+          if (auto *m = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1)); m && m->getZExtValue() == 0xFFFFFFFFULL) {
+            v = bo->getOperand(0);
+            continue;
+          }
+          if (auto *m = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0)); m && m->getZExtValue() == 0xFFFFFFFFULL) {
+            v = bo->getOperand(1);
+            continue;
+          }
+        }
+        break;
+      }
+      return v;
+    };
+    auto isThreeMinusPair = [&](llvm::Value *expr, llvm::Argument *aA, llvm::Argument *aB) -> bool {
+      auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(stripIntCasts(expr));
+      if (!bo || bo->getType()->getIntegerBitWidth() < 32) return false;
+      llvm::Value *lhs = stripIntCasts(bo->getOperand(0));
+      llvm::Value *rhs = stripIntCasts(bo->getOperand(1));
+      if (bo->getOpcode() == llvm::Instruction::Sub) {
+        if (auto *c3 = llvm::dyn_cast<llvm::ConstantInt>(lhs); c3 && c3->equalsInt(3)) {
+          auto *addBo = llvm::dyn_cast<llvm::BinaryOperator>(rhs);
+          if (addBo && addBo->getOpcode() == llvm::Instruction::Add) {
+            llvm::Value *x = stripIntCasts(addBo->getOperand(0));
+            llvm::Value *y = stripIntCasts(addBo->getOperand(1));
+            return (x == aA && y == aB) || (x == aB && y == aA);
+          }
+          return false;
+        }
+        if (auto *lhsBo = llvm::dyn_cast<llvm::BinaryOperator>(lhs); lhsBo && lhsBo->getOpcode() == llvm::Instruction::Sub) {
+          auto *c3 = llvm::dyn_cast<llvm::ConstantInt>(stripIntCasts(lhsBo->getOperand(0)));
+          if (c3 && c3->equalsInt(3)) {
+            llvm::Value *x = stripIntCasts(lhsBo->getOperand(1));
+            return (x == aA && rhs == aB) || (x == aB && rhs == aA);
+          }
+        }
+      } else if (bo->getOpcode() == llvm::Instruction::Add) {
+        auto matchNeg = [&](llvm::Value *v, llvm::Argument *&outA) -> bool {
+          auto *sb = llvm::dyn_cast<llvm::BinaryOperator>(stripIntCasts(v));
+          if (!sb || sb->getOpcode() != llvm::Instruction::Sub) return false;
+          auto *z = llvm::dyn_cast<llvm::ConstantInt>(stripIntCasts(sb->getOperand(0)));
+          llvm::Value *op = stripIntCasts(sb->getOperand(1));
+          if (z && z->isZero() && (op == aA || op == aB)) { outA = llvm::cast<llvm::Argument>(op); return true; }
+          return false;
+        };
+        auto matchThreeMinus = [&](llvm::Value *v, llvm::Argument *&outA) -> bool {
+          auto *sb = llvm::dyn_cast<llvm::BinaryOperator>(stripIntCasts(v));
+          if (!sb || sb->getOpcode() != llvm::Instruction::Sub) return false;
+          auto *c3 = llvm::dyn_cast<llvm::ConstantInt>(stripIntCasts(sb->getOperand(0)));
+          llvm::Value *op = stripIntCasts(sb->getOperand(1));
+          if (c3 && c3->equalsInt(3) && (op == aA || op == aB)) { outA = llvm::cast<llvm::Argument>(op); return true; }
+          return false;
+        };
+        llvm::Argument *x = nullptr, *y = nullptr;
+        if ((matchThreeMinus(lhs, x) && matchNeg(rhs, y)) || (matchNeg(lhs, x) && matchThreeMinus(rhs, y))) {
+          return x != y;
+        }
+      }
+      return false;
+    };
+    llvm::SmallVector<llvm::CallInst *, 4> nfSelfCalls;
+    for (auto &bb : *noFuelFn) {
+      for (auto &I : bb) {
+        if (auto *ci = llvm::dyn_cast<llvm::CallInst>(&I); ci && ci->getCalledFunction() == noFuelFn) {
+          nfSelfCalls.push_back(ci);
+        }
+      }
+    }
+    if (!nfSelfCalls.empty()) {
+      for (unsigned pA = 1; pA < F.arg_size() && !hasInductiveTriPile; ++pA) {
+        if (static_cast<int>(pA) == boundedDepthArgIdx || !noFuelFn->getArg(pA)->getType()->isIntegerTy()) continue;
+        for (unsigned pB = pA + 1; pB < F.arg_size() && !hasInductiveTriPile; ++pB) {
+          if (static_cast<int>(pB) == boundedDepthArgIdx || !noFuelFn->getArg(pB)->getType()->isIntegerTy()) continue;
+          llvm::Argument *aA = noFuelFn->getArg(pA);
+          llvm::Argument *aB = noFuelFn->getArg(pB);
+          bool allOk = true;
+          bool sawSwap = false;
+          for (llvm::CallInst *ci : nfSelfCalls) {
+            llvm::Value *cA = stripIntCasts(ci->getArgOperand(pA));
+            llvm::Value *cB = stripIntCasts(ci->getArgOperand(pB));
+            if (cA == aA && cB == aB) continue;
+            if (cA == aB && cB == aA) { sawSwap = true; continue; }
+            if (cA == aA && isThreeMinusPair(cB, aA, aB)) { sawSwap = true; continue; }
+            if (isThreeMinusPair(cA, aA, aB) && cB == aB) { sawSwap = true; continue; }
+            if (cA == aB && isThreeMinusPair(cB, aA, aB)) { sawSwap = true; continue; }
+            if (isThreeMinusPair(cA, aA, aB) && cB == aA) { sawSwap = true; continue; }
+            allOk = false;
+            break;
+          }
+          if (!allOk || !sawSwap) continue;
+          triPileCmps.clear();
+          for (auto &bb : *noFuelFn) {
+            for (auto &I : bb) {
+              auto *ic = llvm::dyn_cast<llvm::ICmpInst>(&I);
+              if (!ic) continue;
+              auto *c = llvm::dyn_cast<llvm::ConstantInt>(ic->getOperand(1));
+              llvm::Value *lhs = stripIntCasts(ic->getOperand(0));
+              if (!c || (lhs != aA && lhs != aB && !isThreeMinusPair(lhs, aA, aB))) continue;
+              auto pr = ic->getPredicate();
+              if ((pr == llvm::ICmpInst::ICMP_ULT && c->equalsInt(3)) ||
+                  (pr == llvm::ICmpInst::ICMP_ULE && c->equalsInt(2))) {
+                triPileCmps.push_back({ic, true});
+              } else if ((pr == llvm::ICmpInst::ICMP_UGE && c->equalsInt(3)) ||
+                         (pr == llvm::ICmpInst::ICMP_UGT && c->equalsInt(2))) {
+                triPileCmps.push_back({ic, false});
+              }
+            }
+          }
+          if (!triPileCmps.empty()) {
+            hasInductiveTriPile = true;
+            triPileA = pA;
+            triPileB = pB;
+            for (auto [ic, val] : triPileCmps) {
+              ic->replaceAllUsesWith(llvm::ConstantInt::getBool(ctx, val));
+              ic->eraseFromParent();
+            }
+          }
+        }
+      }
+    }
+  }
+
   wb.SetInsertPoint(wDisp);
   if (noFuelFn) {
     wCallNoFuel = llvm::BasicBlock::Create(ctx, "call.nofuel", &F, wCallRf);
@@ -13327,6 +13484,18 @@ void optimizeSelfRecursiveFuelInFn(llvm::Function &F,
       llvm::Value *maxFuel = wb.CreateMul(wb.CreateAdd(d64, wb.getInt64(2)), wb.getInt64(maxNodeFuelUpper));
       canNoFuel = wb.CreateAnd(inRange, wb.CreateICmpUGE(initFuel, maxFuel));
     }
+    if (hasInductiveTriPile) {
+      llvm::Value *pAV = F.getArg(triPileA);
+      llvm::Value *pBV = F.getArg(triPileB);
+      llvm::Value *pA64 = pAV->getType()->isIntegerTy(64) ? pAV : wb.CreateZExt(pAV, i64Ty);
+      llvm::Value *pB64 = pBV->getType()->isIntegerTy(64) ? pBV : wb.CreateZExt(pBV, i64Ty);
+      llvm::Value *triOk = wb.CreateAnd(
+          wb.CreateICmpULT(pA64, wb.getInt64(3)),
+          wb.CreateAnd(wb.CreateICmpULT(pB64, wb.getInt64(3)), wb.CreateICmpNE(pA64, pB64)));
+      canNoFuel = wb.CreateAnd(canNoFuel, triOk);
+    }
+    canNoFuel = wb.CreateAnd(canNoFuel, wb.CreateICmpNE(wEng, llvm::ConstantPointerNull::get(ptrTy)));
+    noFuelFn->addParamAttr(0, llvm::Attribute::NonNull);
     if (noFuelIsZeroGc) {
       auto *i8TyW = llvm::Type::getInt8Ty(ctx);
       auto *markChkB = llvm::BasicBlock::Create(ctx, "disp.nm", &F, wCallNoFuel);
@@ -14161,6 +14330,69 @@ void promoteFunctionFuelToSsaRegInFn(llvm::Function &F, llvm::FunctionAnalysisMa
     fusedBulkFuelCalls.insert(commitCi);
     cb->eraseFromParent();
     commitCi->eraseFromParent();
+  }
+
+  // 0B. Fuse Step 2B pointer-chasing loop fuel (`__tsfg_rt_fuel_loop_begin` -> `fuel.rem` ->
+  // `fuel.exit.wb` / `fuel.exhaust.wb` `__tsfg_rt_fuel_loop_commit`) directly into `remAlloca`
+  // so `awfy-richards` `appendPacket` and `awfy-list` `isShorterThan` skip `eng->fuel`/`trap` sync!
+  for (llvm::CallBase *cb : otherCalls) {
+    if (fusedBulkFuelCalls.contains(cb)) continue;
+    const llvm::Function *ce = cb->getCalledFunction();
+    if (!ce || ce->getName() != "__tsfg_rt_fuel_loop_begin" || cb->arg_size() != 1 || cb->getArgOperand(0) != eng) {
+      continue;
+    }
+    llvm::SmallVector<llvm::CallInst *, 4> commits;
+    llvm::SmallVector<llvm::Value *, 4> commitRemVals;
+    llvm::SmallPtrSet<llvm::BasicBlock *, 4> wbBlocks;
+    bool shapeOk = !cb->use_empty();
+    bool sawRemPhi = false;
+    for (llvm::User *u : cb->users()) {
+      if (auto *pn = llvm::dyn_cast<llvm::PHINode>(u)) {
+        if (!pn->getName().starts_with("fuel.rem")) { shapeOk = false; break; }
+        sawRemPhi = true;
+        continue;
+      }
+      auto *sub = llvm::dyn_cast<llvm::BinaryOperator>(u);
+      if (!sub || sub->getOpcode() != llvm::Instruction::Sub || sub->getOperand(0) != cb) {
+        shapeOk = false;
+        break;
+      }
+      llvm::Value *remV = sub->getOperand(1);
+      bool subOk = !sub->use_empty();
+      for (llvm::User *su : sub->users()) {
+        if (llvm::isa<llvm::ICmpInst>(su)) continue;
+        auto *ci = llvm::dyn_cast<llvm::CallInst>(su);
+        if (!ci || !ci->getCalledFunction() ||
+            ci->getCalledFunction()->getName() != "__tsfg_rt_fuel_loop_commit" ||
+            ci->arg_size() != 3 || ci->getArgOperand(0) != eng ||
+            ci->getArgOperand(1) != remV || ci->getArgOperand(2) != sub) {
+          subOk = false;
+          break;
+        }
+        llvm::StringRef bn = ci->getParent()->getName();
+        if (!bn.starts_with("fuel.exit.wb") && !bn.starts_with("fuel.exhaust.wb")) {
+          subOk = false;
+          break;
+        }
+        commits.push_back(ci);
+        commitRemVals.push_back(remV);
+        wbBlocks.insert(ci->getParent());
+      }
+      if (!subOk) { shapeOk = false; break; }
+    }
+    if (!shapeOk || !sawRemPhi || commits.empty()) continue;
+    llvm::IRBuilder<> lb(cb);
+    llvm::Value *regRem = lb.CreateLoad(i64Ty, remAlloca, "fn.fuel.loop.init");
+    cb->replaceAllUsesWith(regRem);
+    fusedBulkFuelCalls.insert(cb);
+    cb->eraseFromParent();
+    for (unsigned k = 0; k < commits.size(); ++k) {
+      llvm::CallInst *ci = commits[k];
+      llvm::IRBuilder<> sb(ci);
+      sb.CreateStore(commitRemVals[k], remAlloca);
+      fusedBulkFuelCalls.insert(ci);
+      ci->eraseFromParent();
+    }
   }
 
   // 1. Synchronize pre-existing inner hoisted fuel helpers, cross-function calls, and unchecked traps
