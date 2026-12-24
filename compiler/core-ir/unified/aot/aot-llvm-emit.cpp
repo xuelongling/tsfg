@@ -236,23 +236,35 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     }
   }
 
+  // Additional function-local sub-scopes under `rtDom` (keeping `tsfg.rt.alias_scopes` at 8
+  // elements for compatibility with `expandNoAliasViewPtrMarkers`):
+  // - `scGcMark`: read-only `eng->major_marking_active` (`eng + 72`, written only by GC cycles).
+  // - `scPayScalar`: CompactObj8/CompactObj16 scalar slots (disjoint from `tsfg_rt_obj_set_ref`
+  //   which only writes ref edge slots, object header flags, and GC rem/gray lists).
+  llvm::MDNode *scGcMark = mdb.createAnonymousAliasScope(rtDom, "gc_mark_ro");
+  llvm::MDNode *scPayScalar = mdb.createAnonymousAliasScope(rtDom, "pay_scalar");
+
   auto mkList = [&](std::initializer_list<llvm::Metadata *> mds) {
-    return llvm::MDNode::get(ctx, llvm::SmallVector<llvm::Metadata *, 8>(mds.begin(), mds.end()));
+    return llvm::MDNode::get(ctx, llvm::SmallVector<llvm::Metadata *, 10>(mds.begin(), mds.end()));
   };
   llvm::MDNode *asFuel = mkList({scFuel});
-  llvm::MDNode *naFuel = mkList({scTrap, scGcCtrl, scGcHdr, scPay, scCurOff, scScratchMeta});
+  llvm::MDNode *naFuel = mkList({scTrap, scGcCtrl, scGcHdr, scPay, scPayScalar, scGcMark, scCurOff, scScratchMeta});
   llvm::MDNode *asTrap = mkList({scTrap});
-  llvm::MDNode *naTrap = mkList({scFuel, scGcCtrl, scGcHdr, scPay, scCurOff, scScratchMeta});
+  llvm::MDNode *naTrap = mkList({scFuel, scGcCtrl, scGcHdr, scPay, scPayScalar, scGcMark, scCurOff, scScratchMeta});
   llvm::MDNode *asGcCtrl = mkList({scGcCtrl});
-  llvm::MDNode *naGcCtrl = mkList({scFuel, scTrap, scGcHdr, scPay, scCurOff, scScratchMeta});
+  llvm::MDNode *naGcCtrl = mkList({scFuel, scTrap, scGcHdr, scPay, scPayScalar, scGcMark, scCurOff, scScratchMeta});
   llvm::MDNode *asGcHdr = mkList({scGcHdr});
-  llvm::MDNode *naGcHdr = mkList({scFuel, scTrap, scGcCtrl, scPay, scCurOff, scScratchMeta});
+  llvm::MDNode *naGcHdr = mkList({scFuel, scTrap, scGcCtrl, scPay, scPayScalar, scGcMark, scCurOff, scScratchMeta});
   llvm::MDNode *asPay = mkList({scPay});
-  llvm::MDNode *naPay = mkList({scFuel, scTrap, scGcCtrl, scGcHdr, scCurOff, scScratchMeta});
+  llvm::MDNode *naPay = mkList({scFuel, scTrap, scGcCtrl, scGcHdr, scPayScalar, scGcMark, scCurOff, scScratchMeta});
+  llvm::MDNode *asPayScalar = mkList({scPayScalar});
+  llvm::MDNode *naPayScalar = mkList({scFuel, scTrap, scGcCtrl, scGcHdr, scPay, scGcMark, scCurOff, scScratchMeta});
+  llvm::MDNode *asGcMark = mkList({scGcMark});
+  llvm::MDNode *naGcMark = mkList({scFuel, scTrap, scGcCtrl, scGcHdr, scPay, scPayScalar, scCurOff, scScratchMeta});
   llvm::MDNode *asCurOff = mkList({scCurOff});
-  llvm::MDNode *naCurOff = mkList({scFuel, scTrap, scGcCtrl, scGcHdr, scPay, scScratchMeta});
+  llvm::MDNode *naCurOff = mkList({scFuel, scTrap, scGcCtrl, scGcHdr, scPay, scPayScalar, scGcMark, scScratchMeta});
   llvm::MDNode *asScratchMeta = mkList({scScratchMeta});
-  llvm::MDNode *naScratchMeta = mkList({scFuel, scTrap, scGcCtrl, scGcHdr, scPay, scCurOff});
+  llvm::MDNode *naScratchMeta = mkList({scFuel, scTrap, scGcCtrl, scGcHdr, scPay, scPayScalar, scGcMark, scCurOff});
 
   auto tagScope = [](llvm::Instruction *inst, llvm::MDNode *as, llvm::MDNode *na) -> llvm::Instruction * {
     inst->setMetadata(llvm::LLVMContext::MD_alias_scope, as);
@@ -3505,7 +3517,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     llvm::Value *byteOff = b.CreateAdd(b.getInt64(8), b.CreateShl(b.CreateZExt(w->getArg(1), i64Ty), b.getInt64(3)));
     b.CreateCondBr(b.CreateICmpNE(obj, llvm::ConstantPointerNull::get(ptrTy)), okB, zeroB, hotWeights);
     b.SetInsertPoint(okB);
-    auto *payLd = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i8Ty, obj, byteOff), asPay, naPay);
+    auto *payLd = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i8Ty, obj, byteOff), asPayScalar, naPayScalar);
     b.CreateRet(payLd);
     b.SetInsertPoint(zeroB);
     b.CreateRet(b.getInt64(0));
@@ -3525,7 +3537,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     llvm::Value *byteOff = b.CreateAdd(b.getInt64(8), b.CreateShl(b.CreateZExt(w->getArg(1), i64Ty), b.getInt64(3)));
     b.CreateCondBr(b.CreateICmpNE(obj, llvm::ConstantPointerNull::get(ptrTy)), okB, doneB, hotWeights);
     b.SetInsertPoint(okB);
-    auto *paySt = stScoped(b, w->getArg(2), b.CreateInBoundsGEP(i8Ty, obj, byteOff), asPay, naPay);
+    auto *paySt = stScoped(b, w->getArg(2), b.CreateInBoundsGEP(i8Ty, obj, byteOff), asPayScalar, naPayScalar);
     b.CreateBr(doneB);
     b.SetInsertPoint(doneB);
     b.CreateRetVoid();
@@ -3575,7 +3587,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     b.CreateCondBr(b.CreateAnd(b.CreateICmpNE(eng, nullPtr), b.CreateICmpNE(obj, nullPtr)),
                    wbB, slowB, hotWeights);
     b.SetInsertPoint(wbB);
-    auto *marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcCtrl, naGcCtrl);
+    auto *marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcMark, naGcMark);
     b.CreateCondBr(b.CreateICmpEQ(marking, b.getInt8(0)), noMarkB, slowB, hotWeights);
     b.SetInsertPoint(noMarkB);
     b.CreateCondBr(b.CreateICmpEQ(child, nullPtr), stB, hdrChkB);
@@ -3612,7 +3624,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     llvm::Value *byteOff = b.CreateAdd(b.getInt64(16), b.CreateShl(b.CreateZExt(w->getArg(1), i64Ty), b.getInt64(3)));
     b.CreateCondBr(b.CreateICmpNE(obj, llvm::ConstantPointerNull::get(ptrTy)), okB, zeroB, hotWeights);
     b.SetInsertPoint(okB);
-    auto *payLd = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i8Ty, obj, byteOff), asPay, naPay);
+    auto *payLd = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i8Ty, obj, byteOff), asPayScalar, naPayScalar);
     b.CreateRet(payLd);
     b.SetInsertPoint(zeroB);
     b.CreateRet(b.getInt64(0));
@@ -3634,7 +3646,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     llvm::Value *byteOff = b.CreateAdd(b.getInt64(16), b.CreateShl(b.CreateZExt(w->getArg(1), i64Ty), b.getInt64(3)));
     b.CreateCondBr(b.CreateICmpNE(obj, llvm::ConstantPointerNull::get(ptrTy)), okB, doneB, hotWeights);
     b.SetInsertPoint(okB);
-    auto *paySt = stScoped(b, w->getArg(2), b.CreateInBoundsGEP(i8Ty, obj, byteOff), asPay, naPay);
+    auto *paySt = stScoped(b, w->getArg(2), b.CreateInBoundsGEP(i8Ty, obj, byteOff), asPayScalar, naPayScalar);
     b.CreateBr(doneB);
     b.SetInsertPoint(doneB);
     b.CreateRetVoid();
@@ -3686,7 +3698,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     b.CreateCondBr(b.CreateAnd(b.CreateICmpNE(eng, nullPtr), b.CreateICmpNE(obj, nullPtr)),
                    wbB, slowB, hotWeights);
     b.SetInsertPoint(wbB);
-    auto *marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcCtrl, naGcCtrl);
+    auto *marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcMark, naGcMark);
     auto *noMarkB = llvm::BasicBlock::Create(ctx, "wb.nomark", w);
     auto *hdrChkB = llvm::BasicBlock::Create(ctx, "wb.hdr", w);
     b.CreateCondBr(b.CreateICmpEQ(marking, b.getInt8(0)), noMarkB, slowB, hotWeights);
@@ -6017,6 +6029,184 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
       b.CreateRet(sc);
       inlineAllCallsToWrapper(orig, w);
       finalizeBridgedOrig(orig, slowOut);
+    }
+  }
+
+  // `InlineFunction` clones `!alias.scope` domains per call site, which would prevent
+  // cross-site and cold-call `ScopedNoAliasAA` queries from proving disjointness.
+  // Re-canonicalize all global runtime memory-class scopes back onto the single module `rtDom`.
+  auto getSingleScopeName = [](const llvm::Instruction &inst) -> llvm::StringRef {
+    if (auto *as = inst.getMetadata(llvm::LLVMContext::MD_alias_scope); as && as->getNumOperands() == 1) {
+      if (auto *sc = llvm::dyn_cast<llvm::MDNode>(as->getOperand(0)); sc && sc->getNumOperands() >= 3) {
+        if (auto *ns = llvm::dyn_cast<llvm::MDString>(sc->getOperand(2))) return ns->getString();
+      }
+    }
+    return {};
+  };
+  for (llvm::Function &f : llvmMod) {
+    if (f.isDeclaration()) continue;
+    for (llvm::BasicBlock &bb : f) {
+      for (llvm::Instruction &inst : bb) {
+        llvm::StringRef sn = getSingleScopeName(inst);
+        if (sn.empty()) continue;
+        if (sn == "gc_mark_ro") tagScope(&inst, asGcMark, naGcMark);
+        else if (sn == "pay_scalar") tagScope(&inst, asPayScalar, naPayScalar);
+        else if (sn == "payload") tagScope(&inst, asPay, naPay);
+        else if (sn == "gc_hdr") tagScope(&inst, asGcHdr, naGcHdr);
+        else if (sn == "gc_ctrl") tagScope(&inst, asGcCtrl, naGcCtrl);
+        else if (sn == "fuel") tagScope(&inst, asFuel, naFuel);
+        else if (sn == "trap_exc") tagScope(&inst, asTrap, naTrap);
+        else if (sn == "byte_cur_off") tagScope(&inst, asCurOff, naCurOff);
+        else if (sn == "scratch_meta") tagScope(&inst, asScratchMeta, naScratchMeta);
+      }
+    }
+  }
+
+  // Annotate remaining cold runtime slow-path calls with exact `!alias.scope` / `!noalias`
+  // sets under `__tsfg_rt_mem_dom` (verified against `runtime/tsfg-runtime.zig`,
+  // `runtime/c-abi/engine.zig`, and `runtime/gc/major-mark.zig`) so LLVM GVN/JumpThreading
+  // can forward payload fields (e.g. `TaskControlBlock` state bits, `Scheduler.currentTask`),
+  // `gc_marking_active`, and fuel across cold trap/fuel/trace edges.
+  llvm::MDNode *asFuelTrap = mkList({scFuel, scTrap});
+  llvm::MDNode *naFuelTrap = mkList({scGcCtrl, scGcHdr, scPay, scPayScalar, scGcMark, scCurOff, scScratchMeta});
+  llvm::MDNode *asSetRef = mkList({scPay, scGcHdr, scGcCtrl, scTrap});
+  llvm::MDNode *naSetRef = mkList({scFuel, scPayScalar, scGcMark, scCurOff, scScratchMeta});
+  auto tagColdCalls = [&](llvm::StringRef sym, llvm::MDNode *as, llvm::MDNode *na) {
+    llvm::Function *fn = llvmMod.getFunction(sym);
+    if (!fn || !fn->isDeclaration()) return;
+    for (llvm::User *u : fn->users()) {
+      auto *cb = llvm::dyn_cast<llvm::CallBase>(u);
+      if (!cb || cb->getCalledFunction() != fn) continue;
+      tagScope(cb, as, na);
+    }
+  };
+  tagColdCalls("tsfg_rt_fuel_step", asFuelTrap, naFuelTrap);
+  tagColdCalls("tsfg_rt_set_trap", asTrap, naTrap);
+  tagColdCalls("tsfg_rt_record_aot_frame", asTrap, naTrap);
+  tagColdCalls("tsfg_rt_obj_set_ref", asSetRef, naSetRef);
+
+  // Hoist `eng->major_marking_active` (`gc_mark_ro`, `eng + 72`) once after the entry `eng != null`
+  // guard in functions proven free of GC-cycle-triggering calls so every write barrier reduces
+  // to a single register test instead of reloading `*(eng + 72)` across sibling branches.
+  auto isZeroGcCycleCall = [](llvm::StringRef cn) -> bool {
+    return cn == "tsfg_rt_fuel_step" || cn == "tsfg_rt_set_trap" ||
+           cn == "tsfg_rt_record_aot_frame" || cn == "tsfg_rt_obj_set_ref" ||
+           cn == "tsfg_rt_get_trap" || cn == "tsfg_rt_has_exc" ||
+           cn == "tsfg_rt_string_eq" || cn == "tsfg_rt_array_len" ||
+           cn == "__tsfg_rt_fuel_loop_begin" || cn == "__tsfg_rt_fuel_loop_commit" ||
+           cn == "tsfg_rt_push_shadow_frame" || cn == "tsfg_rt_pop_shadow_frame";
+  };
+  for (llvm::Function &f : llvmMod) {
+    if (f.isDeclaration() || f.empty() || f.arg_size() < 1) continue;
+    llvm::Value *engArg = f.getArg(0);
+    if (!engArg->getType()->isPointerTy()) continue;
+    auto *entryBr = llvm::dyn_cast<llvm::BranchInst>(f.getEntryBlock().getTerminator());
+    if (!entryBr || !entryBr->isConditional()) continue;
+    auto *entryCmp = llvm::dyn_cast<llvm::ICmpInst>(entryBr->getCondition());
+    if (!entryCmp) continue;
+    llvm::BasicBlock *nonNullBB = nullptr;
+    const llvm::Value *op0 = entryCmp->getOperand(0);
+    const llvm::Value *op1 = entryCmp->getOperand(1);
+    const bool cmpEngNull =
+        (op0 == engArg && llvm::isa<llvm::ConstantPointerNull>(op1)) ||
+        (op1 == engArg && llvm::isa<llvm::ConstantPointerNull>(op0));
+    if (!cmpEngNull) continue;
+    if (entryCmp->getPredicate() == llvm::ICmpInst::ICMP_NE) nonNullBB = entryBr->getSuccessor(0);
+    else if (entryCmp->getPredicate() == llvm::ICmpInst::ICMP_EQ) nonNullBB = entryBr->getSuccessor(1);
+    if (!nonNullBB || nonNullBB == &f.getEntryBlock()) continue;
+
+    llvm::SmallVector<llvm::LoadInst *, 16> markLoads;
+    bool safeFn = true;
+    // Prove `engArg` never escapes and `*(engArg + 72)` (`major_marking_active`) is never written:
+    // every user of `engArg` is a `isZeroGcCycleCall` or constant-offset `load ptr`, and every
+    // `markPtr` loaded from `engArg + 72` is only read by `LoadInst`s.
+    for (llvm::User *eu : engArg->users()) {
+      if (auto *cb = llvm::dyn_cast<llvm::CallBase>(eu)) {
+        if (cb->isInlineAsm()) { safeFn = false; break; }
+        llvm::Function *ce = cb->getCalledFunction();
+        if (!ce || (!ce->isIntrinsic() && !isZeroGcCycleCall(ce->getName()))) { safeFn = false; break; }
+        continue;
+      }
+      if (auto *ic = llvm::dyn_cast<llvm::ICmpInst>(eu)) {
+        (void)ic;
+        continue;
+      }
+      if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(eu)) {
+        llvm::APInt off(64, 0);
+        if (!gep->accumulateConstantOffset(llvmMod.getDataLayout(), off)) { safeFn = false; break; }
+        const int64_t bo = off.getSExtValue();
+        for (llvm::User *gu : gep->users()) {
+          if (auto *li = llvm::dyn_cast<llvm::LoadInst>(gu)) {
+            if (bo == 72) {
+              for (llvm::User *mu : li->users()) {
+                if (!llvm::isa<llvm::LoadInst>(mu)) { safeFn = false; break; }
+              }
+            }
+          } else {
+            safeFn = false;
+            break;
+          }
+          if (!safeFn) break;
+        }
+        if (!safeFn) break;
+        continue;
+      }
+      if (auto *li = llvm::dyn_cast<llvm::LoadInst>(eu)) {
+        (void)li;
+        continue;
+      }
+      safeFn = false;
+      break;
+    }
+    if (!safeFn) continue;
+    for (llvm::BasicBlock &bb : f) {
+      for (llvm::Instruction &inst : bb) {
+        if (auto *li = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+          if (getSingleScopeName(*li) == "gc_mark_ro") markLoads.push_back(li);
+          continue;
+        }
+        if (auto *si = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+          if (si->isAtomic() || si->isVolatile()) { safeFn = false; break; }
+          continue;
+        }
+        if (auto *cb = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+          if (cb->isInlineAsm()) { safeFn = false; break; }
+          llvm::Function *ce = cb->getCalledFunction();
+          if (!ce) { safeFn = false; break; }
+          if (ce->isIntrinsic()) continue;
+          if (!isZeroGcCycleCall(ce->getName())) { safeFn = false; break; }
+        }
+      }
+      if (!safeFn) break;
+    }
+    if (!safeFn || markLoads.size() < 2) continue;
+
+    // Emit a single entry `eng != null ? **(eng + 72) : 1` diamond (defaulting to `1` on null
+    // so null-`eng` paths still fall through to `slowB`) dominating all `markLoads` in `f`.
+    llvm::BasicBlock *origEntry = &f.getEntryBlock();
+    auto splitIt = origEntry->getFirstInsertionPt();
+    while (splitIt != origEntry->end() && llvm::isa<llvm::AllocaInst>(&*splitIt)) ++splitIt;
+    auto *contBB = origEntry->splitBasicBlock(splitIt, "mark.cont");
+    origEntry->getTerminator()->eraseFromParent();
+    auto *ldMarkBB = llvm::BasicBlock::Create(ctx, "mark.ld", &f, contBB);
+    llvm::IRBuilder<> eb(origEntry);
+    eb.CreateCondBr(eb.CreateICmpNE(engArg, llvm::ConstantPointerNull::get(ptrTy)),
+                    ldMarkBB, contBB, hotWeights);
+    llvm::IRBuilder<> lb(ldMarkBB);
+    auto *markPtr = loadFastHdrPtr(lb, engArg, 72);
+    auto *markVal = ldScoped(lb, i8Ty, markPtr, asGcMark, naGcMark);
+    lb.CreateBr(contBB);
+    llvm::IRBuilder<> cb(contBB, contBB->getFirstInsertionPt());
+    auto *hoistedMark = cb.CreatePHI(i8Ty, 2, "gc.mark.hoisted");
+    hoistedMark->addIncoming(markVal, ldMarkBB);
+    hoistedMark->addIncoming(cb.getInt8(1), origEntry);
+    for (llvm::LoadInst *ml : markLoads) {
+      llvm::Value *oldPtr = ml->getPointerOperand();
+      ml->replaceAllUsesWith(hoistedMark);
+      ml->eraseFromParent();
+      if (auto *oldPtrLd = llvm::dyn_cast<llvm::LoadInst>(oldPtr); oldPtrLd && oldPtrLd->use_empty()) {
+        oldPtrLd->eraseFromParent();
+      }
     }
   }
 

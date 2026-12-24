@@ -10,6 +10,25 @@ BoxedVal FnLowerer::emitBinary(llvm::StringRef op, llvm::StringRef resTy, llvm::
     mlir::Value eqBool;
     bool pureL = !isDynamicTypeAot(lhsTy) && !isUnionType(lhsTy);
     bool pureR = !isDynamicTypeAot(rhsTy) && !isUnionType(rhsTy);
+    auto isIdentityEqOnlyType = [&](llvm::StringRef rawTy) -> bool {
+      if (rawTy.empty()) return false;
+      bool sawAny = false;
+      llvm::StringRef rest = rawTy;
+      while (!rest.empty()) {
+        auto [head, tail] = rest.split('|');
+        rest = tail;
+        llvm::StringRef p = head.trim();
+        if (p.empty()) continue;
+        sawAny = true;
+        if (p == "null" || p == "undefined" || p == "bool" || p == "boolean") continue;
+        if (isDynamicTypeAot(p)) return false;
+        if (isArrayType(p) || isSpanType(p)) continue;
+        const auto *td = mb.prog.findType(p);
+        if (td && (td->kind == "class" || td->kind == "interface")) continue;
+        return false;
+      }
+      return sawAny;
+    };
     if (pureL && pureR && (lhsTy == "f64" || lhsTy == "number") && (rhsTy == "f64" || rhsTy == "number")) {
       auto lf = mb.payToF64(l.pay, lhsTy);
       auto rf = mb.payToF64(r.pay, rhsTy);
@@ -18,14 +37,15 @@ BoxedVal FnLowerer::emitBinary(llvm::StringRef op, llvm::StringRef resTy, llvm::
       auto lf = mb.payToF32(l.pay, lhsTy);
       auto rf = mb.payToF32(r.pay, rhsTy);
       eqBool = mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::OEQ, lf, rf);
-    } else if (pureL && pureR &&
-               (((lhsTy == "i32" || lhsTy == "i16" || lhsTy == "i8") &&
-                 (rhsTy == "i32" || rhsTy == "i16" || rhsTy == "i8")) ||
-                ((lhsTy == "u32" || lhsTy == "u16" || lhsTy == "u8") &&
-                 (rhsTy == "u32" || rhsTy == "u16" || rhsTy == "u8")) ||
-                ((lhsTy == "i64" || lhsTy == "isize") && (rhsTy == "i64" || rhsTy == "isize")) ||
-                ((lhsTy == "u64" || lhsTy == "usize") && (rhsTy == "u64" || rhsTy == "usize")) ||
-                ((lhsTy == "bool" || lhsTy == "boolean") && (rhsTy == "bool" || rhsTy == "boolean")))) {
+    } else if ((pureL && pureR &&
+                (((lhsTy == "i32" || lhsTy == "i16" || lhsTy == "i8") &&
+                  (rhsTy == "i32" || rhsTy == "i16" || rhsTy == "i8")) ||
+                 ((lhsTy == "u32" || lhsTy == "u16" || lhsTy == "u8") &&
+                  (rhsTy == "u32" || rhsTy == "u16" || rhsTy == "u8")) ||
+                 ((lhsTy == "i64" || lhsTy == "isize") && (rhsTy == "i64" || rhsTy == "isize")) ||
+                 ((lhsTy == "u64" || lhsTy == "usize") && (rhsTy == "u64" || rhsTy == "usize")) ||
+                 ((lhsTy == "bool" || lhsTy == "boolean") && (rhsTy == "bool" || rhsTy == "boolean")))) ||
+               ((op == "===" || op == "!==") && isIdentityEqOnlyType(lhsTy) && isIdentityEqOnlyType(rhsTy))) {
       auto eqTag = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, l.tag, r.tag);
       auto eqPay = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, l.pay, r.pay);
       eqBool = mlir::arith::AndIOp::create(mb.b, loc(), eqTag, eqPay);
