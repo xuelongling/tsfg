@@ -931,6 +931,11 @@ BoxedVal FnLowerer::lowerArrOpExpr(const HirExpr *e) {
       auto lenSlot = rootVal({mb.cI16(TAG_I32), mb.i32ToPay(len32)}, "i32");
       auto trivial = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::sle, len32, mb.cI32(1));
       auto *allocInit = createBlock();
+      auto *allocFastFuelB = createBlock();
+      auto *allocSlowFuelInit = createBlock();
+      auto *allocSlowFuelHdr = createBlock();
+      auto *allocSlowFuelStep = createBlock();
+      auto *allocDoB = createBlock();
       auto *wInit = createBlock();
       auto *wHdr = createBlock();
       auto *lInit = createBlock();
@@ -965,6 +970,38 @@ BoxedVal FnLowerer::lowerArrOpExpr(const HirExpr *e) {
       mlir::cf::CondBranchOp::create(mb.b, loc(), trivial, doneB, allocInit);
 
       mb.b.setInsertionPointToStart(allocInit);
+      auto alInit = mb.payToI32(loadSlot(lenSlot).pay);
+      auto fuelNeeded64 = mlir::arith::AddIOp::create(
+          mb.b, loc(), mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i64Ty, alInit), mb.cI64(1));
+      mb.declareExtern("tsfg_rt_get_fuel", mb.i64Ty, {mb.ptrTy});
+      auto curFuel64 = mb.callRet("tsfg_rt_get_fuel", mb.i64Ty, {engArg});
+      auto hasFuel = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::uge, curFuel64, fuelNeeded64);
+      auto fitsU32 = mlir::arith::CmpIOp::create(
+          mb.b, loc(), mlir::arith::CmpIPredicate::ule, fuelNeeded64, mb.cI64(0xFFFFFFFFLL));
+      mlir::cf::CondBranchOp::create(
+          mb.b, loc(), mlir::arith::AndIOp::create(mb.b, loc(), hasFuel, fitsU32),
+          allocFastFuelB, allocSlowFuelInit);
+
+      mb.b.setInsertionPointToStart(allocFastFuelB);
+      auto batchCost32 = mlir::arith::AddIOp::create(mb.b, loc(), alInit, mb.cI32(1));
+      auto batchSt = mb.callRet("tsfg_rt_fuel_step", mb.i32Ty, {engArg, batchCost32});
+      auto batchTrapped = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ne, batchSt, mb.cI32(0));
+      mlir::cf::CondBranchOp::create(mb.b, loc(), batchTrapped, trapExitBlk ? trapExitBlk : exitBlk, allocDoB);
+
+      // Cold path preserves exact VM single-step r01-t-fuel trap & total_fuel_consumed parity (`bc-lower-array.cpp:746-751`).
+      mb.b.setInsertionPointToStart(allocSlowFuelInit);
+      storeSlot(kSlot, {mb.cI16(TAG_I32), mb.cI64(0)});
+      mlir::cf::BranchOp::create(mb.b, loc(), allocSlowFuelHdr);
+      mb.b.setInsertionPointToStart(allocSlowFuelHdr);
+      emitFuelCheck(2);
+      auto ak = mb.payToI32(loadSlot(kSlot).pay);
+      auto contFuel = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, ak, alInit);
+      mlir::cf::CondBranchOp::create(mb.b, loc(), contFuel, allocSlowFuelStep, allocDoB);
+      mb.b.setInsertionPointToStart(allocSlowFuelStep);
+      storeSlot(kSlot, {mb.cI16(TAG_I32), mb.i32ToPay(mlir::arith::AddIOp::create(mb.b, loc(), ak, mb.cI32(1)))});
+      mlir::cf::BranchOp::create(mb.b, loc(), allocSlowFuelHdr);
+
+      mb.b.setInsertionPointToStart(allocDoB);
       auto al = mb.payToI32(loadSlot(lenSlot).pay);
       mlir::Value tmpPtr;
       if (tmpKind == 1u) {
