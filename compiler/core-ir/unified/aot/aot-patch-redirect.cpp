@@ -2799,7 +2799,44 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
               const llvm::Value *sb = nullptr;
               int64_t so = 0;
               if (!getConstByteOff(li->getPointerOperand(), DL, sb, so)) return false;
-              if (cf->loadPtr && sb == cf->slotBase && so == cf->slotOff) return true;
+              if (cf->loadPtr && sb == cf->slotBase && so == cf->slotOff) {
+                // Verify zero intervening memory-writing calls or overlapping stores between
+                // `li` and `PH->getTerminator()` (where `cf->base` is loaded).
+                int64_t ldSz = static_cast<int64_t>(DL.getTypeStoreSize(li->getType()));
+                llvm::BasicBlock *fwdBB = li->getParent();
+                llvm::Instruction *fwdStart = li->getNextNode();
+                bool reachedPH = false;
+                for (int fwdHop = 0; fwdHop < 4 && fwdBB; ++fwdHop) {
+                  for (auto fit = fwdStart ? fwdStart->getIterator() : fwdBB->begin();
+                       fit != fwdBB->end(); ++fit) {
+                    if (auto *ci = llvm::dyn_cast<llvm::CallBase>(&*fit);
+                        ci && !ci->doesNotAccessMemory() && !ci->onlyReadsMemory()) {
+                      return false;
+                    }
+                    if (auto *si = llvm::dyn_cast<llvm::StoreInst>(&*fit)) {
+                      const llvm::Value *ssb = nullptr;
+                      int64_t sso = 0;
+                      if (!getConstByteOff(si->getPointerOperand(), DL, ssb, sso)) {
+                        if (isLocalAllocaPtr(si->getPointerOperand())) return false;
+                        continue;
+                      }
+                      int64_t stSz = static_cast<int64_t>(DL.getTypeStoreSize(si->getValueOperand()->getType()));
+                      if (ssb == cf->slotBase && sso < cf->slotOff + ldSz && cf->slotOff < sso + stSz) {
+                        return false;
+                      }
+                    }
+                  }
+                  if (fwdBB == PH) {
+                    reachedPH = true;
+                    break;
+                  }
+                  llvm::BasicBlock *nextBB = fwdBB->getSingleSuccessor();
+                  if (!nextBB || nextBB->getSinglePredecessor() != fwdBB) return false;
+                  fwdBB = nextBB;
+                  fwdStart = nullptr;
+                }
+                return reachedPH;
+              }
               auto *ai = llvm::dyn_cast<llvm::AllocaInst>(sb);
               if (!ai) return false;
               // Look backward in `li`'s block (then single predecessors up to 3 hops) for a store.
@@ -2988,6 +3025,7 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
           }
           if (!ok) continue;
           llvm::SmallVector<llvm::CallBase *, 48> fc;
+          llvm::SmallVector<llvm::CallBase *, 8> setTrapCalls;
           uint64_t sumC = 0;
           for (llvm::BasicBlock *bb : L->blocks()) {
             llvm::Instruction *term = bb->getTerminator();
@@ -3005,6 +3043,11 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
                     cb->getCalledFunction()->getName() == "tsfg_rt_clear_trap") {
                   ok = false;
                   break;
+                }
+                if (cb->getCalledFunction() &&
+                    cb->getCalledFunction()->getName() == "tsfg_rt_set_trap") {
+                  setTrapCalls.push_back(cb);
+                  continue;
                 }
                 if (cb->getCalledFunction() &&
                     cb->getCalledFunction()->getName() == "tsfg_rt_fuel_step") {
@@ -3052,6 +3095,96 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
           // Reject if any value defined in `L` is used outside `L` (other than LCSSA PHIs in exitBBs).
           llvm::SmallPtrSet<const llvm::BasicBlock *, 32> lSet;
           for (llvm::BasicBlock *bb : L->blocks()) lSet.insert(bb);
+          // Verify no `tsfg_rt_set_trap` in `L` can reach `hdrSlow` or any `tsfg_rt_fuel_step` in `L`.
+          // Since `L` has no `tsfg_rt_clear_trap`, after `tsfg_rt_set_trap(eng, nonZero)` runs,
+          // `tsfg_rt_get_trap(eng) != 0` holds along the entire trap path, so any `get_trap` /
+          // `or(get_trap, ...)` == 0 guard takes only its non-zero (trap) successor.
+          if (!setTrapCalls.empty()) {
+            llvm::SmallPtrSet<const llvm::BasicBlock *, 32> fuelBBs;
+            for (llvm::CallBase *fcb : fc) fuelBBs.insert(fcb->getParent());
+            auto isAlwaysNonZeroTrap = [&](llvm::Value *v, llvm::Value *engVal) -> bool {
+              llvm::SmallVector<llvm::Value *, 8> stack{v};
+              llvm::SmallPtrSet<llvm::Value *, 8> seen;
+              while (!stack.empty()) {
+                llvm::Value *cur = stack.pop_back_val();
+                if (!seen.insert(cur).second) continue;
+                if (auto *cb = llvm::dyn_cast<llvm::CallBase>(cur);
+                    cb && cb->getCalledFunction() &&
+                    cb->getCalledFunction()->getName() == "tsfg_rt_get_trap" &&
+                    cb->arg_size() == 1 && cb->getArgOperand(0) == engVal) {
+                  return true;
+                }
+                if (auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(cur);
+                    bo && bo->getOpcode() == llvm::Instruction::Or) {
+                  stack.push_back(bo->getOperand(0));
+                  stack.push_back(bo->getOperand(1));
+                }
+              }
+              return false;
+            };
+            auto trapOnlySucc = [&](llvm::BasicBlock *bb, llvm::Value *engVal) -> llvm::BasicBlock * {
+              auto *cbr = llvm::dyn_cast<llvm::BranchInst>(bb->getTerminator());
+              if (!cbr || !cbr->isConditional()) return nullptr;
+              auto *ic = llvm::dyn_cast<llvm::ICmpInst>(cbr->getCondition());
+              if (!ic || (ic->getPredicate() != llvm::ICmpInst::ICMP_EQ &&
+                          ic->getPredicate() != llvm::ICmpInst::ICMP_NE)) {
+                return nullptr;
+              }
+              auto *lhsC = llvm::dyn_cast<llvm::ConstantInt>(ic->getOperand(0));
+              auto *rhsC = llvm::dyn_cast<llvm::ConstantInt>(ic->getOperand(1));
+              llvm::Value *v = nullptr;
+              if (rhsC && rhsC->isZero()) v = ic->getOperand(0);
+              else if (lhsC && lhsC->isZero()) v = ic->getOperand(1);
+              else return nullptr;
+              if (!isAlwaysNonZeroTrap(v, engVal)) return nullptr;
+              return (ic->getPredicate() == llvm::ICmpInst::ICMP_EQ)
+                  ? cbr->getSuccessor(1)
+                  : cbr->getSuccessor(0);
+            };
+            llvm::BasicBlock *hdr = L->getHeader();
+            for (llvm::CallBase *stCb : setTrapCalls) {
+              for (llvm::Instruction *ni = stCb->getNextNode(); ni; ni = ni->getNextNode()) {
+                if (auto *ncb = llvm::dyn_cast<llvm::CallBase>(ni);
+                    ncb && ncb->getCalledFunction() &&
+                    ncb->getCalledFunction()->getName() == "tsfg_rt_fuel_step") {
+                  ok = false;
+                  break;
+                }
+              }
+              if (!ok) break;
+              llvm::Value *stEng = nullptr;
+              if (stCb->arg_size() == 2 && stCb->getArgOperand(0) == f.getArg(0)) {
+                if (auto *codeC = llvm::dyn_cast<llvm::ConstantInt>(stCb->getArgOperand(1));
+                    codeC && !codeC->isZero()) {
+                  stEng = f.getArg(0);
+                }
+              }
+              llvm::SmallPtrSet<const llvm::BasicBlock *, 32> visited;
+              llvm::SmallVector<llvm::BasicBlock *, 16> wl;
+              auto pushSuccs = [&](llvm::BasicBlock *bb, bool afterSetTrap) {
+                if (afterSetTrap && stEng) {
+                  if (llvm::BasicBlock *only = trapOnlySucc(bb, stEng)) {
+                    if (lSet.count(only) && visited.insert(only).second) wl.push_back(only);
+                    return;
+                  }
+                }
+                for (llvm::BasicBlock *succ : llvm::successors(bb)) {
+                  if (lSet.count(succ) && visited.insert(succ).second) wl.push_back(succ);
+                }
+              };
+              pushSuccs(stCb->getParent(), false);
+              while (!wl.empty() && ok) {
+                llvm::BasicBlock *cur = wl.pop_back_val();
+                if (cur == hdr || fuelBBs.count(cur)) {
+                  ok = false;
+                  break;
+                }
+                pushSuccs(cur, true);
+              }
+              if (!ok) break;
+            }
+            if (!ok) continue;
+          }
           llvm::SmallPtrSet<const llvm::BasicBlock *, 16> exSet;
           for (llvm::BasicBlock *ex : exBBs) exSet.insert(ex);
           for (llvm::BasicBlock *bb : L->blocks()) {
@@ -3317,14 +3450,16 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
             trapBB->removePredecessor(cloneBB);
           } else {
             // Trap path stays inside `L_fast`'s cloned `trapBB` (preserves `L_slow` dominance),
-            // commits `rem` once, calls `tsfg_rt_fuel_step(eng, cost)` to set `TRAP_FUEL`, and sets
-            // `initSlot = curR` so any subsequent `fl.exit` commit adds `0` and preserves `curR`.
+            // commits `rem` once, calls `tsfg_rt_fuel_step(eng, cost)` to set `TRAP_FUEL` and zero
+            // `eng.aot.fuel`, then zeroes both `remSlot` and `initSlot` so any subsequent `fl.exit`
+            // commit writes `(0, 0)` and preserves `eng.aot.fuel == 0`.
             llvm::BasicBlock *flTrap = llvm::BasicBlock::Create(llvmMod.getContext(), "fl.trap", &f, trapBB);
             llvm::IRBuilder<> tb(flTrap);
             llvm::Value *ti = tb.CreateLoad(i64TyF, initSlot);
             tb.CreateCall(fuelCommitFn, {engArg, curR, tb.CreateSub(ti, curR)});
             tb.CreateCall(fuelStepFn, {engArg, tb.getInt32(static_cast<uint32_t>(cost))});
-            tb.CreateStore(curR, initSlot);
+            tb.CreateStore(tb.getInt64(0), remSlot);
+            tb.CreateStore(tb.getInt64(0), initSlot);
             tb.CreateBr(trapBB);
             for (llvm::PHINode &tpn : trapBB->phis()) {
               tpn.replaceIncomingBlockWith(cloneBB, flTrap);
