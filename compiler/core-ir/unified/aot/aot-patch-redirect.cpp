@@ -1639,6 +1639,7 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
               continue;
             }
             if (const auto *zi = llvm::dyn_cast<llvm::ZExtInst>(usr)) {
+              if (zi->getType()->getIntegerBitWidth() > 64u) return false;
               const bool nextHi = (cur->getType()->getIntegerBitWidth() <= 32u) ? false : mayTaintHi;
               if (visited[nextHi ? 1 : 0].insert(zi).second) wl.push_back({zi, nextHi});
               continue;
