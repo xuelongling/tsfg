@@ -181,7 +181,7 @@ test "R11 Lavapipe Vulkan 1.3 UniformBuffer + StorageBuffer + PushConstants + Gp
     var dev = try VulkanGpuDevice.init(
         alloc,
         if (is_win) "E:\\tsfg-cache\\lavapipe\\vulkan-1.dll" else "libvulkan.so.1",
-        if (is_win) "E:\\tsfg-cache\\lavapipe\\lvp_icd.x86_64.json" else "/usr/share/vulkan/icd.d/lvp_icd.json",
+        if (is_win) "E:\\tsfg-cache\\lavapipe\\lvp_icd.x86_64.json" else "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json:/usr/share/vulkan/icd.d/lvp_icd.json",
         2 * 1024 * 1024,
     );
     defer dev.deinit();

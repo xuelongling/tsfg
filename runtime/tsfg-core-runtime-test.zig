@@ -643,3 +643,64 @@ test "TypeLayoutWitness SwissTable h2 and StringView SIMD JSON scan" {
     const sv = try rt_mod.values.StringView.fromStrictUtf8(sample);
     try std.testing.expectEqual(@as(usize, 40), sv.scanJsonPlainEndSimd16(0));
 }
+
+test "R15 CompactObj8: 8B header, 16B 0-field evacuation, promotion, major GC & lazy id29 Map/Set" {
+    const allocator = std.testing.allocator;
+    const rt_inst = try rt_mod.R06Runtime.create(allocator, 4 * 1024 * 1024, 4096);
+    defer rt_inst.destroy();
+
+    const map_init = try rt_inst.allocMap();
+    const set_init = try rt_inst.allocSet();
+    const empty0 = try rt_inst.gc.allocCompact8(7, false, 0, 0);
+    try std.testing.expect(empty0.isCompact8());
+    try std.testing.expect(!empty0.isCompact16());
+    try std.testing.expectEqual(@as(usize, 16), empty0.getApproxBytes());
+    try std.testing.expectEqual(@as(u64, 0), empty0.getExistingStableId());
+
+    const node1 = try rt_inst.gc.allocCompact8(11, false, 2, 1);
+    node1.getScalars()[0] = 0x1234_5678_9ABC_DEF0;
+    node1.getScalars()[1] = 42;
+    try std.testing.expect(rt_inst.gc.writeEdgeFast(node1, 0, empty0));
+
+    var slots = [_]gc_mod.RootSlot{
+        .{ .kind = .live_ref, .ptr = map_init },
+        .{ .kind = .live_ref, .ptr = set_init },
+        .{ .kind = .live_ref, .ptr = empty0 },
+        .{ .kind = .live_ref, .ptr = node1 },
+        .{ .kind = .nullable_ref, .ptr = null },
+    };
+    var rf = gc_mod.RootFrame{ .slots = &slots };
+    rt_inst.gc.pushRootFrame(&rf);
+    defer rt_inst.gc.popRootFrame(&rf);
+
+    const probe = try rt_inst.gc.allocCompact8(11, false, 1, 0);
+    slots[4].ptr = probe;
+    try std.testing.expect(!try rt_mod.collection_ops.mapHasRef(slots[0].ptr.?, rt_mod.values.TAG_REF, slots[4].ptr));
+    try std.testing.expect(!try rt_mod.collection_ops.setHasRef(slots[1].ptr.?, rt_mod.values.TAG_REF, slots[4].ptr));
+    try std.testing.expectEqual(@as(u64, 0), slots[4].ptr.?.getExistingStableId());
+
+    try rt_mod.collection_ops.mapSetRef(rt_inst, &slots[0].ptr, rt_mod.values.TAG_REF, slots[2].ptr, rt_mod.TsfgVal.fromI32(101));
+    try rt_mod.collection_ops.mapSetRef(rt_inst, &slots[0].ptr, rt_mod.values.TAG_REF, slots[3].ptr, rt_mod.TsfgVal.fromI32(202));
+    try rt_mod.collection_ops.setAddRef(rt_inst, &slots[1].ptr, rt_mod.values.TAG_REF, slots[3].ptr);
+    const id_before = slots[3].ptr.?.getExistingStableId();
+    try std.testing.expect(id_before != 0);
+
+    for (0..4) |_| {
+        for (0..32) |j| {
+            const tmp = try rt_inst.gc.allocCompact8(19, false, 1, 0);
+            tmp.getScalars()[0] = j;
+        }
+        try rt_inst.gc.collectMinor();
+    }
+    try std.testing.expectEqual(gc_mod.Generation.old, slots[3].ptr.?.getGeneration());
+    try rt_inst.gc.collectMajorFull();
+
+    try std.testing.expectEqual(id_before, slots[3].ptr.?.getExistingStableId());
+    try std.testing.expectEqual(@as(u64, 0x1234_5678_9ABC_DEF0), slots[3].ptr.?.getScalarsConst()[0]);
+    try std.testing.expectEqual(slots[2].ptr, slots[3].ptr.?.getEdgesConst()[0]);
+    const v0 = try rt_mod.collection_ops.mapGetRef(slots[0].ptr.?, rt_mod.values.TAG_REF, slots[2].ptr);
+    const v1 = try rt_mod.collection_ops.mapGetRef(slots[0].ptr.?, rt_mod.values.TAG_REF, slots[3].ptr);
+    try std.testing.expectEqual(@as(i32, 101), v0.asI32());
+    try std.testing.expectEqual(@as(i32, 202), v1.asI32());
+    try std.testing.expect(try rt_mod.collection_ops.setHasRef(slots[1].ptr.?, rt_mod.values.TAG_REF, slots[3].ptr));
+}

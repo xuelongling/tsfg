@@ -218,11 +218,15 @@ const CallBudgetGuard = struct {
             const capped = combined_depth +| rem_depth;
             eng.aot.max_depth = @min(guard.prev_max_depth, capped);
         }
+        eng.rt.gc.flushAotNurseryAccounting();
+        eng.rt.gc.refreshAotNurseryLimit();
         eng.aot.call_depth += 1;
         return guard;
     }
 
     fn leave(self: *CallBudgetGuard) void {
+        self.eng.rt.gc.flushAotNurseryAccounting();
+        self.eng.rt.gc.refreshAotNurseryLimit();
         if (self.eng.aot.call_depth > 0) {
             self.eng.aot.call_depth -= 1;
         }
@@ -1514,6 +1518,12 @@ pub fn callHotLocal(
         eng.aot.setTrap(TRAP_INVALID_HANDLE);
         return TRAP_INVALID_HANDLE;
     };
+    eng.rt.gc.flushAotNurseryAccounting();
+    eng.rt.gc.refreshAotNurseryLimit();
+    defer {
+        eng.rt.gc.flushAotNurseryAccounting();
+        eng.rt.gc.refreshAotNurseryLimit();
+    }
     eng.aot.cur_depth += 1;
     defer eng.aot.cur_depth -= 1;
     const status = f(handle, env_obj, args_ptr, argc, out_val);
@@ -1536,6 +1546,12 @@ pub fn callHot(
     if (eng.aot.cur_depth >= eng.aot.max_depth) {
         eng.aot.setTrap(TRAP_DEPTH);
         return TRAP_DEPTH;
+    }
+    eng.rt.gc.flushAotNurseryAccounting();
+    eng.rt.gc.refreshAotNurseryLimit();
+    defer {
+        eng.rt.gc.flushAotNurseryAccounting();
+        eng.rt.gc.refreshAotNurseryLimit();
     }
     eng.aot.cur_depth += 1;
     defer eng.aot.cur_depth -= 1;

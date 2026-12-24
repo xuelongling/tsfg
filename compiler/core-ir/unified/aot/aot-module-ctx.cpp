@@ -694,6 +694,11 @@ void MlirModuleBuilder::declareRuntimeSymbols() {
       MlirModuleBuilder::declareExtern("__tsfg_rt_obj_get_ref_compact16", ptrTy, {ptrTy, i32Ty});
       MlirModuleBuilder::declareExtern("__tsfg_rt_obj_set_ref_compact16", voidTy,
                                        {ptrTy, ptrTy, i32Ty, i32Ty, ptrTy});
+      MlirModuleBuilder::declareExtern("__tsfg_rt_obj_get_scalar_compact8", i64Ty, {ptrTy, i32Ty});
+      MlirModuleBuilder::declareExtern("__tsfg_rt_obj_set_scalar_compact8", voidTy, {ptrTy, i32Ty, i64Ty});
+      MlirModuleBuilder::declareExtern("__tsfg_rt_obj_get_ref_compact8", ptrTy, {ptrTy, i32Ty});
+      MlirModuleBuilder::declareExtern("__tsfg_rt_obj_set_ref_compact8", voidTy,
+                                       {ptrTy, ptrTy, i32Ty, i32Ty, ptrTy});
       MlirModuleBuilder::declareExtern("__tsfg_rt_obj_get_scalar_gc112", i64Ty, {ptrTy, i32Ty});
       MlirModuleBuilder::declareExtern("__tsfg_rt_obj_set_scalar_gc112", voidTy, {ptrTy, i32Ty, i64Ty});
       MlirModuleBuilder::declareExtern("__tsfg_rt_obj_get_ref_gc112", ptrTy, {ptrTy, i32Ty});
@@ -703,6 +708,10 @@ void MlirModuleBuilder::declareRuntimeSymbols() {
                                        {ptrTy, ptrTy, i32Ty, i32Ty});
       MlirModuleBuilder::declareExtern("__tsfg_rt_packed_arr_set", voidTy,
                                        {ptrTy, ptrTy, i32Ty, i32Ty, i64Ty, i64Ty});
+      MlirModuleBuilder::declareExtern("__tsfg_rt_packed_arr_push", i32Ty,
+                                       {ptrTy, ptrTy, i32Ty, i64Ty, i64Ty});
+      MlirModuleBuilder::declareExtern("__tsfg_rt_packed_arr_pop", sysvPairTy,
+                                       {ptrTy, ptrTy, i32Ty});
       MlirModuleBuilder::declareExtern("__tsfg_rt_scratch_get_typed", i64Ty,
                                        {ptrTy, i64Ty, i32Ty, i32Ty});
       MlirModuleBuilder::declareExtern("__tsfg_rt_scratch_set_typed", voidTy,
@@ -710,6 +719,7 @@ void MlirModuleBuilder::declareRuntimeSymbols() {
       MlirModuleBuilder::declareExtern("__tsfg_rt_byte_op_fast", sysvPairTy,
                                        {ptrTy, i32Ty, i16Ty, i64Ty, i16Ty, i64Ty});
     }
+    MlirModuleBuilder::declareExtern("tsfg_rt_string_eq", i32Ty, {ptrTy, ptrTy});
     MlirModuleBuilder::declareExtern("memset", ptrTy, {ptrTy, i32Ty, usizeTy});
     declareScratchVecRuntimeSymbols(*this);
   }
@@ -847,59 +857,12 @@ void MlirModuleBuilder::emitTsfgRtStrEqHelper() {
   auto eqFn = mlir::func::FuncOp::create(b, loc, "tsfg_rt_str_eq_helper", fnTy);
   eqFn.setPrivate();
   auto *entry = eqFn.addEntryBlock();
-  auto *chkNull = new mlir::Block();
-  auto *chkLen = new mlir::Block();
-  auto *loopHdr = new mlir::Block();
-  auto *loopBody = new mlir::Block();
-  auto *retTrue = new mlir::Block();
-  auto *retFalse = new mlir::Block();
-  eqFn.getBody().push_back(chkNull);
-  eqFn.getBody().push_back(chkLen);
-  eqFn.getBody().push_back(loopHdr);
-  eqFn.getBody().push_back(loopBody);
-  eqFn.getBody().push_back(retTrue);
-  eqFn.getBody().push_back(retFalse);
-
   b.setInsertionPointToStart(entry);
-  mlir::Value eng = entry->getArgument(0);
   mlir::Value a = entry->getArgument(1);
   mlir::Value bStr = entry->getArgument(2);
-  auto aInt = ptrToPay(a);
-  auto bInt = ptrToPay(bStr);
-  auto samePtr = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::eq, aInt, bInt);
-  mlir::cf::CondBranchOp::create(b, loc, samePtr, retTrue, chkNull);
-
-  b.setInsertionPointToStart(chkNull);
-  auto aNull = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::eq, aInt, cI64(0));
-  auto bNull = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::eq, bInt, cI64(0));
-  auto anyNull = mlir::arith::OrIOp::create(b, loc, aNull, bNull);
-  mlir::cf::CondBranchOp::create(b, loc, anyNull, retFalse, chkLen);
-
-  b.setInsertionPointToStart(chkLen);
-  auto la = callRet("tsfg_rt_string_len", i32Ty, {a});
-  auto lb = callRet("tsfg_rt_string_len", i32Ty, {bStr});
-  auto lenEq = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::eq, la, lb);
-  auto idxSlot = mlir::LLVM::AllocaOp::create(b, loc, ptrTy, i32Ty, cI32(1), 4);
-  mlir::LLVM::StoreOp::create(b, loc, cI32(0), idxSlot);
-  mlir::cf::CondBranchOp::create(b, loc, lenEq, loopHdr, retFalse);
-
-  b.setInsertionPointToStart(loopHdr);
-  auto curI = mlir::LLVM::LoadOp::create(b, loc, i32Ty, idxSlot);
-  auto cont = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::ult, curI, la);
-  mlir::cf::CondBranchOp::create(b, loc, cont, loopBody, retTrue);
-
-  b.setInsertionPointToStart(loopBody);
-  auto ca = callRet("tsfg_rt_string_char_code_at", i32Ty, {eng, a, curI});
-  auto cb = callRet("tsfg_rt_string_char_code_at", i32Ty, {eng, bStr, curI});
-  auto chEq = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::eq, ca, cb);
-  auto nextI = mlir::arith::AddIOp::create(b, loc, curI, cI32(1));
-  mlir::LLVM::StoreOp::create(b, loc, nextI, idxSlot);
-  mlir::cf::CondBranchOp::create(b, loc, chEq, loopHdr, retFalse);
-
-  b.setInsertionPointToStart(retTrue);
-  mlir::func::ReturnOp::create(b, loc, mlir::ValueRange{cI1(true)});
-  b.setInsertionPointToStart(retFalse);
-  mlir::func::ReturnOp::create(b, loc, mlir::ValueRange{cI1(false)});
+  auto eq32 = callRet("tsfg_rt_string_eq", i32Ty, {a, bStr});
+  auto isEq = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::ne, eq32, cI32(0));
+  mlir::func::ReturnOp::create(b, loc, mlir::ValueRange{isEq});
 }
 
 void MlirModuleBuilder::emitStrictEqHelper() {
@@ -1369,10 +1332,16 @@ bool classifyStaticFieldTag(llvm::StringRef rawTy, bool &isScalarOut, uint16_t &
 void MlirModuleBuilder::computeWholeProgramTier5Facts(bool hasMixedTier) {
   compactClassLayouts.clear();
   compact16EligibleTypes.clear();
+  compact8EligibleTypes.clear();
+  instantiatedTypeIds.clear();
   allowCompact16Objects = false;
+  allObjectsCompact16 = false;
+  moduleUsesCompact8 = false;
   confirmedFieldTags.clear();
   progHasSetDeleteOrClear = false;
   progHasDynamicPropSet = false;
+  progHasParallelFor = false;
+  fnScratchParamsPairwiseDisjoint.assign(prog.functions.size(), false);
 
   std::set<std::string> spreadTypes;
   std::set<std::string> polymorphicPropNames;
@@ -1387,7 +1356,13 @@ void MlirModuleBuilder::computeWholeProgramTier5Facts(bool hasMixedTier) {
   auto markCAbiType = [&](llvm::StringRef ty) {
     for (auto arm : splitUnionArmsAot(stripNullish(ty.str()))) {
       arm = arm.trim();
-      if (!arm.empty()) cAbiTypes.insert(arm.str());
+      if (arm.empty()) continue;
+      if (const auto *td = prog.findType(arm)) {
+        if (td->kind == "class" || td->kind == "interface" || td->kind == "value" ||
+            td->kind == "struct_lit" || td->kind == "tuple") {
+          cAbiTypes.insert(arm.str());
+        }
+      }
     }
   };
   for (const auto &[_, targetId] : prog.exports) {
@@ -1411,7 +1386,16 @@ void MlirModuleBuilder::computeWholeProgramTier5Facts(bool hasMixedTier) {
       markCAbiType(e->type);
       for (const auto &a : e->args) if (a) markCAbiType(a->type);
     }
+    if (e->kind == "new") {
+      std::string nt = !e->name.empty() ? stripNullish(e->name) : stripNullish(e->type);
+      if (const auto *ntd = prog.findType(nt); ntd && ntd->numericTypeId >= 1) {
+        instantiatedTypeIds.insert(ntd->numericTypeId);
+      }
+    }
     if (e->kind == "object_lit") {
+      if (const auto *otd = prog.findType(stripNullish(e->type)); otd && otd->numericTypeId >= 1) {
+        instantiatedTypeIds.insert(otd->numericTypeId);
+      }
       if (1u + 2u * static_cast<uint32_t>(std::max<size_t>(e->props.size(), 1)) > 250u) {
         progHasHostOrOversizedObjLit = true;
       }
@@ -1432,9 +1416,15 @@ void MlirModuleBuilder::computeWholeProgramTier5Facts(bool hasMixedTier) {
         return;
       }
       const auto *rtd = prog.findType(eff);
-      if (!rtd || rtd->kind == "interface" || !rtd->baseClass.empty() ||
-          subclassesByBase.count(rtd->id) != 0 || !rtd->implementingClasses.empty()) {
+      if (!rtd || (rtd->kind != "class" && rtd->kind != "value") || !rtd->implementingClasses.empty() ||
+          interfaceImplTypes.count(rtd->id) != 0) {
         if (!propName.empty()) polymorphicPropNames.insert(propName.str());
+      } else if (!propName.empty()) {
+        bool foundInClass = false;
+        for (const auto &rf : rtd->fields) {
+          if (rf.name == propName) { foundInClass = true; break; }
+        }
+        if (!foundInClass) polymorphicPropNames.insert(propName.str());
       }
     };
     if (e->kind == "prop_get" || e->kind == "opt_prop") {
@@ -1469,7 +1459,220 @@ void MlirModuleBuilder::computeWholeProgramTier5Facts(bool hasMixedTier) {
     for (const auto &st : s.finallyBody) scanStmt(st);
   };
   for (const auto &fn : prog.functions) {
+    if (fn.kind == "ecs_system" || fn.ecsSystem.has_value()) progHasParallelFor = true;
     for (const auto &st : fn.body) scanStmt(st);
+  }
+  if (opts.aotProfile != AotProfile::ReleaseLto || hasMixedTier || progHasHostOrOversizedObjLit ||
+      !cAbiTypes.empty() || !opts.staticModulePrefix.empty()) {
+    instantiatedTypeIds.clear();
+  }
+  {
+    std::function<void(const HirExpr *)> chkParE = [&](const HirExpr *e) {
+      if (!e || progHasParallelFor) return;
+      if (e->kind == "parallel_for") { progHasParallelFor = true; return; }
+      chkParE(e->left.get()); chkParE(e->right.get()); chkParE(e->cond.get());
+      chkParE(e->thenExpr.get()); chkParE(e->elseExpr.get()); chkParE(e->receiver.get());
+      for (const auto &a : e->args) chkParE(a.get());
+      for (const auto &pr : e->props) chkParE(pr.value.get());
+    };
+    std::function<void(const HirStmt &)> chkParS = [&](const HirStmt &st) {
+      if (progHasParallelFor) return;
+      if (st.kind == "parallel_for") { progHasParallelFor = true; return; }
+      chkParE(st.expr.get()); chkParE(st.cond.get()); chkParE(st.update.get());
+      if (st.init) chkParS(*st.init);
+      for (const auto &x : st.thenStmts) chkParS(x);
+      for (const auto &x : st.elseStmts) chkParS(x);
+      for (const auto &x : st.body) chkParS(x);
+      for (const auto &cs : st.cases) { chkParE(cs.test.get()); for (const auto &x : cs.body) chkParS(x); }
+      for (const auto &x : st.catchBody) chkParS(x);
+      for (const auto &x : st.finallyBody) chkParS(x);
+    };
+    for (const auto &fn : prog.functions) {
+      for (const auto &st : fn.body) chkParS(st);
+    }
+  }
+
+  // Whole-program inductive fixed-point analysis proving pairwise disjointness of ScratchSpan
+  // parameters for internal non-escaped functions (e.g., `Queens#placeQueen`, `stepBoidsTick`,
+  // `evalAtimesU`, `sieveOnce`, `encodeSnapshotPacket`).
+  if (opts.optLevel >= 2 && opts.aotProfile != AotProfile::DevHotreload && !isPartialEmit && !hasMixedTier) {
+    std::set<std::string> externalFnIds;
+    for (const auto &[_, expId] : prog.exports) externalFnIds.insert(expId);
+    for (const auto &initId : prog.initOrder) externalFnIds.insert(initId);
+
+    const size_t nFns = prog.functions.size();
+    struct ScratchParamDesc {
+      size_t paramIdx;
+      bool isMutable;
+    };
+    std::vector<std::vector<ScratchParamDesc>> fnScratchParams(nFns);
+    std::vector<std::set<std::string>> fnFreshAllocConsts(nFns);
+    std::vector<std::map<std::string, size_t>> fnImmScratchParamByName(nFns);
+
+    auto collectConstAllocsAndShadowed = [&](const HirFunction &hf,
+                                             std::set<std::string> &freshConsts,
+                                             std::set<std::string> &redeclaredNames) {
+      std::map<std::string, int> declCounts;
+      std::set<std::string> candAllocs;
+      std::function<void(const HirStmt &)> walk = [&](const HirStmt &st) {
+        if ((st.kind == "var" || st.kind == "let" || st.kind == "const" || st.kind == "for_of") && !st.name.empty()) {
+          declCounts[st.name]++;
+          if (!st.mutableVar && !st.captured && isScratchSpanType(stripNullish(st.type)) &&
+              st.expr && st.expr->kind == "scratch_op" &&
+              (st.expr->op == "alloc_span" || st.expr->op == "alloc_read_span")) {
+            candAllocs.insert(st.name);
+          }
+        }
+        for (const auto &iv : st.iterVars) if (!iv.empty()) declCounts[iv]++;
+        if (st.kind == "try" && st.hasCatch && !st.catchVar.empty()) declCounts[st.catchVar]++;
+        if (st.init) walk(*st.init);
+        for (const auto &x : st.thenStmts) walk(x);
+        for (const auto &x : st.elseStmts) walk(x);
+        for (const auto &x : st.body) walk(x);
+        for (const auto &cs : st.cases) for (const auto &x : cs.body) walk(x);
+        for (const auto &x : st.catchBody) walk(x);
+        for (const auto &x : st.finallyBody) walk(x);
+      };
+      for (const auto &pm : hf.params) if (!pm.name.empty()) declCounts[pm.name]++;
+      for (const auto &st : hf.body) walk(st);
+      for (const auto &[nm, cnt] : declCounts) {
+        if (cnt > 1) redeclaredNames.insert(nm);
+      }
+      std::function<bool(const HirExpr *, llvm::StringRef)> exprMutatesOrEnvCaptures =
+          [&](const HirExpr *e, llvm::StringRef varName) -> bool {
+        if (!e) return false;
+        if (e->kind == "assign" && e->left && e->left->kind == "local" && e->left->name == varName) return true;
+        if (e->kind == "unary" && (e->op == "++" || e->op == "--") &&
+            e->left && e->left->kind == "local" && e->left->name == varName) {
+          return true;
+        }
+        if (e->kind == "env_var" && e->name == varName) return true;
+        if (exprMutatesOrEnvCaptures(e->left.get(), varName)) return true;
+        if (exprMutatesOrEnvCaptures(e->right.get(), varName)) return true;
+        if (exprMutatesOrEnvCaptures(e->cond.get(), varName)) return true;
+        if (exprMutatesOrEnvCaptures(e->thenExpr.get(), varName)) return true;
+        if (exprMutatesOrEnvCaptures(e->elseExpr.get(), varName)) return true;
+        if (exprMutatesOrEnvCaptures(e->receiver.get(), varName)) return true;
+        for (const auto &a : e->args) if (exprMutatesOrEnvCaptures(a.get(), varName)) return true;
+        for (const auto &pr : e->props) if (exprMutatesOrEnvCaptures(pr.value.get(), varName)) return true;
+        return false;
+      };
+      std::function<bool(const HirStmt &, llvm::StringRef)> stmtMutatesOrEnvCaptures =
+          [&](const HirStmt &st, llvm::StringRef varName) -> bool {
+        if (exprMutatesOrEnvCaptures(st.expr.get(), varName)) return true;
+        if (exprMutatesOrEnvCaptures(st.cond.get(), varName)) return true;
+        if (exprMutatesOrEnvCaptures(st.update.get(), varName)) return true;
+        if (st.init && stmtMutatesOrEnvCaptures(*st.init, varName)) return true;
+        for (const auto &x : st.thenStmts) if (stmtMutatesOrEnvCaptures(x, varName)) return true;
+        for (const auto &x : st.elseStmts) if (stmtMutatesOrEnvCaptures(x, varName)) return true;
+        for (const auto &x : st.body) if (stmtMutatesOrEnvCaptures(x, varName)) return true;
+        for (const auto &cs : st.cases) {
+          if (exprMutatesOrEnvCaptures(cs.test.get(), varName)) return true;
+          for (const auto &x : cs.body) if (stmtMutatesOrEnvCaptures(x, varName)) return true;
+        }
+        for (const auto &x : st.catchBody) if (stmtMutatesOrEnvCaptures(x, varName)) return true;
+        for (const auto &x : st.finallyBody) if (stmtMutatesOrEnvCaptures(x, varName)) return true;
+        return false;
+      };
+      for (const auto &nm : candAllocs) {
+        if (redeclaredNames.count(nm)) continue;
+        bool mutated = false;
+        for (const auto &st : hf.body) {
+          if (stmtMutatesOrEnvCaptures(st, nm)) { mutated = true; break; }
+        }
+        if (!mutated) freshConsts.insert(nm);
+      }
+    };
+
+    for (size_t fi = 0; fi < nFns; ++fi) {
+      const auto &hf = prog.functions[fi];
+      std::set<std::string> redeclared;
+      collectConstAllocsAndShadowed(hf, fnFreshAllocConsts[fi], redeclared);
+      for (size_t pi = 0; pi < hf.params.size(); ++pi) {
+        const auto &pm = hf.params[pi];
+        std::string pty = stripNullish(pm.type);
+        if (!isUnionType(pty) && isScratchSpanType(pty)) {
+          const bool isMut = llvm::StringRef(pty).trim().starts_with("ScratchSpan<");
+          fnScratchParams[fi].push_back({pi, isMut});
+          if (!pm.captured && pm.envSlot < 0 && !redeclared.count(pm.name) &&
+              !isVarAssignedOrCapturedInStmts(pm.name, hf.body)) {
+            fnImmScratchParamByName[fi][pm.name] = pi;
+          }
+        }
+      }
+      const uint32_t ufi = static_cast<uint32_t>(fi);
+      if (fnScratchParams[fi].size() >= 2 && hf.kind == "function" &&
+          shouldEmitFn(ufi) && !isVmTierFn(ufi) && !hasPatchRedirectSlot(ufi) &&
+          !escapedFnIndices.count(ufi) && !externalFnIds.count(hf.id)) {
+        fnScratchParamsPairwiseDisjoint[fi] = true;
+      }
+    }
+
+    bool fpChanged = true;
+    while (fpChanged) {
+      fpChanged = false;
+      for (size_t callerIdx = 0; callerIdx < nFns; ++callerIdx) {
+        const auto &callerFn = prog.functions[callerIdx];
+        const auto &freshSet = fnFreshAllocConsts[callerIdx];
+        const auto &paramMap = fnImmScratchParamByName[callerIdx];
+
+        std::function<void(const HirExpr *)> verifyCallsE = [&](const HirExpr *e) {
+          if (!e) return;
+          if (!e->target.empty()) {
+            auto tit = fnIdxById.find(e->target);
+            if (tit != fnIdxById.end() && fnScratchParamsPairwiseDisjoint[tit->second]) {
+              const size_t calleeIdx = tit->second;
+              bool siteOk = (e->kind == "call");
+              for (const auto &a : e->args) {
+                if (!a || a->kind == "spread") { siteOk = false; break; }
+              }
+              const auto &cParams = fnScratchParams[calleeIdx];
+              for (size_t a = 0; siteOk && a < cParams.size(); ++a) {
+                for (size_t bIdx = a + 1; siteOk && bIdx < cParams.size(); ++bIdx) {
+                  if (!cParams[a].isMutable && !cParams[bIdx].isMutable) continue;
+                  const size_t pa = cParams[a].paramIdx;
+                  const size_t pb = cParams[bIdx].paramIdx;
+                  if (pa >= e->args.size() || pb >= e->args.size()) { siteOk = false; break; }
+                  const HirExpr *ea = e->args[pa].get();
+                  const HirExpr *eb = e->args[pb].get();
+                  if (!ea || !eb || ea->kind != "local" || eb->kind != "local" || ea->name == eb->name) {
+                    siteOk = false;
+                    break;
+                  }
+                  const bool aFresh = freshSet.count(ea->name) != 0;
+                  const bool bFresh = freshSet.count(eb->name) != 0;
+                  const bool aParam = paramMap.count(ea->name) != 0;
+                  const bool bParam = paramMap.count(eb->name) != 0;
+                  if (aFresh && bFresh) continue;
+                  if ((aFresh && bParam) || (aParam && bFresh)) continue;
+                  if (aParam && bParam && fnScratchParamsPairwiseDisjoint[callerIdx]) continue;
+                  siteOk = false;
+                }
+              }
+              if (!siteOk) {
+                fnScratchParamsPairwiseDisjoint[calleeIdx] = false;
+                fpChanged = true;
+              }
+            }
+          }
+          verifyCallsE(e->left.get()); verifyCallsE(e->right.get()); verifyCallsE(e->cond.get());
+          verifyCallsE(e->thenExpr.get()); verifyCallsE(e->elseExpr.get()); verifyCallsE(e->receiver.get());
+          for (const auto &a : e->args) verifyCallsE(a.get());
+          for (const auto &pr : e->props) verifyCallsE(pr.value.get());
+        };
+        std::function<void(const HirStmt &)> verifyCallsS = [&](const HirStmt &st) {
+          verifyCallsE(st.expr.get()); verifyCallsE(st.cond.get()); verifyCallsE(st.update.get());
+          if (st.init) verifyCallsS(*st.init);
+          for (const auto &x : st.thenStmts) verifyCallsS(x);
+          for (const auto &x : st.elseStmts) verifyCallsS(x);
+          for (const auto &x : st.body) verifyCallsS(x);
+          for (const auto &cs : st.cases) { verifyCallsE(cs.test.get()); for (const auto &x : cs.body) verifyCallsS(x); }
+          for (const auto &x : st.catchBody) verifyCallsS(x);
+          for (const auto &x : st.finallyBody) verifyCallsS(x);
+        };
+        for (const auto &st : callerFn.body) verifyCallsS(st);
+      }
+    }
   }
 
   if (opts.optLevel < 2 || opts.aotProfile == AotProfile::DevHotreload || progHasDynamicPropSet) {
@@ -1547,6 +1750,7 @@ void MlirModuleBuilder::computeWholeProgramTier5Facts(bool hasMixedTier) {
     if (allTypesEligible) {
       for (const auto &td : prog.types) {
         if (td.kind == "class" || td.kind == "value" || td.kind == "struct_lit" || td.kind == "tuple") {
+          if (td.numericTypeId < 1) continue;
           if (!compact16EligibleTypes.count(td.id)) {
             allTypesEligible = false;
             break;
@@ -1557,82 +1761,276 @@ void MlirModuleBuilder::computeWholeProgramTier5Facts(bool hasMixedTier) {
     allObjectsCompact16 = allTypesEligible;
   }
 
-  for (const auto &td : prog.types) {
-    if (td.kind != "class" || td.numericTypeId <= 1 || td.fields.empty()) continue;
-    if (!td.baseClass.empty() || subclassesByBase.count(td.id) != 0 ||
-        !td.implementingClasses.empty() || interfaceImplTypes.count(td.id) != 0) {
-      continue;
+  // Closed-world single-inheritance CompactClassLayout synthesis:
+  // 1) Pure 0-field base/leaf classes get `{0, 0}` (`24B` CompactObj16) without padding siblings.
+  // 2) Every field-bearing root `R` (whose ancestors, if any, are all eligible 0-field classes)
+  //    processes its entire closed subtree `Tree(R)` all-or-nothing in topological order, preserving
+  //    inherited `(sSlot, eSlot)` prefixes and unifying `numScalars = maxFamilyScalars` across `Tree(R)`
+  //    so `16 + 8 * maxFamilyScalars + 8 * eSlot` is identical on base and every concrete subclass!
+  auto isEligibleCompactClassDecl = [&](const HirTypeDecl *c) -> bool {
+    return c && c->kind == "class" && c->numericTypeId > 1 &&
+           c->implementingClasses.empty() && interfaceImplTypes.count(c->id) == 0 &&
+           spreadTypes.count(c->id) == 0 && cAbiClosureTypes.count(c->id) == 0;
+  };
+  std::set<std::string> validEmptyFieldClasses;
+  bool emptySetGrew = true;
+  while (emptySetGrew) {
+    emptySetGrew = false;
+    for (const auto &td : prog.types) {
+      if (!td.fields.empty() || validEmptyFieldClasses.count(td.id) != 0) continue;
+      if (!isEligibleCompactClassDecl(&td)) continue;
+      if (!td.baseClass.empty() && validEmptyFieldClasses.count(td.baseClass) == 0) continue;
+      bool ctorPureEmpty = true;
+      if (!td.constructorId.empty()) {
+        const HirFunction *ctor = prog.findFunction(td.constructorId);
+        if (!ctor) continue;
+        for (const auto &st : ctor->body) {
+          if ((st.kind == "let" || st.kind == "const" || st.kind == "var") && !exprRefsThis(st.expr.get())) {
+            continue;
+          }
+          if (st.kind == "expr" && st.expr && st.expr->kind == "super_ctor") {
+            bool argRefsThis = false;
+            for (const auto &a : st.expr->args) if (exprRefsThis(a.get())) { argRefsThis = true; break; }
+            if (!argRefsThis) continue;
+          }
+          ctorPureEmpty = false;
+          break;
+        }
+      }
+      if (ctorPureEmpty) {
+        validEmptyFieldClasses.insert(td.id);
+        if (allowCompactLayout) {
+          compactClassLayouts[td.id] = CompactClassLayout{};
+        }
+        emptySetGrew = true;
+      }
     }
-    const HirFunction *ctor = !td.constructorId.empty() ? prog.findFunction(td.constructorId) : nullptr;
-    if (!ctor) continue;
+  }
 
-    std::set<std::string> initFields;
-    for (const auto &st : ctor->body) {
-      if ((st.kind == "let" || st.kind == "const" || st.kind == "var") && !exprRefsThis(st.expr.get())) {
-        continue;
-      }
-      if (st.kind == "expr" && st.expr) {
-        const HirExpr *ex = st.expr.get();
-        if (ex->kind == "prop_set" && (ex->op.empty() || ex->op == "=") &&
-            isThisReceiverExpr(ex->receiver.get()) && !exprRefsThis(ex->right.get())) {
-          initFields.insert(ex->name);
-          continue;
+  for (const auto &rootTd : prog.types) {
+    if (rootTd.fields.empty() || !isEligibleCompactClassDecl(&rootTd)) continue;
+    if (!rootTd.baseClass.empty() && validEmptyFieldClasses.count(rootTd.baseClass) == 0) continue;
+
+    // Collect closed subtree `Tree(rootTd)` in topological order (BFS from `rootTd`).
+    std::vector<const HirTypeDecl *> tree;
+    tree.push_back(&rootTd);
+    bool treeEligible = true;
+    for (size_t qi = 0; qi < tree.size() && treeEligible; ++qi) {
+      const HirTypeDecl *cur = tree[qi];
+      auto sit = subclassesByBase.find(cur->id);
+      if (sit == subclassesByBase.end()) continue;
+      for (const auto &subId : sit->second) {
+        const HirTypeDecl *subTd = prog.findType(subId);
+        if (!isEligibleCompactClassDecl(subTd) || subTd->fields.empty()) {
+          treeEligible = false;
+          break;
         }
-        if (ex->kind == "assign" && (ex->op.empty() || ex->op == "=") &&
-            ex->left && ex->left->kind == "prop_get" &&
-            isThisReceiverExpr(ex->left->receiver.get()) && !exprRefsThis(ex->right.get())) {
-          initFields.insert(ex->left->name);
-          continue;
+        if (std::find(tree.begin(), tree.end(), subTd) == tree.end()) {
+          tree.push_back(subTd);
         }
       }
-      break;
     }
-    bool allInit = true;
-    int32_t maxIdx = -1;
-    for (const auto &f : td.fields) {
-      if (f.index < 0 || !initFields.count(f.name)) {
-        allInit = false;
+    if (!treeEligible || tree.size() > 64) continue;
+
+    std::map<std::string, std::set<std::string>> classInitFields;
+    std::map<std::string, bool> ctorPureNoPostEscape;
+    std::map<std::string, CompactClassLayout> pendingLayouts;
+    std::map<std::string, std::map<int32_t, std::pair<uint16_t, uint16_t>>> pendingTags;
+    uint32_t maxFamilyScalars = 0;
+    uint32_t maxFamilyEdges = 0;
+
+    for (const HirTypeDecl *c : tree) {
+      const HirFunction *ctor = !c->constructorId.empty() ? prog.findFunction(c->constructorId) : nullptr;
+      if (!ctor) { treeEligible = false; break; }
+
+      const bool hasFieldParent = (c != &rootTd);
+      const HirTypeDecl *parentTd = hasFieldParent ? prog.findType(c->baseClass) : nullptr;
+      if (hasFieldParent && (!parentTd || pendingLayouts.find(parentTd->id) == pendingLayouts.end())) {
+        treeEligible = false;
         break;
       }
-      if (f.index > maxIdx) maxIdx = f.index;
-    }
-    if (!allInit || maxIdx < 0 || maxIdx > 128) continue;
 
-    const size_t slotLen = static_cast<size_t>(maxIdx + 1);
-    CompactClassLayout layout;
-    layout.fieldToScalarSlot.assign(slotLen, -1);
-    layout.fieldToEdgeSlot.assign(slotLen, -1);
-    layout.fieldFixedTag.assign(slotLen, 0);
-    layout.fieldNullishTag.assign(slotLen, TAG_UNDEF);
+      std::set<std::string> initFields;
+      bool sawPostInitStmt = false;
+      bool sawSuperCtor = !hasFieldParent;
+      for (const auto &st : ctor->body) {
+        if ((st.kind == "let" || st.kind == "const" || st.kind == "var") && !exprRefsThis(st.expr.get())) {
+          continue;
+        }
+        if (st.kind == "expr" && st.expr) {
+          const HirExpr *ex = st.expr.get();
+          if (ex->kind == "super_ctor") {
+            bool argRefsThis = false;
+            for (const auto &a : ex->args) if (exprRefsThis(a.get())) { argRefsThis = true; break; }
+            if (!argRefsThis) {
+              if (hasFieldParent) {
+                const bool addsNewFields = c->fields.size() > parentTd->fields.size();
+                if (addsNewFields && !ctorPureNoPostEscape[parentTd->id]) {
+                  sawPostInitStmt = true;
+                  break;
+                }
+                const auto &pInits = classInitFields[parentTd->id];
+                initFields.insert(pInits.begin(), pInits.end());
+                if (!ctorPureNoPostEscape[parentTd->id]) sawPostInitStmt = true;
+                sawSuperCtor = true;
+              }
+              continue;
+            }
+          }
+          if (ex->kind == "prop_set" && (ex->op.empty() || ex->op == "=") &&
+              isThisReceiverExpr(ex->receiver.get()) && !exprRefsThis(ex->right.get())) {
+            initFields.insert(ex->name);
+            continue;
+          }
+          if (ex->kind == "assign" && (ex->op.empty() || ex->op == "=") &&
+              ex->left && ex->left->kind == "prop_get" &&
+              isThisReceiverExpr(ex->left->receiver.get()) && !exprRefsThis(ex->right.get())) {
+            initFields.insert(ex->left->name);
+            continue;
+          }
+        }
+        sawPostInitStmt = true;
+        break;
+      }
+      if (!sawSuperCtor) { treeEligible = false; break; }
 
-    bool allFieldsClassified = true;
-    bool anyPolyField = false;
-    std::vector<bool> seenIdx(slotLen, false);
-    for (const auto &f : td.fields) {
-      if (polymorphicPropNames.count(f.name)) anyPolyField = true;
-      bool isScalar = false;
-      uint16_t fixedTag = 0;
-      uint16_t nullishTag = TAG_UNDEF;
-      if (!classifyStaticFieldTag(f.type, isScalar, fixedTag, nullishTag)) {
-        allFieldsClassified = false;
-        continue;
+      bool allInit = true;
+      int32_t maxIdx = -1;
+      for (const auto &f : c->fields) {
+        if (f.index < 0 || !initFields.count(f.name) || polymorphicPropNames.count(f.name)) {
+          allInit = false;
+          break;
+        }
+        if (f.index > maxIdx) maxIdx = f.index;
       }
-      seenIdx[static_cast<size_t>(f.index)] = true;
-      confirmedFieldTags[td.id][f.index] = {fixedTag, nullishTag};
-      layout.fieldFixedTag[static_cast<size_t>(f.index)] = fixedTag;
-      layout.fieldNullishTag[static_cast<size_t>(f.index)] = nullishTag;
-      if (isScalar) {
-        layout.fieldToScalarSlot[static_cast<size_t>(f.index)] = static_cast<int32_t>(layout.numScalars++);
-      } else {
-        layout.fieldToEdgeSlot[static_cast<size_t>(f.index)] = static_cast<int32_t>(layout.numEdges++);
+      if (!allInit || maxIdx < 0 || maxIdx > 128) { treeEligible = false; break; }
+
+      const size_t slotLen = static_cast<size_t>(maxIdx + 1);
+      CompactClassLayout layout;
+      layout.fieldToScalarSlot.assign(slotLen, -1);
+      layout.fieldToEdgeSlot.assign(slotLen, -1);
+      layout.fieldFixedTag.assign(slotLen, 0);
+      layout.fieldNullishTag.assign(slotLen, TAG_UNDEF);
+
+      size_t parentSlotLen = 0;
+      if (hasFieldParent) {
+        const auto &pl = pendingLayouts[parentTd->id];
+        parentSlotLen = pl.fieldToScalarSlot.size();
+        if (parentSlotLen > slotLen) { treeEligible = false; break; }
+        layout.numScalars = pl.numScalars;
+        layout.numEdges = pl.numEdges;
+        for (size_t k = 0; k < parentSlotLen; ++k) {
+          layout.fieldToScalarSlot[k] = pl.fieldToScalarSlot[k];
+          layout.fieldToEdgeSlot[k] = pl.fieldToEdgeSlot[k];
+          layout.fieldFixedTag[k] = pl.fieldFixedTag[k];
+          layout.fieldNullishTag[k] = pl.fieldNullishTag[k];
+        }
+      }
+
+      std::vector<bool> seenIdx(slotLen, false);
+      bool fieldsOk = true;
+      // Sort fields by index so slot assignment is deterministic regardless of declaration vector order.
+      std::vector<const HirField *> sortedFields;
+      sortedFields.reserve(c->fields.size());
+      for (const auto &f : c->fields) sortedFields.push_back(&f);
+      std::sort(sortedFields.begin(), sortedFields.end(),
+                [](const HirField *a, const HirField *b) { return a->index < b->index; });
+
+      for (const HirField *fp : sortedFields) {
+        const auto &f = *fp;
+        const size_t idx = static_cast<size_t>(f.index);
+        if (idx >= slotLen || seenIdx[idx]) { fieldsOk = false; break; }
+        bool isScalar = false;
+        uint16_t fixedTag = 0;
+        uint16_t nullishTag = TAG_UNDEF;
+        if (!classifyStaticFieldTag(f.type, isScalar, fixedTag, nullishTag)) {
+          fieldsOk = false;
+          break;
+        }
+        seenIdx[idx] = true;
+        pendingTags[c->id][f.index] = {fixedTag, nullishTag};
+        if (idx < parentSlotLen) {
+          // Must match parent prefix identically!
+          bool pMatchName = false;
+          for (const auto &pf : parentTd->fields) {
+            if (pf.index == f.index && pf.name == f.name) { pMatchName = true; break; }
+          }
+          const bool wasScalar = (layout.fieldToScalarSlot[idx] >= 0);
+          if (!pMatchName || wasScalar != isScalar ||
+              layout.fieldFixedTag[idx] != fixedTag || layout.fieldNullishTag[idx] != nullishTag) {
+            fieldsOk = false;
+            break;
+          }
+        } else {
+          layout.fieldFixedTag[idx] = fixedTag;
+          layout.fieldNullishTag[idx] = nullishTag;
+          if (isScalar) {
+            layout.fieldToScalarSlot[idx] = static_cast<int32_t>(layout.numScalars++);
+          } else {
+            layout.fieldToEdgeSlot[idx] = static_cast<int32_t>(layout.numEdges++);
+          }
+        }
+      }
+      for (size_t k = 0; k < slotLen; ++k) {
+        if (!seenIdx[k]) fieldsOk = false;
+      }
+      if (!fieldsOk || layout.numScalars > 250u || layout.numEdges > 250u) {
+        treeEligible = false;
+        break;
+      }
+      if (layout.numScalars > maxFamilyScalars) maxFamilyScalars = layout.numScalars;
+      if (layout.numEdges > maxFamilyEdges) maxFamilyEdges = layout.numEdges;
+      classInitFields[c->id] = std::move(initFields);
+      ctorPureNoPostEscape[c->id] = !sawPostInitStmt;
+      pendingLayouts[c->id] = std::move(layout);
+    }
+
+    if (!treeEligible || maxFamilyScalars > 250u || maxFamilyEdges > 250u) continue;
+
+    for (const HirTypeDecl *c : tree) {
+      for (const auto &[fIdx, tagPair] : pendingTags[c->id]) {
+        confirmedFieldTags[c->id][fIdx] = tagPair;
+      }
+      if (allowCompactLayout) {
+        auto &ly = pendingLayouts[c->id];
+        if (tree.size() > 1) {
+          ly.numScalars = maxFamilyScalars;
+        }
+        compactClassLayouts[c->id] = std::move(ly);
       }
     }
-    for (size_t k = 0; k < slotLen; ++k) {
-      if (!seenIdx[k]) allFieldsClassified = false;
-    }
-    if (allowCompactLayout && allFieldsClassified && !anyPolyField &&
-        !spreadTypes.count(td.id) && !cAbiClosureTypes.count(td.id)) {
-      compactClassLayouts[td.id] = std::move(layout);
+  }
+
+  if (opts.aotProfile == AotProfile::ReleaseLto && allowCompact16Objects &&
+      !hasMixedTier && opts.staticModulePrefix.empty()) {
+    for (const auto &td : prog.types) {
+      if (!compact16EligibleTypes.count(td.id)) continue;
+      if (td.numericTypeId < 1 || td.numericTypeId > 0xFFFF) continue;
+      std::vector<const HirTypeDecl *> descs;
+      collectAllDescendants(td.id, descs);
+      bool famC8 = true;
+      for (const auto *d : descs) {
+        if (!d || d->numericTypeId < 1 || d->numericTypeId > 0xFFFF || !compact16EligibleTypes.count(d->id)) {
+          famC8 = false;
+          break;
+        }
+        if (const auto *cl = findCompactClassLayout(d->id)) {
+          if (cl->numScalars > 15u || cl->numEdges > 15u) { famC8 = false; break; }
+        } else {
+          uint32_t maxSlots = std::max<uint32_t>(1u, static_cast<uint32_t>(d->fields.size()));
+          for (const auto &df : d->fields) {
+            if (df.index >= 0 && static_cast<uint32_t>(df.index + 1) > maxSlots) {
+              maxSlots = static_cast<uint32_t>(df.index + 1);
+            }
+          }
+          uint32_t nEd = isPureScalarZeroEdgesType(d) ? 0u : maxSlots;
+          if ((1u + 2u * maxSlots) > 15u || nEd > 15u) { famC8 = false; break; }
+        }
+      }
+      if (famC8) {
+        compact8EligibleTypes.insert(td.id);
+        moduleUsesCompact8 = true;
+      }
     }
   }
 }
@@ -1656,6 +2054,22 @@ bool MlirModuleBuilder::isCompact16Type(llvm::StringRef ownerType) const {
     const auto *td = prog.findType(arm);
     if (!td || td->kind == "interface") return false;
     if (!compact16EligibleTypes.count(td->id)) return false;
+    anyArm = true;
+  }
+  return anyArm;
+}
+
+bool MlirModuleBuilder::isCompact8Type(llvm::StringRef ownerType) const {
+  if (!allowCompact16Objects || compact8EligibleTypes.empty()) return false;
+  std::string clean = stripNullish(ownerType.trim().str());
+  if (clean.empty() || isDynamicTypeAot(clean)) return false;
+  bool anyArm = false;
+  for (auto arm : splitUnionArmsAot(clean)) {
+    arm = arm.trim();
+    if (arm.empty() || arm == "null" || arm == "undefined" || arm == "void") continue;
+    const auto *td = prog.findType(arm);
+    if (!td || td->kind == "interface") return false;
+    if (!compact8EligibleTypes.count(td->id)) return false;
     anyArm = true;
   }
   return anyArm;
@@ -1708,11 +2122,15 @@ void FnLowerer::emitOptimizedObjFieldSet(mlir::Value objPtr, int32_t fieldIndex,
       }
     }
   }
-  const bool useC16 = mb.isCompact16Type(ownerType);
+  const bool useC8 = mb.isCompact8Type(ownerType);
+  const bool useC16 = !useC8 && mb.isCompact16Type(ownerType);
   if (const auto *cl = mb.findCompactClassLayout(ownerType)) {
-    const int32_t hdrBytes = useC16 ? 16 : 112;
-    const char *setScSym = useC16 ? "__tsfg_rt_obj_set_scalar_compact16" : "__tsfg_rt_obj_set_scalar_direct";
-    const char *setRefSym = useC16 ? "__tsfg_rt_obj_set_ref_compact16" : "__tsfg_rt_obj_set_ref_direct";
+    const bool clC8 = useC8 && cl->numScalars <= 15u && cl->numEdges <= 15u;
+    const int32_t hdrBytes = clC8 ? 8 : ((useC16 || useC8) ? 16 : 112);
+    const char *setScSym = clC8 ? "__tsfg_rt_obj_set_scalar_compact8"
+                                : ((useC16 || useC8) ? "__tsfg_rt_obj_set_scalar_compact16" : "__tsfg_rt_obj_set_scalar_direct");
+    const char *setRefSym = clC8 ? "__tsfg_rt_obj_set_ref_compact8"
+                                 : ((useC16 || useC8) ? "__tsfg_rt_obj_set_ref_compact16" : "__tsfg_rt_obj_set_ref_direct");
     if (fieldIndex >= 0 && static_cast<size_t>(fieldIndex) < cl->fieldToScalarSlot.size()) {
       int32_t sSlot = cl->fieldToScalarSlot[static_cast<size_t>(fieldIndex)];
       if (sSlot >= 0) {
@@ -1733,9 +2151,12 @@ void FnLowerer::emitOptimizedObjFieldSet(mlir::Value objPtr, int32_t fieldIndex,
   int32_t exactTotalFields = -1;
   const bool directFast = mb.useLinuxX64FastIntrinsics() &&
                           mb.isConfirmedValidFieldSlot(ownerType, fieldIndex, fieldName, exactTotalFields);
-  const char *dirSetScSym = useC16 ? "__tsfg_rt_obj_set_scalar_compact16" : "__tsfg_rt_obj_set_scalar_direct";
-  const char *dirSetRefSym = useC16 ? "__tsfg_rt_obj_set_ref_compact16" : "__tsfg_rt_obj_set_ref_direct";
-  const int32_t dirEdgeBase = useC16 ? 24 : 120;
+  const bool dirC8 = useC8 && exactTotalFields > 0 && (1 + 2 * exactTotalFields) <= 15;
+  const char *dirSetScSym = dirC8 ? "__tsfg_rt_obj_set_scalar_compact8"
+                                  : ((useC16 || useC8) ? "__tsfg_rt_obj_set_scalar_compact16" : "__tsfg_rt_obj_set_scalar_direct");
+  const char *dirSetRefSym = dirC8 ? "__tsfg_rt_obj_set_ref_compact8"
+                                   : ((useC16 || useC8) ? "__tsfg_rt_obj_set_ref_compact16" : "__tsfg_rt_obj_set_ref_direct");
+  const int32_t dirEdgeBase = dirC8 ? 16 : ((useC16 || useC8) ? 24 : 120);
   auto t64 = mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i64Ty, v.tag);
   if (directFast) {
     mb.callVoid(dirSetScSym, {objPtr, mb.cI32(1 + 2 * fieldIndex), t64});
@@ -1765,7 +2186,8 @@ BoxedVal FnLowerer::emitObjFieldGet(mlir::Value objPtr, int32_t fieldIndex, llvm
     std::string cleanOw = stripNullish(ownerType.trim().str());
     if (!cleanOw.empty() && !isUnionType(cleanOw)) {
       if (const auto *td = mb.prog.findType(cleanOw)) {
-        if (td->baseClass.empty() && mb.subclassesByBase.count(td->id) == 0 && td->implementingClasses.empty()) {
+        if ((td->baseClass.empty() && mb.subclassesByBase.count(td->id) == 0 && td->implementingClasses.empty()) ||
+            mb.findCompactClassLayout(cleanOw) != nullptr) {
           for (const auto &f : td->fields) {
             if (f.name == fieldName && f.index >= 0) { fieldIndex = f.index; break; }
           }
@@ -1773,11 +2195,15 @@ BoxedVal FnLowerer::emitObjFieldGet(mlir::Value objPtr, int32_t fieldIndex, llvm
       }
     }
   }
-  const bool useC16 = mb.isCompact16Type(ownerType);
+  const bool useC8 = mb.isCompact8Type(ownerType);
+  const bool useC16 = !useC8 && mb.isCompact16Type(ownerType);
   if (const auto *cl = mb.findCompactClassLayout(ownerType)) {
-    const int32_t hdrBytes = useC16 ? 16 : 112;
-    const char *getScSym = useC16 ? "__tsfg_rt_obj_get_scalar_compact16" : "__tsfg_rt_obj_get_scalar_direct";
-    const char *getRefSym = useC16 ? "__tsfg_rt_obj_get_ref_compact16" : "__tsfg_rt_obj_get_ref_direct";
+    const bool clC8 = useC8 && cl->numScalars <= 15u && cl->numEdges <= 15u;
+    const int32_t hdrBytes = clC8 ? 8 : ((useC16 || useC8) ? 16 : 112);
+    const char *getScSym = clC8 ? "__tsfg_rt_obj_get_scalar_compact8"
+                                : ((useC16 || useC8) ? "__tsfg_rt_obj_get_scalar_compact16" : "__tsfg_rt_obj_get_scalar_direct");
+    const char *getRefSym = clC8 ? "__tsfg_rt_obj_get_ref_compact8"
+                                 : ((useC16 || useC8) ? "__tsfg_rt_obj_get_ref_compact16" : "__tsfg_rt_obj_get_ref_direct");
     if (fieldIndex >= 0 && static_cast<size_t>(fieldIndex) < cl->fieldToScalarSlot.size()) {
       int32_t sSlot = cl->fieldToScalarSlot[static_cast<size_t>(fieldIndex)];
       if (sSlot >= 0) {
@@ -1805,9 +2231,12 @@ BoxedVal FnLowerer::emitObjFieldGet(mlir::Value objPtr, int32_t fieldIndex, llvm
   int32_t exactTotalFields = -1;
   const bool directFast = mb.useLinuxX64FastIntrinsics() && fieldIndex >= 0 &&
                           mb.isConfirmedValidFieldSlot(ownerType, fieldIndex, fieldName, exactTotalFields);
-  const char *dirGetScSym = useC16 ? "__tsfg_rt_obj_get_scalar_compact16" : "__tsfg_rt_obj_get_scalar_direct";
-  const char *dirGetRefSym = useC16 ? "__tsfg_rt_obj_get_ref_compact16" : "__tsfg_rt_obj_get_ref_direct";
-  const int32_t dirEdgeBase = useC16 ? 24 : 120;
+  const bool dirC8 = useC8 && exactTotalFields > 0 && (1 + 2 * exactTotalFields) <= 15;
+  const char *dirGetScSym = dirC8 ? "__tsfg_rt_obj_get_scalar_compact8"
+                                  : ((useC16 || useC8) ? "__tsfg_rt_obj_get_scalar_compact16" : "__tsfg_rt_obj_get_scalar_direct");
+  const char *dirGetRefSym = dirC8 ? "__tsfg_rt_obj_get_ref_compact8"
+                                   : ((useC16 || useC8) ? "__tsfg_rt_obj_get_ref_compact16" : "__tsfg_rt_obj_get_ref_direct");
+  const int32_t dirEdgeBase = dirC8 ? 16 : ((useC16 || useC8) ? 24 : 120);
   auto loadAt = [&](int32_t idx) -> BoxedVal {
     const bool useDirect = directFast && (idx == fieldIndex);
     const char *getScalarSym = useDirect ? dirGetScSym : "tsfg_rt_obj_get_scalar";

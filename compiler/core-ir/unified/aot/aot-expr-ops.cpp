@@ -271,6 +271,18 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
         return {mb.cI16(TAG_U32), mb.i32ToPay(finalLen)};
       }
     }
+    if (e->kind != "opt_prop" && !e->optional && e->name == "length" &&
+        e->receiver && e->receiver->kind == "local" && !activeScratchSpanPtrs.empty()) {
+      std::string fastRecvTy = stripNullish(e->receiver->type);
+      if (isScratchSpanType(fastRecvTy)) {
+        if (const auto *vb = lookupBinding(e->receiver->name); vb && vb->bindingId != kInvalidBindingId) {
+          auto cit = activeScratchSpanPtrs.find(vb->bindingId);
+          if (cit != activeScratchSpanPtrs.end() && !cit->second.fallbackHandlePay && !cit->second.invalidOrOobTrapCode32) {
+            return {mb.cI16(TAG_U32), mb.i32ToPay(cit->second.len32)};
+          }
+        }
+      }
+    }
     BoxedVal rawRecv = lowerExpr(e->receiver.get());
     bool isOpt = (e->kind == "opt_prop" || e->optional);
     std::string recvBaseTy = e->receiver ? stripNullish(e->receiver->type) : "";
@@ -548,56 +560,7 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
             if (isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
             setCurrentDebugLoc(e->span);
             mlir::Value idx32 = mb.payToI32(idx.pay);
-            auto inB = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ult, idx32, cs.len32);
-            auto *okB = createBlock();
-            auto *trapB = createBlock();
-            if (cs.fallbackHandlePay) {
-              auto *mergeGetB = createBlock();
-              mergeGetB->addArgument(mb.i16Ty, loc());
-              mergeGetB->addArgument(mb.i64Ty, loc());
-              mlir::cf::CondBranchOp::create(mb.b, loc(), inB, okB, trapB);
-
-              mb.b.setInsertionPointToStart(trapB);
-              BoxedVal slowRes = lowerScratchSpanGet(*this, {mb.cI16(TAG_U64), cs.fallbackHandlePay},
-                                                     idx, fastRecvTy, idxExpr->type);
-              if (!isTerminated()) {
-                mlir::cf::BranchOp::create(mb.b, loc(), mergeGetB, mlir::ValueRange{slowRes.tag, slowRes.pay});
-              }
-
-              mb.b.setInsertionPointToStart(okB);
-              ElidedViewCtx tmpCtx;
-              tmpCtx.elemType = e->type;
-              tmpCtx.hoistedDataPtr = cs.dataPtr;
-              BoxedVal fastRes = emitElidedSpanGet(tmpCtx, idx32, e->type);
-              mlir::cf::BranchOp::create(mb.b, loc(), mergeGetB, mlir::ValueRange{fastRes.tag, fastRes.pay});
-
-              mb.b.setInsertionPointToStart(mergeGetB);
-              return {mergeGetB->getArgument(0), mergeGetB->getArgument(1)};
-            }
-            mlir::cf::CondBranchOp::create(mb.b, loc(), inB, okB, trapB);
-            mb.b.setInsertionPointToStart(trapB);
-            emitSetTrap(RT_TRAP_BOUNDS);
-            mb.b.setInsertionPointToStart(okB);
-            ElidedViewCtx tmpCtx;
-            tmpCtx.elemType = e->type;
-            tmpCtx.hoistedDataPtr = cs.dataPtr;
-            BoxedVal fastRes = emitElidedSpanGet(tmpCtx, idx32, e->type);
-            if (!mb.currentFnFastMath && cs.nonEscapingFpBuffer) {
-              if (e->type == "f64" || e->type == "number") {
-                auto dv = mlir::arith::BitcastOp::create(mb.b, loc(), mb.f64Ty, fastRes.pay);
-                auto isNan = mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::UNO, dv, dv);
-                auto qnanD = mlir::arith::BitcastOp::create(mb.b, loc(), mb.f64Ty, mb.cI64(static_cast<int64_t>(0x7ff8000000000000ULL)));
-                auto cleanD = mlir::arith::SelectOp::create(mb.b, loc(), isNan, qnanD, dv);
-                fastRes.pay = mlir::arith::BitcastOp::create(mb.b, loc(), mb.i64Ty, cleanD);
-              } else if (e->type == "f32") {
-                auto fv = mlir::arith::BitcastOp::create(mb.b, loc(), mb.f32Ty, mb.payToI32(fastRes.pay));
-                auto isNan = mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::UNO, fv, fv);
-                auto qnanF = mlir::arith::BitcastOp::create(mb.b, loc(), mb.f32Ty, mb.cI32(static_cast<int32_t>(0x7fc00000U)));
-                auto cleanF = mlir::arith::SelectOp::create(mb.b, loc(), isNan, qnanF, fv);
-                fastRes.pay = mb.i32ToPay(mlir::arith::BitcastOp::create(mb.b, loc(), mb.i32Ty, cleanF));
-              }
-            }
-            return fastRes;
+            return emitCachedScratchLoad(*this, cs, idx32, e->type, fastRecvTy, idx, idxExpr->type);
           }
         }
       }
@@ -1033,9 +996,20 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
             mb.collectAllDescendants(implId, desc);
           }
         }
+        bool anyInstantiatedDesc = false;
+        if (!mb.instantiatedTypeIds.empty()) {
+          for (const auto *d : desc) {
+            if (d && d->kind != "interface" && mb.instantiatedTypeIds.count(d->numericTypeId)) {
+              anyInstantiatedDesc = true;
+              break;
+            }
+          }
+        }
         std::set<int64_t> seenTypeIds;
         for (const auto *d : desc) {
-          if (!d || d->kind == "interface" || !seenTypeIds.insert(d->numericTypeId).second) continue;
+          if (!d || d->kind == "interface") continue;
+          if (anyInstantiatedDesc && !mb.instantiatedTypeIds.count(d->numericTypeId)) continue;
+          if (!seenTypeIds.insert(d->numericTypeId).second) continue;
           // Resolve the effective method implementation on `d` (walking up `baseClass` if inherited).
           for (const HirTypeDecl *cur = d; cur != nullptr;
                cur = cur->baseClass.empty() ? nullptr : mb.prog.findType(cur->baseClass)) {

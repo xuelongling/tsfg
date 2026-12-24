@@ -264,7 +264,7 @@ fn promotePackedRefToBoxed(rt: *R06Runtime, arr_slot: *?*GcObject, val_pin: *?*G
     for (0..len) |k| {
         if (arr.edges[k]) |c| {
             arr.scalars[2 * k] = packMeta(values.TAG_REF, 0, 0);
-            arr.scalars[2 * k + 1] = c.id;
+            arr.scalars[2 * k + 1] = c.getExistingStableId();
         } else {
             arr.scalars[2 * k] = packMeta(values.TAG_NULL, 0, 0);
             arr.scalars[2 * k + 1] = 0;
@@ -315,7 +315,7 @@ fn writeArraySlot(rt: *R06Runtime, arr_slot: *?*GcObject, idx: usize, val: TsfgV
     arr.scalars[2 * idx] = packMeta(val.tag, val.flags, val.aux);
     if (val.isManaged()) {
         const child = val.asGcPtr();
-        arr.scalars[2 * idx + 1] = if (child) |c| c.id else 0;
+        arr.scalars[2 * idx + 1] = if (child) |c| c.getExistingStableId() else 0;
         try rt.gc.writeEdge(arr, idx, child);
     } else {
         arr.scalars[2 * idx + 1] = val.payload;
@@ -704,7 +704,7 @@ pub fn envSet(rt: *R06Runtime, env: *GcObject, depth: u16, slot_idx: u32, val: T
     cur.scalars[2 * i] = packMeta(val.tag, val.flags, val.aux);
     if (val.isManaged()) {
         const child = val.asGcPtr();
-        cur.scalars[2 * i + 1] = if (child) |c| c.id else 0;
+        cur.scalars[2 * i + 1] = if (child) |c| c.getExistingStableId() else 0;
         try rt.gc.writeEdge(cur, 1 + i, child);
     } else {
         cur.scalars[2 * i + 1] = val.payload;

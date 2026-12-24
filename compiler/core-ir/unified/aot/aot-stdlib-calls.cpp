@@ -68,10 +68,14 @@ BoxedVal FnLowerer::lowerStrOpExpr(const HirExpr *e) {
       auto neg = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, idx32, mb.cI32(0));
       auto ge = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::sge, idx32, len32);
       auto oob = mlir::arith::OrIOp::create(mb.b, loc(), neg, ge);
-      auto resSlot = rootVal(emitMakeStrLit(""), "string");
+      auto resSlot = allocLocalSlot("string");
+      auto *oobB = createBlock();
       auto *inB = createBlock();
       auto *doneB = createBlock();
-      mlir::cf::CondBranchOp::create(mb.b, loc(), oob, doneB, inB);
+      mlir::cf::CondBranchOp::create(mb.b, loc(), oob, oobB, inB);
+      mb.b.setInsertionPointToStart(oobB);
+      storeSlot(resSlot, emitMakeStrLit(""));
+      mlir::cf::BranchOp::create(mb.b, loc(), doneB);
       mb.b.setInsertionPointToStart(inB);
       auto end32 = mlir::arith::AddIOp::create(mb.b, loc(), idx32, mb.cI32(1));
       storeSlot(resSlot, emitStrSliceSlot(sSlot, idx32, end32));
@@ -856,12 +860,26 @@ BoxedVal FnLowerer::lowerMathOpExpr(const HirExpr *e) {
     return {mb.cI16(TAG_F64), mb.canonF64(res)};
   }
   if (e->op == "sqrt" && !e->args.empty()) {
+    std::function<bool(const HirExpr *)> isSyntacticallyNonNegFp = [&](const HirExpr *x) -> bool {
+      if (!x) return false;
+      if (x->kind == "binary" && x->op == "*" && x->left && x->right &&
+          x->left->kind == "var" && x->right->kind == "var" && x->left->name == x->right->name) {
+        return true;
+      }
+      if (x->kind == "binary" && x->op == "+" && x->left && x->right) {
+        return isSyntacticallyNonNegFp(x->left.get()) && isSyntacticallyNonNegFp(x->right.get());
+      }
+      return false;
+    };
     BoxedVal a = lowerExpr(e->args[0].get());
     auto d = extractMathF64(a, e->args[0] ? llvm::StringRef(e->args[0]->type) : llvm::StringRef("f64"));
-    auto isNeg = mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::OLT, d, cF64(0.0));
-    auto qnanF = mlir::arith::BitcastOp::create(
-        mb.b, loc(), mb.f64Ty, mb.cI64(static_cast<int64_t>(0x7ff8000000000000ULL))).getResult();
-    auto safeD = mlir::arith::SelectOp::create(mb.b, loc(), isNeg, qnanF, d).getResult();
+    mlir::Value safeD = d;
+    if (!isSyntacticallyNonNegFp(e->args[0].get())) {
+      auto isNeg = mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::OLT, d, cF64(0.0));
+      auto qnanF = mlir::arith::BitcastOp::create(
+          mb.b, loc(), mb.f64Ty, mb.cI64(static_cast<int64_t>(0x7ff8000000000000ULL))).getResult();
+      safeD = mlir::arith::SelectOp::create(mb.b, loc(), isNeg, qnanF, d).getResult();
+    }
     auto res = mlir::LLVM::SqrtOp::create(mb.b, loc(), mb.f64Ty, safeD).getResult();
     return {mb.cI16(TAG_F64), mb.canonF64(res)};
   }

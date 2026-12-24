@@ -40,6 +40,7 @@ pub fn getStats(handle: ?*anyopaque, out_stats: ?*TsfgEngineStats) bool {
     const dst = out_stats orelse return false;
     dst.* = .{};
     const eng = unwrapEngine(handle) orelse return false;
+    eng.rt.gc.flushAotNurseryAccounting();
     dst.gc_alloc_count = eng.rt.gc.next_id -| 1;
     dst.gc_heap_bytes = eng.rt.gc.stats.live_bytes;
     dst.gc_collection_count = eng.rt.gc.stats.minor_collections + eng.rt.gc.stats.major_collections;

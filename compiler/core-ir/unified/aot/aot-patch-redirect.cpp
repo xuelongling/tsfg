@@ -279,14 +279,17 @@ size_t estimateFullExpandExtraInsts(const llvm::Function &f) {
       if (cn == "tsfg_rt_alloc_obj" || cn == "tsfg_rt_alloc_array" ||
           cn == "tsfg_rt_alloc_packed_array" || cn == "tsfg_rt_array_push") {
         extra += 45;
-      } else if (cn == "__tsfg_rt_alloc_compact_obj") {
-        extra += 26;
+      } else if (cn == "__tsfg_rt_alloc_compact_obj" || cn == "__tsfg_rt_packed_arr_push") {
+        extra += 16;
+      } else if (cn == "__tsfg_rt_packed_arr_pop") {
+        extra += 14;
       } else if (cn == "tsfg_rt_array_get" || cn == "tsfg_rt_array_set") {
         extra += 38;
       } else if (cn.starts_with("tsfg_rt_map_") || cn.starts_with("tsfg_rt_set_")) {
         extra += 28;
       } else if (cn == "tsfg_rt_obj_set_ref" || cn == "__tsfg_rt_obj_set_ref_gc112" ||
-                 cn == "__tsfg_rt_obj_set_ref_compact16" || cn == "__tsfg_rt_obj_set_ref_direct") {
+                 cn == "__tsfg_rt_obj_set_ref_compact16" || cn == "__tsfg_rt_obj_set_ref_compact8" ||
+                 cn == "__tsfg_rt_obj_set_ref_direct") {
         extra += 12;
       } else if (cn == "tsfg_rt_fuel_step" || cn == "tsfg_rt_push_shadow_frame" ||
                  cn == "tsfg_rt_pop_shadow_frame" || cn == "tsfg_rt_obj_get_scalar" ||
@@ -312,8 +315,10 @@ size_t estimateNetInlineExtraInsts(const llvm::Function &f) {
       if (cn == "tsfg_rt_alloc_obj" || cn == "tsfg_rt_alloc_array" ||
           cn == "tsfg_rt_alloc_packed_array" || cn == "tsfg_rt_array_push") {
         extra += 32;
-      } else if (cn == "__tsfg_rt_alloc_compact_obj") {
-        extra += 18;
+      } else if (cn == "__tsfg_rt_alloc_compact_obj" || cn == "__tsfg_rt_packed_arr_push") {
+        extra += 12;
+      } else if (cn == "__tsfg_rt_packed_arr_pop") {
+        extra += 10;
       } else if (cn == "tsfg_rt_array_get" || cn == "tsfg_rt_array_set") {
         extra += 28;
       } else if (cn.starts_with("tsfg_rt_map_") || cn.starts_with("tsfg_rt_set_")) {
@@ -1384,8 +1389,8 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
   params.DefaultThreshold = 3500;
   params.HintThreshold = 4500;
   constexpr unsigned maxRounds = 6u;
-  constexpr size_t kMaxCallerInsts = 4096u;
-  constexpr unsigned kMaxInlinesPerCallerRound = 32u;
+  const size_t kMaxCallerInsts = (opts.aotProfile == AotProfile::ReleaseLto) ? 8192u : 4096u;
+  const unsigned kMaxInlinesPerCallerRound = (opts.aotProfile == AotProfile::ReleaseLto) ? 64u : 32u;
 
   auto getAC = [&](llvm::Function &f) -> llvm::AssumptionCache & {
     return fam.getResult<llvm::AssumptionAnalysis>(f);
@@ -1399,6 +1404,22 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
 
   for (unsigned round = 0; round < maxRounds; ++round) {
     bool roundChanged = false;
+
+    llvm::DenseMap<const llvm::Function *, unsigned> nonSelfCallSites;
+    llvm::DenseMap<const llvm::Function *, bool> fnHasSelfCall;
+    for (auto &f : llvmMod) {
+      if (f.isDeclaration()) continue;
+      for (auto &bb : f) {
+        for (auto &inst : bb) {
+          if (auto *cb = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+            if (auto *ce = cb->getCalledFunction(); ce && !ce->isDeclaration()) {
+              if (ce == &f) fnHasSelfCall[&f] = true;
+              else nonSelfCallSites[ce]++;
+            }
+          }
+        }
+      }
+    }
 
     llvm::SmallVector<std::pair<unsigned, llvm::Function *>, 32> order;
     for (auto &f : llvmMod) {

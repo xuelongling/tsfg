@@ -279,7 +279,11 @@ pub fn aotToVmThunk(
         vm_inst.limits.call_depth = saved_vm_max_depth;
     };
 
+    eng.rt.gc.flushAotNurseryAccounting();
+    eng.rt.gc.refreshAotNurseryLimit();
     const res = vm_inst.callFunctionInModuleReentrant(vm_mod, cell.local_fn_idx, call_args, limits, null);
+    eng.rt.gc.flushAotNurseryAccounting();
+    eng.rt.gc.refreshAotNurseryLimit();
     eng.aot.fuel = res.fuel_remaining;
     if (vm_inst.depth > 0) {
         vm_inst.fuel = eng.aot.fuel;
@@ -361,6 +365,12 @@ pub fn invokeNativeFnFromVm(
         eng.aot.max_depth = prev_max_depth;
     }
 
+    eng.rt.gc.flushAotNurseryAccounting();
+    eng.rt.gc.refreshAotNurseryLimit();
+    defer {
+        eng.rt.gc.flushAotNurseryAccounting();
+        eng.rt.gc.refreshAotNurseryLimit();
+    }
     const raw_env: ?*anyopaque = if (rooted.env_slot) |ep| ep else null;
     const rc = native_fn(eng, raw_env, rooted.ptr, @intCast(eff_args.len), &out_val);
     vm_inst.fuel = eng.aot.fuel;

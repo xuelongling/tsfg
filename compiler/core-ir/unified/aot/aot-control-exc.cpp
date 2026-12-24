@@ -1,3 +1,4 @@
+#include "../verify-scratch-vec.h"
 // SPDX-License-Identifier: MIT
 #include "aot-module-ctx.h"
 #include "aot-vec-scratch.h"
@@ -69,6 +70,32 @@ void FnLowerer::emitStoreToLValue(const HirExpr *lhs, BoxedVal v) {
                                           : emitElidedIndexI32(*elided, elidedOff);
       if (!isTerminated()) emitElidedSpanSet(*elided, idx32, v, lhs->type);
       return;
+    }
+    if (!activeScratchSpanPtrs.empty() && lhs->receiver && lhs->receiver->kind == "local") {
+      std::string fastRecvTy = stripNullish(lhs->receiver->type);
+      if (isScratchSpanType(fastRecvTy)) {
+        if (const auto *vb = lookupBinding(lhs->receiver->name); vb && vb->bindingId != kInvalidBindingId) {
+          auto cit = activeScratchSpanPtrs.find(vb->bindingId);
+          if (cit != activeScratchSpanPtrs.end()) {
+            const auto cs = cit->second;
+            BoxedVal idx = lowerExpr(idxExpr);
+            if (isTerminated()) return;
+            std::string idxTy = idxExpr ? idxExpr->type : "";
+            mlir::Value idx32 = (idxTy == "u32" || idxTy == "u16" || idxTy == "u8" ||
+                                 idxTy == "i32" || idxTy == "i16" || idxTy == "i8")
+                                    ? mb.payToI32(idx.pay)
+                                    : mb.payToI32(idx.pay);
+            if (idxTy != "u32" && idxTy != "u16" && idxTy != "u8" &&
+                idxTy != "i32" && idxTy != "i16" && idxTy != "i8") {
+              lowerScratchSpanSet(*this, loadSlot(*lookupLocal(lhs->receiver->name)), idx, v, fastRecvTy, idxTy);
+              return;
+            }
+            setCurrentDebugLoc(lhs->span);
+            emitCachedScratchStore(*this, cs, idx32, v);
+            return;
+          }
+        }
+      }
     }
     LocalSlot vSlot, recvSlot;
     vSlot = rootVal(v);
@@ -959,6 +986,67 @@ void FnLowerer::lowerStmts(const std::vector<HirStmt> &stmts) {
         pendingScratchSpans.clear();
       }
     }
+
+    // (d) Scope-level unboxed ByteReader / ByteWriter cursor binding over cached ScratchSpan<u8>
+    if (s.kind == "var" && !s.mutableVar && !s.captured && s.envSlot < 0 && !s.name.empty() &&
+        !activeScratchSpanPtrs.empty() && s.expr && s.expr->kind == "byte_op" &&
+        (s.expr->op == "reader_new" || s.expr->op == "writer_new") &&
+        s.expr->receiver && s.expr->receiver->kind == "local") {
+      const auto *curVb = lookupBinding(s.name);
+      const auto *backVb = lookupBinding(s.expr->receiver->name);
+      if (curVb && backVb && curVb->bindingId != kInvalidBindingId && backVb->bindingId != kInvalidBindingId) {
+        auto csIt = activeScratchSpanPtrs.find(backVb->bindingId);
+        if (csIt != activeScratchSpanPtrs.end() && csIt->second.elemKind == SCRATCH_ELEM_U8) {
+          bool onlyDirectOps = true;
+          std::function<void(const HirExpr *)> chkCurE = [&](const HirExpr *e) {
+            if (!e || !onlyDirectOps) return;
+            if (e->kind == "byte_op" && e->op != "reader_new" && e->op != "writer_new" && e->op != "write_utf8" &&
+                e->receiver && e->receiver->kind == "local" && e->receiver->name == s.name) {
+              for (const auto &a : e->args) {
+                if (!a) continue;
+                std::string at = stripNullish(a->type);
+                if (at.empty() || isDynamicTypeAot(at) || isUnionType(at) || !isScalarType(at) || at == "string") {
+                  onlyDirectOps = false;
+                  return;
+                }
+                chkCurE(a.get());
+              }
+              return;
+            }
+            if ((e->kind == "local" || e->kind == "env_var") && e->name == s.name) {
+              onlyDirectOps = false;
+              return;
+            }
+            chkCurE(e->left.get()); chkCurE(e->right.get()); chkCurE(e->cond.get());
+            chkCurE(e->thenExpr.get()); chkCurE(e->elseExpr.get()); chkCurE(e->receiver.get());
+            for (const auto &a : e->args) chkCurE(a.get());
+            for (const auto &pr : e->props) chkCurE(pr.value.get());
+          };
+          std::function<void(const HirStmt &)> chkCurS = [&](const HirStmt &st) {
+            if (!onlyDirectOps) return;
+            if (st.freshEnv || ((st.kind == "var" || st.kind == "let" || st.kind == "const" || st.kind == "for_of") && st.name == s.name)) {
+              onlyDirectOps = false;
+              return;
+            }
+            for (const auto &iv : st.iterVars) if (iv == s.name) { onlyDirectOps = false; return; }
+            if (st.kind == "try") { onlyDirectOps = false; return; }
+            chkCurE(st.expr.get()); chkCurE(st.cond.get()); chkCurE(st.update.get());
+            if (st.init) chkCurS(*st.init);
+            for (const auto &x : st.thenStmts) chkCurS(x);
+            for (const auto &x : st.elseStmts) chkCurS(x);
+            for (const auto &x : st.body) chkCurS(x);
+            for (const auto &cs : st.cases) { chkCurE(cs.test.get()); for (const auto &x : cs.body) chkCurS(x); }
+          };
+          for (size_t j = i + 1; onlyDirectOps && j < stmts.size(); ++j) {
+            if (stmtTreeMayAllocOrRewindScratchStmt(stmts[j], mb.prog)) { onlyDirectOps = false; break; }
+            chkCurS(stmts[j]);
+          }
+          if (onlyDirectOps) {
+            bindPostNewByteCursorPtr(*this, curVb->bindingId, csIt->second, s.expr->op == "writer_new");
+          }
+        }
+      }
+    }
   }
 }
 
@@ -1153,10 +1241,24 @@ bool FnLowerer::build() {
 
   emitFuelCheck(1);
 
-  // Interprocedural `ScratchSpan<T>` / `ReadScratchSpan<T>` parameter unpacking (`T6-2` + `T6-3`):
+  if (fn.needsEnv) {
+    uint32_t nSlots = static_cast<uint32_t>(std::max<size_t>(fn.ownEnvSlots.size(), 1));
+    auto parentEnv = loadEnvArgPtr();
+    auto envObj = mb.callRet("tsfg_rt_alloc_env", mb.ptrTy,
+                             {engArg, mb.cI32(nSlots), parentEnv});
+    emitCheckTrapOrExc();
+    storeSlot(ownEnvLocal, {mb.cI16(TAG_REF), mb.ptrToPay(envObj)});
+    for (const auto &p : fn.params) {
+      if (p.captured && p.envSlot >= 0) {
+        if (const auto *s = lookupLocal(p.name)) emitEnvStore(0, p.envSlot, loadSlot(*s), true);
+      }
+    }
+  }
+
+  // Interprocedural `ScratchSpan<T>` / `ReadScratchSpan<T>` parameter unpacking (`T6-2` + `R12-1`):
   // When `fn.body` never allocates or rewinds the scratch arena, unpack parameter handles into
-  // `{dataPtr, len32}` SSA registers once at entry with zero false traps on unused handles!
-  if (!fn.needsEnv && nParams > 0 && mb.useLinuxX64FastIntrinsics()) {
+  // `{dataPtr, len32}` SSA registers once at entry with pairwise `!noalias` scopes and terminal OOB traps!
+  if (nParams > 0 && mb.useLinuxX64FastIntrinsics()) {
     size_t scratchParamCnt = 0;
     for (size_t i = 0; i < nParams; ++i) {
       std::string pty = stripNullish(fn.params[i].type);
@@ -1171,7 +1273,15 @@ bool FnLowerer::build() {
         }
       }
       if (!bodyTouchesScratch) {
-        const bool singleSpanNoAlias = (scratchParamCnt == 1);
+        const bool pairwiseDisjoint =
+            (scratchParamCnt == 1) ||
+            (fnIdx < mb.fnScratchParamsPairwiseDisjoint.size() && mb.fnScratchParamsPairwiseDisjoint[fnIdx]);
+        const bool strictInternalTyped =
+            buildingUnboxedBody && (fnIdx < mb.fnScratchParamsPairwiseDisjoint.size() &&
+                                    (mb.fnScratchParamsPairwiseDisjoint[fnIdx] ||
+                                     (!mb.escapedFnIndices.count(fnIdx) && fn.kind == "function")));
+        const int32_t paramDomId = static_cast<int32_t>(mb.nextNoAliasLoopDomId++);
+        int32_t paramSlotSeq = 0;
         for (size_t i = 0; i < nParams; ++i) {
           const auto &pm = fn.params[i];
           std::string pty = stripNullish(pm.type);
@@ -1179,23 +1289,16 @@ bool FnLowerer::build() {
           const auto *vb = lookupBinding(pm.name);
           const auto *sl = lookupLocal(pm.name);
           if (vb && vb->isConst && sl) {
-            bindParamScratchSpanPtr(*this, vb->bindingId, loadSlot(*sl), pm.type, singleSpanNoAlias);
+            const int32_t seq = pairwiseDisjoint ? (paramSlotSeq++) : 0;
+            bindParamScratchSpanPtr(*this, vb->bindingId, loadSlot(*sl), pm.type,
+                                    paramDomId, seq, strictInternalTyped);
+            if (!pairwiseDisjoint) {
+              // Shared slotSeq=0 gives noalias vs fuel/trap/gc_ctrl/scratch_meta, not vs other ScratchSpan params
+              activeScratchSpanPtrs[vb->bindingId].noAliasDomId = -1;
+              activeScratchSpanPtrs[vb->bindingId].noAliasSlotSeq = -1;
+            }
           }
         }
-      }
-    }
-  }
-
-  if (fn.needsEnv) {
-    uint32_t nSlots = static_cast<uint32_t>(std::max<size_t>(fn.ownEnvSlots.size(), 1));
-    auto parentEnv = loadEnvArgPtr();
-    auto envObj = mb.callRet("tsfg_rt_alloc_env", mb.ptrTy,
-                             {engArg, mb.cI32(nSlots), parentEnv});
-    emitCheckTrapOrExc();
-    storeSlot(ownEnvLocal, {mb.cI16(TAG_REF), mb.ptrToPay(envObj)});
-    for (const auto &p : fn.params) {
-      if (p.captured && p.envSlot >= 0) {
-        if (const auto *s = lookupLocal(p.name)) emitEnvStore(0, p.envSlot, loadSlot(*s), true);
       }
     }
   }

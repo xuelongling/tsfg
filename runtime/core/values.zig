@@ -216,11 +216,11 @@ fn normalizeFloatBitsForKey(f: f64) u64 {
 /// Stable SameValueZero hash invariant across moving young-gen GC.
 pub fn hashTsfgVal(v: TsfgVal) u64 {
     if (v.tag == TAG_STRING) {
-        if (v.asGcPtr()) |obj| return obj.aux_u64;
+        if (v.asGcPtr()) |obj| return string_ops.stringHash(obj);
         return hashU64(TAG_STRING);
     }
     if (v.isManaged()) {
-        if (v.asGcPtr()) |obj| return hashU64(obj.id ^ (@as(u64, v.tag) << 56));
+        if (v.asGcPtr()) |obj| return hashU64(obj.getExistingStableId() ^ (@as(u64, v.tag) << 56));
         return hashU64(v.tag);
     }
     if (isNumericTag(v.tag)) {
@@ -276,7 +276,10 @@ pub fn sameValueZero(a: TsfgVal, b: TsfgVal) bool {
     if (a.isManaged()) {
         const ao = a.asGcPtr() orelse return b.asGcPtr() == null;
         const bo = b.asGcPtr() orelse return false;
-        return ao.id == bo.id;
+        if (ao == bo) return true;
+        const aid = ao.getExistingStableId();
+        const bid = bo.getExistingStableId();
+        return aid != 0 and aid == bid;
     }
     return a.payload == b.payload;
 }

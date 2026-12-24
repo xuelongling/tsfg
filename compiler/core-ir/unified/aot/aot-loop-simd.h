@@ -11,6 +11,7 @@
 #include <vector>
 
 namespace llvm {
+class Function;
 class Module;
 class TargetMachine;
 } // namespace llvm
@@ -115,6 +116,8 @@ void annotateProvenNoAliasMetadata(const HirProgram &prog, llvm::Module &llvmMod
 // `IndVarSimplify`, `LoopVectorize`, `SLPVectorizer`, `InstCombine`, `GVN`, `SimplifyCFG`, `ADCE`)
 // with zero fast-math flags, zero reassociation, and zero FMA contraction.
 // `tm` may be null when emitting wasm32 LLVM IR on an x86-only MLIR SDK build.
+void expandNoAliasViewPtrMarkers(llvm::Module &llvmMod);
+void mergeAndCompactShadowFramesInFn(llvm::Function &F);
 void optimizePreInlineRuntimeCalls(llvm::Module &llvmMod, bool coalesceFuel);
 bool runStrictLoopSimdOptPipeline(llvm::Module &llvmMod, llvm::TargetMachine *tm,
                                   const AotEmitOptions &opts,

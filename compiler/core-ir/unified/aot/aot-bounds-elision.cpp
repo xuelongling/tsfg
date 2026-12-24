@@ -1502,14 +1502,25 @@ BoxedVal FnLowerer::emitElidedSpanGet(const ElidedViewCtx &ctx, mlir::Value idx3
     if (t == "f32") {
       auto ep = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, mb.f32Ty, ctx.hoistedDataPtr,
                                           llvm::ArrayRef<mlir::LLVM::GEPArg>{idx64});
-      auto fv = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.f32Ty, ep);
+      mlir::Value fv = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.f32Ty, ep);
+      if (!mb.currentFnFastMath && ctx.nonEscapingFpBuffer) {
+        auto isNan = mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::UNO, fv, fv);
+        auto qnanF = mlir::arith::BitcastOp::create(mb.b, loc(), mb.f32Ty, mb.cI32(static_cast<int32_t>(0x7fc00000U)));
+        fv = mlir::arith::SelectOp::create(mb.b, loc(), isNan, qnanF, fv);
+      }
       auto b32 = mlir::arith::BitcastOp::create(mb.b, loc(), mb.i32Ty, fv);
       return {mb.cI16(TAG_F32), mb.i32ToPay(b32)};
     }
     if (t == "f64" || t == "number") {
       auto ep = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, mb.f64Ty, ctx.hoistedDataPtr,
                                           llvm::ArrayRef<mlir::LLVM::GEPArg>{idx64});
-      auto dv = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.f64Ty, ep);
+      mlir::Value dv = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.f64Ty, ep);
+      if (!mb.currentFnFastMath && ctx.nonEscapingFpBuffer) {
+        auto isNan = mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::UNO, dv, dv);
+        auto qnanD = mlir::arith::BitcastOp::create(mb.b, loc(), mb.f64Ty,
+                                                    mb.cI64(static_cast<int64_t>(0x7ff8000000000000ULL)));
+        dv = mlir::arith::SelectOp::create(mb.b, loc(), isNan, qnanD, dv);
+      }
       auto b64 = mlir::arith::BitcastOp::create(mb.b, loc(), mb.i64Ty, dv);
       return {mb.cI16(TAG_F64), b64};
     }
@@ -1601,7 +1612,7 @@ void FnLowerer::emitElidedSpanSet(const ElidedViewCtx &ctx, mlir::Value idx32, B
       auto ep = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, mb.f32Ty, ctx.hoistedDataPtr,
                                           llvm::ArrayRef<mlir::LLVM::GEPArg>{idx64});
       mlir::Value fv = mb.payToF32(v.pay, "f32");
-      if (mb.currentFnFastMath) {
+      if (mb.currentFnFastMath || ctx.nonEscapingFpBuffer) {
         mlir::LLVM::StoreOp::create(mb.b, loc(), fv, ep);
         return;
       }
@@ -1615,7 +1626,7 @@ void FnLowerer::emitElidedSpanSet(const ElidedViewCtx &ctx, mlir::Value idx32, B
       auto ep = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, mb.f64Ty, ctx.hoistedDataPtr,
                                           llvm::ArrayRef<mlir::LLVM::GEPArg>{idx64});
       mlir::Value dv = mb.payToF64(v.pay, "f64");
-      if (mb.currentFnFastMath) {
+      if (mb.currentFnFastMath || ctx.nonEscapingFpBuffer) {
         mlir::LLVM::StoreOp::create(mb.b, loc(), dv, ep);
         return;
       }
@@ -1778,7 +1789,14 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
     return mlir::arith::CmpIOp::create(mb.b, loc(), pred, init32, bound32);
   };
 
-  auto emitReadViewLen32 = [&](const LocalSlot &vSlot, ElidedViewKind kind) -> mlir::Value {
+  auto emitReadViewLen32 = [&](const LocalSlot &vSlot, ElidedViewKind kind,
+                               LexicalBindingId viewBid = kInvalidBindingId) -> mlir::Value {
+    if (kind == ElidedViewKind::ScratchSpan && viewBid != kInvalidBindingId) {
+      auto csIt = activeScratchSpanPtrs.find(viewBid);
+      if (csIt != activeScratchSpanPtrs.end() && csIt->second.provenValidNonNull) {
+        return csIt->second.len32;
+      }
+    }
     BoxedVal vv = loadSlot(vSlot);
     if (kind == ElidedViewKind::ScratchSpan) {
       mlir::Value len32 = mb.callRet("tsfg_rt_scratch_span_len_h", mb.i32Ty, {engArg, vv.pay});
@@ -1809,7 +1827,7 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
       popScope();
       return false;
     }
-    boundLen32 = emitReadViewLen32(*viewSlot, plan.boundViewKind);
+    boundLen32 = emitReadViewLen32(*viewSlot, plan.boundViewKind, plan.boundViewBindingId);
     if (isTerminated()) {
       popScope();
       return true;
@@ -1957,7 +1975,20 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
   };
 
   const bool canHoistRawPtrs = canHoistRawPtrsEarly;
+  bool anyUncachedHoistCand = false;
   if (canHoistRawPtrs || canHoistScratchPtrs) {
+    for (const auto &c : allCtxs) {
+      if (c.kind == ElidedViewKind::ScratchSpan) {
+        auto csIt = activeScratchSpanPtrs.find(c.viewBindingId);
+        if (csIt != activeScratchSpanPtrs.end() && csIt->second.elemKind == c.kindCode) {
+          continue;
+        }
+      }
+      anyUncachedHoistCand = true;
+      break;
+    }
+  }
+  if ((canHoistRawPtrs || canHoistScratchPtrs) && anyUncachedHoistCand) {
     mlir::Value tc = mb.callRet("tsfg_rt_get_trap", mb.i32Ty, {engArg});
     requireGuardOrSlow(mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, tc, mb.cI32(0)));
   }
@@ -2025,6 +2056,30 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
         (elemBytes > 0 &&
          ((ctx.kind == ElidedViewKind::ScratchSpan && canHoistScratchPtrs && ctx.kindCode >= 0) ||
           (ctx.kind != ElidedViewKind::ScratchSpan && canHoistRawPtrs && ctx.kindCode >= 1)))) {
+      if (ctx.kind == ElidedViewKind::ScratchSpan) {
+        auto csIt = activeScratchSpanPtrs.find(ctx.viewBindingId);
+        if (csIt != activeScratchSpanPtrs.end() && csIt->second.elemKind == ctx.kindCode) {
+          const auto &cs = csIt->second;
+          if (ctx.isWrittenInBody && !cs.isWritable) {
+            requireGuardOrSlow(mb.cI1(false));
+          } else {
+            mlir::Value lenOk = mlir::arith::CmpIOp::create(
+                mb.b, loc(), mlir::arith::CmpIPredicate::ule, reqLenU64, mb.i32ToPay(cs.len32));
+            if (!cs.provenValidNonNull) {
+              mlir::Value ptrOk = mlir::arith::CmpIOp::create(
+                  mb.b, loc(), mlir::arith::CmpIPredicate::ne, mb.ptrToPay(cs.dataPtr), mb.cI64(0));
+              lenOk = mlir::arith::AndIOp::create(mb.b, loc(), ptrOk, lenOk);
+            }
+            requireGuardOrSlow(lenOk);
+            ctx.hoistedDataPtr = cs.dataPtr;
+            ctx.nonEscapingFpBuffer = cs.nonEscapingFpBuffer;
+            ctx.existingNoAliasDomId = cs.noAliasDomId;
+            ctx.existingNoAliasSlotSeq = cs.noAliasSlotSeq;
+            hoistedBindingIds.insert(ctx.viewBindingId);
+          }
+          continue;
+        }
+      }
       BoxedVal vv = loadSlot(*vSlot);
       if (ctx.kind == ElidedViewKind::ScratchSpan) {
         mlir::Value spanH = vv.pay;
@@ -2239,6 +2294,13 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
       for (size_t bIdx = a + 1; bIdx < allCtxs.size(); ++bIdx) {
         if (!allCtxs[bIdx].hoistedDataPtr) continue;
         if (!allCtxs[a].isWrittenInBody && !allCtxs[bIdx].isWrittenInBody) continue;
+        if (allCtxs[a].existingNoAliasDomId >= 0 &&
+            allCtxs[a].existingNoAliasDomId == allCtxs[bIdx].existingNoAliasDomId &&
+            allCtxs[a].existingNoAliasSlotSeq >= 0 &&
+            allCtxs[bIdx].existingNoAliasSlotSeq >= 0 &&
+            allCtxs[a].existingNoAliasSlotSeq != allCtxs[bIdx].existingNoAliasSlotSeq) {
+          continue;
+        }
         uint32_t ebB = scalarElemByteWidth(allCtxs[bIdx].elemType);
         mlir::Value reqB = computeCtxReqLenU64(allCtxs[bIdx]);
         mlir::Value startB = mb.ptrToPay(allCtxs[bIdx].hoistedDataPtr);
@@ -2287,15 +2349,28 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
     mlir::LLVM::StoreOp::create(mb.b, loc(), satSum, totPtr);
   }
   if (canHoistRawPtrs && hoistedCount >= 1) {
-    const int32_t domId = static_cast<int32_t>(mb.nextNoAliasLoopDomId++);
-    int32_t slotSeq = 0;
-    for (auto &c : allCtxs) {
+    bool allAlreadyScoped = true;
+    int32_t sharedDom = -1;
+    std::set<int32_t> seenSeqs;
+    for (const auto &c : allCtxs) {
       if (!c.hoistedDataPtr) continue;
-      // Only attach pairwise-disjoint scope markers when either only 1 buffer is hoisted
-      // (disjoint from fuel/trap/gc_ctrl/gc_hdr!) or pairwise disjointness was verified above!
-      if (!anyHoistedWrite || hoistedCount == 1 || (anyHoistedWrite && hoistedCount >= 2)) {
-        c.hoistedDataPtr = mb.callRet("__tsfg_noalias_view_ptr", mb.ptrTy,
-                                      {c.hoistedDataPtr, mb.cI32(domId), mb.cI32(slotSeq++)});
+      if (c.existingNoAliasDomId < 0 || c.existingNoAliasSlotSeq < 0 ||
+          (sharedDom >= 0 && c.existingNoAliasDomId != sharedDom) ||
+          !seenSeqs.insert(c.existingNoAliasSlotSeq).second) {
+        allAlreadyScoped = false;
+        break;
+      }
+      sharedDom = c.existingNoAliasDomId;
+    }
+    if (!allAlreadyScoped) {
+      const int32_t domId = static_cast<int32_t>(mb.nextNoAliasLoopDomId++);
+      int32_t slotSeq = 0;
+      for (auto &c : allCtxs) {
+        if (!c.hoistedDataPtr) continue;
+        if (!anyHoistedWrite || hoistedCount == 1 || (anyHoistedWrite && hoistedCount >= 2)) {
+          c.hoistedDataPtr = mb.callRet("__tsfg_noalias_view_ptr", mb.ptrTy,
+                                        {c.hoistedDataPtr, mb.cI32(domId), mb.cI32(slotSeq++)});
+        }
       }
     }
   }

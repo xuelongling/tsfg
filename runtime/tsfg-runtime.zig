@@ -40,6 +40,8 @@ comptime {
         if (@offsetOf(c_eng.FastAotHeader, "nursery_base_ptr") != 128) @compileError("FastAotHeader.nursery_base_ptr offset drift");
         if (@offsetOf(c_eng.FastAotHeader, "byte_cursors_ptr_ptr") != 200) @compileError("FastAotHeader.byte_cursors_ptr_ptr offset drift");
         if (@offsetOf(c_eng.FastAotHeader, "byte_cursors_len_ptr") != 208) @compileError("FastAotHeader.byte_cursors_len_ptr offset drift");
+        if (@offsetOf(c_eng.FastAotHeader, "eff_nursery_limit_ptr") != 216) @compileError("FastAotHeader.eff_nursery_limit_ptr offset drift");
+        if (@offsetOf(c_eng.FastAotHeader, "nursery_synced_cursor_ptr") != 224) @compileError("FastAotHeader.nursery_synced_cursor_ptr offset drift");
         if (@sizeOf(gc.GcObject) != 112) @compileError("GcObject size must be 112");
         if (@sizeOf(gc.CompactObj16) != 16) @compileError("CompactObj16 size must be 16");
         if (@offsetOf(gc.CompactObj16, "id_and_flag") != 0) @compileError("CompactObj16.id_and_flag offset drift");
@@ -48,6 +50,11 @@ comptime {
         if (@offsetOf(gc.CompactObj16, "num_edges") != 13) @compileError("CompactObj16.num_edges offset drift");
         if (@offsetOf(gc.CompactObj16, "flags") != 14) @compileError("CompactObj16.flags offset drift");
         if (@offsetOf(gc.CompactObj16, "is_forwarded") != 15) @compileError("CompactObj16.is_forwarded offset drift");
+        if (@sizeOf(gc.CompactObj8) != 8) @compileError("CompactObj8 size must be 8");
+        if (@offsetOf(gc.CompactObj8, "type_id") != 0) @compileError("CompactObj8.type_id offset drift");
+        if (@offsetOf(gc.CompactObj8, "flags") != 2) @compileError("CompactObj8.flags offset drift");
+        if (@offsetOf(gc.CompactObj8, "shape") != 3) @compileError("CompactObj8.shape offset drift");
+        if (@offsetOf(gc.CompactObj8, "hi32") != 4) @compileError("CompactObj8.hi32 offset drift");
         if (@offsetOf(gc.GcObject, "approx_bytes") != 72) @compileError("GcObject.approx_bytes offset drift");
         if (@offsetOf(gc.GcObject, "block_bytes") != 80) @compileError("GcObject.block_bytes offset drift");
         if (@offsetOf(gc.GcObject, "forward_ptr") != 88) @compileError("GcObject.forward_ptr offset drift");
@@ -306,6 +313,8 @@ pub export fn tsfg_rt_reset_call(handle: ?*anyopaque, fuel: u64, max_depth: u32)
     eng.aot.exc_val = TsfgVal.undef();
     eng.aot.clearLastTrapInfo();
     eng.aot.explicit_call_budget_armed = true;
+    eng.rt.gc.flushAotNurseryAccounting();
+    eng.rt.gc.refreshAotNurseryLimit();
 }
 
 pub export fn tsfg_rt_enter_nested_budget(handle: ?*anyopaque, fuel: u64, rem_depth: u32) callconv(.c) u32 {
@@ -410,7 +419,11 @@ pub export fn tsfg_rt_gc_safepoint(handle: ?*anyopaque) callconv(.c) void {
     // Gate those high-frequency polls on young-generation pressure (bytes / object count / stress mode),
     // while explicit host C-ABI calls (no shadow frame or `pc_offset == 0`) collect unconditionally.
     const is_aot_poll = if (eng.rt.gc.c_aot_shadow_top) |sf| sf.pc_offset != 0 else false;
-    if (is_aot_poll and !eng.rt.gc.shouldCollectMinor()) return;
+    if (is_aot_poll and !eng.rt.gc.shouldCollectMinor()) {
+        eng.rt.gc.flushAotNurseryAccounting();
+        eng.rt.gc.refreshAotNurseryLimit();
+        return;
+    }
     eng.rt.gc.collectMinor() catch {
         eng.aot.setTrap(TRAP_OOM);
     };
@@ -423,13 +436,22 @@ pub export fn tsfg_rt_gc_safepoint(handle: ?*anyopaque) callconv(.c) void {
 /// allocations so `GcObject.kind == .value_box` matches VM `OP_NEW_OBJ` 100% identically.
 pub const VALUE_BOX_TYPE_ID_FLAG: u64 = @as(u64, 1) << 63;
 pub const COMPACT_16_TYPE_ID_FLAG: u64 = @as(u64, 1) << 62;
+pub const COMPACT_8_TYPE_ID_FLAG: u64 = @as(u64, 1) << 61;
 
 pub export fn tsfg_rt_alloc_obj(handle: ?*anyopaque, type_id: u64, scalar_fields: u32, ref_fields: u32) callconv(.c) ?*anyopaque {
     const eng = unwrapEngine(handle) orelse return null;
     if (eng.aot.trap_code != TRAP_NONE) return null;
     const is_value_box = (type_id & VALUE_BOX_TYPE_ID_FLAG) != 0;
     const is_compact = (type_id & COMPACT_16_TYPE_ID_FLAG) != 0;
-    const clean_tid = type_id & ~(VALUE_BOX_TYPE_ID_FLAG | COMPACT_16_TYPE_ID_FLAG);
+    const is_compact8 = (type_id & COMPACT_8_TYPE_ID_FLAG) != 0;
+    const clean_tid = type_id & ~(VALUE_BOX_TYPE_ID_FLAG | COMPACT_16_TYPE_ID_FLAG | COMPACT_8_TYPE_ID_FLAG);
+    if (is_compact8 and scalar_fields <= 15 and ref_fields <= 15 and clean_tid >= 1 and clean_tid <= std.math.maxInt(u16)) {
+        const obj = eng.rt.gc.allocCompact8(@intCast(clean_tid), is_value_box, @intCast(scalar_fields), @intCast(ref_fields)) catch {
+            eng.aot.setTrap(TRAP_OOM);
+            return null;
+        };
+        return obj;
+    }
     if (is_compact and scalar_fields <= 255 and ref_fields <= 255 and clean_tid <= std.math.maxInt(u32)) {
         const obj = eng.rt.gc.allocCompact(@intCast(clean_tid), is_value_box, @intCast(scalar_fields), @intCast(ref_fields)) catch {
             eng.aot.setTrap(TRAP_OOM);
@@ -510,6 +532,13 @@ pub export fn tsfg_rt_span_set_unchecked(handle: ?*anyopaque, span_raw: ?*anyopa
 pub export fn tsfg_rt_alloc_string_u16(handle: ?*anyopaque, units: ?[*]const u16, len: u32) callconv(.c) ?*anyopaque { return c_coll.alloc_string_u16(handle, units, len); }
 pub export fn tsfg_rt_alloc_string_utf8(handle: ?*anyopaque, utf8: ?[*]const u8, byte_len: u32) callconv(.c) ?*anyopaque { return c_coll.alloc_string_utf8(handle, utf8, byte_len); }
 pub export fn tsfg_rt_string_len(str_raw: ?*anyopaque) callconv(.c) u32 { return c_coll.string_len(str_raw); }
+pub export fn tsfg_rt_string_eq(a_raw: ?*anyopaque, b_raw: ?*anyopaque) callconv(.c) i32 {
+    if (a_raw == b_raw) return 1;
+    const ao = unwrapObj(a_raw) orelse return 0;
+    const bo = unwrapObj(b_raw) orelse return 0;
+    if (ao.isCompact() or bo.isCompact() or ao.kind != .string_obj or bo.kind != .string_obj) return 0;
+    return if (core_rt.string_ops.stringEquals(ao, bo)) 1 else 0;
+}
 pub export fn tsfg_rt_string_char_code_at(handle: ?*anyopaque, str_raw: ?*anyopaque, idx: u32) callconv(.c) u32 { return c_coll.string_char_code_at(handle, str_raw, idx); }
 pub export fn tsfg_rt_string_concat(handle: ?*anyopaque, a_raw: ?*anyopaque, b_raw: ?*anyopaque) callconv(.c) ?*anyopaque { return c_coll.string_concat(handle, a_raw, b_raw); }
 pub export fn tsfg_rt_string_slice(handle: ?*anyopaque, s_raw: ?*anyopaque, start: i32, end: i32) callconv(.c) ?*anyopaque { return c_coll.string_slice(handle, s_raw, start, end); }

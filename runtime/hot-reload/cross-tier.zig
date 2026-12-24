@@ -701,6 +701,12 @@ pub fn invokeWithLeaseVal(
                 self.active_native_patch = desc.native_patch;
                 defer self.active_native_patch = prev_np;
 
+                self.rt.gc.flushAotNurseryAccounting();
+                self.rt.gc.refreshAotNurseryLimit();
+                defer {
+                    self.rt.gc.flushAotNurseryAccounting();
+                    self.rt.gc.refreshAotNurseryLimit();
+                }
                 const rc = hot_fn(
                     eng_ptr,
                     if (root_slots[0].ptr) |p| @as(?*anyopaque, p) else null,
@@ -843,6 +849,8 @@ pub fn invokeWithLeaseVal(
     }
 
     // Bytecode tier execution: ALWAYS resolve target from `lease.desc`!
+    self.rt.gc.flushAotNurseryAccounting();
+    self.rt.gc.refreshAotNurseryLimit();
     const mod = desc.bc_module orelse return .{
         .status = .execution_abort,
         .code = "r09-missing-bytecode",

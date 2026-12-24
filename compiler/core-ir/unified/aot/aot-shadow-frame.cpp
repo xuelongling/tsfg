@@ -482,6 +482,11 @@ void FnLowerer::emitSetTrap(int32_t code) {
   mlir::cf::BranchOp::create(mb.b, mb.loc, trapExitBlk ? trapExitBlk : exitBlk);
 }
 
+void FnLowerer::emitSetTrapVal(mlir::Value code32) {
+  mb.callVoid("tsfg_rt_set_trap", {engArg, code32});
+  mlir::cf::BranchOp::create(mb.b, mb.loc, trapExitBlk ? trapExitBlk : exitBlk);
+}
+
 void FnLowerer::emitSpanReleases() {
   FnLowerer::emitReleaseSpansDownTo(0);
 }
@@ -610,23 +615,31 @@ BoxedVal FnLowerer::emitObjCloneIfValue(BoxedVal v, llvm::StringRef type, const 
                   .getResult()
             : srcTid;
     const uint32_t nEdges = mb.isPureScalarZeroEdgesType(td) ? 0u : nFields;
-    const bool useC16 = (mb.allObjectsCompact16 || (td && mb.isCompact16Type(td->id))) &&
+    const bool useC8 = (td && mb.isCompact8Type(td->id)) &&
+                       (1u + 2u * nFields <= 15u) && (nEdges <= 15u) &&
+                       (td->numericTypeId >= 1 && td->numericTypeId <= 0xFFFF);
+    const bool useC16 = !useC8 && (mb.allObjectsCompact16 || (td && mb.isCompact16Type(td->id))) &&
                         (1u + 2u * nFields <= 250u) && (nEdges <= 250u);
-    if (useC16) {
+    if (useC8) {
+      allocTid = mlir::arith::OrIOp::create(
+          mb.b, loc(), allocTid, mb.cI64(static_cast<int64_t>(1ULL << 61))).getResult();
+    } else if (useC16) {
       allocTid = mlir::arith::OrIOp::create(
           mb.b, loc(), allocTid, mb.cI64(static_cast<int64_t>(1ULL << 62))).getResult();
     }
-    const char *allocSym = useC16 ? "__tsfg_rt_alloc_compact_obj" : "tsfg_rt_alloc_obj";
+    const char *allocSym = (useC8 || useC16) ? "__tsfg_rt_alloc_compact_obj" : "tsfg_rt_alloc_obj";
     mlir::Value dstPtr = mb.callRet(allocSym, mb.ptrTy,
                                     {engArg, allocTid, mb.cI32(1 + 2 * nFields), mb.cI32(nEdges)});
     FnLowerer::emitCheckTrapOnly();
     mlir::Value srcPtr = mb.payToPtr(loadSlot(srcSlot).pay);
     const bool directCopy = mb.useLinuxX64FastIntrinsics() && isValueBox;
     const char *getScSym = directCopy
-                               ? (useC16 ? "__tsfg_rt_obj_get_scalar_compact16" : "__tsfg_rt_obj_get_scalar_direct")
+                               ? (useC8 ? "__tsfg_rt_obj_get_scalar_compact8"
+                                        : (useC16 ? "__tsfg_rt_obj_get_scalar_compact16" : "__tsfg_rt_obj_get_scalar_direct"))
                                : "tsfg_rt_obj_get_scalar";
     const char *setScSym = directCopy
-                               ? (useC16 ? "__tsfg_rt_obj_set_scalar_compact16" : "__tsfg_rt_obj_set_scalar_direct")
+                               ? (useC8 ? "__tsfg_rt_obj_set_scalar_compact8"
+                                        : (useC16 ? "__tsfg_rt_obj_set_scalar_compact16" : "__tsfg_rt_obj_set_scalar_direct"))
                                : "tsfg_rt_obj_set_scalar";
     for (uint32_t i = 0; i < nFields; ++i) {
       auto sTag = mb.callRet(getScSym, mb.i64Ty, {srcPtr, mb.cI32(1 + 2 * i)});
@@ -819,6 +832,17 @@ void FnLowerer::emitArraySetSlot(const LocalSlot &arrSlot, mlir::Value idx32, Bo
 }
 
 mlir::Value FnLowerer::emitArrayPushSlot(const LocalSlot &arrSlot, BoxedVal v) {
+  uint32_t pk = (!isUnionType(arrSlot.tsfgType) && isArrayType(arrSlot.tsfgType))
+                    ? arrayFastKindForElemTypeAot(unwrapArrayElemTypeAot(arrSlot.tsfgType), mb.prog)
+                    : 0u;
+  if (mb.useLinuxX64FastIntrinsics() && pk >= 1u) {
+    auto [lo, hi] = mb.packSysvTsfgVal(v);
+    auto arrPtr = mb.payToPtr(loadSlot(arrSlot).pay);
+    auto nl = mb.callRet("__tsfg_rt_packed_arr_push", mb.i32Ty,
+                         {engArg, arrPtr, mb.cI32(static_cast<int32_t>(pk)), lo, hi});
+    FnLowerer::emitCheckTrapOnly();
+    return nl;
+  }
   mlir::Value newLen;
   if (mb.useSret) {
     mb.storeTsfgVal(tmpValBuf, v);

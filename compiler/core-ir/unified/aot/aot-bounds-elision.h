@@ -61,6 +61,9 @@ struct ElidedViewCtx {
   std::set<const HirExpr *> provenIdxExprs;
   bool isWritable = false;
   bool isWrittenInBody = false;
+  bool nonEscapingFpBuffer = false;
+  int32_t existingNoAliasDomId = -1;
+  int32_t existingNoAliasSlotSeq = -1;
   mlir::Value hoistedDataPtr;
 };
 

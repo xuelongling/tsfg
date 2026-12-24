@@ -144,6 +144,7 @@ namespace {
 
 constexpr uint64_t kValueBoxTypeIdFlag = (1ULL << 63);
 constexpr uint64_t kCompact16TypeIdFlag = (1ULL << 62);
+constexpr uint64_t kCompact8TypeIdFlag = (1ULL << 61);
 
 bool isValueBoxTypeDecl(const HirTypeDecl *td, bool defaultValueBoxWhenMissing) {
   if (!td) return defaultValueBoxWhenMissing;
@@ -189,10 +190,13 @@ BoxedVal FnLowerer::lowerObjectLitExpr(const HirExpr *e) {
     }
   }
   const uint32_t nEdges = mb.isPureScalarZeroEdgesType(td) ? 0u : nFields;
-  const bool useC16 = (mb.allObjectsCompact16 || (td && mb.isCompact16Type(td->id))) &&
+  const bool useC8 = (td && mb.isCompact8Type(td->id)) &&
+                     (1u + 2u * nFields <= 15u) && (nEdges <= 15u) && (rawTid >= 1ULL && rawTid <= 0xFFFFULL);
+  const bool useC16 = !useC8 && (mb.allObjectsCompact16 || (td && mb.isCompact16Type(td->id))) &&
                       (1u + 2u * nFields <= 250u) && (nEdges <= 250u) && (rawTid <= 0x7FFFFFFFULL);
-  const uint64_t effTid = useC16 ? (taggedTid | kCompact16TypeIdFlag) : taggedTid;
-  const char *allocSym = useC16 ? "__tsfg_rt_alloc_compact_obj" : "tsfg_rt_alloc_obj";
+  const uint64_t effTid = useC8 ? (taggedTid | kCompact8TypeIdFlag)
+                                : (useC16 ? (taggedTid | kCompact16TypeIdFlag) : taggedTid);
+  const char *allocSym = (useC8 || useC16) ? "__tsfg_rt_alloc_compact_obj" : "tsfg_rt_alloc_obj";
   LocalSlot objSlot;
   {
     auto p0 = mb.callRet(allocSym, mb.ptrTy,
@@ -337,10 +341,13 @@ BoxedVal FnLowerer::lowerNewExpr(const HirExpr *e) {
     }
   }
 
-  const bool useC16 = mb.isCompact16Type(typeName) &&
+  const bool useC8 = mb.isCompact8Type(typeName) &&
+                     (nScalars <= 15u) && (nEdges <= 15u) && (rawTid >= 1ULL && rawTid <= 0xFFFFULL);
+  const bool useC16 = !useC8 && mb.isCompact16Type(typeName) &&
                       (nScalars <= 250u) && (nEdges <= 250u) && (rawTid <= 0x7FFFFFFFULL);
-  const uint64_t effTid = useC16 ? (taggedTid | kCompact16TypeIdFlag) : taggedTid;
-  const char *allocSym = useC16 ? "__tsfg_rt_alloc_compact_obj" : "tsfg_rt_alloc_obj";
+  const uint64_t effTid = useC8 ? (taggedTid | kCompact8TypeIdFlag)
+                                : (useC16 ? (taggedTid | kCompact16TypeIdFlag) : taggedTid);
+  const char *allocSym = (useC8 || useC16) ? "__tsfg_rt_alloc_compact_obj" : "tsfg_rt_alloc_obj";
   auto p = mb.callRet(allocSym, mb.ptrTy,
                       {engArg, mb.cI64(static_cast<int64_t>(effTid)),
                        mb.cI32(nScalars), mb.cI32(nEdges)});

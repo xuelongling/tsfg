@@ -274,8 +274,8 @@ pub const FastAotHeader = extern struct {
     max_heap_bytes_ptr: ?*usize = null,
     byte_cursors_ptr_ptr: ?*[*]core_rt.binary_codec.ByteCursorSlot = null,
     byte_cursors_len_ptr: ?*usize = null,
-    rsv0: ?*anyopaque = null,
-    rsv1: ?*anyopaque = null,
+    eff_nursery_limit_ptr: ?*usize = null,
+    nursery_synced_cursor_ptr: ?*usize = null,
     rsv2: ?*anyopaque = null,
     rsv3: ?*anyopaque = null,
     rsv4: ?*anyopaque = null,
@@ -386,7 +386,14 @@ pub const TsfgEngine = struct {
             .max_heap_bytes_ptr = &self.rt.gc.max_heap_bytes,
             .byte_cursors_ptr_ptr = &self.rt.byte_cursors.slots.items.ptr,
             .byte_cursors_len_ptr = &self.rt.byte_cursors.slots.items.len,
+            .eff_nursery_limit_ptr = &self.rt.gc.eff_nursery_limit,
+            .nursery_synced_cursor_ptr = &self.rt.gc.nursery_synced_cursor,
+            .rsv2 = @ptrCast(&self.cross_tier.globals.defaultBlock().slots.items.ptr),
+            .rsv3 = @ptrCast(&self.cross_tier.globals.defaultBlock().init_flags.items.ptr),
+            .rsv4 = @ptrCast(&self.cross_tier.globals.defaultBlock().slots.items.len),
         };
+        self.rt.gc.flushAotNurseryAccounting();
+        self.rt.gc.refreshAotNurseryLimit();
     }
 
     pub fn createWithHostAllocator(
@@ -889,6 +896,12 @@ pub fn callHostFn(handle: ?*anyopaque, name_ptr: ?[*]const u8, name_len: usize, 
     if (eng.aot.cur_depth >= eng.aot.max_depth) {
         eng.aot.setTrap(TRAP_DEPTH);
         return TRAP_DEPTH;
+    }
+    eng.rt.gc.flushAotNurseryAccounting();
+    eng.rt.gc.refreshAotNurseryLimit();
+    defer {
+        eng.rt.gc.flushAotNurseryAccounting();
+        eng.rt.gc.refreshAotNurseryLimit();
     }
     eng.aot.cur_depth += 1;
     defer eng.aot.cur_depth -= 1;

@@ -29,6 +29,14 @@ void bindPostAllocScratchSpanPtr(FnLowerer &fl, LexicalBindingId bid, BoxedVal s
                                  bool nonEscapingFp = false, int32_t noAliasDomId = -1, int32_t noAliasSlotSeq = 0,
                                  int32_t knownConstLen = -1);
 void bindParamScratchSpanPtr(FnLowerer &fl, LexicalBindingId bid, BoxedVal spanVal, llvm::StringRef spanTy,
-                             bool attachNoAliasScope = false);
+                             int32_t noAliasDomId = -1, int32_t noAliasSlotSeq = 0,
+                             bool strictStaticElemAndMut = false);
+void bindPostNewByteCursorPtr(FnLowerer &fl, LexicalBindingId cursorBid, const FnLowerer::CachedScratchSpanPtr &backingSpan,
+                              bool isWriter);
+BoxedVal emitCachedScratchLoad(FnLowerer &fl, const FnLowerer::CachedScratchSpanPtr &cs, mlir::Value idx32,
+                               llvm::StringRef elemTy, llvm::StringRef fastRecvTy,
+                               BoxedVal origIdx, llvm::StringRef origIdxTy);
+void emitCachedScratchStore(FnLowerer &fl, const FnLowerer::CachedScratchSpanPtr &cs,
+                            mlir::Value idx32, BoxedVal v);
 
 } // namespace tsfg::unified::aot

@@ -75,6 +75,7 @@ fn markRootsForMajor(self: *GenGc) GcError!void {
 }
 
 pub fn beginMajorMark(self: *GenGc) GcError!void {
+    self.flushAotNurseryAccounting();
     if (self.major_marking_active) return;
     try stackmap_roots.validateAotShadowFrames(self);
     for (self.old.items) |o| o.setColor(.white);
@@ -102,6 +103,8 @@ pub fn incrementalMarkStep(self: *GenGc, work_budget: usize) GcError!bool {
 }
 
 pub fn finishMajorSweep(self: *GenGc) GcError!void {
+    self.flushAotNurseryAccounting();
+    defer self.syncAndRefreshAotNurseryLimit();
     try stackmap_roots.validateAotShadowFrames(self);
     const t0 = if (self.trace_recorder) |tr| tr.beginScope() else 0;
     try markRootsForMajor(self);

@@ -127,11 +127,6 @@ BoxedVal FnLowerer::emitBinary(llvm::StringRef op, llvm::StringRef resTy, llvm::
     if (op == "|") return {mb.cI16(tag), mlir::arith::OrIOp::create(mb.b, loc(), l.pay, r.pay)};
     if (op == "^") return {mb.cI16(tag), mlir::arith::XOrIOp::create(mb.b, loc(), l.pay, r.pay)};
     if (op == "/" || op == "%") {
-      if (!isU) {
-        auto res = mb.callRet(op == "/" ? "tsfg_rt_div_i64" : "tsfg_rt_rem_i64", mb.i64Ty, {engArg, l.pay, r.pay});
-        emitCheckTrapOrExc();
-        return {mb.cI16(tag), res};
-      }
       auto isZero = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, r.pay, mb.cI64(0));
       auto *trapB = createBlock();
       auto *okB = createBlock();
@@ -144,22 +139,15 @@ BoxedVal FnLowerer::emitBinary(llvm::StringRef op, llvm::StringRef resTy, llvm::
                                : mlir::arith::RemUIOp::create(mb.b, loc(), l.pay, r.pay).getResult();
         return {mb.cI16(tag), res};
       }
-      // Signed MIN/-1 guard
+      // Exact R01 wrapping signed MIN/-1 semantics (`INT64_MIN / -1 == INT64_MIN`, `INT64_MIN % -1 == 0`)
       auto isMin = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, l.pay, mb.cI64(INT64_MIN));
       auto isNeg1 = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, r.pay, mb.cI64(-1));
       auto isOv = mlir::arith::AndIOp::create(mb.b, loc(), isMin, isNeg1);
       auto safeR = mlir::arith::SelectOp::create(mb.b, loc(), isOv, mb.cI64(1), r.pay);
       if (op == "/") {
-        auto *ovB = createBlock();
-        auto *divB = createBlock();
-        mlir::cf::CondBranchOp::create(mb.b, loc(), isOv, ovB, divB);
-        mb.b.setInsertionPointToStart(ovB);
-        emitSetTrap(3);
-        mb.b.setInsertionPointToStart(divB);
         return {mb.cI16(tag), mlir::arith::DivSIOp::create(mb.b, loc(), l.pay, safeR)};
       }
-      auto rem = mlir::arith::RemSIOp::create(mb.b, loc(), l.pay, safeR);
-      return {mb.cI16(tag), mlir::arith::SelectOp::create(mb.b, loc(), isOv, mb.cI64(0), rem)};
+      return {mb.cI16(tag), mlir::arith::RemSIOp::create(mb.b, loc(), l.pay, safeR)};
     }
     if (op == "<<" || op == ">>" || op == ">>>") {
       mlir::Value cnt64 = r.pay;
@@ -202,11 +190,6 @@ BoxedVal FnLowerer::emitBinary(llvm::StringRef op, llvm::StringRef resTy, llvm::
   if (op == "^") return emitSubIntWrap({mb.cI16(resTag), mb.i32ToPay(mlir::arith::XOrIOp::create(mb.b, loc(), li, ri))}, opTy);
 
   if (op == "/" || op == "%") {
-    if (!isU32) {
-      auto res = mb.callRet(op == "/" ? "tsfg_rt_div_i32" : "tsfg_rt_rem_i32", mb.i32Ty, {engArg, li, ri});
-      emitCheckTrapOrExc();
-      return emitSubIntWrap({mb.cI16(resTag), mb.i32ToPay(res)}, opTy);
-    }
     auto isZero = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, ri, mb.cI32(0));
     auto *trapB = createBlock();
     auto *okB = createBlock();
@@ -219,22 +202,15 @@ BoxedVal FnLowerer::emitBinary(llvm::StringRef op, llvm::StringRef resTy, llvm::
                              : mlir::arith::RemUIOp::create(mb.b, loc(), li, ri).getResult();
       return emitSubIntWrap({mb.cI16(resTag), mb.i32ToPay(res)}, opTy);
     }
+    // Exact R01 wrapping signed MIN/-1 semantics (`INT32_MIN / -1 == INT32_MIN`, `INT32_MIN % -1 == 0`)
     auto isMin = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, li, mb.cI32(INT32_MIN));
     auto isNeg1 = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, ri, mb.cI32(-1));
     auto isOv = mlir::arith::AndIOp::create(mb.b, loc(), isMin, isNeg1);
     auto safeR = mlir::arith::SelectOp::create(mb.b, loc(), isOv, mb.cI32(1), ri);
     if (op == "/") {
-      auto *ovB = createBlock();
-      auto *divB = createBlock();
-      mlir::cf::CondBranchOp::create(mb.b, loc(), isOv, ovB, divB);
-      mb.b.setInsertionPointToStart(ovB);
-      emitSetTrap(3);
-      mb.b.setInsertionPointToStart(divB);
       return emitSubIntWrap({mb.cI16(resTag), mb.i32ToPay(mlir::arith::DivSIOp::create(mb.b, loc(), li, safeR))}, opTy);
     }
-    auto rem = mlir::arith::RemSIOp::create(mb.b, loc(), li, safeR);
-    auto finalRem = mlir::arith::SelectOp::create(mb.b, loc(), isOv, mb.cI32(0), rem);
-    return emitSubIntWrap({mb.cI16(resTag), mb.i32ToPay(finalRem)}, opTy);
+    return emitSubIntWrap({mb.cI16(resTag), mb.i32ToPay(mlir::arith::RemSIOp::create(mb.b, loc(), li, safeR))}, opTy);
   }
 
   if (op == "<<" || op == ">>" || op == ">>>") {
@@ -348,25 +324,52 @@ BoxedVal FnLowerer::lowerCastConvertExpr(const HirExpr *e) {
   }
 
   if (dstTy == "f32") {
+    if (!dynSrc && (srcTy == "i8" || srcTy == "i16" || srcTy == "i32")) {
+      auto f = mlir::arith::SIToFPOp::create(mb.b, loc(), mb.f32Ty, mb.payToI32(v.pay)).getResult();
+      auto bits32 = mlir::arith::BitcastOp::create(mb.b, loc(), mb.i32Ty, f).getResult();
+      return {mb.cI16(TAG_F32), mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i64Ty, bits32).getResult()};
+    }
+    if (!dynSrc && (srcTy == "u8" || srcTy == "u16" || srcTy == "u32" || srcTy == "bool" || srcTy == "boolean")) {
+      auto f = mlir::arith::UIToFPOp::create(mb.b, loc(), mb.f32Ty, mb.payToI32(v.pay)).getResult();
+      auto bits32 = mlir::arith::BitcastOp::create(mb.b, loc(), mb.i32Ty, f).getResult();
+      return {mb.cI16(TAG_F32), mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i64Ty, bits32).getResult()};
+    }
     auto d = extractAnyToF64(v);
     auto f = mlir::arith::TruncFOp::create(mb.b, loc(), mb.f32Ty, d,
                                            mlir::arith::RoundingModeAttr{},
                                            mlir::arith::FastMathFlagsAttr{}).getResult();
     if (isChecked) {
-      // R01 §4.3: finite input rounding to +/-Inf traps with r01-t-narrow!
+      // Single-branch finite fast path: if `|f| < +Inf`, `f` is finite (not NaN, not Inf)!
+      auto fBits = mlir::arith::BitcastOp::create(mb.b, loc(), mb.i32Ty, f).getResult();
+      auto fAbs = mlir::arith::AndIOp::create(mb.b, loc(), fBits, mb.cI32(0x7fffffff));
+      auto fFinite = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ult, fAbs, mb.cI32(0x7f800000));
+      auto resSlot = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.i64Ty, mb.cI32(1), 8);
+      auto *fastB = createBlock();
+      auto *slowB = createBlock();
+      auto *trapB = createBlock();
+      auto *canonB = createBlock();
+      auto *doneB = createBlock();
+      mlir::cf::CondBranchOp::create(mb.b, loc(), fFinite, fastB, slowB);
+      mb.b.setInsertionPointToStart(fastB);
+      mlir::LLVM::StoreOp::create(
+          mb.b, loc(), mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i64Ty, fBits).getResult(), resSlot);
+      mlir::cf::BranchOp::create(mb.b, loc(), doneB);
+      mb.b.setInsertionPointToStart(slowB);
       auto dBits = mlir::arith::BitcastOp::create(mb.b, loc(), mb.i64Ty, d);
       auto dAbs = mlir::arith::AndIOp::create(mb.b, loc(), dBits, mb.cI64(0x7fffffffffffffffLL));
       auto dIsFinite = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ult, dAbs, mb.cI64(0x7ff0000000000000LL));
-      auto fBits = mlir::arith::BitcastOp::create(mb.b, loc(), mb.i32Ty, f);
-      auto fAbs = mlir::arith::AndIOp::create(mb.b, loc(), fBits, mb.cI32(0x7fffffff));
       auto fIsInf = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, fAbs, mb.cI32(0x7f800000));
       auto bad = mlir::arith::AndIOp::create(mb.b, loc(), dIsFinite, fIsInf);
-      auto *trapB = createBlock();
-      auto *okB = createBlock();
-      mlir::cf::CondBranchOp::create(mb.b, loc(), bad, trapB, okB);
+      mlir::cf::CondBranchOp::create(mb.b, loc(), bad, trapB, canonB);
       mb.b.setInsertionPointToStart(trapB);
       emitSetTrap(narrowTrap);
-      mb.b.setInsertionPointToStart(okB);
+      mlir::LLVM::StoreOp::create(mb.b, loc(), mb.canonF32(f), resSlot);
+      mlir::cf::BranchOp::create(mb.b, loc(), doneB);
+      mb.b.setInsertionPointToStart(canonB);
+      mlir::LLVM::StoreOp::create(mb.b, loc(), mb.canonF32(f), resSlot);
+      mlir::cf::BranchOp::create(mb.b, loc(), doneB);
+      mb.b.setInsertionPointToStart(doneB);
+      return {mb.cI16(TAG_F32), mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i64Ty, resSlot).getResult()};
     }
     return {mb.cI16(TAG_F32), mb.canonF32(f)};
   }

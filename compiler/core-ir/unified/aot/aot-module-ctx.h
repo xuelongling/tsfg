@@ -120,11 +120,16 @@ struct MlirModuleBuilder {
   std::set<uint32_t> escapedFnIndices;
   std::map<std::string, CompactClassLayout> compactClassLayouts;
   std::set<std::string> compact16EligibleTypes;
+  std::set<std::string> compact8EligibleTypes;
+  std::set<int64_t> instantiatedTypeIds;
   bool allowCompact16Objects = false;
   bool allObjectsCompact16 = false;
+  bool moduleUsesCompact8 = false;
   std::map<std::string, std::map<int32_t, std::pair<uint16_t, uint16_t>>> confirmedFieldTags;
   bool progHasSetDeleteOrClear = false;
   bool progHasDynamicPropSet = false;
+  bool progHasParallelFor = false;
+  std::vector<bool> fnScratchParamsPairwiseDisjoint;
   bool currentFnFastMath = false;
   std::string error;
 
@@ -162,6 +167,7 @@ struct MlirModuleBuilder {
   void computeWholeProgramTier5Facts(bool hasMixedTier);
   const CompactClassLayout *findCompactClassLayout(llvm::StringRef ownerType) const;
   bool isCompact16Type(llvm::StringRef ownerType) const;
+  bool isCompact8Type(llvm::StringRef ownerType) const;
   bool isPureScalarZeroEdgesType(const HirTypeDecl *td) const;
   bool resolveConfirmedFieldStaticTags(llvm::StringRef ownerType, int32_t fieldIndex,
                                        llvm::StringRef fieldName, uint16_t &fixedTagOut,
@@ -276,8 +282,21 @@ struct FnLowerer {
     bool isWritable = false;
     bool nonEscapingFpBuffer = false;
     mlir::Value fallbackHandlePay{};
+    mlir::Value invalidOrOobTrapCode32{};
+    bool inferTrapFromNullPtr = false;
+    int32_t noAliasDomId = -1;
+    int32_t noAliasSlotSeq = -1;
+    bool provenValidNonNull = false;
   };
   std::map<LexicalBindingId, CachedScratchSpanPtr> activeScratchSpanPtrs;
+
+  struct CachedByteCursorPtr {
+    mlir::Value dataPtr;
+    mlir::Value len32;
+    mlir::Value offAlloca;
+    bool isWriter = false;
+  };
+  std::map<LexicalBindingId, CachedByteCursorPtr> activeByteCursorPtrs;
 
   // Scope-level unboxed SIMD SSA values (`vector<2xf32>`, `vector<4xf32>`, `4 x vector<4xf32>`)
   // for immutable non-captured `const v: Vec2f | Vec3f | Vec4f | Quatf | Mat4f` locals
@@ -365,6 +384,7 @@ struct FnLowerer {
                                 llvm::StringRef ownerType, llvm::StringRef fieldName,
                                 llvm::StringRef valType, BoxedVal v);
   void emitSetTrap(int32_t code);
+  void emitSetTrapVal(mlir::Value code32);
   void emitSpanReleases();
 
   template <typename BodyFn>

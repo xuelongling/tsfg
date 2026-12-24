@@ -59,6 +59,136 @@ pub const DETACHED_BYTES: u8 = 1 << 2;
 /// Bit 63 of word 0 (`id` / `id_and_flag`) distinguishes 16-byte `CompactObj16` instances
 /// from full 112-byte `GcObject` headers in O(1) while preserving a unique 64-bit identity at offset 0.
 pub const COMPACT_OBJ_BIT: u64 = @as(u64, 1) << 63;
+pub const COMPACT8_OBJ_BIT: u64 = @as(u64, 1) << 62;
+pub const COMPACT8_TAG_MASK: u64 = COMPACT_OBJ_BIT | COMPACT8_OBJ_BIT;
+
+pub const CompactObj8 = extern struct {
+    type_id: u16 align(8),
+    flags: u8,
+    shape: u8,
+    hi32: u32,
+
+    pub const HI32_TAG_BITS: u32 = 0xC000_0000;
+    pub const HI32_FWD_BIT: u32 = 0x0000_0001;
+    pub const HI32_ID29_MASK: u32 = 0x3FFF_FFFE;
+    pub const MAX_INLINE_ID29: u32 = 0x1FFF_FFFE;
+    pub const EXT_ID29_SENTINEL: u32 = 0x1FFF_FFFF;
+
+    pub inline fn packShape(num_scalars: u8, num_edges: u8) u8 {
+        return ((num_edges & 0x0F) << 4) | (num_scalars & 0x0F);
+    }
+
+    pub inline fn getNumScalars(self: *const CompactObj8) u8 {
+        return self.shape & 0x0F;
+    }
+
+    pub inline fn getNumEdges(self: *const CompactObj8) u8 {
+        return self.shape >> 4;
+    }
+
+    pub inline fn getGeneration(self: *const CompactObj8) Generation {
+        return if ((self.flags & 0x01) != 0) .old else .young;
+    }
+
+    pub inline fn getColor(self: *const CompactObj8) MarkColor {
+        return switch ((self.flags >> 1) & 3) {
+            1 => .gray,
+            2 => .black,
+            else => .white,
+        };
+    }
+
+    pub inline fn setColor(self: *CompactObj8, col: MarkColor) void {
+        self.flags = (self.flags & ~@as(u8, 0x06)) | ((@intFromEnum(col) & 3) << 1);
+    }
+
+    pub inline fn isInRememberedSet(self: *const CompactObj8) bool {
+        return (self.flags & 0x08) != 0;
+    }
+
+    pub inline fn setInRememberedSet(self: *CompactObj8, v: bool) void {
+        if (v) self.flags |= 0x08 else self.flags &= ~@as(u8, 0x08);
+    }
+
+    pub inline fn getAllocMode(self: *const CompactObj8) AllocMode {
+        return if ((self.flags & 0x10) != 0) .single_block else .nursery;
+    }
+
+    pub inline fn getKind(self: *const CompactObj8) ObjectKind {
+        return if ((self.flags & 0x20) != 0) .value_box else .class_instance;
+    }
+
+    pub inline fn isValueBox(self: *const CompactObj8) bool {
+        return (self.flags & 0x20) != 0;
+    }
+
+    pub inline fn getAge(self: *const CompactObj8) u8 {
+        return self.flags >> 6;
+    }
+
+    pub inline fn totalBlockBytes(self: *const CompactObj8) usize {
+        const words = @max(@as(usize, 1), @as(usize, self.getNumScalars()) + @as(usize, self.getNumEdges()));
+        return 8 + words * 8;
+    }
+
+    pub inline fn getScalarsMut(self: *CompactObj8) []u64 {
+        const ns = self.getNumScalars();
+        if (ns == 0) return &.{};
+        const base: [*]align(8) u8 = @ptrCast(self);
+        return @as([*]u64, @ptrCast(@alignCast(base + 8)))[0..ns];
+    }
+
+    pub inline fn getScalarsConst(self: *const CompactObj8) []const u64 {
+        const ns = self.getNumScalars();
+        if (ns == 0) return &.{};
+        const base: [*]align(8) const u8 = @ptrCast(self);
+        return @as([*]const u64, @ptrCast(@alignCast(base + 8)))[0..ns];
+    }
+
+    pub inline fn getEdgesMut(self: *CompactObj8) []?*GcObject {
+        const ne = self.getNumEdges();
+        if (ne == 0) return &.{};
+        const base: [*]align(8) u8 = @ptrCast(self);
+        const off: usize = 8 + @as(usize, self.getNumScalars()) * 8;
+        return @as([*]?*GcObject, @ptrCast(@alignCast(base + off)))[0..ne];
+    }
+
+    pub inline fn getEdgesConst(self: *const CompactObj8) []const ?*GcObject {
+        const ne = self.getNumEdges();
+        if (ne == 0) return &.{};
+        const base: [*]align(8) const u8 = @ptrCast(self);
+        const off: usize = 8 + @as(usize, self.getNumScalars()) * 8;
+        return @as([*]const ?*GcObject, @ptrCast(@alignCast(base + off)))[0..ne];
+    }
+
+    pub inline fn isForwarded(self: *const CompactObj8) bool {
+        return (self.hi32 & HI32_FWD_BIT) != 0;
+    }
+
+    pub inline fn setForwarded(self: *CompactObj8, v: bool) void {
+        if (v) self.hi32 |= HI32_FWD_BIT else self.hi32 &= ~HI32_FWD_BIT;
+    }
+
+    pub inline fn getForwardPtr(self: *const CompactObj8) ?*GcObject {
+        if (!self.isForwarded()) return null;
+        const base: [*]align(8) const u8 = @ptrCast(self);
+        return @as(*const ?*GcObject, @ptrCast(@alignCast(base + 8))).*;
+    }
+
+    pub inline fn setForwardPtr(self: *CompactObj8, dst: *GcObject) void {
+        const base: [*]align(8) u8 = @ptrCast(self);
+        @as(*?*GcObject, @ptrCast(@alignCast(base + 8))).* = dst;
+        self.hi32 |= HI32_FWD_BIT;
+    }
+
+    pub inline fn getInlineId29(self: *const CompactObj8) u32 {
+        return (self.hi32 >> 1) & 0x1FFF_FFFF;
+    }
+
+    pub inline fn setInlineId29(self: *CompactObj8, id29: u32) void {
+        self.hi32 = (self.hi32 & ~HI32_ID29_MASK) | ((id29 & 0x1FFF_FFFF) << 1);
+    }
+};
 
 /// R8 Tier-6 (T6-1) 16-byte compact object header for fixed-layout `class_instance` and `value_box`
 /// heap objects. Scalars (`num_scalars * 8B`) reside at `base + 16`, followed immediately by
@@ -235,6 +365,16 @@ pub const GcObject = struct {
         return (self.id & COMPACT_OBJ_BIT) != 0;
     }
 
+    pub inline fn isCompact8(self: *const GcObject) bool {
+        @setRuntimeSafety(false);
+        return (self.id & COMPACT8_TAG_MASK) == COMPACT8_TAG_MASK;
+    }
+
+    pub inline fn isCompact16(self: *const GcObject) bool {
+        @setRuntimeSafety(false);
+        return (self.id & COMPACT8_TAG_MASK) == COMPACT_OBJ_BIT;
+    }
+
     pub inline fn asCompact(self: *GcObject) *CompactObj16 {
         @setRuntimeSafety(false);
         return @ptrCast(@alignCast(self));
@@ -245,56 +385,90 @@ pub const GcObject = struct {
         return @ptrCast(@alignCast(self));
     }
 
+    pub inline fn asCompact8(self: *GcObject) *CompactObj8 {
+        @setRuntimeSafety(false);
+        return @ptrCast(@alignCast(self));
+    }
+
+    pub inline fn asCompact8Const(self: *const GcObject) *const CompactObj8 {
+        @setRuntimeSafety(false);
+        return @ptrCast(@alignCast(self));
+    }
+
+    pub inline fn getExistingStableId(self: *const GcObject) u64 {
+        @setRuntimeSafety(false);
+        const w0 = self.id;
+        if ((w0 & COMPACT8_TAG_MASK) != COMPACT8_TAG_MASK) return w0;
+        const id_bits = w0 & 0x3FFF_FFFE_0000_0000;
+        if (id_bits == 0) return 0;
+        return COMPACT8_TAG_MASK | id_bits;
+    }
+
     pub inline fn getTypeId(self: *const GcObject) u64 {
-        return if (self.isCompact()) self.asCompactConst().type_id else self.type_id;
+        if (self.isCompact8()) return self.asCompact8Const().type_id;
+        return if (self.isCompact16()) self.asCompactConst().type_id else self.type_id;
     }
 
     pub inline fn getKind(self: *const GcObject) ObjectKind {
-        return if (self.isCompact()) self.asCompactConst().getKind() else self.kind;
+        if (self.isCompact8()) return self.asCompact8Const().getKind();
+        return if (self.isCompact16()) self.asCompactConst().getKind() else self.kind;
     }
 
     pub inline fn getGeneration(self: *const GcObject) Generation {
-        return if (self.isCompact()) self.asCompactConst().getGeneration() else self.generation;
+        if (self.isCompact8()) return self.asCompact8Const().getGeneration();
+        return if (self.isCompact16()) self.asCompactConst().getGeneration() else self.generation;
     }
 
     pub inline fn getColor(self: *const GcObject) MarkColor {
-        return if (self.isCompact()) self.asCompactConst().getColor() else self.color;
+        if (self.isCompact8()) return self.asCompact8Const().getColor();
+        return if (self.isCompact16()) self.asCompactConst().getColor() else self.color;
     }
 
     pub inline fn setColor(self: *GcObject, col: MarkColor) void {
-        if (self.isCompact()) self.asCompact().setColor(col) else self.color = col;
+        if (self.isCompact8()) self.asCompact8().setColor(col)
+        else if (self.isCompact16()) self.asCompact().setColor(col)
+        else self.color = col;
     }
 
     pub inline fn isInRememberedSet(self: *const GcObject) bool {
-        return if (self.isCompact()) self.asCompactConst().isInRememberedSet() else self.in_remembered_set;
+        if (self.isCompact8()) return self.asCompact8Const().isInRememberedSet();
+        return if (self.isCompact16()) self.asCompactConst().isInRememberedSet() else self.in_remembered_set;
     }
 
     pub inline fn setInRememberedSet(self: *GcObject, v: bool) void {
-        if (self.isCompact()) self.asCompact().setInRememberedSet(v) else self.in_remembered_set = v;
+        if (self.isCompact8()) self.asCompact8().setInRememberedSet(v)
+        else if (self.isCompact16()) self.asCompact().setInRememberedSet(v)
+        else self.in_remembered_set = v;
     }
 
     pub inline fn getAllocMode(self: *const GcObject) AllocMode {
-        return if (self.isCompact()) self.asCompactConst().getAllocMode() else self.alloc_mode;
+        if (self.isCompact8()) return self.asCompact8Const().getAllocMode();
+        return if (self.isCompact16()) self.asCompactConst().getAllocMode() else self.alloc_mode;
     }
 
     pub inline fn getApproxBytes(self: *const GcObject) usize {
-        return if (self.isCompact()) self.asCompactConst().totalBlockBytes() else self.approx_bytes;
+        if (self.isCompact8()) return self.asCompact8Const().totalBlockBytes();
+        return if (self.isCompact16()) self.asCompactConst().totalBlockBytes() else self.approx_bytes;
     }
 
     pub inline fn getScalars(self: *GcObject) []u64 {
-        return if (self.isCompact()) self.asCompact().getScalarsMut() else self.scalars;
+        if (self.isCompact8()) return self.asCompact8().getScalarsMut();
+        return if (self.isCompact16()) self.asCompact().getScalarsMut() else self.scalars;
     }
 
     pub inline fn getScalarsConst(self: *const GcObject) []const u64 {
-        return if (self.isCompact()) self.asCompactConst().getScalarsConst() else self.scalars;
+        if (self.isCompact8()) return self.asCompact8Const().getScalarsConst();
+        return if (self.isCompact16()) self.asCompactConst().getScalarsConst() else self.scalars;
     }
 
     pub inline fn getEdges(self: *GcObject) []?*GcObject {
-        return if (self.isCompact()) self.asCompact().getEdgesMut() else self.edges;
+        if (self.isCompact8()) return self.asCompact8().getEdgesMut();
+        return if (self.isCompact16()) self.asCompact().getEdgesMut() else self.edges;
     }
 
     pub inline fn getEdgesConst(self: *const GcObject) []const ?*GcObject {
-        return if (self.isCompact()) self.asCompactConst().getEdgesConst() else self.edges;
+        if (self.isCompact8()) return self.asCompact8Const().getEdgesConst();
+        return if (self.isCompact16()) self.asCompactConst().getEdgesConst() else self.edges;
     }
 };
 
@@ -341,10 +515,13 @@ pub const GenGc = struct {
     max_heap_bytes: usize,
     promotion_age: u8 = 2,
     next_id: u64 = 1,
+    next_c8_id: u32 = 1,
     young_bytes: usize = 0,
     young_gc_threshold: usize = DEFAULT_YOUNG_GC_THRESHOLD_BYTES,
     young_gc_object_threshold: usize = DEFAULT_YOUNG_GC_OBJECT_THRESHOLD,
     gc_stress_mode: bool = false,
+    eff_nursery_limit: usize = 0,
+    nursery_synced_cursor: usize = 0,
     nursery: NurseryArena = .{},
     young: std.ArrayListUnmanaged(*GcObject) = .empty,
     young_scratch: std.ArrayListUnmanaged(*GcObject) = .empty,
@@ -429,6 +606,35 @@ pub const GenGc = struct {
 
     pub fn objectBytesFull(scalar_count: usize, edge_count: usize, byte_len: usize) usize {
         return @sizeOf(GcObject) + scalar_count * @sizeOf(u64) + edge_count * @sizeOf(?*GcObject) + byte_len;
+    }
+
+    pub inline fn flushAotNurseryAccounting(self: *GenGc) void {
+        if (self.nursery.cursor > self.nursery_synced_cursor) {
+            const delta = self.nursery.cursor - self.nursery_synced_cursor;
+            self.young_bytes +|= delta;
+            self.stats.live_bytes +|= delta;
+        }
+        self.nursery_synced_cursor = self.nursery.cursor;
+        self.stats.young_count = self.young.items.len;
+    }
+
+    pub inline fn refreshAotNurseryLimit(self: *GenGc) void {
+        if (self.gc_stress_mode or
+            self.nursery.cur_base == null or
+            self.max_heap_bytes < nursery_mod.NURSERY_MIN_CHUNK_BYTES or
+            self.stats.live_bytes >= self.max_heap_bytes)
+        {
+            self.eff_nursery_limit = 0;
+            return;
+        }
+        const rem_heap = self.max_heap_bytes - self.stats.live_bytes;
+        self.eff_nursery_limit = @min(self.nursery.cap, self.nursery.cursor +| rem_heap);
+    }
+
+    pub inline fn syncAndRefreshAotNurseryLimit(self: *GenGc) void {
+        self.nursery_synced_cursor = self.nursery.cursor;
+        self.stats.young_count = self.young.items.len;
+        self.refreshAotNurseryLimit();
     }
 
     pub inline fn shouldCollectMinor(self: *const GenGc) bool {
@@ -518,6 +724,10 @@ pub const GenGc = struct {
         return nursery_mod.allocNurseryFullFast(self, type_id, kind, scalar_count, edge_count, byte_len);
     }
 
+    pub inline fn allocNurseryBytesFast(self: *GenGc, kind: ObjectKind, src_bytes: []const u8) ?*GcObject {
+        return nursery_mod.allocNurseryBytesFast(self, kind, src_bytes);
+    }
+
     pub inline fn allocNurseryObjectFast(self: *GenGc, type_id: u64, kind: ObjectKind, scalar_count: usize, edge_count: usize) ?*GcObject {
         return nursery_mod.allocNurseryObjectFast(self, type_id, kind, scalar_count, edge_count);
     }
@@ -544,11 +754,39 @@ pub const GenGc = struct {
         return major_mark.writeEdge(self, parent, edge_idx, child);
     }
 
+    pub inline fn getOrAssignStableId(self: *GenGc, obj: *GcObject) u64 {
+        @setRuntimeSafety(false);
+        if (!obj.isCompact8()) return obj.id;
+        const c8 = obj.asCompact8();
+        const id29 = c8.getInlineId29();
+        if (id29 != 0) {
+            return COMPACT8_TAG_MASK | (@as(u64, id29) << 33);
+        }
+        const assigned: u32 = if (self.next_c8_id <= CompactObj8.MAX_INLINE_ID29) blk: {
+            const v = self.next_c8_id;
+            self.next_c8_id += 1;
+            break :blk v;
+        } else CompactObj8.EXT_ID29_SENTINEL;
+        c8.setInlineId29(assigned);
+        return COMPACT8_TAG_MASK | (@as(u64, assigned) << 33);
+    }
+
+    pub fn allocCompact8(self: *GenGc, type_id: u16, is_value_box: bool, scalar_count: u8, edge_count: u8) GcError!*GcObject {
+        return nursery_mod.allocCompact8(self, type_id, is_value_box, scalar_count, edge_count);
+    }
+
     pub inline fn writeEdgeFast(self: *GenGc, parent: *GcObject, edge_idx: usize, child: ?*GcObject) bool {
         @setRuntimeSafety(false);
         if (!parent.isCompact()) {
             if (edge_idx < parent.edges.len and !self.major_marking_active and (parent.generation == .young or child == null or parent.in_remembered_set)) {
                 parent.edges[edge_idx] = child;
+                return true;
+            }
+        } else if (parent.isCompact8()) {
+            const c8 = parent.asCompact8();
+            const ed = c8.getEdgesMut();
+            if (edge_idx < ed.len and !self.major_marking_active and (c8.getGeneration() == .young or child == null or c8.isInRememberedSet())) {
+                ed[edge_idx] = child;
                 return true;
             }
         } else {
@@ -584,6 +822,8 @@ pub const GenGc = struct {
     }
 
     pub fn collectAtAotSafepoint(self: *GenGc, code_id: u64, pc_offset: u32, frame_mem: []align(8) u8) GcError!void {
+        self.flushAotNurseryAccounting();
+        defer self.syncAndRefreshAotNurseryLimit();
         return stackmap_roots.collectAtAotSafepoint(self, code_id, pc_offset, frame_mem);
     }
 };

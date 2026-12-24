@@ -537,7 +537,7 @@ test "E6 DynamicEcsWorld SoA <-> Multi-Pass Vulkan Compute Bridge dual-layer syn
     var dev = try VulkanGpuDevice.init(
         alloc,
         if (is_win) "E:\\tsfg-cache\\lavapipe\\vulkan-1.dll" else "libvulkan.so.1",
-        if (is_win) "E:\\tsfg-cache\\lavapipe\\lvp_icd.x86_64.json" else "/usr/share/vulkan/icd.d/lvp_icd.json",
+        if (is_win) "E:\\tsfg-cache\\lavapipe\\lvp_icd.x86_64.json" else "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json:/usr/share/vulkan/icd.d/lvp_icd.json",
         4 * 1024 * 1024,
     );
     defer dev.deinit();

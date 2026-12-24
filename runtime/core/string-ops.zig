@@ -141,9 +141,17 @@ fn leadingLoneLowSurrogate(bytes: []const u8) ?u16 {
     return null;
 }
 
+pub inline fn stringHash(s: *const GcObject) u64 {
+    if (s.aux_u64 != 0) return s.aux_u64;
+    const h = values.hashBytes64(s.bytes);
+    @constCast(s).aux_u64 = h;
+    return h;
+}
+
 pub fn stringEquals(a: *const GcObject, b: *const GcObject) bool {
-    if (a.id == b.id) return true;
-    if (a.aux_u32 != b.aux_u32 or a.aux_u64 != b.aux_u64) return false;
+    if (a == b or a.id == b.id) return true;
+    if (a.aux_u32 != b.aux_u32) return false;
+    if (a.aux_u64 != 0 and b.aux_u64 != 0 and a.aux_u64 != b.aux_u64) return false;
     const ab = a.bytes;
     const bb = b.bytes;
     if (ab.len != bb.len) return false;
@@ -388,6 +396,24 @@ pub fn stringSlice(rt: *R06Runtime, s_slot: *?*GcObject, start_i32: i32, end_i32
     const en_u: u32 = @intCast(en);
     const slice_u16_len: u32 = en_u - st_u;
 
+    // Zero-RootFrame single-pass Nursery fast-path for empty or pure-ASCII slices (`s0` cannot relocate!).
+    if (slice_u16_len == 0) {
+        if (rt.gc.allocNurseryBytesFast(.string_obj, &.{})) |empty_obj| {
+            empty_obj.aux_u32 = 0;
+            empty_obj.aux_u32_2 = 1;
+            empty_obj.aux_u64 = 0;
+            return empty_obj;
+        }
+    } else if (s0.bytes.len == s0.aux_u32) {
+        const src_slice = s0.bytes[st_u..en_u];
+        if (rt.gc.allocNurseryBytesFast(.string_obj, src_slice)) |out_obj| {
+            out_obj.aux_u32 = slice_u16_len;
+            out_obj.aux_u32_2 = 1;
+            out_obj.aux_u64 = 0;
+            return out_obj;
+        }
+    }
+
     var pin = [_]RootSlot{.{ .kind = .live_ref, .ptr = s0 }};
     var frame = RootFrame{ .slots = &pin };
     rt.gc.pushRootFrame(&frame);
@@ -397,7 +423,8 @@ pub fn stringSlice(rt: *R06Runtime, s_slot: *?*GcObject, start_i32: i32, end_i32
         const empty_obj = try rt.gc.allocFull(0, .string_obj, 0, 0, 0);
         s_slot.* = pin[0].ptr;
         empty_obj.aux_u32 = 0;
-        empty_obj.aux_u64 = values.hashBytes64(&.{});
+        empty_obj.aux_u32_2 = 1;
+        empty_obj.aux_u64 = 0;
         return empty_obj;
     }
 
@@ -408,7 +435,8 @@ pub fn stringSlice(rt: *R06Runtime, s_slot: *?*GcObject, start_i32: i32, end_i32
         s_slot.* = s;
         @memcpy(out_obj.bytes, s.bytes[st_u..en_u]);
         out_obj.aux_u32 = slice_u16_len;
-        out_obj.aux_u64 = values.hashBytes64(out_obj.bytes);
+        out_obj.aux_u32_2 = 1;
+        out_obj.aux_u64 = 0;
         return out_obj;
     }
 

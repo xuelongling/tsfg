@@ -152,16 +152,25 @@ BoxedVal FnLowerer::lowerArrOpExpr(const HirExpr *e) {
       return {mb.cI16(TAG_U32), mb.i32ToPay(newLen)};
     }
     if (e->op == "pop") {
-                    auto arrPtr = mb.payToPtr(loadSlot(arrSlot).pay);
-        if (mb.useSret) {
-          mb.callVoid("tsfg_rt_array_pop", {tmpValBuf, engArg, arrPtr});
-          emitCheckTrapOrExc();
-          return mb.loadTsfgVal(tmpValBuf);
-        }
-        auto pair = mb.callRet("tsfg_rt_array_pop", mb.sysvPairTy, {engArg, arrPtr});
+      uint32_t pk = (!isSpanType(recvBaseTy) && !isUnionType(recvBaseTy) && isArrayType(recvBaseTy))
+                        ? arrayFastKindForElemTypeAot(arrElemTy, mb.prog)
+                        : 0u;
+      auto arrPtr = mb.payToPtr(loadSlot(arrSlot).pay);
+      if (mb.useLinuxX64FastIntrinsics() && pk >= 1u) {
+        auto pair = mb.callRet("__tsfg_rt_packed_arr_pop", mb.sysvPairTy,
+                               {engArg, arrPtr, mb.cI32(static_cast<int32_t>(pk))});
         emitCheckTrapOrExc();
         return mb.unpackSysvTsfgVal(pair);
-}
+      }
+      if (mb.useSret) {
+        mb.callVoid("tsfg_rt_array_pop", {tmpValBuf, engArg, arrPtr});
+        emitCheckTrapOrExc();
+        return mb.loadTsfgVal(tmpValBuf);
+      }
+      auto pair = mb.callRet("tsfg_rt_array_pop", mb.sysvPairTy, {engArg, arrPtr});
+      emitCheckTrapOrExc();
+      return mb.unpackSysvTsfgVal(pair);
+    }
     if (e->op == "includes" || e->op == "indexOf") {
       bool isInc = (e->op == "includes");
       auto valSlot = rootVal(lowerExpr(!e->args.empty() ? e->args[0].get() : nullptr));

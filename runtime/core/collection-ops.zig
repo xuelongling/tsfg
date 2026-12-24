@@ -4,6 +4,7 @@ const std = @import("std");
 const gc_mod = @import("../gen-gc.zig");
 const core_rt = @import("../tsfg-core-runtime.zig");
 const values = @import("values.zig");
+const string_ops = @import("string-ops.zig");
 const array_ops = @import("array-ops.zig");
 
 const GcObject = gc_mod.GcObject;
@@ -100,8 +101,8 @@ pub inline fn hashI32Key(key_i32: i32) u64 {
 
 pub inline fn hashRefKey(key_tag: u16, key_obj: ?*const GcObject) u64 {
     if (key_obj) |obj| {
-        if (key_tag == values.TAG_STRING) return obj.aux_u64;
-        return values.hashU64(obj.id ^ (@as(u64, key_tag) << 56));
+        if (key_tag == values.TAG_STRING) return string_ops.stringHash(obj);
+        return values.hashU64(obj.getExistingStableId() ^ (@as(u64, key_tag) << 56));
     }
     return values.hashU64(key_tag);
 }
@@ -109,8 +110,9 @@ pub inline fn hashRefKey(key_tag: u16, key_obj: ?*const GcObject) u64 {
 pub inline fn mapFindSlotRef(map_obj: *const GcObject, key_tag: u16, key_obj: *const GcObject) ?usize {
     const bcount = map_obj.bytes.len / 4;
     if (bcount == 0 or map_obj.aux_u32 == 0) return null;
+    const target_id = key_obj.getExistingStableId();
+    if (target_id == 0) return null;
     const mask = bcount - 1;
-    const target_id = key_obj.id;
     const full_hash = values.hashU64(target_id ^ (@as(u64, key_tag) << 56));
     const h2 = h2FromHash(full_hash);
     var h: usize = @intCast(full_hash & mask);
@@ -161,6 +163,11 @@ fn mapFindSlot(map_obj: *const GcObject, key: TsfgVal) ?usize {
     if (key.tag == values.TAG_I32) return mapFindSlotI32(map_obj, key.asI32());
     const bcount = map_obj.bytes.len / 4;
     if (bcount == 0 or map_obj.aux_u32 == 0) return null;
+    if (key.tag != values.TAG_STRING and key.isManaged()) {
+        if (key.asGcPtr()) |ko| {
+            if (ko.getExistingStableId() == 0) return null;
+        }
+    }
     const mask = bcount - 1;
     const full_hash = hashTsfgVal(key);
     const h2 = h2FromHash(full_hash);
@@ -197,7 +204,7 @@ pub fn mapSetI32(rt: *R06Runtime, map_slot: *?*GcObject, key_i32: i32, val_in: T
         m.scalars[4 * slot + 2] = packMeta(val_in.tag, val_in.flags, val_in.aux);
         if (val_in.isManaged()) {
             const vc = val_in.asGcPtr();
-            m.scalars[4 * slot + 3] = if (vc) |c| c.id else 0;
+            m.scalars[4 * slot + 3] = if (vc) |c| c.getExistingStableId() else 0;
             try rt.gc.writeEdge(m, 2 * slot + 1, vc);
         } else {
             m.scalars[4 * slot + 3] = val_in.payload;
@@ -220,7 +227,7 @@ pub fn mapSetI32(rt: *R06Runtime, map_slot: *?*GcObject, key_i32: i32, val_in: T
     m.scalars[4 * slot + 2] = packMeta(val.tag, val.flags, val.aux);
     if (val.isManaged()) {
         const vc = val.asGcPtr();
-        m.scalars[4 * slot + 3] = if (vc) |c| c.id else 0;
+        m.scalars[4 * slot + 3] = if (vc) |c| c.getExistingStableId() else 0;
         try rt.gc.writeEdge(m, 2 * slot + 1, vc);
     } else {
         m.scalars[4 * slot + 3] = val.payload;
@@ -274,7 +281,7 @@ pub fn mapSetRef(rt: *R06Runtime, map_slot: *?*GcObject, key_tag: u16, key_obj_i
         m.scalars[4 * slot + 2] = packMeta(val_in.tag, val_in.flags, val_in.aux);
         if (val_in.isManaged()) {
             const vc = val_in.asGcPtr();
-            m.scalars[4 * slot + 3] = if (vc) |c| c.id else 0;
+            m.scalars[4 * slot + 3] = if (vc) |c| c.getExistingStableId() else 0;
             try rt.gc.writeEdge(m, 2 * slot + 1, vc);
         } else {
             m.scalars[4 * slot + 3] = val_in.payload;
@@ -290,15 +297,16 @@ pub fn mapSetRef(rt: *R06Runtime, map_slot: *?*GcObject, key_tag: u16, key_obj_i
         m = try mapRehashAndGrow(rt, map_slot, &k_gc, &v_gc);
     }
     const kc = k_gc.?;
+    const kc_id = rt.gc.getOrAssignStableId(kc);
     const val = if (val_in.isManaged()) val_in.withGcPtr(v_gc) else val_in;
     const slot: usize = m.aux_u32_2;
     m.scalars[4 * slot + 0] = key_tag;
-    m.scalars[4 * slot + 1] = kc.id;
+    m.scalars[4 * slot + 1] = kc_id;
     try rt.gc.writeEdge(m, 2 * slot, kc);
     m.scalars[4 * slot + 2] = packMeta(val.tag, val.flags, val.aux);
     if (val.isManaged()) {
         const vc = val.asGcPtr();
-        m.scalars[4 * slot + 3] = if (vc) |c| c.id else 0;
+        m.scalars[4 * slot + 3] = if (vc) |c| c.getExistingStableId() else 0;
         try rt.gc.writeEdge(m, 2 * slot + 1, vc);
     } else {
         m.scalars[4 * slot + 3] = val.payload;
@@ -306,7 +314,7 @@ pub fn mapSetRef(rt: *R06Runtime, map_slot: *?*GcObject, key_tag: u16, key_obj_i
     }
     const cur_bcount = m.bytes.len / 4;
     const mask = cur_bcount - 1;
-    const ins_hash = values.hashU64(kc.id ^ (@as(u64, key_tag) << 56));
+    const ins_hash = values.hashU64(kc_id ^ (@as(u64, key_tag) << 56));
     const h2 = h2FromHash(ins_hash);
     var h: usize = @intCast(ins_hash & mask);
     while (true) {
@@ -337,6 +345,11 @@ pub fn mapDelete(rt: *R06Runtime, map_obj: *GcObject, key: TsfgVal) RuntimeError
     if (map_obj.kind != .map_obj) return error.InvalidObject;
     const bcount = map_obj.bytes.len / 4;
     if (bcount == 0 or map_obj.aux_u32 == 0) return false;
+    if (key.tag != values.TAG_STRING and key.isManaged()) {
+        if (key.asGcPtr()) |ko| {
+            if (ko.getExistingStableId() == 0) return false;
+        }
+    }
     const mask = bcount - 1;
     const del_hash = hashTsfgVal(key);
     const h2 = h2FromHash(del_hash);
@@ -447,7 +460,7 @@ pub fn mapSet(rt: *R06Runtime, map_slot: *?*GcObject, key_in: TsfgVal, val_in: T
         m.scalars[4 * slot + 2] = packMeta(val_in.tag, val_in.flags, val_in.aux);
         if (val_in.isManaged()) {
             const vc = val_in.asGcPtr();
-            m.scalars[4 * slot + 3] = if (vc) |c| c.id else 0;
+            m.scalars[4 * slot + 3] = if (vc) |c| c.getExistingStableId() else 0;
             try rt.gc.writeEdge(m, 2 * slot + 1, vc);
         } else {
             m.scalars[4 * slot + 3] = val_in.payload;
@@ -470,7 +483,7 @@ pub fn mapSet(rt: *R06Runtime, map_slot: *?*GcObject, key_in: TsfgVal, val_in: T
     m.scalars[4 * slot + 0] = packMeta(key.tag, key.flags, key.aux);
     if (key.isManaged()) {
         const kc = key.asGcPtr();
-        m.scalars[4 * slot + 1] = if (kc) |c| c.id else 0;
+        m.scalars[4 * slot + 1] = if (kc) |c| rt.gc.getOrAssignStableId(c) else 0;
         try rt.gc.writeEdge(m, 2 * slot, kc);
     } else {
         m.scalars[4 * slot + 1] = key.payload;
@@ -479,7 +492,7 @@ pub fn mapSet(rt: *R06Runtime, map_slot: *?*GcObject, key_in: TsfgVal, val_in: T
     m.scalars[4 * slot + 2] = packMeta(val.tag, val.flags, val.aux);
     if (val.isManaged()) {
         const vc = val.asGcPtr();
-        m.scalars[4 * slot + 3] = if (vc) |c| c.id else 0;
+        m.scalars[4 * slot + 3] = if (vc) |c| c.getExistingStableId() else 0;
         try rt.gc.writeEdge(m, 2 * slot + 1, vc);
     } else {
         m.scalars[4 * slot + 3] = val.payload;
@@ -598,6 +611,11 @@ fn setFindSlot(set_obj: *const GcObject, val: TsfgVal) ?usize {
     if (val.tag == values.TAG_I32) return setFindSlotI32(set_obj, val.asI32());
     const bcount = set_obj.bytes.len / 4;
     if (bcount == 0 or set_obj.aux_u32 == 0) return null;
+    if (val.tag != values.TAG_STRING and val.isManaged()) {
+        if (val.asGcPtr()) |vo| {
+            if (vo.getExistingStableId() == 0) return null;
+        }
+    }
     const mask = bcount - 1;
     const full_hash = hashTsfgVal(val);
     const h2 = h2FromHash(full_hash);
@@ -656,8 +674,9 @@ pub fn setAddI32(rt: *R06Runtime, set_slot: *?*GcObject, val_i32: i32) RuntimeEr
 pub inline fn setFindSlotRef(set_obj: *const GcObject, val_tag: u16, val_obj: *const GcObject) ?usize {
     const bcount = set_obj.bytes.len / 4;
     if (bcount == 0 or set_obj.aux_u32 == 0) return null;
+    const target_id = val_obj.getExistingStableId();
+    if (target_id == 0) return null;
     const mask = bcount - 1;
-    const target_id = val_obj.id;
     const full_hash = values.hashU64(target_id ^ (@as(u64, val_tag) << 56));
     const h2 = h2FromHash(full_hash);
     var h: usize = @intCast(full_hash & mask);
@@ -700,13 +719,14 @@ pub fn setAddRef(rt: *R06Runtime, set_slot: *?*GcObject, val_tag: u16, val_obj_i
         s = try setRehashAndGrow(rt, set_slot, &v_gc);
     }
     const vc = v_gc.?;
+    const vc_id = rt.gc.getOrAssignStableId(vc);
     const slot: usize = s.aux_u32_2;
     s.scalars[2 * slot + 0] = val_tag;
-    s.scalars[2 * slot + 1] = vc.id;
+    s.scalars[2 * slot + 1] = vc_id;
     try rt.gc.writeEdge(s, slot, vc);
     const cur_bcount = s.bytes.len / 4;
     const mask = cur_bcount - 1;
-    const ins_hash = values.hashU64(vc.id ^ (@as(u64, val_tag) << 56));
+    const ins_hash = values.hashU64(vc_id ^ (@as(u64, val_tag) << 56));
     const h2 = h2FromHash(ins_hash);
     var h: usize = @intCast(ins_hash & mask);
     while (true) {
@@ -731,6 +751,11 @@ pub fn setDelete(rt: *R06Runtime, set_obj: *GcObject, val: TsfgVal) RuntimeError
     if (set_obj.kind != .set_obj) return error.InvalidObject;
     const bcount = set_obj.bytes.len / 4;
     if (bcount == 0 or set_obj.aux_u32 == 0) return false;
+    if (val.tag != values.TAG_STRING and val.isManaged()) {
+        if (val.asGcPtr()) |vo| {
+            if (vo.getExistingStableId() == 0) return false;
+        }
+    }
     const mask = bcount - 1;
     const del_hash = hashTsfgVal(val);
     const h2 = h2FromHash(del_hash);
@@ -836,7 +861,7 @@ pub fn setAdd(rt: *R06Runtime, set_slot: *?*GcObject, val_in: TsfgVal) RuntimeEr
     s.scalars[2 * slot + 0] = packMeta(val.tag, val.flags, val.aux);
     if (val.isManaged()) {
         const vc = val.asGcPtr();
-        s.scalars[2 * slot + 1] = if (vc) |c| c.id else 0;
+        s.scalars[2 * slot + 1] = if (vc) |c| rt.gc.getOrAssignStableId(c) else 0;
         try rt.gc.writeEdge(s, slot, vc);
     } else {
         s.scalars[2 * slot + 1] = val.payload;
