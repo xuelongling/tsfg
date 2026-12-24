@@ -3276,3 +3276,37 @@ test "Track C Wave 2: 32B/16B SIMD + SWAR string scans, zero-copy slice views, l
     try std.testing.expectEqual(@as(i32, 22), (try col.mapGetGc(&rt_inst.gc, slots[2].ptr.?, TsfgVal.fromManaged(core_rt.TAG_STRING, k_b))).asI32());
     try std.testing.expect(!try col.setHasGc(&rt_inst.gc, slots[3].ptr.?, TsfgVal.fromManaged(core_rt.TAG_STRING, k_a)));
 }
+
+test "Track C Wave 3a: allocSet 2/4 growth to 8/16, tombstones, and zero-RootFrame setValuesArray" {
+    const alloc = std.testing.allocator;
+    const rt_inst = try core_rt.R06Runtime.create(alloc, 4 * 1024 * 1024, 4096);
+    defer rt_inst.destroy();
+    const col = core_rt.collection_ops;
+
+    var s_slot: ?*gc.GcObject = try col.allocSet(rt_inst);
+    try std.testing.expectEqual(@as(usize, 2), s_slot.?.edges.len);
+    try std.testing.expectEqual(@as(usize, 16), s_slot.?.bytes.len);
+
+    // Empty setValuesArray returns empty PACKED_I32
+    const empty_vals = try col.setValuesArray(rt_inst, &s_slot);
+    try std.testing.expectEqual(@as(u64, 6), empty_vals.aux_u64);
+    try std.testing.expectEqual(@as(u32, 0), empty_vals.aux_u32);
+
+    // Insert 2 elements in initial 2/4 table, then force grow to 8/16 on 3rd insert
+    try col.setAddI32(rt_inst, &s_slot, 11);
+    try col.setAddI32(rt_inst, &s_slot, 22);
+    try std.testing.expectEqual(@as(usize, 2), s_slot.?.edges.len);
+    try col.setAddI32(rt_inst, &s_slot, 33);
+    try std.testing.expectEqual(@as(usize, 8), s_slot.?.edges.len);
+    try std.testing.expectEqual(@as(usize, 64), s_slot.?.bytes.len);
+    try std.testing.expect(try col.setDelete(rt_inst, s_slot.?, TsfgVal.fromI32(22)));
+    try col.setAddI32(rt_inst, &s_slot, 44);
+    try std.testing.expectEqual(@as(u32, 3), col.setSize(s_slot.?));
+
+    const vals = try col.setValuesArray(rt_inst, &s_slot);
+    try std.testing.expectEqual(@as(u64, 6), vals.aux_u64);
+    try std.testing.expectEqual(@as(u32, 3), vals.aux_u32);
+    try std.testing.expectEqual(@as(i32, 11), std.mem.readInt(i32, vals.bytes[0..4], .little));
+    try std.testing.expectEqual(@as(i32, 33), std.mem.readInt(i32, vals.bytes[4..8], .little));
+    try std.testing.expectEqual(@as(i32, 44), std.mem.readInt(i32, vals.bytes[8..12], .little));
+}
