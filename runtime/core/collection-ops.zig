@@ -671,7 +671,19 @@ noinline fn mapRehashAndGrow(rt: *R06Runtime, map_slot: *?*GcObject, k_pin: *?*G
     const mask = new_buckets - 1;
     var write_slot: usize = 0;
     const old_used: usize = m.aux_u32_2;
-    for (0..old_used) |r| {
+    if (m.aux_u32 == m.aux_u32_2) {
+        for (0..old_used) |r| {
+            const ktag: u16 = @truncate(m.scalars[4 * r]);
+            const rh = if (ktag == values.TAG_REF and m.edges[2 * r] != null)
+                values.hashU64(m.scalars[4 * r + 1] ^ (@as(u64, values.TAG_REF) << 56))
+            else
+                hashMapEntryForRehash(&rt.gc, m, r);
+            var h: usize = @intCast(rh & mask);
+            while (readBucket(m.bytes, h) != BUCKET_EMPTY) h = (h + 1) & mask;
+            writeBucket(m.bytes, h, packBucket(h2FromHash(rh), r));
+        }
+        write_slot = old_used;
+    } else for (0..old_used) |r| {
         const ktag: u16 = @truncate(m.scalars[4 * r]);
         if (ktag == TAG_DELETED_SLOT) continue;
         const rh = hashMapEntryForRehash(&rt.gc, m, r);
@@ -712,6 +724,22 @@ pub fn mapSet(rt: *R06Runtime, map_slot: *?*GcObject, key_in: TsfgVal, val_in: T
 
     const cap = m.edges.len / 2;
     const bcount = m.bytes.len / 4;
+    if (key_in.tag == values.TAG_STRING and m.aux_u32 == 0 and m.aux_u64 == 0 and bcount > 0 and cap > 0) {
+        if (key_in.asGcPtr()) |ks| {
+            if (!val_in.isManaged()) {
+                const sh = string_ops.stringHash(ks);
+                m.scalars[0] = packMeta(values.TAG_STRING, key_in.flags, key_in.aux);
+                m.scalars[1] = ks.id;
+                m.scalars[2] = packMeta(val_in.tag, val_in.flags, val_in.aux);
+                m.scalars[3] = val_in.payload;
+                try writeEdgeChecked(rt, m, 0, ks);
+                writeBucket(m.bytes, @intCast(sh & (bcount - 1)), packBucket(h2FromHash(sh), 0));
+                m.aux_u32 = 1;
+                m.aux_u32_2 = 1;
+                return;
+            }
+        }
+    }
     const ins_hash0 = if (key_in.tag == values.TAG_STRING and key_in.asGcPtr() != null)
         string_ops.stringHash(key_in.asGcPtr().?)
     else
@@ -1032,11 +1060,18 @@ pub fn setAddI32(rt: *R06Runtime, set_slot: *?*GcObject, val_i32: i32) RuntimeEr
     const bcount = s.bytes.len / 4;
     const cap = s.edges.len;
 
+    if (s.aux_u32 == 0 and s.aux_u64 == 0 and bcount > 0 and cap > 0) {
+        s.scalars[0] = values.TAG_I32;
+        s.scalars[1] = @as(u32, @bitCast(val_i32));
+        writeBucket(s.bytes, @intCast(full_hash & (bcount - 1)), packBucket(h2, 0));
+        s.aux_u32 = 1;
+        s.aux_u32_2 = 1;
+        return;
+    }
+
     var ins_bucket: ?usize = null;
     if (bcount > 0) {
-        if (s.aux_u32 == 0 and s.aux_u64 == 0) {
-            ins_bucket = @intCast(full_hash & (bcount - 1));
-        } else switch (setProbeI32(s, val_i32, full_hash)) {
+        switch (setProbeI32(s, val_i32, full_hash)) {
             .found => return,
             .insert => |b_idx| ins_bucket = b_idx,
             .full => ins_bucket = null,
@@ -1260,7 +1295,15 @@ noinline fn setRehashAndGrow(rt: *R06Runtime, set_slot: *?*GcObject, v_pin: *?*G
     const mask = new_buckets - 1;
     var write_slot: usize = 0;
     const old_used: usize = s.aux_u32_2;
-    for (0..old_used) |r| {
+    if (s.aux_u32 == s.aux_u32_2) {
+        for (0..old_used) |r| {
+            const rh = hashSetEntryForRehash(&rt.gc, s, r);
+            var h: usize = @intCast(rh & mask);
+            while (readBucket(s.bytes, h) != BUCKET_EMPTY) h = (h + 1) & mask;
+            writeBucket(s.bytes, h, packBucket(h2FromHash(rh), r));
+        }
+        write_slot = old_used;
+    } else for (0..old_used) |r| {
         const etag: u16 = @truncate(s.scalars[2 * r]);
         if (etag == TAG_DELETED_SLOT) continue;
         const rh = hashSetEntryForRehash(&rt.gc, s, r);

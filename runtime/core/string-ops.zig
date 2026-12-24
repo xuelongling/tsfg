@@ -335,7 +335,73 @@ pub fn stringToLossyUtf8Alloc(allocator: std.mem.Allocator, str_obj: *const GcOb
 }
 
 
+const IMMUTABLE_ASCII_BYTES: [128]u8 = blk: {
+    var arr: [128]u8 = undefined;
+    for (0..128) |i| arr[i] = @intCast(i);
+    break :blk arr;
+};
+
+const IMMUTABLE_EMPTY_STR: GcObject = .{
+    .id = 0x7FFF_FFFF_FFFF_0100,
+    .type_id = 0,
+    .kind = .string_obj,
+    .generation = .old,
+    .age = 255,
+    .color = .black,
+    .in_remembered_set = false,
+    .alloc_mode = .nursery,
+    .detached_mask = 0,
+    .in_heap_backed_list = false,
+    .scalars = &.{},
+    .edges = &.{},
+    .bytes = &.{},
+    .aux_u32 = 0,
+    .aux_u32_2 = 1,
+    .aux_u64 = blk: {
+        const h = std.hash.Wyhash.hash(0x9e3779b97f4a7c15, "");
+        if (h == 0) @compileError("empty string Wyhash must be non-zero");
+        break :blk h;
+    },
+    .approx_bytes = 0,
+    .block_bytes = 0,
+    .forward_ptr = null,
+};
+
+const IMMUTABLE_ASCII_CHARS: [128]GcObject = blk: {
+    @setEvalBranchQuota(10000);
+    var arr: [128]GcObject = undefined;
+    for (0..128) |i| {
+        const slice: []const u8 = IMMUTABLE_ASCII_BYTES[i .. i + 1];
+        const h = std.hash.Wyhash.hash(0x9e3779b97f4a7c15, slice);
+        if (h == 0) @compileError("ascii char Wyhash must be non-zero");
+        arr[i] = .{
+            .id = 0x7FFF_FFFF_FFFF_0000 + @as(u64, i),
+            .type_id = 0,
+            .kind = .string_obj,
+            .generation = .old,
+            .age = 255,
+            .color = .black,
+            .in_remembered_set = false,
+            .alloc_mode = .nursery,
+            .detached_mask = 0,
+            .in_heap_backed_list = false,
+            .scalars = &.{},
+            .edges = &.{},
+            .bytes = @constCast(slice),
+            .aux_u32 = 1,
+            .aux_u32_2 = 1,
+            .aux_u64 = h,
+            .approx_bytes = 0,
+            .block_bytes = 0,
+            .forward_ptr = null,
+        };
+    }
+    break :blk arr;
+};
+
 pub fn allocStringU16(rt: *R06Runtime, units: []const u16) RuntimeError!*GcObject {
+    if (units.len == 0) return @constCast(&IMMUTABLE_EMPTY_STR);
+    if (units.len == 1 and units[0] < 128) return @constCast(&IMMUTABLE_ASCII_CHARS[units[0]]);
     const wtf8_len = encodeWtf8Len(units);
     const obj = try rt.gc.allocFull(0, .string_obj, 0, 0, wtf8_len);
     _ = encodeWtf8Into(units, obj.bytes);
@@ -346,6 +412,8 @@ pub fn allocStringU16(rt: *R06Runtime, units: []const u16) RuntimeError!*GcObjec
 }
 
 pub fn allocStringUtf8(rt: *R06Runtime, utf8: []const u8) RuntimeError!*GcObject {
+    if (utf8.len == 0) return @constCast(&IMMUTABLE_EMPTY_STR);
+    if (utf8.len == 1 and utf8[0] < 128) return @constCast(&IMMUTABLE_ASCII_CHARS[utf8[0]]);
     if (!std.unicode.utf8ValidateSlice(utf8)) return error.InvalidUtf8;
     var u16_len: u32 = 0;
     var pos: usize = 0;
@@ -501,13 +569,11 @@ pub fn stringSlice(rt: *R06Runtime, s_slot: *?*GcObject, start_i32: i32, end_i32
 
     // Zero-RootFrame single-pass Nursery fast-path for empty or pure-ASCII slices (`s0` cannot relocate!).
     if (slice_u16_len == 0) {
-        if (rt.gc.allocNurseryBytesFast(.string_obj, &.{})) |empty_obj| {
-            empty_obj.aux_u32 = 0;
-            empty_obj.aux_u32_2 = 1;
-            empty_obj.aux_u64 = 0;
-            return empty_obj;
-        }
+        return @constCast(&IMMUTABLE_EMPTY_STR);
     } else if (s0.bytes.len == s0.aux_u32) {
+        if (slice_u16_len == 1) {
+            return @constCast(&IMMUTABLE_ASCII_CHARS[s0.bytes[st_u]]);
+        }
         const src_slice = s0.bytes[st_u..en_u];
         if (rt.gc.allocNurseryBytesFast(.string_obj, src_slice)) |out_obj| {
             out_obj.aux_u32 = slice_u16_len;
