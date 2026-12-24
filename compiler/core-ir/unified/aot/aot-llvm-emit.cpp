@@ -5096,6 +5096,163 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     inlineAllCallsToWrapper(orig, w);
   }
 
+  // SwissTable 8-bit h2 fingerprint helper matching `collection-ops.zig:h2FromHash` (`1..254`, never 0 or 0xFF)
+  auto emitSwissH2U32 = [&](llvm::IRBuilder<> &b, llvm::Value *fullHash64) -> llvm::Value * {
+    auto *raw8 = b.CreateTrunc(b.CreateLShr(fullHash64, b.getInt64(56)), i8Ty);
+    auto *nz8 = b.CreateSelect(b.CreateICmpEQ(raw8, b.getInt8(0)), b.getInt8(1), raw8);
+    auto *h2_8 = b.CreateSelect(b.CreateICmpEQ(nz8, b.getInt8(-1)), b.getInt8(static_cast<int8_t>(0xFE)), nz8);
+    return b.CreateZExt(h2_8, i32Ty);
+  };
+
+  // Multi-probe linear SwissTable lookup matching `collection-ops.zig` (`h2` pre-filter skips EMPTY/TOMB/mismatches).
+  // Branches to `foundB` (returning `slot64`), `missB`, or `slowB` (only on `isI32` non-i32 slot collision).
+  auto emitSwissLookupLoop = [&](llvm::Function *w, llvm::IRBuilder<> &b,
+                                 llvm::BasicBlock *predB, llvm::Value *bptr, llvm::Value *sptr,
+                                 llvm::Value *bcount, llvm::Value *fullHash,
+                                 bool isI32, llvm::Value *expectedTag16, llvm::Value *expectedKey,
+                                 unsigned strideShift,
+                                 llvm::BasicBlock *missB, llvm::BasicBlock *slowB,
+                                 llvm::BasicBlock *&outFoundB) -> llvm::Value * {
+    auto *mask = b.CreateSub(bcount, b.getInt64(1));
+    auto *h0 = b.CreateAnd(fullHash, mask);
+    auto *targetH2 = emitSwissH2U32(b, fullHash);
+    auto *loopHdr = llvm::BasicBlock::Create(ctx, "sw.hdr", w);
+    auto *loopOcc = llvm::BasicBlock::Create(ctx, "sw.occ", w);
+    auto *loopChk = llvm::BasicBlock::Create(ctx, "sw.chk", w);
+    auto *loopCont = llvm::BasicBlock::Create(ctx, "sw.cont", w);
+    outFoundB = llvm::BasicBlock::Create(ctx, "found", w);
+
+    b.CreateBr(loopHdr);
+    b.SetInsertPoint(loopHdr);
+    auto *idxPhi = b.CreatePHI(i64Ty, 2, "sw.idx");
+    auto *probesPhi = b.CreatePHI(i64Ty, 2, "sw.probes");
+    idxPhi->addIncoming(h0, predB);
+    probesPhi->addIncoming(b.getInt64(0), predB);
+    auto *bval = ldScoped(b, i32Ty, b.CreateInBoundsGEP(i32Ty, bptr, idxPhi), asPay, naPay);
+    b.CreateCondBr(b.CreateICmpEQ(bval, b.getInt32(0)), missB, loopOcc);
+
+    b.SetInsertPoint(loopOcc);
+    // `BUCKET_TOMB` has top byte `0xFF`, which never equals `targetH2` (`1..254`).
+    auto *h2Match = b.CreateICmpEQ(b.CreateLShr(bval, b.getInt32(24)), targetH2);
+    b.CreateCondBr(h2Match, loopChk, loopCont);
+
+    b.SetInsertPoint(loopChk);
+    auto *slot64 = b.CreateZExt(b.CreateSub(b.CreateAnd(bval, b.getInt32(0x00FFFFFF)), b.getInt32(1)), i64Ty);
+    auto *sOff = b.CreateShl(slot64, b.getInt64(strideShift));
+    auto *kMeta = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i64Ty, sptr, sOff), asPay, naPay);
+    auto *kPay = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i64Ty, sptr, b.CreateOr(sOff, b.getInt64(1))), asPay, naPay);
+    auto *kTag16 = b.CreateTrunc(kMeta, i16Ty);
+    if (isI32) {
+      auto *chkValB = llvm::BasicBlock::Create(ctx, "sw.i32", w);
+      b.CreateCondBr(b.CreateICmpEQ(kTag16, b.getInt16(3)), chkValB, slowB, hotWeights);
+      b.SetInsertPoint(chkValB);
+      b.CreateCondBr(b.CreateICmpEQ(b.CreateTrunc(kPay, i32Ty), expectedKey), outFoundB, loopCont, hotWeights);
+    } else {
+      auto *match = b.CreateAnd(b.CreateICmpEQ(kTag16, expectedTag16), b.CreateICmpEQ(kPay, expectedKey));
+      b.CreateCondBr(match, outFoundB, loopCont, hotWeights);
+    }
+
+    b.SetInsertPoint(loopCont);
+    auto *nextProbes = b.CreateAdd(probesPhi, b.getInt64(1));
+    auto *nextIdx = b.CreateAnd(b.CreateAdd(idxPhi, b.getInt64(1)), mask);
+    idxPhi->addIncoming(nextIdx, loopCont);
+    probesPhi->addIncoming(nextProbes, loopCont);
+    b.CreateCondBr(b.CreateICmpULT(nextProbes, bcount), loopHdr, missB);
+    return slot64;
+  };
+
+  struct SwissProbeInsertRes {
+    llvm::Value *hitSlot64 = nullptr;
+    llvm::Value *insIdx = nullptr;
+    llvm::Value *hasTomb = nullptr;
+    llvm::Value *h2Shift = nullptr;
+  };
+
+  // Multi-probe linear SwissTable probe for insert/update matching `collection-ops.zig` (`firstTomb` reuse).
+  // Leaves builder positioned nowhere; wires `outHitB` and `outInsChkB` (plus `slowB` on non-i32 key or full w/o tomb).
+  auto emitSwissProbeInsertLoop = [&](llvm::Function *w, llvm::IRBuilder<> &b,
+                                      llvm::BasicBlock *predB, llvm::Value *bptr, llvm::Value *sptr,
+                                      llvm::Value *bcount, llvm::Value *fullHash,
+                                      bool isI32, llvm::Value *expectedTag16, llvm::Value *expectedKey,
+                                      unsigned strideShift,
+                                      llvm::BasicBlock *outHitB, llvm::BasicBlock *outInsChkB,
+                                      llvm::BasicBlock *slowB) -> SwissProbeInsertRes {
+    SwissProbeInsertRes res;
+    auto *mask = b.CreateSub(bcount, b.getInt64(1));
+    auto *h0 = b.CreateAnd(fullHash, mask);
+    auto *targetH2 = emitSwissH2U32(b, fullHash);
+    res.h2Shift = b.CreateShl(targetH2, b.getInt32(24));
+    auto *noTomb = b.getInt64(UINT64_MAX);
+
+    auto *loopHdr = llvm::BasicBlock::Create(ctx, "swi.hdr", w);
+    auto *loopNonEmpty = llvm::BasicBlock::Create(ctx, "swi.ne", w);
+    auto *loopChk = llvm::BasicBlock::Create(ctx, "swi.chk", w);
+    auto *loopCont = llvm::BasicBlock::Create(ctx, "swi.cont", w);
+    auto *doneEmpty = llvm::BasicBlock::Create(ctx, "swi.empty", w);
+    auto *doneFull = llvm::BasicBlock::Create(ctx, "swi.full", w);
+
+    b.CreateBr(loopHdr);
+    b.SetInsertPoint(loopHdr);
+    auto *idxPhi = b.CreatePHI(i64Ty, 2, "swi.idx");
+    auto *probesPhi = b.CreatePHI(i64Ty, 2, "swi.probes");
+    auto *tombPhi = b.CreatePHI(i64Ty, 2, "swi.tomb");
+    idxPhi->addIncoming(h0, predB);
+    probesPhi->addIncoming(b.getInt64(0), predB);
+    tombPhi->addIncoming(noTomb, predB);
+    auto *bval = ldScoped(b, i32Ty, b.CreateInBoundsGEP(i32Ty, bptr, idxPhi), asPay, naPay);
+    b.CreateCondBr(b.CreateICmpEQ(bval, b.getInt32(0)), doneEmpty, loopNonEmpty);
+
+    b.SetInsertPoint(loopNonEmpty);
+    auto *isTomb = b.CreateICmpEQ(bval, b.getInt32(-1));
+    auto *recordTomb = b.CreateAnd(isTomb, b.CreateICmpEQ(tombPhi, noTomb));
+    auto *nextTomb = b.CreateSelect(recordTomb, idxPhi, tombPhi);
+    auto *h2Match = b.CreateICmpEQ(b.CreateLShr(bval, b.getInt32(24)), targetH2);
+    b.CreateCondBr(h2Match, loopChk, loopCont);
+
+    b.SetInsertPoint(loopChk);
+    res.hitSlot64 = b.CreateZExt(b.CreateSub(b.CreateAnd(bval, b.getInt32(0x00FFFFFF)), b.getInt32(1)), i64Ty);
+    auto *sOff = b.CreateShl(res.hitSlot64, b.getInt64(strideShift));
+    auto *kMeta = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i64Ty, sptr, sOff), asPay, naPay);
+    auto *kPay = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i64Ty, sptr, b.CreateOr(sOff, b.getInt64(1))), asPay, naPay);
+    auto *kTag16 = b.CreateTrunc(kMeta, i16Ty);
+    if (isI32) {
+      auto *chkValB = llvm::BasicBlock::Create(ctx, "swi.i32", w);
+      b.CreateCondBr(b.CreateICmpEQ(kTag16, b.getInt16(3)), chkValB, slowB, hotWeights);
+      b.SetInsertPoint(chkValB);
+      b.CreateCondBr(b.CreateICmpEQ(b.CreateTrunc(kPay, i32Ty), expectedKey), outHitB, loopCont, hotWeights);
+    } else {
+      auto *match = b.CreateAnd(b.CreateICmpEQ(kTag16, expectedTag16), b.CreateICmpEQ(kPay, expectedKey));
+      b.CreateCondBr(match, outHitB, loopCont, hotWeights);
+    }
+
+    b.SetInsertPoint(loopCont);
+    auto *nextProbes = b.CreateAdd(probesPhi, b.getInt64(1));
+    auto *nextIdx = b.CreateAnd(b.CreateAdd(idxPhi, b.getInt64(1)), mask);
+    idxPhi->addIncoming(nextIdx, loopCont);
+    probesPhi->addIncoming(nextProbes, loopCont);
+    tombPhi->addIncoming(nextTomb, loopCont);
+    b.CreateCondBr(b.CreateICmpULT(nextProbes, bcount), loopHdr, doneFull);
+
+    b.SetInsertPoint(doneEmpty);
+    auto *hasTombE = b.CreateICmpNE(tombPhi, noTomb);
+    auto *insIdxE = b.CreateSelect(hasTombE, tombPhi, idxPhi);
+    b.CreateBr(outInsChkB);
+
+    b.SetInsertPoint(doneFull);
+    b.CreateCondBr(b.CreateICmpNE(nextTomb, noTomb), outInsChkB, slowB, hotWeights);
+
+    b.SetInsertPoint(outInsChkB);
+    auto *insIdxPhi = b.CreatePHI(i64Ty, 2, "swi.ins_idx");
+    insIdxPhi->addIncoming(insIdxE, doneEmpty);
+    insIdxPhi->addIncoming(nextTomb, doneFull);
+    auto *hasTombPhi = b.CreatePHI(b.getInt1Ty(), 2, "swi.has_tomb");
+    hasTombPhi->addIncoming(hasTombE, doneEmpty);
+    hasTombPhi->addIncoming(b.getTrue(), doneFull);
+    res.insIdx = insIdxPhi;
+    res.hasTomb = hasTombPhi;
+    return res;
+  };
+
   // 21a. tsfg_rt_map_get_i32(ptr eng, ptr map, i32 key) -> {i64, i64}
   if (llvm::Function *slowOut = nullptr;
       llvm::Function *orig = bridgeSretOrig("tsfg_rt_map_get_i32", {ptrTy, ptrTy, i32Ty}, slowOut)) {
@@ -5106,7 +5263,6 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     auto *hdrB = llvm::BasicBlock::Create(ctx, "hdr", w);
     auto *probeB = llvm::BasicBlock::Create(ctx, "probe", w);
     auto *emptyB = llvm::BasicBlock::Create(ctx, "empty", w);
-    auto *entryChkB = llvm::BasicBlock::Create(ctx, "entry.chk", w);
     auto *hitB = llvm::BasicBlock::Create(ctx, "hit", w);
     auto *slowB = llvm::BasicBlock::Create(ctx, "slow", w);
     llvm::IRBuilder<> b(entry);
@@ -5130,30 +5286,15 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     b.CreateCondBr(b.CreateICmpEQ(kind, b.getInt8(5)), hitB, slowB, hotWeights);
 
     b.SetInsertPoint(probeB);
-    auto *hIdx = b.CreateAnd(emitHashI32Key(b, k32), b.CreateSub(bcount, b.getInt64(1)));
+    auto *fullHash = emitHashI32Key(b, k32);
     auto *bptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, m, 48), asGcHdr, naGcHdr);
-    auto *bval = ldScoped(b, i32Ty, b.CreateInBoundsGEP(i32Ty, bptr, hIdx), asPay, naPay);
-    auto *isEmpty = b.CreateICmpEQ(bval, b.getInt32(0));
-    auto *missEmptyB = llvm::BasicBlock::Create(ctx, "miss.empty", w);
-    auto *nonEmptyB = llvm::BasicBlock::Create(ctx, "non.empty", w);
-    b.CreateCondBr(isEmpty, missEmptyB, nonEmptyB);
-    b.SetInsertPoint(missEmptyB);
-    b.CreateRet(makePair(b, pairTy, b.getInt64(0), b.getInt64(0)));
-    b.SetInsertPoint(nonEmptyB);
-    b.CreateCondBr(b.CreateICmpNE(bval, b.getInt32(-1)), entryChkB, slowB, hotWeights);
-
-    b.SetInsertPoint(entryChkB);
-    auto *slot64 = b.CreateZExt(b.CreateSub(b.CreateAnd(bval, b.getInt32(0x00FFFFFF)), b.getInt32(1)), i64Ty);
     auto *sptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, m, 16), asGcHdr, naGcHdr);
-    auto *s4 = b.CreateShl(slot64, b.getInt64(2));
-    auto *kMeta = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i64Ty, sptr, s4), asPay, naPay);
-    auto *kPay = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i64Ty, sptr, b.CreateOr(s4, b.getInt64(1))), asPay, naPay);
-    auto *match = b.CreateAnd(b.CreateICmpEQ(b.CreateTrunc(kMeta, i16Ty), b.getInt16(3)),
-                              b.CreateICmpEQ(b.CreateTrunc(kPay, i32Ty), k32));
-    auto *foundB = llvm::BasicBlock::Create(ctx, "found", w);
-    b.CreateCondBr(match, foundB, slowB, hotWeights);
+    llvm::BasicBlock *foundB = nullptr;
+    auto *slot64 = emitSwissLookupLoop(w, b, probeB, bptr, sptr, bcount, fullHash,
+                                       true, b.getInt16(3), k32, 2, hitB, slowB, foundB);
 
     b.SetInsertPoint(foundB);
+    auto *s4 = b.CreateShl(slot64, b.getInt64(2));
     auto *vMeta = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i64Ty, sptr, b.CreateOr(s4, b.getInt64(2))), asPay, naPay);
     auto *vPay = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i64Ty, sptr, b.CreateOr(s4, b.getInt64(3))), asPay, naPay);
     auto *vTag16 = b.CreateTrunc(vMeta, i16Ty);
@@ -5167,7 +5308,12 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     b.CreateRet(makePair(b, pairTy, b.getInt64(0), b.getInt64(0)));
 
     b.SetInsertPoint(slowB);
-    b.CreateRet(b.CreateCall(slowOut, {eng, m, k32}));
+    {
+      auto *sc = b.CreateCall(slowOut, {eng, m, k32});
+      sc->addFnAttr(llvm::Attribute::NoInline);
+      sc->addFnAttr(llvm::Attribute::Cold);
+      b.CreateRet(sc);
+    }
     inlineAllCallsToWrapper(orig, w);
     finalizeBridgedOrig(orig, slowOut);
   }
@@ -5182,9 +5328,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     auto *hdrB = llvm::BasicBlock::Create(ctx, "hdr", w);
     auto *emptyB = llvm::BasicBlock::Create(ctx, "empty", w);
     auto *probeB = llvm::BasicBlock::Create(ctx, "probe", w);
-    auto *chkSlotB = llvm::BasicBlock::Create(ctx, "chk.slot", w);
     auto *ret0B = llvm::BasicBlock::Create(ctx, "ret0", w);
-    auto *ret1B = llvm::BasicBlock::Create(ctx, "ret1", w);
     auto *slowB = llvm::BasicBlock::Create(ctx, "slow", w);
     llvm::IRBuilder<> b(entry);
     llvm::Value *eng = w->getArg(0);
@@ -5207,30 +5351,24 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     b.CreateCondBr(b.CreateICmpEQ(kind, b.getInt8(6)), ret0B, slowB, hotWeights);
 
     b.SetInsertPoint(probeB);
-    auto *hIdx = b.CreateAnd(emitHashI32Key(b, v32), b.CreateSub(bcount, b.getInt64(1)));
+    auto *fullHash = emitHashI32Key(b, v32);
     auto *bptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, s, 48), asGcHdr, naGcHdr);
-    auto *bval = ldScoped(b, i32Ty, b.CreateInBoundsGEP(i32Ty, bptr, hIdx), asPay, naPay);
-    auto *nonEmptyB = llvm::BasicBlock::Create(ctx, "non.empty", w);
-    b.CreateCondBr(b.CreateICmpEQ(bval, b.getInt32(0)), ret0B, nonEmptyB);
-    b.SetInsertPoint(nonEmptyB);
-    b.CreateCondBr(b.CreateICmpNE(bval, b.getInt32(-1)), chkSlotB, slowB, hotWeights);
-
-    b.SetInsertPoint(chkSlotB);
-    auto *slot64 = b.CreateZExt(b.CreateSub(b.CreateAnd(bval, b.getInt32(0x00FFFFFF)), b.getInt32(1)), i64Ty);
     auto *sptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, s, 16), asGcHdr, naGcHdr);
-    auto *s2 = b.CreateShl(slot64, b.getInt64(1));
-    auto *eMeta = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i64Ty, sptr, s2), asPay, naPay);
-    auto *ePay = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i64Ty, sptr, b.CreateOr(s2, b.getInt64(1))), asPay, naPay);
-    auto *match = b.CreateAnd(b.CreateICmpEQ(b.CreateTrunc(eMeta, i16Ty), b.getInt16(3)),
-                              b.CreateICmpEQ(b.CreateTrunc(ePay, i32Ty), v32));
-    b.CreateCondBr(match, ret1B, slowB, hotWeights);
+    llvm::BasicBlock *ret1B = nullptr;
+    (void)emitSwissLookupLoop(w, b, probeB, bptr, sptr, bcount, fullHash,
+                              true, b.getInt16(3), v32, 1, ret0B, slowB, ret1B);
 
     b.SetInsertPoint(ret0B);
     b.CreateRet(b.getInt32(0));
     b.SetInsertPoint(ret1B);
     b.CreateRet(b.getInt32(1));
     b.SetInsertPoint(slowB);
-    b.CreateRet(b.CreateCall(orig, {eng, s, v32}));
+    {
+      auto *sc = b.CreateCall(orig, {eng, s, v32});
+      sc->addFnAttr(llvm::Attribute::NoInline);
+      sc->addFnAttr(llvm::Attribute::Cold);
+      b.CreateRet(sc);
+    }
     inlineAllCallsToWrapper(orig, w);
   }
 
@@ -5257,8 +5395,6 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     auto *hdrB = llvm::BasicBlock::Create(ctx, "hdr", w);
     auto *emptyB = llvm::BasicBlock::Create(ctx, "empty", w);
     auto *probeB = llvm::BasicBlock::Create(ctx, "probe", w);
-    auto *entryChkB = llvm::BasicBlock::Create(ctx, "entry.chk", w);
-    auto *foundB = llvm::BasicBlock::Create(ctx, "found", w);
     auto *retUndefB = llvm::BasicBlock::Create(ctx, "ret.undef", w);
     auto *slowB = llvm::BasicBlock::Create(ctx, "slow", w);
     llvm::IRBuilder<> b(entry);
@@ -5302,25 +5438,15 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     b.SetInsertPoint(probeHashB);
     auto *kTag16 = b.CreateTrunc(kTag32, i16Ty);
     auto *rawKey = b.CreateXor(targetId, b.CreateShl(b.CreateZExt(kTag16, i64Ty), b.getInt64(56)));
-    auto *hIdx = b.CreateAnd(emitHashU64(b, rawKey), b.CreateSub(bcount, b.getInt64(1)));
+    auto *fullHash = emitHashU64(b, rawKey);
     auto *bptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, m, 48), asGcHdr, naGcHdr);
-    auto *bval = ldScoped(b, i32Ty, b.CreateInBoundsGEP(i32Ty, bptr, hIdx), asPay, naPay);
-    auto *nonEmptyB = llvm::BasicBlock::Create(ctx, "non.empty", w);
-    b.CreateCondBr(b.CreateICmpEQ(bval, b.getInt32(0)), retUndefB, nonEmptyB);
-    b.SetInsertPoint(nonEmptyB);
-    b.CreateCondBr(b.CreateICmpNE(bval, b.getInt32(-1)), entryChkB, slowB, hotWeights);
-
-    b.SetInsertPoint(entryChkB);
-    auto *slot64 = b.CreateZExt(b.CreateSub(b.CreateAnd(bval, b.getInt32(0x00FFFFFF)), b.getInt32(1)), i64Ty);
     auto *sptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, m, 16), asGcHdr, naGcHdr);
-    auto *s4 = b.CreateShl(slot64, b.getInt64(2));
-    auto *kMeta = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i64Ty, sptr, s4), asPay, naPay);
-    auto *kPay = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i64Ty, sptr, b.CreateOr(s4, b.getInt64(1))), asPay, naPay);
-    auto *match = b.CreateAnd(b.CreateICmpEQ(b.CreateTrunc(kMeta, i16Ty), kTag16),
-                              b.CreateICmpEQ(kPay, targetId));
-    b.CreateCondBr(match, foundB, slowB, hotWeights);
+    llvm::BasicBlock *foundB = nullptr;
+    auto *slot64 = emitSwissLookupLoop(w, b, probeHashB, bptr, sptr, bcount, fullHash,
+                                       false, kTag16, targetId, 2, retUndefB, slowB, foundB);
 
     b.SetInsertPoint(foundB);
+    auto *s4 = b.CreateShl(slot64, b.getInt64(2));
     auto *vMeta = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i64Ty, sptr, b.CreateOr(s4, b.getInt64(2))), asPay, naPay);
     auto *vPay = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i64Ty, sptr, b.CreateOr(s4, b.getInt64(3))), asPay, naPay);
     auto *vTag16 = b.CreateTrunc(vMeta, i16Ty);
@@ -5334,7 +5460,12 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     b.CreateRet(makePair(b, pairTy, b.getInt64(0), b.getInt64(0)));
 
     b.SetInsertPoint(slowB);
-    b.CreateRet(b.CreateCall(slowOut, {eng, m, kTag32, kObj}));
+    {
+      auto *sc = b.CreateCall(slowOut, {eng, m, kTag32, kObj});
+      sc->addFnAttr(llvm::Attribute::NoInline);
+      sc->addFnAttr(llvm::Attribute::Cold);
+      b.CreateRet(sc);
+    }
     inlineAllCallsToWrapper(orig, w);
     finalizeBridgedOrig(orig, slowOut);
   }
@@ -5349,9 +5480,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     auto *hdrB = llvm::BasicBlock::Create(ctx, "hdr", w);
     auto *emptyB = llvm::BasicBlock::Create(ctx, "empty", w);
     auto *probeB = llvm::BasicBlock::Create(ctx, "probe", w);
-    auto *chkSlotB = llvm::BasicBlock::Create(ctx, "chk.slot", w);
     auto *ret0B = llvm::BasicBlock::Create(ctx, "ret0", w);
-    auto *ret1B = llvm::BasicBlock::Create(ctx, "ret1", w);
     auto *slowB = llvm::BasicBlock::Create(ctx, "slow", w);
     llvm::IRBuilder<> b(entry);
     llvm::Value *eng = w->getArg(0);
@@ -5394,40 +5523,26 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     b.SetInsertPoint(probeHashB);
     auto *vTag16 = b.CreateTrunc(vTag32, i16Ty);
     auto *rawKey = b.CreateXor(targetId, b.CreateShl(b.CreateZExt(vTag16, i64Ty), b.getInt64(56)));
-    auto *hIdx = b.CreateAnd(emitHashU64(b, rawKey), b.CreateSub(bcount, b.getInt64(1)));
+    auto *fullHash = emitHashU64(b, rawKey);
     auto *bptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, s, 48), asGcHdr, naGcHdr);
-    auto *bval = ldScoped(b, i32Ty, b.CreateInBoundsGEP(i32Ty, bptr, hIdx), asPay, naPay);
-    auto *nonEmptyB = llvm::BasicBlock::Create(ctx, "non.empty", w);
-    b.CreateCondBr(b.CreateICmpEQ(bval, b.getInt32(0)), ret0B, nonEmptyB);
-    b.SetInsertPoint(nonEmptyB);
-    b.CreateCondBr(b.CreateICmpNE(bval, b.getInt32(-1)), chkSlotB, slowB, hotWeights);
-
-    b.SetInsertPoint(chkSlotB);
-    auto *slot64 = b.CreateZExt(b.CreateSub(b.CreateAnd(bval, b.getInt32(0x00FFFFFF)), b.getInt32(1)), i64Ty);
     auto *sptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, s, 16), asGcHdr, naGcHdr);
-    auto *s2 = b.CreateShl(slot64, b.getInt64(1));
-    auto *eMeta = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i64Ty, sptr, s2), asPay, naPay);
-    auto *ePay = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i64Ty, sptr, b.CreateOr(s2, b.getInt64(1))), asPay, naPay);
-    auto *match = b.CreateAnd(b.CreateICmpEQ(b.CreateTrunc(eMeta, i16Ty), vTag16),
-                              b.CreateICmpEQ(ePay, targetId));
-    b.CreateCondBr(match, ret1B, slowB, hotWeights);
+    llvm::BasicBlock *ret1B = nullptr;
+    (void)emitSwissLookupLoop(w, b, probeHashB, bptr, sptr, bcount, fullHash,
+                              false, vTag16, targetId, 1, ret0B, slowB, ret1B);
 
     b.SetInsertPoint(ret0B);
     b.CreateRet(b.getInt32(0));
     b.SetInsertPoint(ret1B);
     b.CreateRet(b.getInt32(1));
     b.SetInsertPoint(slowB);
-    b.CreateRet(b.CreateCall(orig, {eng, s, vTag32, vObj}));
+    {
+      auto *sc = b.CreateCall(orig, {eng, s, vTag32, vObj});
+      sc->addFnAttr(llvm::Attribute::NoInline);
+      sc->addFnAttr(llvm::Attribute::Cold);
+      b.CreateRet(sc);
+    }
     inlineAllCallsToWrapper(orig, w);
   }
-
-  // SwissTable 8-bit h2 fingerprint helper matching `collection-ops.zig:h2FromHash` (`1..254`, never 0 or 0xFF)
-  auto emitSwissH2U32 = [&](llvm::IRBuilder<> &b, llvm::Value *fullHash64) -> llvm::Value * {
-    auto *raw8 = b.CreateTrunc(b.CreateLShr(fullHash64, b.getInt64(56)), i8Ty);
-    auto *nz8 = b.CreateSelect(b.CreateICmpEQ(raw8, b.getInt8(0)), b.getInt8(1), raw8);
-    auto *h2_8 = b.CreateSelect(b.CreateICmpEQ(nz8, b.getInt8(-1)), b.getInt8(static_cast<int8_t>(0xFE)), nz8);
-    return b.CreateZExt(h2_8, i32Ty);
-  };
 
   // 21e. tsfg_rt_set_add_ref(ptr eng, ptr set, i32 vtag, ptr vobj) -> void (T6-5 Inline SwissTable Ref Set Add!)
   if (auto *orig = llvmMod.getFunction("tsfg_rt_set_add_ref");
@@ -5438,8 +5553,6 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     auto *entry = llvm::BasicBlock::Create(ctx, "entry", w);
     auto *hdrB = llvm::BasicBlock::Create(ctx, "hdr", w);
     auto *probeB = llvm::BasicBlock::Create(ctx, "probe", w);
-    auto *occB = llvm::BasicBlock::Create(ctx, "occ", w);
-    auto *chkSlotB = llvm::BasicBlock::Create(ctx, "chk.slot", w);
     auto *insChkB = llvm::BasicBlock::Create(ctx, "ins.chk", w);
     auto *insDoB = llvm::BasicBlock::Create(ctx, "ins.do", w);
     auto *doneB = llvm::BasicBlock::Create(ctx, "done", w);
@@ -5476,26 +5589,11 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     b.SetInsertPoint(probeHashB);
     auto *rawKey = b.CreateXor(targetId, b.CreateShl(b.CreateZExt(vTag16, i64Ty), b.getInt64(56)));
     auto *fullHash = emitHashU64(b, rawKey);
-    auto *hIdx = b.CreateAnd(fullHash, b.CreateSub(bcount, b.getInt64(1)));
     auto *bptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, s, 48), asGcHdr, naGcHdr);
-    auto *bSlotPtr = b.CreateInBoundsGEP(i32Ty, bptr, hIdx);
-    auto *bval = ldScoped(b, i32Ty, bSlotPtr, asPay, naPay);
-    b.CreateCondBr(b.CreateICmpEQ(bval, b.getInt32(0)), insChkB, occB);
-
-    b.SetInsertPoint(occB);
-    b.CreateCondBr(b.CreateICmpNE(bval, b.getInt32(-1)), chkSlotB, slowB, hotWeights);
-
-    b.SetInsertPoint(chkSlotB);
-    auto *slot64 = b.CreateZExt(b.CreateSub(b.CreateAnd(bval, b.getInt32(0x00FFFFFF)), b.getInt32(1)), i64Ty);
     auto *sptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, s, 16), asGcHdr, naGcHdr);
-    auto *s2 = b.CreateShl(slot64, b.getInt64(1));
-    auto *eMeta = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i64Ty, sptr, s2), asPay, naPay);
-    auto *ePay = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i64Ty, sptr, b.CreateOr(s2, b.getInt64(1))), asPay, naPay);
-    auto *match = b.CreateAnd(b.CreateICmpEQ(b.CreateTrunc(eMeta, i16Ty), vTag16),
-                              b.CreateICmpEQ(ePay, targetId));
-    b.CreateCondBr(match, doneB, slowB, hotWeights);
+    auto probe = emitSwissProbeInsertLoop(w, b, probeHashB, bptr, sptr, bcount, fullHash,
+                                          false, vTag16, targetId, 1, doneB, insChkB, slowB);
 
-    b.SetInsertPoint(insChkB);
     auto *live32 = ldScoped(b, i32Ty, gepByteOffset(b, i8Ty, s, 96), asGcHdr, naGcHdr);
     auto *used32 = ldScoped(b, i32Ty, gepByteOffset(b, i8Ty, s, 100), asGcHdr, naGcHdr);
     auto *tombs64 = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, s, 64), asGcHdr, naGcHdr);
@@ -5514,15 +5612,16 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     b.CreateCondBr(canIns, insDoB, slowB, hotWeights);
 
     b.SetInsertPoint(insDoB);
-    auto *sptrIns = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, s, 16), asGcHdr, naGcHdr);
     auto *eptrIns = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, s, 32), asGcHdr, naGcHdr);
     auto *u2 = b.CreateShl(used64, b.getInt64(1));
-    stScoped(b, b.CreateZExt(vTag16, i64Ty), b.CreateInBoundsGEP(i64Ty, sptrIns, u2), asPay, naPay);
-    stScoped(b, targetId, b.CreateInBoundsGEP(i64Ty, sptrIns, b.CreateOr(u2, b.getInt64(1))), asPay, naPay);
+    stScoped(b, b.CreateZExt(vTag16, i64Ty), b.CreateInBoundsGEP(i64Ty, sptr, u2), asPay, naPay);
+    stScoped(b, targetId, b.CreateInBoundsGEP(i64Ty, sptr, b.CreateOr(u2, b.getInt64(1))), asPay, naPay);
     stScoped(b, vObj, b.CreateInBoundsGEP(ptrTy, eptrIns, used64), asPay, naPay);
-    auto *h2Shift = b.CreateShl(emitSwissH2U32(b, fullHash), b.getInt32(24));
     auto *newUsed32 = b.CreateAdd(used32, b.getInt32(1));
-    stScoped(b, b.CreateOr(h2Shift, newUsed32), bSlotPtr, asPay, naPay);
+    auto *decTomb = b.CreateAnd(probe.hasTomb, b.CreateICmpUGT(tombs64, b.getInt64(0)));
+    stScoped(b, b.CreateSelect(decTomb, b.CreateSub(tombs64, b.getInt64(1)), tombs64),
+             gepByteOffset(b, i8Ty, s, 64), asGcHdr, naGcHdr);
+    stScoped(b, b.CreateOr(probe.h2Shift, newUsed32), b.CreateInBoundsGEP(i32Ty, bptr, probe.insIdx), asPay, naPay);
     stScoped(b, b.CreateAdd(live32, b.getInt32(1)), gepByteOffset(b, i8Ty, s, 96), asGcHdr, naGcHdr);
     stScoped(b, newUsed32, gepByteOffset(b, i8Ty, s, 100), asGcHdr, naGcHdr);
     b.CreateBr(doneB);
@@ -5534,6 +5633,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     {
       auto *sc = b.CreateCall(orig, {eng, s, vTag32, vObj});
       sc->addFnAttr(llvm::Attribute::NoInline);
+      sc->addFnAttr(llvm::Attribute::Cold);
     }
     b.CreateRetVoid();
     inlineCallsToWrapperBounded(orig, w, 350);
@@ -5548,8 +5648,6 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     auto *entry = llvm::BasicBlock::Create(ctx, "entry", w);
     auto *hdrB = llvm::BasicBlock::Create(ctx, "hdr", w);
     auto *probeB = llvm::BasicBlock::Create(ctx, "probe", w);
-    auto *occB = llvm::BasicBlock::Create(ctx, "occ", w);
-    auto *chkSlotB = llvm::BasicBlock::Create(ctx, "chk.slot", w);
     auto *insChkB = llvm::BasicBlock::Create(ctx, "ins.chk", w);
     auto *insDoB = llvm::BasicBlock::Create(ctx, "ins.do", w);
     auto *doneB = llvm::BasicBlock::Create(ctx, "done", w);
@@ -5572,26 +5670,11 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
 
     b.SetInsertPoint(probeB);
     auto *fullHash = emitHashI32Key(b, v32);
-    auto *hIdx = b.CreateAnd(fullHash, b.CreateSub(bcount, b.getInt64(1)));
     auto *bptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, s, 48), asGcHdr, naGcHdr);
-    auto *bSlotPtr = b.CreateInBoundsGEP(i32Ty, bptr, hIdx);
-    auto *bval = ldScoped(b, i32Ty, bSlotPtr, asPay, naPay);
-    b.CreateCondBr(b.CreateICmpEQ(bval, b.getInt32(0)), insChkB, occB);
-
-    b.SetInsertPoint(occB);
-    b.CreateCondBr(b.CreateICmpNE(bval, b.getInt32(-1)), chkSlotB, slowB, hotWeights);
-
-    b.SetInsertPoint(chkSlotB);
-    auto *slot64 = b.CreateZExt(b.CreateSub(b.CreateAnd(bval, b.getInt32(0x00FFFFFF)), b.getInt32(1)), i64Ty);
     auto *sptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, s, 16), asGcHdr, naGcHdr);
-    auto *s2 = b.CreateShl(slot64, b.getInt64(1));
-    auto *eMeta = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i64Ty, sptr, s2), asPay, naPay);
-    auto *ePay = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i64Ty, sptr, b.CreateOr(s2, b.getInt64(1))), asPay, naPay);
-    auto *match = b.CreateAnd(b.CreateICmpEQ(b.CreateTrunc(eMeta, i16Ty), b.getInt16(3)),
-                              b.CreateICmpEQ(b.CreateTrunc(ePay, i32Ty), v32));
-    b.CreateCondBr(match, doneB, slowB, hotWeights);
+    auto probe = emitSwissProbeInsertLoop(w, b, probeB, bptr, sptr, bcount, fullHash,
+                                          true, b.getInt16(3), v32, 1, doneB, insChkB, slowB);
 
-    b.SetInsertPoint(insChkB);
     auto *live32 = ldScoped(b, i32Ty, gepByteOffset(b, i8Ty, s, 96), asGcHdr, naGcHdr);
     auto *used32 = ldScoped(b, i32Ty, gepByteOffset(b, i8Ty, s, 100), asGcHdr, naGcHdr);
     auto *tombs64 = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, s, 64), asGcHdr, naGcHdr);
@@ -5606,15 +5689,16 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     b.CreateCondBr(canIns, insDoB, slowB, hotWeights);
 
     b.SetInsertPoint(insDoB);
-    auto *sptrIns = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, s, 16), asGcHdr, naGcHdr);
     auto *eptrIns = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, s, 32), asGcHdr, naGcHdr);
     auto *u2 = b.CreateShl(used64, b.getInt64(1));
-    stScoped(b, b.getInt64(3), b.CreateInBoundsGEP(i64Ty, sptrIns, u2), asPay, naPay);
-    stScoped(b, b.CreateZExt(v32, i64Ty), b.CreateInBoundsGEP(i64Ty, sptrIns, b.CreateOr(u2, b.getInt64(1))), asPay, naPay);
+    stScoped(b, b.getInt64(3), b.CreateInBoundsGEP(i64Ty, sptr, u2), asPay, naPay);
+    stScoped(b, b.CreateZExt(v32, i64Ty), b.CreateInBoundsGEP(i64Ty, sptr, b.CreateOr(u2, b.getInt64(1))), asPay, naPay);
     stScoped(b, nullPtr, b.CreateInBoundsGEP(ptrTy, eptrIns, used64), asPay, naPay);
-    auto *h2Shift = b.CreateShl(emitSwissH2U32(b, fullHash), b.getInt32(24));
     auto *newUsed32 = b.CreateAdd(used32, b.getInt32(1));
-    stScoped(b, b.CreateOr(h2Shift, newUsed32), bSlotPtr, asPay, naPay);
+    auto *decTomb = b.CreateAnd(probe.hasTomb, b.CreateICmpUGT(tombs64, b.getInt64(0)));
+    stScoped(b, b.CreateSelect(decTomb, b.CreateSub(tombs64, b.getInt64(1)), tombs64),
+             gepByteOffset(b, i8Ty, s, 64), asGcHdr, naGcHdr);
+    stScoped(b, b.CreateOr(probe.h2Shift, newUsed32), b.CreateInBoundsGEP(i32Ty, bptr, probe.insIdx), asPay, naPay);
     stScoped(b, b.CreateAdd(live32, b.getInt32(1)), gepByteOffset(b, i8Ty, s, 96), asGcHdr, naGcHdr);
     stScoped(b, newUsed32, gepByteOffset(b, i8Ty, s, 100), asGcHdr, naGcHdr);
     b.CreateBr(doneB);
@@ -5626,9 +5710,10 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     {
       auto *sc = b.CreateCall(orig, {eng, s, v32});
       sc->addFnAttr(llvm::Attribute::NoInline);
+      sc->addFnAttr(llvm::Attribute::Cold);
     }
     b.CreateRetVoid();
-    inlineCallsToWrapperBounded(orig, w, 350);
+    inlineCallsToWrapperBounded(orig, w, 1200);
   }
 
   // Helper to write Map value `(vlo, vhi)` into verified `slot64` (`sptr[4*slot+2..3]`, `eptr[2*slot+1]`)
@@ -5680,8 +5765,6 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     auto *entry = llvm::BasicBlock::Create(ctx, "entry", w);
     auto *hdrB = llvm::BasicBlock::Create(ctx, "hdr", w);
     auto *probeB = llvm::BasicBlock::Create(ctx, "probe", w);
-    auto *occB = llvm::BasicBlock::Create(ctx, "occ", w);
-    auto *chkSlotB = llvm::BasicBlock::Create(ctx, "chk.slot", w);
     auto *updB = llvm::BasicBlock::Create(ctx, "upd", w);
     auto *insChkB = llvm::BasicBlock::Create(ctx, "ins.chk", w);
     auto *insDoB = llvm::BasicBlock::Create(ctx, "ins.do", w);
@@ -5736,30 +5819,12 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     b.SetInsertPoint(probeHashB);
     auto *rawKey = b.CreateXor(targetId, b.CreateShl(b.CreateZExt(kTag16, i64Ty), b.getInt64(56)));
     auto *fullHash = emitHashU64(b, rawKey);
-    auto *hIdx = b.CreateAnd(fullHash, b.CreateSub(bcount, b.getInt64(1)));
     auto *bptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, m, 48), asGcHdr, naGcHdr);
-    auto *bSlotPtr = b.CreateInBoundsGEP(i32Ty, bptr, hIdx);
-    auto *bval = ldScoped(b, i32Ty, bSlotPtr, asPay, naPay);
     auto *sptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, m, 16), asGcHdr, naGcHdr);
     auto *eptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, m, 32), asGcHdr, naGcHdr);
-    b.CreateCondBr(b.CreateICmpEQ(bval, b.getInt32(0)), insChkB, occB);
+    auto probe = emitSwissProbeInsertLoop(w, b, probeHashB, bptr, sptr, bcount, fullHash,
+                                          false, kTag16, targetId, 2, updB, insChkB, slowB);
 
-    b.SetInsertPoint(occB);
-    b.CreateCondBr(b.CreateICmpNE(bval, b.getInt32(-1)), chkSlotB, slowB, hotWeights);
-
-    b.SetInsertPoint(chkSlotB);
-    auto *hitSlot64 = b.CreateZExt(b.CreateSub(b.CreateAnd(bval, b.getInt32(0x00FFFFFF)), b.getInt32(1)), i64Ty);
-    auto *hs4 = b.CreateShl(hitSlot64, b.getInt64(2));
-    auto *kMeta = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i64Ty, sptr, hs4), asPay, naPay);
-    auto *kPay = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i64Ty, sptr, b.CreateOr(hs4, b.getInt64(1))), asPay, naPay);
-    auto *match = b.CreateAnd(b.CreateICmpEQ(b.CreateTrunc(kMeta, i16Ty), kTag16),
-                              b.CreateICmpEQ(kPay, targetId));
-    b.CreateCondBr(match, updB, slowB, hotWeights);
-
-    b.SetInsertPoint(updB);
-    emitMapWriteValAtSlot(w, b, sptr, eptr, hitSlot64, vlo, vhi, doneB);
-
-    b.SetInsertPoint(insChkB);
     auto *live32 = ldScoped(b, i32Ty, gepByteOffset(b, i8Ty, m, 96), asGcHdr, naGcHdr);
     auto *used32 = ldScoped(b, i32Ty, gepByteOffset(b, i8Ty, m, 100), asGcHdr, naGcHdr);
     auto *tombs64 = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, m, 64), asGcHdr, naGcHdr);
@@ -5771,14 +5836,19 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     b.CreateCondBr(b.CreateAnd(b.CreateICmpULT(used64, cap64), b.CreateICmpULT(loadLhs, loadRhs)),
                    insDoB, slowB, hotWeights);
 
+    b.SetInsertPoint(updB);
+    emitMapWriteValAtSlot(w, b, sptr, eptr, probe.hitSlot64, vlo, vhi, doneB);
+
     b.SetInsertPoint(insDoB);
     auto *u4 = b.CreateShl(used64, b.getInt64(2));
     stScoped(b, b.CreateZExt(kTag16, i64Ty), b.CreateInBoundsGEP(i64Ty, sptr, u4), asPay, naPay);
     stScoped(b, targetId, b.CreateInBoundsGEP(i64Ty, sptr, b.CreateOr(u4, b.getInt64(1))), asPay, naPay);
     stScoped(b, kObj, b.CreateInBoundsGEP(ptrTy, eptr, b.CreateShl(used64, b.getInt64(1))), asPay, naPay);
-    auto *h2Shift = b.CreateShl(emitSwissH2U32(b, fullHash), b.getInt32(24));
     auto *newUsed32 = b.CreateAdd(used32, b.getInt32(1));
-    stScoped(b, b.CreateOr(h2Shift, newUsed32), bSlotPtr, asPay, naPay);
+    auto *decTomb = b.CreateAnd(probe.hasTomb, b.CreateICmpUGT(tombs64, b.getInt64(0)));
+    stScoped(b, b.CreateSelect(decTomb, b.CreateSub(tombs64, b.getInt64(1)), tombs64),
+             gepByteOffset(b, i8Ty, m, 64), asGcHdr, naGcHdr);
+    stScoped(b, b.CreateOr(probe.h2Shift, newUsed32), b.CreateInBoundsGEP(i32Ty, bptr, probe.insIdx), asPay, naPay);
     stScoped(b, b.CreateAdd(live32, b.getInt32(1)), gepByteOffset(b, i8Ty, m, 96), asGcHdr, naGcHdr);
     stScoped(b, newUsed32, gepByteOffset(b, i8Ty, m, 100), asGcHdr, naGcHdr);
     emitMapWriteValAtSlot(w, b, sptr, eptr, used64, vlo, vhi, doneB);
@@ -5790,9 +5860,10 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     {
       auto *sc = b.CreateCall(slowOut, {eng, m, kTag32, kObj, vlo, vhi});
       sc->addFnAttr(llvm::Attribute::NoInline);
+      sc->addFnAttr(llvm::Attribute::Cold);
     }
     b.CreateRetVoid();
-    inlineCallsToWrapperBounded(orig, w, 350);
+    inlineCallsToWrapperBounded(orig, w, 1200);
     finalizeBridgedOrig(orig, slowOut);
   }
 
@@ -5805,8 +5876,6 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     auto *entry = llvm::BasicBlock::Create(ctx, "entry", w);
     auto *hdrB = llvm::BasicBlock::Create(ctx, "hdr", w);
     auto *probeB = llvm::BasicBlock::Create(ctx, "probe", w);
-    auto *occB = llvm::BasicBlock::Create(ctx, "occ", w);
-    auto *chkSlotB = llvm::BasicBlock::Create(ctx, "chk.slot", w);
     auto *updB = llvm::BasicBlock::Create(ctx, "upd", w);
     auto *insChkB = llvm::BasicBlock::Create(ctx, "ins.chk", w);
     auto *insDoB = llvm::BasicBlock::Create(ctx, "ins.do", w);
@@ -5854,30 +5923,12 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     }
     b.SetInsertPoint(probeHashB);
     auto *fullHash = emitHashI32Key(b, k32);
-    auto *hIdx = b.CreateAnd(fullHash, b.CreateSub(bcount, b.getInt64(1)));
     auto *bptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, m, 48), asGcHdr, naGcHdr);
-    auto *bSlotPtr = b.CreateInBoundsGEP(i32Ty, bptr, hIdx);
-    auto *bval = ldScoped(b, i32Ty, bSlotPtr, asPay, naPay);
     auto *sptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, m, 16), asGcHdr, naGcHdr);
     auto *eptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, m, 32), asGcHdr, naGcHdr);
-    b.CreateCondBr(b.CreateICmpEQ(bval, b.getInt32(0)), insChkB, occB);
+    auto probe = emitSwissProbeInsertLoop(w, b, probeHashB, bptr, sptr, bcount, fullHash,
+                                          true, b.getInt16(3), k32, 2, updB, insChkB, slowB);
 
-    b.SetInsertPoint(occB);
-    b.CreateCondBr(b.CreateICmpNE(bval, b.getInt32(-1)), chkSlotB, slowB, hotWeights);
-
-    b.SetInsertPoint(chkSlotB);
-    auto *hitSlot64 = b.CreateZExt(b.CreateSub(b.CreateAnd(bval, b.getInt32(0x00FFFFFF)), b.getInt32(1)), i64Ty);
-    auto *hs4 = b.CreateShl(hitSlot64, b.getInt64(2));
-    auto *kMeta = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i64Ty, sptr, hs4), asPay, naPay);
-    auto *kPay = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i64Ty, sptr, b.CreateOr(hs4, b.getInt64(1))), asPay, naPay);
-    auto *match = b.CreateAnd(b.CreateICmpEQ(b.CreateTrunc(kMeta, i16Ty), b.getInt16(3)),
-                              b.CreateICmpEQ(b.CreateTrunc(kPay, i32Ty), k32));
-    b.CreateCondBr(match, updB, slowB, hotWeights);
-
-    b.SetInsertPoint(updB);
-    emitMapWriteValAtSlot(w, b, sptr, eptr, hitSlot64, vlo, vhi, doneB);
-
-    b.SetInsertPoint(insChkB);
     auto *live32 = ldScoped(b, i32Ty, gepByteOffset(b, i8Ty, m, 96), asGcHdr, naGcHdr);
     auto *used32 = ldScoped(b, i32Ty, gepByteOffset(b, i8Ty, m, 100), asGcHdr, naGcHdr);
     auto *tombs64 = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, m, 64), asGcHdr, naGcHdr);
@@ -5889,14 +5940,19 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     b.CreateCondBr(b.CreateAnd(b.CreateICmpULT(used64, cap64), b.CreateICmpULT(loadLhs, loadRhs)),
                    insDoB, slowB, hotWeights);
 
+    b.SetInsertPoint(updB);
+    emitMapWriteValAtSlot(w, b, sptr, eptr, probe.hitSlot64, vlo, vhi, doneB);
+
     b.SetInsertPoint(insDoB);
     auto *u4 = b.CreateShl(used64, b.getInt64(2));
     stScoped(b, b.getInt64(3), b.CreateInBoundsGEP(i64Ty, sptr, u4), asPay, naPay);
     stScoped(b, b.CreateZExt(k32, i64Ty), b.CreateInBoundsGEP(i64Ty, sptr, b.CreateOr(u4, b.getInt64(1))), asPay, naPay);
     stScoped(b, nullPtr, b.CreateInBoundsGEP(ptrTy, eptr, b.CreateShl(used64, b.getInt64(1))), asPay, naPay);
-    auto *h2Shift = b.CreateShl(emitSwissH2U32(b, fullHash), b.getInt32(24));
     auto *newUsed32 = b.CreateAdd(used32, b.getInt32(1));
-    stScoped(b, b.CreateOr(h2Shift, newUsed32), bSlotPtr, asPay, naPay);
+    auto *decTomb = b.CreateAnd(probe.hasTomb, b.CreateICmpUGT(tombs64, b.getInt64(0)));
+    stScoped(b, b.CreateSelect(decTomb, b.CreateSub(tombs64, b.getInt64(1)), tombs64),
+             gepByteOffset(b, i8Ty, m, 64), asGcHdr, naGcHdr);
+    stScoped(b, b.CreateOr(probe.h2Shift, newUsed32), b.CreateInBoundsGEP(i32Ty, bptr, probe.insIdx), asPay, naPay);
     stScoped(b, b.CreateAdd(live32, b.getInt32(1)), gepByteOffset(b, i8Ty, m, 96), asGcHdr, naGcHdr);
     stScoped(b, newUsed32, gepByteOffset(b, i8Ty, m, 100), asGcHdr, naGcHdr);
     emitMapWriteValAtSlot(w, b, sptr, eptr, used64, vlo, vhi, doneB);
@@ -5908,9 +5964,10 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     {
       auto *sc = b.CreateCall(slowOut, {eng, m, k32, vlo, vhi});
       sc->addFnAttr(llvm::Attribute::NoInline);
+      sc->addFnAttr(llvm::Attribute::Cold);
     }
     b.CreateRetVoid();
-    inlineCallsToWrapperBounded(orig, w, 350);
+    inlineCallsToWrapperBounded(orig, w, 1200);
     finalizeBridgedOrig(orig, slowOut);
   }
 
