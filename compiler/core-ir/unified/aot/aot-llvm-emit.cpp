@@ -4027,6 +4027,34 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
           }
           if (active.empty()) continue;
 
+          size_t totalGrowableSets = 0;
+          for (llvm::CallBase *cb : arrSets) {
+            if (!cb->hasFnAttr("tsfg-no-gc")) ++totalGrowableSets;
+          }
+          if (totalGrowableSets > 0) {
+            // Unrooted SSA array pointers are not updated by Moving GC during append-by-1 resize;
+            // only hoist framemem-backed (ShadowFrame-rooted) arrays when a growable write is present.
+            llvm::SmallVector<HoistPkGroup *, 8> rooted;
+            for (HoistPkGroup *gp : active) {
+              if (gp->isAlloca) rooted.push_back(gp);
+            }
+            active.swap(rooted);
+          }
+          size_t activeGrowableSets = 0;
+          bool anyWrite = false;
+          size_t totalSets = 0;
+          for (HoistPkGroup *gp : active) {
+            if (gp->hasWrites) anyWrite = true;
+            totalSets += gp->sets.size();
+            for (llvm::CallBase *cb : gp->sets) {
+              if (!cb->hasFnAttr("tsfg-no-gc")) ++activeGrowableSets;
+            }
+          }
+          if (activeGrowableSets != totalGrowableSets || active.empty()) {
+            for (llvm::Loop *sub : *L) work.push_back(sub);
+            continue;
+          }
+
           llvm::BasicBlock *pre = L->getLoopPreheader();
           if (!pre) {
             llvm::BasicBlock *hdr = L->getHeader();
@@ -4050,33 +4078,6 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
           auto *nullPtr = llvm::ConstantPointerNull::get(ptrTy);
           llvm::IRBuilder<> eb(&f.getEntryBlock(), f.getEntryBlock().getFirstInsertionPt());
           auto *preTerm = pre->getTerminator();
-
-          bool anyWrite = false;
-          bool anyGrowableWrite = false;
-          for (HoistPkGroup *gp : active) {
-            if (gp->hasWrites) {
-              anyWrite = true;
-              for (llvm::CallBase *cb : gp->sets) {
-                if (!cb->hasFnAttr("tsfg-no-gc")) anyGrowableWrite = true;
-              }
-            }
-          }
-          if (anyGrowableWrite) {
-            // Unrooted SSA array pointers are not updated by Moving GC during append-by-1 resize;
-            // only hoist framemem-backed (ShadowFrame-rooted) arrays when a growable write is present.
-            llvm::SmallVector<HoistPkGroup *, 8> rooted;
-            for (HoistPkGroup *gp : active) {
-              if (gp->isAlloca) rooted.push_back(gp);
-            }
-            active.swap(rooted);
-            if (active.empty()) continue;
-            anyWrite = false;
-            for (HoistPkGroup *gp : active) {
-              if (gp->hasWrites) anyWrite = true;
-            }
-          }
-          size_t totalSets = 0;
-          for (HoistPkGroup *gp : active) totalSets += gp->sets.size();
 
           auto loadGroupArr = [&](llvm::IRBuilder<> &b, HoistPkGroup *gp) -> llvm::Value * {
             if (gp->isAlloca) {
