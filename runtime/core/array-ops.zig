@@ -93,7 +93,7 @@ pub fn allocArray(rt: *R06Runtime, initial_len: u32, initial_cap: u32) RuntimeEr
 /// Allocates a compact unboxed scalar array (`1..11`, in `obj.bytes`) or monomorphic reference array (`12`, in `obj.edges`).
 pub fn allocPackedArray(rt: *R06Runtime, elem_kind: u32, initial_len: u32, initial_cap: u32) RuntimeError!*GcObject {
     if (elem_kind == ARRAY_FLAG_PACKED_REF) {
-        const cap_elems: usize = @max(@as(usize, initial_len), @max(@as(usize, initial_cap), 10));
+        const cap_elems: usize = @max(@as(usize, initial_len), @max(@as(usize, initial_cap), 4));
         const obj = try rt.gc.allocFull(0, .array_backing, 0, cap_elems, 0);
         obj.aux_u32 = initial_len;
         obj.aux_u32_2 = 0; // active_borrows = 0
@@ -264,7 +264,7 @@ noinline fn promotePackedRefToBoxed(rt: *R06Runtime, arr_slot: *?*GcObject, val_
     for (0..len) |k| {
         if (arr.edges[k]) |c| {
             arr.scalars[2 * k] = packMeta(values.TAG_REF, 0, 0);
-            arr.scalars[2 * k + 1] = c.getExistingStableId();
+            arr.scalars[2 * k + 1] = rt.gc.getExistingStableId(c);
         } else {
             arr.scalars[2 * k] = packMeta(values.TAG_NULL, 0, 0);
             arr.scalars[2 * k + 1] = 0;
@@ -277,7 +277,7 @@ noinline fn promotePackedRefToBoxed(rt: *R06Runtime, arr_slot: *?*GcObject, val_
 noinline fn ensureRefArrayCap(rt: *R06Runtime, arr_slot: *?*GcObject, val_pin: *?*GcObject, min_cap: usize) RuntimeError!*GcObject {
     const arr0 = arr_slot.* orelse return error.InvalidObject;
     if (arr0.edges.len >= min_cap) return arr0;
-    var new_cap = @max(arr0.edges.len * 2, 10);
+    var new_cap = @max(arr0.edges.len * 2, 4);
     while (new_cap < min_cap) new_cap *= 2;
 
     var pin = [_]RootSlot{
@@ -302,7 +302,7 @@ inline fn writeBoxedElemFast(rt: *R06Runtime, arr: *GcObject, idx: usize, val: T
     arr.scalars[2 * idx] = packMeta(val.tag, val.flags, val.aux);
     if (val.isManaged()) {
         const child = val.asGcPtr();
-        arr.scalars[2 * idx + 1] = if (child) |c| c.getExistingStableId() else 0;
+        arr.scalars[2 * idx + 1] = if (child) |c| rt.gc.getExistingStableId(c) else 0;
         try writeEdgeChecked(rt, arr, idx, child);
     } else {
         arr.scalars[2 * idx + 1] = val.payload;
@@ -409,8 +409,8 @@ pub fn arraySet(rt: *R06Runtime, arr_slot: *?*GcObject, idx: u32, val_in: TsfgVa
     if (kind != .boxed) {
         if (idx == arr0.aux_u32) {
             if (arr0.aux_u32_2 > 0) return error.BorrowConflict;
-            const min_bytes = std.math.mul(usize, @as(usize, idx) + 1, kind.elemSize()) catch return error.OutOfMemory;
-            const arr = if (min_bytes <= arr0.bytes.len)
+            const elem_cap = arr0.bytes.len / kind.elemSize();
+            const arr = if (@as(usize, idx) < elem_cap)
                 arr0
             else
                 try ensurePackedArrayCap(rt, arr_slot, kind, @as(usize, idx) + 1);
@@ -462,8 +462,8 @@ pub fn arrayPush(rt: *R06Runtime, arr_slot: *?*GcObject, val_in: TsfgVal) Runtim
     }
     const kind = PackedArrayKind.fromU64(arr0.aux_u64);
     if (kind != .boxed) {
-        const min_bytes = std.math.mul(usize, @as(usize, idx) + 1, kind.elemSize()) catch return error.OutOfMemory;
-        const arr = if (min_bytes <= arr0.bytes.len)
+        const elem_cap = arr0.bytes.len / kind.elemSize();
+        const arr = if (@as(usize, idx) < elem_cap)
             arr0
         else
             try ensurePackedArrayCap(rt, arr_slot, kind, @as(usize, idx) + 1);
@@ -734,7 +734,7 @@ pub fn envSet(rt: *R06Runtime, env: *GcObject, depth: u16, slot_idx: u32, val: T
     cur.scalars[2 * i] = packMeta(val.tag, val.flags, val.aux);
     if (val.isManaged()) {
         const child = val.asGcPtr();
-        cur.scalars[2 * i + 1] = if (child) |c| c.getExistingStableId() else 0;
+        cur.scalars[2 * i + 1] = if (child) |c| rt.gc.getExistingStableId(c) else 0;
         try writeEdgeChecked(rt, cur, 1 + i, child);
     } else {
         cur.scalars[2 * i + 1] = val.payload;

@@ -99,12 +99,20 @@ pub inline fn hashI32Key(key_i32: i32) u64 {
     return values.hashU64(norm_bits ^ 0x1111_2222_3333_4444);
 }
 
-pub inline fn hashRefKey(key_tag: u16, key_obj: ?*const GcObject) u64 {
+inline fn stableIdOf(gc_opt: ?*const gc_mod.GenGc, obj: *const GcObject) u64 {
+    return if (gc_opt) |g| g.getExistingStableId(obj) else obj.getExistingStableId();
+}
+
+pub inline fn hashRefKeyWithGc(gc_opt: ?*const gc_mod.GenGc, key_tag: u16, key_obj: ?*const GcObject) u64 {
     if (key_obj) |obj| {
         if (key_tag == values.TAG_STRING) return string_ops.stringHash(obj);
-        return values.hashU64(obj.getExistingStableId() ^ (@as(u64, key_tag) << 56));
+        return values.hashU64(stableIdOf(gc_opt, obj) ^ (@as(u64, key_tag) << 56));
     }
     return values.hashU64(key_tag);
+}
+
+pub inline fn hashRefKey(key_tag: u16, key_obj: ?*const GcObject) u64 {
+    return hashRefKeyWithGc(null, key_tag, key_obj);
 }
 
 const ProbeResult = union(enum) {
@@ -141,7 +149,7 @@ inline fn clearBucketOnDelete(bytes: []u8, h: usize, mask: usize) bool {
     return true;
 }
 
-inline fn hashMapEntryForRehash(m: *const GcObject, r: usize) u64 {
+inline fn hashMapEntryForRehash(gc_ptr: *const gc_mod.GenGc, m: *const GcObject, r: usize) u64 {
     const meta = m.scalars[4 * r];
     const ktag: u16 = @truncate(meta);
     if (ktag == values.TAG_I32) {
@@ -153,10 +161,10 @@ inline fn hashMapEntryForRehash(m: *const GcObject, r: usize) u64 {
         }
         return values.hashU64(ktag);
     }
-    return hashTsfgVal(unpackVal(meta, m.scalars[4 * r + 1], m.edges[2 * r]));
+    return values.hashTsfgValWithGc(gc_ptr, unpackVal(meta, m.scalars[4 * r + 1], m.edges[2 * r]));
 }
 
-inline fn hashSetEntryForRehash(s: *const GcObject, r: usize) u64 {
+inline fn hashSetEntryForRehash(gc_ptr: *const gc_mod.GenGc, s: *const GcObject, r: usize) u64 {
     const meta = s.scalars[2 * r];
     const etag: u16 = @truncate(meta);
     if (etag == values.TAG_I32) {
@@ -168,7 +176,7 @@ inline fn hashSetEntryForRehash(s: *const GcObject, r: usize) u64 {
         }
         return values.hashU64(etag);
     }
-    return hashTsfgVal(unpackVal(meta, s.scalars[2 * r + 1], s.edges[r]));
+    return values.hashTsfgValWithGc(gc_ptr, unpackVal(meta, s.scalars[2 * r + 1], s.edges[r]));
 }
 
 inline fn mapProbeRef(map_obj: *const GcObject, key_tag: u16, target_id: u64, full_hash: u64) ProbeResult {
@@ -225,7 +233,7 @@ inline fn mapProbeI32(map_obj: *const GcObject, key_i32: i32, full_hash: u64) Pr
     return if (first_tomb) |t| .{ .insert = t } else .full;
 }
 
-inline fn mapProbeGeneric(map_obj: *const GcObject, key: TsfgVal, full_hash: u64) ProbeResult {
+inline fn mapProbeGeneric(gc_ptr: *const gc_mod.GenGc, map_obj: *const GcObject, key: TsfgVal, full_hash: u64) ProbeResult {
     const bcount = map_obj.bytes.len / 4;
     if (bcount == 0) return .full;
     const mask = bcount - 1;
@@ -242,18 +250,72 @@ inline fn mapProbeGeneric(map_obj: *const GcObject, key: TsfgVal, full_hash: u64
         } else if (bucketH2Matches(b, h2)) {
             const slot: usize = bucketSlotIndex(b);
             const k = unpackVal(sc[4 * slot], sc[4 * slot + 1], map_obj.edges[2 * slot]);
-            if (k.tag != TAG_DELETED_SLOT and sameValueZero(k, key)) return .{ .found = slot };
+            if (k.tag != TAG_DELETED_SLOT and values.sameValueZeroWithGc(gc_ptr, k, key)) return .{ .found = slot };
         }
         h = (h + 1) & mask;
     }
     return if (first_tomb) |t| .{ .insert = t } else .full;
 }
 
+inline fn mapProbeStr(map_obj: *const GcObject, key_str: *const GcObject, full_hash: u64) ProbeResult {
+    const bcount = map_obj.bytes.len / 4;
+    if (bcount == 0) return .full;
+    const mask = bcount - 1;
+    const h2 = h2FromHash(full_hash);
+    var h: usize = @intCast(full_hash & mask);
+    var first_tomb: ?usize = null;
+    var probes: usize = 0;
+    const sc = map_obj.scalars;
+    while (probes < bcount) : (probes += 1) {
+        const b = readBucket(map_obj.bytes, h);
+        if (b == BUCKET_EMPTY) return .{ .insert = first_tomb orelse h };
+        if (b == BUCKET_TOMB) {
+            if (first_tomb == null) first_tomb = h;
+        } else if (bucketH2Matches(b, h2)) {
+            const slot: usize = bucketSlotIndex(b);
+            const ktag: u16 = @truncate(sc[4 * slot]);
+            if (ktag == values.TAG_STRING) {
+                if (map_obj.edges[2 * slot]) |ks| {
+                    if (string_ops.stringEquals(ks, key_str)) return .{ .found = slot };
+                }
+            }
+        }
+        h = (h + 1) & mask;
+    }
+    return if (first_tomb) |t| .{ .insert = t } else .full;
+}
+
+inline fn mapFindSlotStr(map_obj: *const GcObject, key_str: *const GcObject) ?usize {
+    const bcount = map_obj.bytes.len / 4;
+    if (bcount == 0 or map_obj.aux_u32 == 0) return null;
+    const mask = bcount - 1;
+    const full_hash = string_ops.stringHash(key_str);
+    const h2 = h2FromHash(full_hash);
+    var h: usize = @intCast(full_hash & mask);
+    var probes: usize = 0;
+    const sc = map_obj.scalars;
+    while (probes < bcount) : (probes += 1) {
+        const b = readBucket(map_obj.bytes, h);
+        if (b == BUCKET_EMPTY) return null;
+        if (b != BUCKET_TOMB and bucketH2Matches(b, h2)) {
+            const slot: usize = bucketSlotIndex(b);
+            const ktag: u16 = @truncate(sc[4 * slot]);
+            if (ktag == values.TAG_STRING) {
+                if (map_obj.edges[2 * slot]) |ks| {
+                    if (string_ops.stringEquals(ks, key_str)) return slot;
+                }
+            }
+        }
+        h = (h + 1) & mask;
+    }
+    return null;
+}
+
 inline fn writeMapValueSlot(rt: *R06Runtime, m: *GcObject, slot: usize, val_in: TsfgVal) RuntimeError!void {
     m.scalars[4 * slot + 2] = packMeta(val_in.tag, val_in.flags, val_in.aux);
     if (val_in.isManaged()) {
         const vc = val_in.asGcPtr();
-        m.scalars[4 * slot + 3] = if (vc) |c| c.getExistingStableId() else 0;
+        m.scalars[4 * slot + 3] = if (vc) |c| rt.gc.getExistingStableId(c) else 0;
         try writeEdgeChecked(rt, m, 2 * slot + 1, vc);
     } else {
         m.scalars[4 * slot + 3] = val_in.payload;
@@ -261,10 +323,10 @@ inline fn writeMapValueSlot(rt: *R06Runtime, m: *GcObject, slot: usize, val_in: 
     }
 }
 
-pub inline fn mapFindSlotRef(map_obj: *const GcObject, key_tag: u16, key_obj: *const GcObject) ?usize {
+pub inline fn mapFindSlotRefGc(gc_opt: ?*const gc_mod.GenGc, map_obj: *const GcObject, key_tag: u16, key_obj: *const GcObject) ?usize {
     const bcount = map_obj.bytes.len / 4;
     if (bcount == 0 or map_obj.aux_u32 == 0) return null;
-    const target_id = key_obj.getExistingStableId();
+    const target_id = stableIdOf(gc_opt, key_obj);
     if (target_id == 0) return null;
     const mask = bcount - 1;
     const full_hash = values.hashU64(target_id ^ (@as(u64, key_tag) << 56));
@@ -283,6 +345,10 @@ pub inline fn mapFindSlotRef(map_obj: *const GcObject, key_tag: u16, key_obj: *c
         h = (h + 1) & mask;
     }
     return null;
+}
+
+pub inline fn mapFindSlotRef(map_obj: *const GcObject, key_tag: u16, key_obj: *const GcObject) ?usize {
+    return mapFindSlotRefGc(null, map_obj, key_tag, key_obj);
 }
 
 pub inline fn mapFindSlotI32(map_obj: *const GcObject, key_i32: i32) ?usize {
@@ -313,15 +379,17 @@ pub inline fn mapFindSlotI32(map_obj: *const GcObject, key_i32: i32) ?usize {
     return null;
 }
 
-fn mapFindSlot(map_obj: *const GcObject, key: TsfgVal) ?usize {
+fn mapFindSlotGc(gc_opt: ?*const gc_mod.GenGc, map_obj: *const GcObject, key: TsfgVal) ?usize {
     if (key.tag == values.TAG_I32) return mapFindSlotI32(map_obj, key.asI32());
-    if (key.tag != values.TAG_STRING and key.isManaged()) {
-        if (key.asGcPtr()) |ko| return mapFindSlotRef(map_obj, key.tag, ko);
+    if (key.tag == values.TAG_STRING) {
+        if (key.asGcPtr()) |ks| return mapFindSlotStr(map_obj, ks);
+    } else if (key.isManaged()) {
+        if (key.asGcPtr()) |ko| return mapFindSlotRefGc(gc_opt, map_obj, key.tag, ko);
     }
     const bcount = map_obj.bytes.len / 4;
     if (bcount == 0 or map_obj.aux_u32 == 0) return null;
     const mask = bcount - 1;
-    const full_hash = hashTsfgVal(key);
+    const full_hash = values.hashTsfgValWithGc(gc_opt, key);
     const h2 = h2FromHash(full_hash);
     var h: usize = @intCast(full_hash & mask);
     var probes: usize = 0;
@@ -331,11 +399,15 @@ fn mapFindSlot(map_obj: *const GcObject, key: TsfgVal) ?usize {
         if (b != BUCKET_TOMB and bucketH2Matches(b, h2)) {
             const slot: usize = bucketSlotIndex(b);
             const k = unpackVal(map_obj.scalars[4 * slot], map_obj.scalars[4 * slot + 1], map_obj.edges[2 * slot]);
-            if (k.tag != TAG_DELETED_SLOT and sameValueZero(k, key)) return slot;
+            if (k.tag != TAG_DELETED_SLOT and values.sameValueZeroWithGc(gc_opt, k, key)) return slot;
         }
         h = (h + 1) & mask;
     }
     return null;
+}
+
+fn mapFindSlot(map_obj: *const GcObject, key: TsfgVal) ?usize {
+    return mapFindSlotGc(null, map_obj, key);
 }
 
 pub fn mapGetI32(map_obj: *const GcObject, key_i32: i32) RuntimeError!TsfgVal {
@@ -390,23 +462,31 @@ pub fn mapSetI32(rt: *R06Runtime, map_slot: *?*GcObject, key_i32: i32, val_in: T
     m.aux_u32_2 += 1;
 }
 
-pub fn mapGetRef(map_obj: *const GcObject, key_tag: u16, key_obj: ?*GcObject) RuntimeError!TsfgVal {
+pub fn mapGetRefGc(gc_opt: ?*const gc_mod.GenGc, map_obj: *const GcObject, key_tag: u16, key_obj: ?*GcObject) RuntimeError!TsfgVal {
     if (map_obj.kind != .map_obj) return error.InvalidObject;
     if (key_obj == null or key_tag == values.TAG_STRING or !gc_mod.isManagedValTag(key_tag)) {
         const kv: TsfgVal = if (key_obj) |o| TsfgVal.fromManaged(key_tag, o) else .{ .tag = if (key_tag == values.TAG_NULL) values.TAG_NULL else values.TAG_UNDEFINED };
-        return mapGet(map_obj, kv);
+        return mapGetGc(gc_opt, map_obj, kv);
     }
-    const slot = mapFindSlotRef(map_obj, key_tag, key_obj.?) orelse return TsfgVal.undef();
+    const slot = mapFindSlotRefGc(gc_opt, map_obj, key_tag, key_obj.?) orelse return TsfgVal.undef();
     return unpackVal(map_obj.scalars[4 * slot + 2], map_obj.scalars[4 * slot + 3], map_obj.edges[2 * slot + 1]);
 }
 
-pub fn mapHasRef(map_obj: *const GcObject, key_tag: u16, key_obj: ?*GcObject) RuntimeError!bool {
+pub fn mapGetRef(map_obj: *const GcObject, key_tag: u16, key_obj: ?*GcObject) RuntimeError!TsfgVal {
+    return mapGetRefGc(null, map_obj, key_tag, key_obj);
+}
+
+pub fn mapHasRefGc(gc_opt: ?*const gc_mod.GenGc, map_obj: *const GcObject, key_tag: u16, key_obj: ?*GcObject) RuntimeError!bool {
     if (map_obj.kind != .map_obj) return error.InvalidObject;
     if (key_obj == null or key_tag == values.TAG_STRING or !gc_mod.isManagedValTag(key_tag)) {
         const kv: TsfgVal = if (key_obj) |o| TsfgVal.fromManaged(key_tag, o) else .{ .tag = if (key_tag == values.TAG_NULL) values.TAG_NULL else values.TAG_UNDEFINED };
-        return mapHas(map_obj, kv);
+        return mapHasGc(gc_opt, map_obj, kv);
     }
-    return mapFindSlotRef(map_obj, key_tag, key_obj.?) != null;
+    return mapFindSlotRefGc(gc_opt, map_obj, key_tag, key_obj.?) != null;
+}
+
+pub fn mapHasRef(map_obj: *const GcObject, key_tag: u16, key_obj: ?*GcObject) RuntimeError!bool {
+    return mapHasRefGc(null, map_obj, key_tag, key_obj);
 }
 
 pub fn mapSetRef(rt: *R06Runtime, map_slot: *?*GcObject, key_tag: u16, key_obj_in: ?*GcObject, val_in: TsfgVal) RuntimeError!void {
@@ -418,7 +498,7 @@ pub fn mapSetRef(rt: *R06Runtime, map_slot: *?*GcObject, key_tag: u16, key_obj_i
     }
     const bcount = m.bytes.len / 4;
     const cap = m.edges.len / 2;
-    const existing_id = key_obj_in.?.getExistingStableId();
+    const existing_id = rt.gc.getExistingStableId(key_obj_in.?);
     var full_hash: u64 = 0;
     var ins_bucket: ?usize = null;
     if (existing_id != 0 and bcount > 0) {
@@ -459,15 +539,23 @@ pub fn mapSetRef(rt: *R06Runtime, map_slot: *?*GcObject, key_tag: u16, key_obj_i
     m.aux_u32_2 += 1;
 }
 
-pub fn mapGet(map_obj: *const GcObject, key: TsfgVal) RuntimeError!TsfgVal {
+pub fn mapGetGc(gc_opt: ?*const gc_mod.GenGc, map_obj: *const GcObject, key: TsfgVal) RuntimeError!TsfgVal {
     if (map_obj.kind != .map_obj) return error.InvalidObject;
-    const slot = mapFindSlot(map_obj, key) orelse return TsfgVal.undef();
+    const slot = mapFindSlotGc(gc_opt, map_obj, key) orelse return TsfgVal.undef();
     return unpackVal(map_obj.scalars[4 * slot + 2], map_obj.scalars[4 * slot + 3], map_obj.edges[2 * slot + 1]);
 }
 
-pub fn mapHas(map_obj: *const GcObject, key: TsfgVal) RuntimeError!bool {
+pub fn mapGet(map_obj: *const GcObject, key: TsfgVal) RuntimeError!TsfgVal {
+    return mapGetGc(null, map_obj, key);
+}
+
+pub fn mapHasGc(gc_opt: ?*const gc_mod.GenGc, map_obj: *const GcObject, key: TsfgVal) RuntimeError!bool {
     if (map_obj.kind != .map_obj) return error.InvalidObject;
-    return mapFindSlot(map_obj, key) != null;
+    return mapFindSlotGc(gc_opt, map_obj, key) != null;
+}
+
+pub fn mapHas(map_obj: *const GcObject, key: TsfgVal) RuntimeError!bool {
+    return mapHasGc(null, map_obj, key);
 }
 
 pub fn mapDelete(rt: *R06Runtime, map_obj: *GcObject, key: TsfgVal) RuntimeError!bool {
@@ -477,14 +565,16 @@ pub fn mapDelete(rt: *R06Runtime, map_obj: *GcObject, key: TsfgVal) RuntimeError
     const mask = bcount - 1;
     const del_hash = blk: {
         if (key.tag == values.TAG_I32) break :blk hashI32Key(key.asI32());
-        if (key.tag != values.TAG_STRING and key.isManaged()) {
+        if (key.tag == values.TAG_STRING) {
+            if (key.asGcPtr()) |ks| break :blk string_ops.stringHash(ks);
+        } else if (key.isManaged()) {
             if (key.asGcPtr()) |ko| {
-                const tid = ko.getExistingStableId();
+                const tid = rt.gc.getExistingStableId(ko);
                 if (tid == 0) return false;
                 break :blk values.hashU64(tid ^ (@as(u64, key.tag) << 56));
             }
         }
-        break :blk hashTsfgVal(key);
+        break :blk values.hashTsfgValWithGc(&rt.gc, key);
     };
     const h2 = h2FromHash(del_hash);
     var h: usize = @intCast(del_hash & mask);
@@ -502,11 +592,17 @@ pub fn mapDelete(rt: *R06Runtime, map_obj: *GcObject, key: TsfgVal) RuntimeError
                 if (key.tag == values.TAG_I32 and ktag == values.TAG_I32) {
                     break :blk @as(i32, @bitCast(@as(u32, @truncate(sc[4 * slot + 1])))) == key.asI32();
                 }
+                if (key.tag == values.TAG_STRING and ktag == values.TAG_STRING) {
+                    if (key.asGcPtr()) |ks| {
+                        if (map_obj.edges[2 * slot]) |es| break :blk string_ops.stringEquals(es, ks);
+                        break :blk false;
+                    }
+                }
                 if (key.tag != values.TAG_STRING and key.isManaged() and ktag == key.tag) {
-                    if (key.asGcPtr()) |ko| break :blk sc[4 * slot + 1] == ko.getExistingStableId();
+                    if (key.asGcPtr()) |ko| break :blk sc[4 * slot + 1] == rt.gc.getExistingStableId(ko);
                 }
                 const k = unpackVal(meta, sc[4 * slot + 1], map_obj.edges[2 * slot]);
-                break :blk sameValueZero(k, key);
+                break :blk values.sameValueZeroWithGc(&rt.gc, k, key);
             };
             if (matched) {
                 if (clearBucketOnDelete(map_obj.bytes, h, mask)) map_obj.aux_u64 += 1;
@@ -578,7 +674,7 @@ noinline fn mapRehashAndGrow(rt: *R06Runtime, map_slot: *?*GcObject, k_pin: *?*G
     for (0..old_used) |r| {
         const ktag: u16 = @truncate(m.scalars[4 * r]);
         if (ktag == TAG_DELETED_SLOT) continue;
-        const rh = hashMapEntryForRehash(m, r);
+        const rh = hashMapEntryForRehash(&rt.gc, m, r);
         if (write_slot != r) {
             m.scalars[4 * write_slot + 0] = m.scalars[4 * r + 0];
             m.scalars[4 * write_slot + 1] = m.scalars[4 * r + 1];
@@ -616,18 +712,27 @@ pub fn mapSet(rt: *R06Runtime, map_slot: *?*GcObject, key_in: TsfgVal, val_in: T
 
     const cap = m.edges.len / 2;
     const bcount = m.bytes.len / 4;
-    const ins_hash0 = hashTsfgVal(key_in);
+    const ins_hash0 = if (key_in.tag == values.TAG_STRING and key_in.asGcPtr() != null)
+        string_ops.stringHash(key_in.asGcPtr().?)
+    else
+        values.hashTsfgValWithGc(&rt.gc, key_in);
     var ins_bucket: ?usize = null;
     if (bcount > 0) {
         if (m.aux_u32 == 0 and m.aux_u64 == 0) {
             ins_bucket = @intCast(ins_hash0 & (bcount - 1));
-        } else switch (mapProbeGeneric(m, key_in, ins_hash0)) {
-            .found => |slot| {
-                try writeMapValueSlot(rt, m, slot, val_in);
-                return;
-            },
-            .insert => |b_idx| ins_bucket = b_idx,
-            .full => ins_bucket = null,
+        } else {
+            const pr = if (key_in.tag == values.TAG_STRING and key_in.asGcPtr() != null)
+                mapProbeStr(m, key_in.asGcPtr().?, ins_hash0)
+            else
+                mapProbeGeneric(&rt.gc, m, key_in, ins_hash0);
+            switch (pr) {
+                .found => |slot| {
+                    try writeMapValueSlot(rt, m, slot, val_in);
+                    return;
+                },
+                .insert => |b_idx| ins_bucket = b_idx,
+                .full => ins_bucket = null,
+            }
         }
     }
 
@@ -653,7 +758,7 @@ pub fn mapSet(rt: *R06Runtime, map_slot: *?*GcObject, key_in: TsfgVal, val_in: T
     }
     try writeMapValueSlot(rt, m, slot, val);
 
-    const ins_hash = if (did_grow) hashTsfgVal(key) else ins_hash0;
+    const ins_hash = if (did_grow) values.hashTsfgValWithGc(&rt.gc, key) else ins_hash0;
     const b_idx = if (!did_grow and ins_bucket != null) ins_bucket.? else (findEmptyBucket(m.bytes, ins_hash) orelse return error.OutOfMemory);
     if (readBucket(m.bytes, b_idx) == BUCKET_TOMB and m.aux_u64 > 0) m.aux_u64 -= 1;
     writeBucket(m.bytes, b_idx, packBucket(h2FromHash(ins_hash), slot));
@@ -777,7 +882,7 @@ inline fn setProbeI32(set_obj: *const GcObject, val_i32: i32, full_hash: u64) Pr
     return if (first_tomb) |t| .{ .insert = t } else .full;
 }
 
-inline fn setProbeGeneric(set_obj: *const GcObject, val: TsfgVal, full_hash: u64) ProbeResult {
+inline fn setProbeGeneric(gc_ptr: *const gc_mod.GenGc, set_obj: *const GcObject, val: TsfgVal, full_hash: u64) ProbeResult {
     const bcount = set_obj.bytes.len / 4;
     if (bcount == 0) return .full;
     const mask = bcount - 1;
@@ -794,7 +899,7 @@ inline fn setProbeGeneric(set_obj: *const GcObject, val: TsfgVal, full_hash: u64
         } else if (bucketH2Matches(b, h2)) {
             const slot: usize = bucketSlotIndex(b);
             const elem = unpackVal(sc[2 * slot], sc[2 * slot + 1], set_obj.edges[slot]);
-            if (elem.tag != TAG_DELETED_SLOT and sameValueZero(elem, val)) return .{ .found = slot };
+            if (elem.tag != TAG_DELETED_SLOT and values.sameValueZeroWithGc(gc_ptr, elem, val)) return .{ .found = slot };
         }
         h = (h + 1) & mask;
     }
@@ -829,15 +934,71 @@ pub inline fn setFindSlotI32(set_obj: *const GcObject, val_i32: i32) ?usize {
     return null;
 }
 
-fn setFindSlot(set_obj: *const GcObject, val: TsfgVal) ?usize {
+inline fn setProbeStr(set_obj: *const GcObject, val_str: *const GcObject, full_hash: u64) ProbeResult {
+    const bcount = set_obj.bytes.len / 4;
+    if (bcount == 0) return .full;
+    const mask = bcount - 1;
+    const h2 = h2FromHash(full_hash);
+    var h: usize = @intCast(full_hash & mask);
+    var first_tomb: ?usize = null;
+    var probes: usize = 0;
+    const sc = set_obj.scalars;
+    while (probes < bcount) : (probes += 1) {
+        const b = readBucket(set_obj.bytes, h);
+        if (b == BUCKET_EMPTY) return .{ .insert = first_tomb orelse h };
+        if (b == BUCKET_TOMB) {
+            if (first_tomb == null) first_tomb = h;
+        } else if (bucketH2Matches(b, h2)) {
+            const slot: usize = bucketSlotIndex(b);
+            const etag: u16 = @truncate(sc[2 * slot]);
+            if (etag == values.TAG_STRING) {
+                if (set_obj.edges[slot]) |es| {
+                    if (string_ops.stringEquals(es, val_str)) return .{ .found = slot };
+                }
+            }
+        }
+        h = (h + 1) & mask;
+    }
+    return if (first_tomb) |t| .{ .insert = t } else .full;
+}
+
+inline fn setFindSlotStr(set_obj: *const GcObject, val_str: *const GcObject) ?usize {
+    const bcount = set_obj.bytes.len / 4;
+    if (bcount == 0 or set_obj.aux_u32 == 0) return null;
+    const mask = bcount - 1;
+    const full_hash = string_ops.stringHash(val_str);
+    const h2 = h2FromHash(full_hash);
+    var h: usize = @intCast(full_hash & mask);
+    var probes: usize = 0;
+    const sc = set_obj.scalars;
+    while (probes < bcount) : (probes += 1) {
+        const b = readBucket(set_obj.bytes, h);
+        if (b == BUCKET_EMPTY) return null;
+        if (b != BUCKET_TOMB and bucketH2Matches(b, h2)) {
+            const slot: usize = bucketSlotIndex(b);
+            const etag: u16 = @truncate(sc[2 * slot]);
+            if (etag == values.TAG_STRING) {
+                if (set_obj.edges[slot]) |es| {
+                    if (string_ops.stringEquals(es, val_str)) return slot;
+                }
+            }
+        }
+        h = (h + 1) & mask;
+    }
+    return null;
+}
+
+fn setFindSlotGc(gc_opt: ?*const gc_mod.GenGc, set_obj: *const GcObject, val: TsfgVal) ?usize {
     if (val.tag == values.TAG_I32) return setFindSlotI32(set_obj, val.asI32());
-    if (val.tag != values.TAG_STRING and val.isManaged()) {
-        if (val.asGcPtr()) |vo| return setFindSlotRef(set_obj, val.tag, vo);
+    if (val.tag == values.TAG_STRING) {
+        if (val.asGcPtr()) |vs| return setFindSlotStr(set_obj, vs);
+    } else if (val.isManaged()) {
+        if (val.asGcPtr()) |vo| return setFindSlotRefGc(gc_opt, set_obj, val.tag, vo);
     }
     const bcount = set_obj.bytes.len / 4;
     if (bcount == 0 or set_obj.aux_u32 == 0) return null;
     const mask = bcount - 1;
-    const full_hash = hashTsfgVal(val);
+    const full_hash = values.hashTsfgValWithGc(gc_opt, val);
     const h2 = h2FromHash(full_hash);
     var h: usize = @intCast(full_hash & mask);
     var probes: usize = 0;
@@ -847,11 +1008,15 @@ fn setFindSlot(set_obj: *const GcObject, val: TsfgVal) ?usize {
         if (b != BUCKET_TOMB and bucketH2Matches(b, h2)) {
             const slot: usize = bucketSlotIndex(b);
             const elem = unpackVal(set_obj.scalars[2 * slot], set_obj.scalars[2 * slot + 1], set_obj.edges[slot]);
-            if (elem.tag != TAG_DELETED_SLOT and sameValueZero(elem, val)) return slot;
+            if (elem.tag != TAG_DELETED_SLOT and values.sameValueZeroWithGc(gc_opt, elem, val)) return slot;
         }
         h = (h + 1) & mask;
     }
     return null;
+}
+
+fn setFindSlot(set_obj: *const GcObject, val: TsfgVal) ?usize {
+    return setFindSlotGc(null, set_obj, val);
 }
 
 pub fn setHasI32(set_obj: *const GcObject, val_i32: i32) RuntimeError!bool {
@@ -894,10 +1059,10 @@ pub fn setAddI32(rt: *R06Runtime, set_slot: *?*GcObject, val_i32: i32) RuntimeEr
     s.aux_u32_2 += 1;
 }
 
-pub inline fn setFindSlotRef(set_obj: *const GcObject, val_tag: u16, val_obj: *const GcObject) ?usize {
+pub inline fn setFindSlotRefGc(gc_opt: ?*const gc_mod.GenGc, set_obj: *const GcObject, val_tag: u16, val_obj: *const GcObject) ?usize {
     const bcount = set_obj.bytes.len / 4;
     if (bcount == 0 or set_obj.aux_u32 == 0) return null;
-    const target_id = val_obj.getExistingStableId();
+    const target_id = stableIdOf(gc_opt, val_obj);
     if (target_id == 0) return null;
     const mask = bcount - 1;
     const full_hash = values.hashU64(target_id ^ (@as(u64, val_tag) << 56));
@@ -918,13 +1083,21 @@ pub inline fn setFindSlotRef(set_obj: *const GcObject, val_tag: u16, val_obj: *c
     return null;
 }
 
-pub fn setHasRef(set_obj: *const GcObject, val_tag: u16, val_obj: ?*GcObject) RuntimeError!bool {
+pub inline fn setFindSlotRef(set_obj: *const GcObject, val_tag: u16, val_obj: *const GcObject) ?usize {
+    return setFindSlotRefGc(null, set_obj, val_tag, val_obj);
+}
+
+pub fn setHasRefGc(gc_opt: ?*const gc_mod.GenGc, set_obj: *const GcObject, val_tag: u16, val_obj: ?*GcObject) RuntimeError!bool {
     if (set_obj.kind != .set_obj) return error.InvalidObject;
     if (val_obj == null or val_tag == values.TAG_STRING or !gc_mod.isManagedValTag(val_tag)) {
         const vv: TsfgVal = if (val_obj) |o| TsfgVal.fromManaged(val_tag, o) else .{ .tag = if (val_tag == values.TAG_NULL) values.TAG_NULL else values.TAG_UNDEFINED };
-        return setHas(set_obj, vv);
+        return setHasGc(gc_opt, set_obj, vv);
     }
-    return setFindSlotRef(set_obj, val_tag, val_obj.?) != null;
+    return setFindSlotRefGc(gc_opt, set_obj, val_tag, val_obj.?) != null;
+}
+
+pub fn setHasRef(set_obj: *const GcObject, val_tag: u16, val_obj: ?*GcObject) RuntimeError!bool {
+    return setHasRefGc(null, set_obj, val_tag, val_obj);
 }
 
 pub fn setAddRef(rt: *R06Runtime, set_slot: *?*GcObject, val_tag: u16, val_obj_in: ?*GcObject) RuntimeError!void {
@@ -936,7 +1109,7 @@ pub fn setAddRef(rt: *R06Runtime, set_slot: *?*GcObject, val_tag: u16, val_obj_i
     }
     const bcount = s.bytes.len / 4;
     const cap = s.edges.len;
-    const existing_id = val_obj_in.?.getExistingStableId();
+    const existing_id = rt.gc.getExistingStableId(val_obj_in.?);
     var full_hash: u64 = 0;
     var ins_bucket: ?usize = null;
     if (existing_id != 0 and bcount > 0) {
@@ -971,9 +1144,13 @@ pub fn setAddRef(rt: *R06Runtime, set_slot: *?*GcObject, val_tag: u16, val_obj_i
     s.aux_u32_2 += 1;
 }
 
-pub fn setHas(set_obj: *const GcObject, val: TsfgVal) RuntimeError!bool {
+pub fn setHasGc(gc_opt: ?*const gc_mod.GenGc, set_obj: *const GcObject, val: TsfgVal) RuntimeError!bool {
     if (set_obj.kind != .set_obj) return error.InvalidObject;
-    return setFindSlot(set_obj, val) != null;
+    return setFindSlotGc(gc_opt, set_obj, val) != null;
+}
+
+pub fn setHas(set_obj: *const GcObject, val: TsfgVal) RuntimeError!bool {
+    return setHasGc(null, set_obj, val);
 }
 
 pub fn setDelete(rt: *R06Runtime, set_obj: *GcObject, val: TsfgVal) RuntimeError!bool {
@@ -983,14 +1160,16 @@ pub fn setDelete(rt: *R06Runtime, set_obj: *GcObject, val: TsfgVal) RuntimeError
     const mask = bcount - 1;
     const del_hash = blk: {
         if (val.tag == values.TAG_I32) break :blk hashI32Key(val.asI32());
-        if (val.tag != values.TAG_STRING and val.isManaged()) {
+        if (val.tag == values.TAG_STRING) {
+            if (val.asGcPtr()) |vs| break :blk string_ops.stringHash(vs);
+        } else if (val.isManaged()) {
             if (val.asGcPtr()) |vo| {
-                const tid = vo.getExistingStableId();
+                const tid = rt.gc.getExistingStableId(vo);
                 if (tid == 0) return false;
                 break :blk values.hashU64(tid ^ (@as(u64, val.tag) << 56));
             }
         }
-        break :blk hashTsfgVal(val);
+        break :blk values.hashTsfgValWithGc(&rt.gc, val);
     };
     const h2 = h2FromHash(del_hash);
     var h: usize = @intCast(del_hash & mask);
@@ -1008,11 +1187,17 @@ pub fn setDelete(rt: *R06Runtime, set_obj: *GcObject, val: TsfgVal) RuntimeError
                 if (val.tag == values.TAG_I32 and etag == values.TAG_I32) {
                     break :blk @as(i32, @bitCast(@as(u32, @truncate(sc[2 * slot + 1])))) == val.asI32();
                 }
+                if (val.tag == values.TAG_STRING and etag == values.TAG_STRING) {
+                    if (val.asGcPtr()) |vs| {
+                        if (set_obj.edges[slot]) |es| break :blk string_ops.stringEquals(es, vs);
+                        break :blk false;
+                    }
+                }
                 if (val.tag != values.TAG_STRING and val.isManaged() and etag == val.tag) {
-                    if (val.asGcPtr()) |vo| break :blk sc[2 * slot + 1] == vo.getExistingStableId();
+                    if (val.asGcPtr()) |vo| break :blk sc[2 * slot + 1] == rt.gc.getExistingStableId(vo);
                 }
                 const elem = unpackVal(meta, sc[2 * slot + 1], set_obj.edges[slot]);
-                break :blk sameValueZero(elem, val);
+                break :blk values.sameValueZeroWithGc(&rt.gc, elem, val);
             };
             if (matched) {
                 if (clearBucketOnDelete(set_obj.bytes, h, mask)) set_obj.aux_u64 += 1;
@@ -1078,7 +1263,7 @@ noinline fn setRehashAndGrow(rt: *R06Runtime, set_slot: *?*GcObject, v_pin: *?*G
     for (0..old_used) |r| {
         const etag: u16 = @truncate(s.scalars[2 * r]);
         if (etag == TAG_DELETED_SLOT) continue;
-        const rh = hashSetEntryForRehash(s, r);
+        const rh = hashSetEntryForRehash(&rt.gc, s, r);
         if (write_slot != r) {
             s.scalars[2 * write_slot + 0] = s.scalars[2 * r + 0];
             s.scalars[2 * write_slot + 1] = s.scalars[2 * r + 1];
@@ -1109,15 +1294,24 @@ pub fn setAdd(rt: *R06Runtime, set_slot: *?*GcObject, val_in: TsfgVal) RuntimeEr
 
     const cap = s.edges.len;
     const bcount = s.bytes.len / 4;
-    const ins_hash0 = hashTsfgVal(val_in);
+    const ins_hash0 = if (val_in.tag == values.TAG_STRING and val_in.asGcPtr() != null)
+        string_ops.stringHash(val_in.asGcPtr().?)
+    else
+        values.hashTsfgValWithGc(&rt.gc, val_in);
     var ins_bucket: ?usize = null;
     if (bcount > 0) {
         if (s.aux_u32 == 0 and s.aux_u64 == 0) {
             ins_bucket = @intCast(ins_hash0 & (bcount - 1));
-        } else switch (setProbeGeneric(s, val_in, ins_hash0)) {
-            .found => return,
-            .insert => |b_idx| ins_bucket = b_idx,
-            .full => ins_bucket = null,
+        } else {
+            const pr = if (val_in.tag == values.TAG_STRING and val_in.asGcPtr() != null)
+                setProbeStr(s, val_in.asGcPtr().?, ins_hash0)
+            else
+                setProbeGeneric(&rt.gc, s, val_in, ins_hash0);
+            switch (pr) {
+                .found => return,
+                .insert => |b_idx| ins_bucket = b_idx,
+                .full => ins_bucket = null,
+            }
         }
     }
 
@@ -1140,7 +1334,7 @@ pub fn setAdd(rt: *R06Runtime, set_slot: *?*GcObject, val_in: TsfgVal) RuntimeEr
         if (s.edges[slot] != null) try writeEdgeChecked(rt, s, slot, null);
     }
 
-    const ins_hash = if (did_grow) hashTsfgVal(val) else ins_hash0;
+    const ins_hash = if (did_grow) values.hashTsfgValWithGc(&rt.gc, val) else ins_hash0;
     const b_idx = if (!did_grow and ins_bucket != null) ins_bucket.? else (findEmptyBucket(s.bytes, ins_hash) orelse return error.OutOfMemory);
     if (readBucket(s.bytes, b_idx) == BUCKET_TOMB and s.aux_u64 > 0) s.aux_u64 -= 1;
     writeBucket(s.bytes, b_idx, packBucket(h2FromHash(ins_hash), slot));
@@ -1204,20 +1398,30 @@ pub fn setValuesArray(rt: *R06Runtime, set_slot: *?*GcObject) RuntimeError!*GcOb
 }
 
 
-/// Witness-driven unboxed generic Map lookup (`T6-5` `TypeLayoutWitness` fast path).
-pub fn mapGetByWitness(map_obj: *const GcObject, witness: *const TypeLayoutWitness, key_bits: u64, key_obj: ?*GcObject) RuntimeError!TsfgVal {
+/// Witness-driven unboxed generic Map lookup (`ext_c8_ids`-aware variant).
+pub fn mapGetByWitnessGc(gc_opt: ?*const gc_mod.GenGc, map_obj: *const GcObject, witness: *const TypeLayoutWitness, key_bits: u64, key_obj: ?*GcObject) RuntimeError!TsfgVal {
     return switch (witness.eq_kind) {
         1 => mapGetI32(map_obj, @bitCast(@as(u32, @truncate(key_bits)))),
-        3 => mapGetRef(map_obj, witness.val_tag, key_obj),
-        else => mapGet(map_obj, if (witness.is_gc_ref != 0 and key_obj != null) TsfgVal.fromManaged(witness.val_tag, key_obj.?) else .{ .tag = witness.val_tag, .payload = key_bits }),
+        3 => mapGetRefGc(gc_opt, map_obj, witness.val_tag, key_obj),
+        else => mapGetGc(gc_opt, map_obj, if (witness.is_gc_ref != 0 and key_obj != null) TsfgVal.fromManaged(witness.val_tag, key_obj.?) else .{ .tag = witness.val_tag, .payload = key_bits }),
+    };
+}
+
+/// Witness-driven unboxed generic Map lookup (`T6-5` `TypeLayoutWitness` fast path).
+pub fn mapGetByWitness(map_obj: *const GcObject, witness: *const TypeLayoutWitness, key_bits: u64, key_obj: ?*GcObject) RuntimeError!TsfgVal {
+    return mapGetByWitnessGc(null, map_obj, witness, key_bits, key_obj);
+}
+
+/// Witness-driven unboxed generic Set membership query (`ext_c8_ids`-aware variant).
+pub fn setHasByWitnessGc(gc_opt: ?*const gc_mod.GenGc, set_obj: *const GcObject, witness: *const TypeLayoutWitness, val_bits: u64, val_obj: ?*GcObject) RuntimeError!bool {
+    return switch (witness.eq_kind) {
+        1 => setHasI32(set_obj, @bitCast(@as(u32, @truncate(val_bits)))),
+        3 => setHasRefGc(gc_opt, set_obj, witness.val_tag, val_obj),
+        else => setHasGc(gc_opt, set_obj, if (witness.is_gc_ref != 0 and val_obj != null) TsfgVal.fromManaged(witness.val_tag, val_obj.?) else .{ .tag = witness.val_tag, .payload = val_bits }),
     };
 }
 
 /// Witness-driven unboxed generic Set membership query (`T6-5` `TypeLayoutWitness` fast path).
 pub fn setHasByWitness(set_obj: *const GcObject, witness: *const TypeLayoutWitness, val_bits: u64, val_obj: ?*GcObject) RuntimeError!bool {
-    return switch (witness.eq_kind) {
-        1 => setHasI32(set_obj, @bitCast(@as(u32, @truncate(val_bits)))),
-        3 => setHasRef(set_obj, witness.val_tag, val_obj),
-        else => setHas(set_obj, if (witness.is_gc_ref != 0 and val_obj != null) TsfgVal.fromManaged(witness.val_tag, val_obj.?) else .{ .tag = witness.val_tag, .payload = val_bits }),
-    };
+    return setHasByWitnessGc(null, set_obj, witness, val_bits, val_obj);
 }

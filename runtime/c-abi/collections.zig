@@ -719,7 +719,7 @@ pub fn map_get(handle: ?*anyopaque, map_raw: ?*anyopaque, key: TsfgVal) TsfgVal 
         eng.aot.setTrap(TRAP_INVALID_HANDLE);
         return TsfgVal.undef();
     };
-    return core_rt.R06Runtime.mapGet(m, key) catch {
+    return core_rt.collection_ops.mapGetGc(&eng.rt.gc, m, key) catch {
         eng.aot.setTrap(TRAP_INVALID_HANDLE);
         return TsfgVal.undef();
     };
@@ -783,7 +783,7 @@ pub fn map_get_ref(handle: ?*anyopaque, map_raw: ?*anyopaque, key_tag: u32, key_
         eng.aot.setTrap(TRAP_INVALID_HANDLE);
         return TsfgVal.undef();
     };
-    return core_rt.R06Runtime.mapGetRef(m, @truncate(key_tag), unwrapObj(key_raw)) catch {
+    return core_rt.collection_ops.mapGetRefGc(&eng.rt.gc, m, @truncate(key_tag), unwrapObj(key_raw)) catch {
         eng.aot.setTrap(TRAP_INVALID_HANDLE);
         return TsfgVal.undef();
     };
@@ -808,7 +808,7 @@ pub fn map_has_ref(handle: ?*anyopaque, map_raw: ?*anyopaque, key_tag: u32, key_
         eng.aot.setTrap(TRAP_INVALID_HANDLE);
         return 0;
     };
-    const found = core_rt.R06Runtime.mapHasRef(m, @truncate(key_tag), unwrapObj(key_raw)) catch {
+    const found = core_rt.collection_ops.mapHasRefGc(&eng.rt.gc, m, @truncate(key_tag), unwrapObj(key_raw)) catch {
         eng.aot.setTrap(TRAP_INVALID_HANDLE);
         return 0;
     };
@@ -822,7 +822,7 @@ pub fn map_has(handle: ?*anyopaque, map_raw: ?*anyopaque, key: TsfgVal) i32 {
         eng.aot.setTrap(TRAP_INVALID_HANDLE);
         return 0;
     };
-    const found = core_rt.R06Runtime.mapHas(m, key) catch {
+    const found = core_rt.collection_ops.mapHasGc(&eng.rt.gc, m, key) catch {
         eng.aot.setTrap(TRAP_INVALID_HANDLE);
         return 0;
     };
@@ -927,7 +927,7 @@ pub fn set_has_ref(handle: ?*anyopaque, set_raw: ?*anyopaque, val_tag: u32, val_
         eng.aot.setTrap(TRAP_INVALID_HANDLE);
         return 0;
     };
-    const found = core_rt.R06Runtime.setHasRef(s, @truncate(val_tag), unwrapObj(val_raw)) catch {
+    const found = core_rt.collection_ops.setHasRefGc(&eng.rt.gc, s, @truncate(val_tag), unwrapObj(val_raw)) catch {
         eng.aot.setTrap(TRAP_INVALID_HANDLE);
         return 0;
     };
@@ -941,7 +941,7 @@ pub fn set_has(handle: ?*anyopaque, set_raw: ?*anyopaque, val: TsfgVal) i32 {
         eng.aot.setTrap(TRAP_INVALID_HANDLE);
         return 0;
     };
-    const found = core_rt.R06Runtime.setHas(s, val) catch {
+    const found = core_rt.collection_ops.setHasGc(&eng.rt.gc, s, val) catch {
         eng.aot.setTrap(TRAP_INVALID_HANDLE);
         return 0;
     };

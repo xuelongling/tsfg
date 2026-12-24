@@ -66,43 +66,155 @@ pub const StringView = extern struct {
     ptr: [*]const u8,
     len: usize,
 
-    /// 16-byte SIMD parallel ASCII prefix consumer (returns index of first byte >= 0x80 or `bytes.len`).
+    /// SWAR 8-byte helper: true iff any byte in `word` is zero (classic Mycroft zero-byte test).
+    inline fn hasZeroByte64(word: u64) bool {
+        return ((word -% 0x0101_0101_0101_0101) & ~word & 0x8080_8080_8080_8080) != 0;
+    }
+
+    /// SWAR 8-byte helper: true iff any byte in `word` is `"` (`0x22`), `\` (`0x5C`), `< 0x20`, or `>= 0x80`.
+    inline fn hasJsonSpecialOrNonAscii8(word: u64) bool {
+        const non_ascii = word & 0x8080_8080_8080_8080;
+        const has_ctrl = (word -% 0x2020_2020_2020_2020) & ~word & 0x8080_8080_8080_8080;
+        const xq = word ^ 0x2222_2222_2222_2222;
+        const xbs = word ^ 0x5C5C_5C5C_5C5C_5C5C;
+        return non_ascii != 0 or has_ctrl != 0 or hasZeroByte64(xq) or hasZeroByte64(xbs);
+    }
+
+    /// 32B/16B SIMD parallel ASCII prefix consumer (returns index of first byte >= 0x80 or `bytes.len`).
     pub inline fn consumeAsciiPrefixSimd16(bytes: []const u8) usize {
         var i: usize = 0;
+        const Vec32 = @Vector(32, u8);
+        const hi32: Vec32 = @splat(0x80);
+        const zero32: Vec32 = @splat(0);
+        while (i + 32 <= bytes.len) : (i += 32) {
+            const chunk: Vec32 = bytes[i..][0..32].*;
+            const mask: u32 = @bitCast((chunk & hi32) != zero32);
+            if (mask != 0) return i + @ctz(mask);
+        }
         const Vec16 = @Vector(16, u8);
-        const hi_mask: Vec16 = @splat(0x80);
-        const zero: Vec16 = @splat(0);
+        const hi16: Vec16 = @splat(0x80);
+        const zero16: Vec16 = @splat(0);
         while (i + 16 <= bytes.len) : (i += 16) {
             const chunk: Vec16 = bytes[i..][0..16].*;
-            if (@reduce(.Or, (chunk & hi_mask) != zero)) {
-                while (i < bytes.len and bytes[i] < 0x80) : (i += 1) {}
-                return i;
-            }
+            const mask: u16 = @bitCast((chunk & hi16) != zero16);
+            if (mask != 0) return i + @ctz(mask);
+        }
+        if (i + 8 <= bytes.len) {
+            const w = std.mem.readInt(u64, bytes[i..][0..8], .little);
+            if ((w & 0x8080_8080_8080_8080) == 0) i += 8;
         }
         while (i < bytes.len and bytes[i] < 0x80) : (i += 1) {}
         return i;
     }
 
-    /// 16-byte SIMD parallel JSON plain-string scanner: finds the first index `>= start`
+    /// 32B/16B SIMD + 8B SWAR JSON plain-string scanner: finds the first index `>= start`
     /// matching `"` (`0x22`), `\` (`0x5C`), or control byte `< 0x20`, or returns `self.len`.
     pub inline fn scanJsonPlainEndSimd16(self: StringView, start: usize) usize {
         const bytes = self.ptr[0..self.len];
         var i: usize = start;
+        const Vec32 = @Vector(32, u8);
+        const q32: Vec32 = @splat('"');
+        const bs32: Vec32 = @splat(0x5C);
+        const ctrl32: Vec32 = @splat(0x20);
+        while (i + 32 <= bytes.len) : (i += 32) {
+            const chunk: Vec32 = bytes[i..][0..32].*;
+            const hit = (chunk == q32) | (chunk == bs32) | (chunk < ctrl32);
+            const mask: u32 = @bitCast(hit);
+            if (mask != 0) return i + @ctz(mask);
+        }
         const Vec16 = @Vector(16, u8);
-        const q_vec: Vec16 = @splat('"');
-        const bs_vec: Vec16 = @splat(0x5C);
-        const ctrl_vec: Vec16 = @splat(0x20);
+        const q16: Vec16 = @splat('"');
+        const bs16: Vec16 = @splat(0x5C);
+        const ctrl16: Vec16 = @splat(0x20);
         while (i + 16 <= bytes.len) : (i += 16) {
             const chunk: Vec16 = bytes[i..][0..16].*;
-            const hit = (chunk == q_vec) | (chunk == bs_vec) | (chunk < ctrl_vec);
+            const hit = (chunk == q16) | (chunk == bs16) | (chunk < ctrl16);
             const mask: u16 = @bitCast(hit);
             if (mask != 0) return i + @ctz(mask);
+        }
+        if (i + 8 <= bytes.len) {
+            const w = std.mem.readInt(u64, bytes[i..][0..8], .little);
+            if (!hasJsonSpecialOrNonAscii8(w)) i += 8;
         }
         while (i < bytes.len) : (i += 1) {
             const c = bytes[i];
             if (c == '"' or c == 0x5C or c < 0x20) return i;
         }
         return bytes.len;
+    }
+
+    /// 32B/16B SIMD JSON whitespace skipper (`' '`, `'\t'`, `'\n'`, `'\r'`).
+    pub inline fn skipJsonWhitespaceSimd(self: StringView, start: usize) usize {
+        const bytes = self.ptr[0..self.len];
+        var i: usize = start;
+        const Vec32 = @Vector(32, u8);
+        const sp32: Vec32 = @splat(0x20);
+        const tb32: Vec32 = @splat(0x09);
+        const lf32: Vec32 = @splat(0x0A);
+        const cr32: Vec32 = @splat(0x0D);
+        while (i + 32 <= bytes.len) : (i += 32) {
+            const chunk: Vec32 = bytes[i..][0..32].*;
+            const is_ws = (chunk == sp32) | (chunk == tb32) | (chunk == lf32) | (chunk == cr32);
+            const mask: u32 = ~@as(u32, @bitCast(is_ws));
+            if (mask != 0) return i + @ctz(mask);
+        }
+        const Vec16 = @Vector(16, u8);
+        const sp16: Vec16 = @splat(0x20);
+        const tb16: Vec16 = @splat(0x09);
+        const lf16: Vec16 = @splat(0x0A);
+        const cr16: Vec16 = @splat(0x0D);
+        while (i + 16 <= bytes.len) : (i += 16) {
+            const chunk: Vec16 = bytes[i..][0..16].*;
+            const is_ws = (chunk == sp16) | (chunk == tb16) | (chunk == lf16) | (chunk == cr16);
+            const mask: u16 = ~@as(u16, @bitCast(is_ws));
+            if (mask != 0) return i + @ctz(mask);
+        }
+        while (i < bytes.len) : (i += 1) {
+            const c = bytes[i];
+            if (c != 0x20 and c != 0x09 and c != 0x0A and c != 0x0D) return i;
+        }
+        return bytes.len;
+    }
+
+    /// 32B/16B SIMD single-byte search (returns index of first `needle` >= `start`, or `bytes.len`).
+    pub inline fn findByteSimd(bytes: []const u8, start: usize, needle: u8) usize {
+        var i: usize = start;
+        const Vec32 = @Vector(32, u8);
+        const nv32: Vec32 = @splat(needle);
+        while (i + 32 <= bytes.len) : (i += 32) {
+            const chunk: Vec32 = bytes[i..][0..32].*;
+            const mask: u32 = @bitCast(chunk == nv32);
+            if (mask != 0) return i + @ctz(mask);
+        }
+        const Vec16 = @Vector(16, u8);
+        const nv16: Vec16 = @splat(needle);
+        while (i + 16 <= bytes.len) : (i += 16) {
+            const chunk: Vec16 = bytes[i..][0..16].*;
+            const mask: u16 = @bitCast(chunk == nv16);
+            if (mask != 0) return i + @ctz(mask);
+        }
+        while (i < bytes.len) : (i += 1) {
+            if (bytes[i] == needle) return i;
+        }
+        return bytes.len;
+    }
+
+    /// Vectorized substring search using 32B/16B SIMD first-byte scan.
+    pub fn findSubstrSimd(haystack: []const u8, needle: []const u8, start: usize) ?usize {
+        if (needle.len == 0) return @min(start, haystack.len);
+        if (start > haystack.len or needle.len > haystack.len - start) return null;
+        const limit = haystack.len - needle.len;
+        const first = needle[0];
+        var i: usize = start;
+        while (i <= limit) {
+            const hit = findByteSimd(haystack[0 .. limit + 1], i, first);
+            if (hit > limit) return null;
+            if (needle.len == 1 or std.mem.eql(u8, haystack[hit + 1 .. hit + needle.len], needle[1..])) {
+                return hit;
+            }
+            i = hit + 1;
+        }
+        return null;
     }
 
     pub fn fromStrictUtf8(bytes: []const u8) RuntimeError!StringView {

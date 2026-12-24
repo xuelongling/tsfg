@@ -156,6 +156,12 @@ pub fn stringEquals(a: *const GcObject, b: *const GcObject) bool {
     const bb = b.bytes;
     if (ab.len != bb.len) return false;
     var i: usize = 0;
+    const Vec32 = @Vector(32, u8);
+    while (i + 32 <= ab.len) : (i += 32) {
+        const va: Vec32 = ab[i..][0..32].*;
+        const vb: Vec32 = bb[i..][0..32].*;
+        if (@reduce(.Or, va != vb)) return false;
+    }
     const Vec16 = @Vector(16, u8);
     while (i + 16 <= ab.len) : (i += 16) {
         const va: Vec16 = ab[i..][0..16].*;
@@ -229,6 +235,63 @@ pub fn stringViewByteAt(str_obj: *const GcObject, idx: u32) RuntimeError!u8 {
     return str_obj.bytes[idx];
 }
 
+/// Vectorized 32B/16B JSON whitespace skipper over a `string_obj`.
+pub fn stringSkipJsonWhitespace(str_obj: *const GcObject, start: u32) RuntimeError!u32 {
+    if (str_obj.kind != .string_obj) return error.InvalidObject;
+    const sv = StringView{ .ptr = str_obj.bytes.ptr, .len = str_obj.bytes.len };
+    return @intCast(sv.skipJsonWhitespaceSimd(@min(@as(usize, start), str_obj.bytes.len)));
+}
+
+/// Vectorized 32B/16B + 8B SWAR JSON plain-string segment scanner over a `string_obj`.
+pub fn stringScanJsonPlainEnd(str_obj: *const GcObject, start: u32) RuntimeError!u32 {
+    if (str_obj.kind != .string_obj) return error.InvalidObject;
+    const sv = StringView{ .ptr = str_obj.bytes.ptr, .len = str_obj.bytes.len };
+    return @intCast(sv.scanJsonPlainEndSimd16(@min(@as(usize, start), str_obj.bytes.len)));
+}
+
+/// Zero-copy `StringView` slice over a `string_obj` by UTF-16 code-unit bounds (no GC allocation).
+/// Caller must ensure `str_obj` stays pinned / no GC occurs while the returned slice is dereferenced.
+pub fn stringSliceView(str_obj: *const GcObject, start_i32: i32, end_i32: i32) RuntimeError!StringView {
+    if (str_obj.kind != .string_obj) return error.InvalidObject;
+    const len_i: i32 = @intCast(str_obj.aux_u32);
+    var st = start_i32;
+    var en = end_i32;
+    if (st < 0) st = @max(len_i + st, 0);
+    if (st > len_i) st = len_i;
+    if (en < 0) en = @max(len_i + en, 0);
+    if (en > len_i) en = len_i;
+    if (en < st) en = st;
+    const st_u: u32 = @intCast(st);
+    const en_u: u32 = @intCast(en);
+    if (st_u == en_u) return .{ .ptr = str_obj.bytes.ptr, .len = 0 };
+    if (str_obj.bytes.len == str_obj.aux_u32) {
+        return .{ .ptr = str_obj.bytes.ptr + st_u, .len = en_u - st_u };
+    }
+    var pos: usize = 0;
+    var u16_pos: u32 = 0;
+    var start_byte: usize = 0;
+    var end_byte: usize = str_obj.bytes.len;
+    var found_start = false;
+    while (pos < str_obj.bytes.len) {
+        if (!found_start and u16_pos == st_u) {
+            start_byte = pos;
+            found_start = true;
+        }
+        if (u16_pos == en_u) {
+            end_byte = pos;
+            break;
+        }
+        const step = decodeWtf8Step(str_obj.bytes, pos);
+        if (step.u16_units == 2 and ((st_u == u16_pos + 1) or (en_u == u16_pos + 1))) {
+            return error.InvalidUtf8;
+        }
+        pos += step.byte_len;
+        u16_pos += step.u16_units;
+    }
+    if (!found_start) return error.IndexOutOfBounds;
+    return .{ .ptr = str_obj.bytes.ptr + start_byte, .len = end_byte - start_byte };
+}
+
 pub fn stringDecodeU16Alloc(allocator: std.mem.Allocator, str_obj: *const GcObject) RuntimeError![]u16 {
     if (str_obj.kind != .string_obj) return error.InvalidObject;
     const out = allocator.alloc(u16, str_obj.aux_u32) catch return error.OutOfMemory;
@@ -278,7 +341,7 @@ pub fn allocStringU16(rt: *R06Runtime, units: []const u16) RuntimeError!*GcObjec
     _ = encodeWtf8Into(units, obj.bytes);
     obj.aux_u32 = @intCast(units.len);
     if (wtf8_len == units.len) obj.aux_u32_2 = 1;
-    obj.aux_u64 = values.hashBytes64(obj.bytes);
+    obj.aux_u64 = 0; // lazy hash computed on first `stringHash`
     return obj;
 }
 
@@ -295,7 +358,7 @@ pub fn allocStringUtf8(rt: *R06Runtime, utf8: []const u8) RuntimeError!*GcObject
     if (utf8.len > 0) @memcpy(obj.bytes, utf8);
     obj.aux_u32 = u16_len;
     obj.aux_u32_2 = 1;
-    obj.aux_u64 = values.hashBytes64(obj.bytes);
+    obj.aux_u64 = 0; // lazy hash computed on first `stringHash`
     return obj;
 }
 
@@ -335,6 +398,23 @@ pub fn stringConcat(rt: *R06Runtime, a_slot: *?*GcObject, b_slot: *?*GcObject) R
     const b0 = b_slot.* orelse return error.InvalidObject;
     if (a0.kind != .string_obj or b0.kind != .string_obj) return error.InvalidObject;
 
+    // Immutable empty-operand fast path: zero allocation.
+    if (a0.bytes.len == 0) return b0;
+    if (b0.bytes.len == 0) return a0;
+
+    // Zero-RootFrame nursery fast path for pure-ASCII concat.
+    if (a0.bytes.len == a0.aux_u32 and b0.bytes.len == b0.aux_u32) {
+        const out_len = a0.bytes.len + b0.bytes.len;
+        if (rt.gc.allocNurseryFullFast(0, .string_obj, 0, 0, out_len)) |out_obj| {
+            @memcpy(out_obj.bytes[0..a0.bytes.len], a0.bytes);
+            @memcpy(out_obj.bytes[a0.bytes.len..], b0.bytes);
+            out_obj.aux_u32 = a0.aux_u32 + b0.aux_u32;
+            out_obj.aux_u32_2 = 1;
+            out_obj.aux_u64 = 0; // lazy hash
+            return out_obj;
+        }
+    }
+
     var pin = [_]RootSlot{
         .{ .kind = .live_ref, .ptr = a0 },
         .{ .kind = .live_ref, .ptr = b0 },
@@ -373,7 +453,7 @@ pub fn stringConcat(rt: *R06Runtime, a_slot: *?*GcObject, b_slot: *?*GcObject) R
     if (out_byte_len == out_u16_len or (!merge_boundary and a.aux_u32_2 == 1 and b.aux_u32_2 == 1)) {
         out_obj.aux_u32_2 = 1;
     }
-    out_obj.aux_u64 = values.hashBytes64(out_obj.bytes);
+    out_obj.aux_u64 = 0; // lazy hash
     return out_obj;
 }
 
@@ -395,6 +475,29 @@ pub fn stringSlice(rt: *R06Runtime, s_slot: *?*GcObject, start_i32: i32, end_i32
     const st_u: u32 = @intCast(st);
     const en_u: u32 = @intCast(en);
     const slice_u16_len: u32 = en_u - st_u;
+
+    // Full-range slice of an immutable string returns `s0` with zero allocation.
+    if (st_u == 0 and en_u == s0.aux_u32) return s0;
+
+    // Zero-copy slice view backed by a pinned non-moving old-gen ASCII parent (<=4x retention, depth 1).
+    if (s0.generation == .old and s0.edges.len == 0 and s0.bytes.len == s0.aux_u32 and
+        slice_u16_len >= 64 and s0.bytes.len <= @as(usize, slice_u16_len) * 4)
+    {
+        var pin_old = [_]RootSlot{.{ .kind = .live_ref, .ptr = s0 }};
+        var frame_old = RootFrame{ .slots = &pin_old };
+        rt.gc.pushRootFrame(&frame_old);
+        defer rt.gc.popRootFrame(&frame_old);
+
+        const view_obj = try rt.gc.allocFull(0, .string_obj, 0, 1, 0);
+        const parent = pin_old[0].ptr.?;
+        s_slot.* = parent;
+        view_obj.bytes = parent.bytes[st_u..en_u];
+        view_obj.aux_u32 = slice_u16_len;
+        view_obj.aux_u32_2 = 1;
+        view_obj.aux_u64 = 0;
+        if (!rt.gc.writeEdgeFast(view_obj, 0, parent)) return error.OutOfMemory;
+        return view_obj;
+    }
 
     // Zero-RootFrame single-pass Nursery fast-path for empty or pure-ASCII slices (`s0` cannot relocate!).
     if (slice_u16_len == 0) {
@@ -480,6 +583,22 @@ pub fn stringCaseConvert(rt: *R06Runtime, s_slot: *?*GcObject, to_upper: bool) R
     const s0 = s_slot.* orelse return error.InvalidObject;
     if (s0.kind != .string_obj) return error.InvalidObject;
 
+    // Fast ASCII path (zero-RootFrame nursery allocation + lazy hash).
+    if (s0.bytes.len == s0.aux_u32) {
+        if (rt.gc.allocNurseryFullFast(0, .string_obj, 0, 0, s0.bytes.len)) |out_obj| {
+            for (s0.bytes, 0..) |b, i| {
+                out_obj.bytes[i] = if (to_upper)
+                    (if (b >= 'a' and b <= 'z') b - 32 else b)
+                else
+                    (if (b >= 'A' and b <= 'Z') b + 32 else b);
+            }
+            out_obj.aux_u32 = s0.aux_u32;
+            out_obj.aux_u32_2 = 1;
+            out_obj.aux_u64 = 0;
+            return out_obj;
+        }
+    }
+
     var pin = [_]RootSlot{.{ .kind = .live_ref, .ptr = s0 }};
     var frame = RootFrame{ .slots = &pin };
     rt.gc.pushRootFrame(&frame);
@@ -497,7 +616,8 @@ pub fn stringCaseConvert(rt: *R06Runtime, s_slot: *?*GcObject, to_upper: bool) R
                 (if (b >= 'A' and b <= 'Z') b + 32 else b);
         }
         out_obj.aux_u32 = s.aux_u32;
-        out_obj.aux_u64 = values.hashBytes64(out_obj.bytes);
+        out_obj.aux_u32_2 = 1;
+        out_obj.aux_u64 = 0;
         return out_obj;
     }
 

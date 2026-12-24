@@ -213,14 +213,17 @@ fn normalizeFloatBitsForKey(f: f64) u64 {
     return @bitCast(f);
 }
 
-/// Stable SameValueZero hash invariant across moving young-gen GC.
-pub fn hashTsfgVal(v: TsfgVal) u64 {
+/// Stable SameValueZero hash invariant across moving young-gen GC (checks `ext_c8_ids` when `gc != null`).
+pub inline fn hashTsfgValWithGc(gc_opt: ?*const GenGc, v: TsfgVal) u64 {
     if (v.tag == TAG_STRING) {
         if (v.asGcPtr()) |obj| return string_ops.stringHash(obj);
         return hashU64(TAG_STRING);
     }
     if (v.isManaged()) {
-        if (v.asGcPtr()) |obj| return hashU64(obj.getExistingStableId() ^ (@as(u64, v.tag) << 56));
+        if (v.asGcPtr()) |obj| {
+            const sid = if (gc_opt) |g| g.getExistingStableId(obj) else obj.getExistingStableId();
+            return hashU64(sid ^ (@as(u64, v.tag) << 56));
+        }
         return hashU64(v.tag);
     }
     if (isNumericTag(v.tag)) {
@@ -242,9 +245,13 @@ pub fn hashTsfgVal(v: TsfgVal) u64 {
     return hashU64((@as(u64, v.tag) << 48) ^ v.payload);
 }
 
-/// SameValueZero equality for Map/Set keys (NaN == NaN, -0 == +0, WTF-8 string equality,
-/// GC object identity via stable `obj.id`).
-pub fn sameValueZero(a: TsfgVal, b: TsfgVal) bool {
+/// Stable SameValueZero hash invariant across moving young-gen GC.
+pub fn hashTsfgVal(v: TsfgVal) u64 {
+    return hashTsfgValWithGc(null, v);
+}
+
+/// SameValueZero equality for Map/Set keys (checks `ext_c8_ids` when `gc != null`).
+pub inline fn sameValueZeroWithGc(gc_opt: ?*const GenGc, a: TsfgVal, b: TsfgVal) bool {
     if (a.tag == TAG_STRING and b.tag == TAG_STRING) {
         const ao = a.asGcPtr() orelse return b.asGcPtr() == null;
         const bo = b.asGcPtr() orelse return false;
@@ -277,11 +284,17 @@ pub fn sameValueZero(a: TsfgVal, b: TsfgVal) bool {
         const ao = a.asGcPtr() orelse return b.asGcPtr() == null;
         const bo = b.asGcPtr() orelse return false;
         if (ao == bo) return true;
-        const aid = ao.getExistingStableId();
-        const bid = bo.getExistingStableId();
+        const aid = if (gc_opt) |g| g.getExistingStableId(ao) else ao.getExistingStableId();
+        const bid = if (gc_opt) |g| g.getExistingStableId(bo) else bo.getExistingStableId();
         return aid != 0 and aid == bid;
     }
     return a.payload == b.payload;
+}
+
+/// SameValueZero equality for Map/Set keys (NaN == NaN, -0 == +0, WTF-8 string equality,
+/// GC object identity via stable `obj.id`).
+pub fn sameValueZero(a: TsfgVal, b: TsfgVal) bool {
+    return sameValueZeroWithGc(null, a, b);
 }
 
 // ============================================================================
