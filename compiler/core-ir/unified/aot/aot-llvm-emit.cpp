@@ -3430,6 +3430,64 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
   (void)emitInlineEmptyCollectionAlloc;
 
   // 17e0. __tsfg_rt_obj_{get,set}_{scalar,ref}_compact8 (R15 8B CompactObj8 fast intrinsics!)
+  // Attach byte-offset TBAA (`tsfg_c8_mem:c8_off_<byteOff>` / `tsfg_c16_mem:c16_off_<byteOff>`,
+  // constant=false, matching `aot-module-ctx.cpp` and `aot-expr-ops.cpp`) to constant-offset
+  // payload accesses after RegionArena/Perceus so monomorphic classes gain disjoint-field TBAA
+  // while Perceus reuse header/zeroing stores stay untagged (may alias all `tsfg_c{8,16}_mem`).
+  llvm::MDNode *tbaaRootC8 = mdb.createTBAARoot("tsfg_c8_mem");
+  llvm::MDNode *tbaaRootC16 = mdb.createTBAARoot("tsfg_c16_mem");
+  llvm::DenseMap<uint64_t, llvm::MDNode *> tbaaOffTagCache;
+  auto getCompactOffTbaaTag = [&](bool isC8, uint64_t byteOff) -> llvm::MDNode * {
+    const uint64_t key = (byteOff << 1) | (isC8 ? 1ULL : 0ULL);
+    auto it = tbaaOffTagCache.find(key);
+    if (it != tbaaOffTagCache.end()) return it->second;
+    std::string descId = (isC8 ? "c8_off_" : "c16_off_") + std::to_string(byteOff);
+    llvm::MDNode *root = isC8 ? tbaaRootC8 : tbaaRootC16;
+    llvm::MDNode *desc = mdb.createTBAAStructTypeNode(descId, {{root, 0}});
+    llvm::MDNode *tag = mdb.createTBAAStructTagNode(desc, desc, 0, /*IsConstant=*/false);
+    tbaaOffTagCache[key] = tag;
+    return tag;
+  };
+  auto inlineCompactCallsWithOffsetTbaa = [&](llvm::Function *origDecl, llvm::Function *wrapper,
+                                              bool isC8, unsigned argIdx, bool isSlotIdx,
+                                              llvm::Instruction *payInst) {
+    if (!origDecl || !wrapper || !payInst) return;
+    if (llvm::verifyFunction(*wrapper, &llvm::errs())) {
+      llvm::report_fatal_error("Invalid inline runtime fast-path wrapper IR");
+    }
+    const uint64_t hdrBytes = isC8 ? 8ULL : 16ULL;
+    llvm::SmallVector<llvm::CallBase *, 32> sites;
+    for (llvm::User *u : origDecl->users()) {
+      if (auto *cb = llvm::dyn_cast<llvm::CallBase>(u)) {
+        if (cb->getCalledFunction() == origDecl && cb->getFunction() != wrapper) {
+          sites.push_back(cb);
+        }
+      }
+    }
+    for (llvm::CallBase *cb : sites) {
+      if (cb->hasFnAttr(llvm::Attribute::NoInline)) continue;
+      llvm::MDNode *tag = nullptr;
+      if (argIdx < cb->arg_size()) {
+        if (auto *ci = llvm::dyn_cast<llvm::ConstantInt>(cb->getArgOperand(argIdx))) {
+          const int64_t raw = ci->getSExtValue();
+          if (raw >= 0) {
+            const uint64_t byteOff = isSlotIdx ? (hdrBytes + 8ULL * static_cast<uint64_t>(raw))
+                                               : static_cast<uint64_t>(raw);
+            if (byteOff >= hdrBytes && (byteOff & 7ULL) == 0ULL) {
+              tag = getCompactOffTbaaTag(isC8, byteOff);
+            }
+          }
+        }
+      }
+      if (tag) payInst->setMetadata(llvm::LLVMContext::MD_tbaa, tag);
+      else payInst->setMetadata(llvm::LLVMContext::MD_tbaa, nullptr);
+      cb->setCalledFunction(wrapper);
+      llvm::InlineFunctionInfo ifi;
+      llvm::InlineFunction(*cb, ifi);
+    }
+    payInst->setMetadata(llvm::LLVMContext::MD_tbaa, nullptr);
+    if (wrapper->use_empty()) wrapper->eraseFromParent();
+  };
   if (auto *orig = llvmMod.getFunction("__tsfg_rt_obj_get_scalar_compact8");
       orig && orig->isDeclaration() && !orig->use_empty()) {
     auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
@@ -3443,10 +3501,11 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     llvm::Value *byteOff = b.CreateAdd(b.getInt64(8), b.CreateShl(b.CreateZExt(w->getArg(1), i64Ty), b.getInt64(3)));
     b.CreateCondBr(b.CreateICmpNE(obj, llvm::ConstantPointerNull::get(ptrTy)), okB, zeroB, hotWeights);
     b.SetInsertPoint(okB);
-    b.CreateRet(ldScoped(b, i64Ty, b.CreateInBoundsGEP(i8Ty, obj, byteOff), asPay, naPay));
+    auto *payLd = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i8Ty, obj, byteOff), asPay, naPay);
+    b.CreateRet(payLd);
     b.SetInsertPoint(zeroB);
     b.CreateRet(b.getInt64(0));
-    inlineAllCallsToWrapper(orig, w);
+    inlineCompactCallsWithOffsetTbaa(orig, w, /*isC8=*/true, /*argIdx=*/1, /*isSlotIdx=*/true, payLd);
     if (orig->use_empty()) orig->eraseFromParent();
   }
   if (auto *orig = llvmMod.getFunction("__tsfg_rt_obj_set_scalar_compact8");
@@ -3462,11 +3521,11 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     llvm::Value *byteOff = b.CreateAdd(b.getInt64(8), b.CreateShl(b.CreateZExt(w->getArg(1), i64Ty), b.getInt64(3)));
     b.CreateCondBr(b.CreateICmpNE(obj, llvm::ConstantPointerNull::get(ptrTy)), okB, doneB, hotWeights);
     b.SetInsertPoint(okB);
-    stScoped(b, w->getArg(2), b.CreateInBoundsGEP(i8Ty, obj, byteOff), asPay, naPay);
+    auto *paySt = stScoped(b, w->getArg(2), b.CreateInBoundsGEP(i8Ty, obj, byteOff), asPay, naPay);
     b.CreateBr(doneB);
     b.SetInsertPoint(doneB);
     b.CreateRetVoid();
-    inlineAllCallsToWrapper(orig, w);
+    inlineCompactCallsWithOffsetTbaa(orig, w, /*isC8=*/true, /*argIdx=*/1, /*isSlotIdx=*/true, paySt);
     if (orig->use_empty()) orig->eraseFromParent();
   }
   if (auto *orig = llvmMod.getFunction("__tsfg_rt_obj_get_ref_compact8");
@@ -3482,10 +3541,11 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     llvm::Value *byteOff = b.CreateZExt(w->getArg(1), i64Ty);
     b.CreateCondBr(b.CreateICmpNE(obj, llvm::ConstantPointerNull::get(ptrTy)), okB, nullB, hotWeights);
     b.SetInsertPoint(okB);
-    b.CreateRet(ldScoped(b, ptrTy, b.CreateInBoundsGEP(i8Ty, obj, byteOff), asPay, naPay));
+    auto *payLd = ldScoped(b, ptrTy, b.CreateInBoundsGEP(i8Ty, obj, byteOff), asPay, naPay);
+    b.CreateRet(payLd);
     b.SetInsertPoint(nullB);
     b.CreateRet(llvm::ConstantPointerNull::get(ptrTy));
-    inlineAllCallsToWrapper(orig, w);
+    inlineCompactCallsWithOffsetTbaa(orig, w, /*isC8=*/true, /*argIdx=*/1, /*isSlotIdx=*/false, payLd);
     if (orig->use_empty()) orig->eraseFromParent();
   }
   if (auto *orig = llvmMod.getFunction("__tsfg_rt_obj_set_ref_compact8");
@@ -3521,7 +3581,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     auto *inRem = b.CreateICmpNE(b.CreateAnd(flags, b.getInt8(0x08)), b.getInt8(0));
     b.CreateCondBr(b.CreateOr(isYoung, inRem), stB, slowB, hotWeights);
     b.SetInsertPoint(stB);
-    stScoped(b, child, b.CreateInBoundsGEP(i8Ty, obj, byteOff), asPay, naPay);
+    auto *paySt = stScoped(b, child, b.CreateInBoundsGEP(i8Ty, obj, byteOff), asPay, naPay);
     b.CreateRetVoid();
     b.SetInsertPoint(slowB);
     {
@@ -3530,7 +3590,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
       sc->addFnAttr(llvm::Attribute::Cold);
     }
     b.CreateRetVoid();
-    inlineAllCallsToWrapper(orig, w);
+    inlineCompactCallsWithOffsetTbaa(orig, w, /*isC8=*/true, /*argIdx=*/3, /*isSlotIdx=*/false, paySt);
     if (orig->use_empty()) orig->eraseFromParent();
   }
 
@@ -3548,10 +3608,11 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     llvm::Value *byteOff = b.CreateAdd(b.getInt64(16), b.CreateShl(b.CreateZExt(w->getArg(1), i64Ty), b.getInt64(3)));
     b.CreateCondBr(b.CreateICmpNE(obj, llvm::ConstantPointerNull::get(ptrTy)), okB, zeroB, hotWeights);
     b.SetInsertPoint(okB);
-    b.CreateRet(ldScoped(b, i64Ty, b.CreateInBoundsGEP(i8Ty, obj, byteOff), asPay, naPay));
+    auto *payLd = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i8Ty, obj, byteOff), asPay, naPay);
+    b.CreateRet(payLd);
     b.SetInsertPoint(zeroB);
     b.CreateRet(b.getInt64(0));
-    inlineAllCallsToWrapper(orig, w);
+    inlineCompactCallsWithOffsetTbaa(orig, w, /*isC8=*/false, /*argIdx=*/1, /*isSlotIdx=*/true, payLd);
     if (orig->use_empty()) orig->eraseFromParent();
   }
 
@@ -3569,11 +3630,11 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     llvm::Value *byteOff = b.CreateAdd(b.getInt64(16), b.CreateShl(b.CreateZExt(w->getArg(1), i64Ty), b.getInt64(3)));
     b.CreateCondBr(b.CreateICmpNE(obj, llvm::ConstantPointerNull::get(ptrTy)), okB, doneB, hotWeights);
     b.SetInsertPoint(okB);
-    stScoped(b, w->getArg(2), b.CreateInBoundsGEP(i8Ty, obj, byteOff), asPay, naPay);
+    auto *paySt = stScoped(b, w->getArg(2), b.CreateInBoundsGEP(i8Ty, obj, byteOff), asPay, naPay);
     b.CreateBr(doneB);
     b.SetInsertPoint(doneB);
     b.CreateRetVoid();
-    inlineAllCallsToWrapper(orig, w);
+    inlineCompactCallsWithOffsetTbaa(orig, w, /*isC8=*/false, /*argIdx=*/1, /*isSlotIdx=*/true, paySt);
     if (orig->use_empty()) orig->eraseFromParent();
   }
 
@@ -3591,10 +3652,11 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     llvm::Value *byteOff = b.CreateZExt(w->getArg(1), i64Ty);
     b.CreateCondBr(b.CreateICmpNE(obj, llvm::ConstantPointerNull::get(ptrTy)), okB, nullB, hotWeights);
     b.SetInsertPoint(okB);
-    b.CreateRet(ldScoped(b, ptrTy, b.CreateInBoundsGEP(i8Ty, obj, byteOff), asPay, naPay));
+    auto *payLd = ldScoped(b, ptrTy, b.CreateInBoundsGEP(i8Ty, obj, byteOff), asPay, naPay);
+    b.CreateRet(payLd);
     b.SetInsertPoint(nullB);
     b.CreateRet(llvm::ConstantPointerNull::get(ptrTy));
-    inlineAllCallsToWrapper(orig, w);
+    inlineCompactCallsWithOffsetTbaa(orig, w, /*isC8=*/false, /*argIdx=*/1, /*isSlotIdx=*/false, payLd);
     if (orig->use_empty()) orig->eraseFromParent();
   }
 
@@ -3632,7 +3694,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     auto *inRem = b.CreateICmpNE(b.CreateAnd(flags, b.getInt8(0x08)), b.getInt8(0));
     b.CreateCondBr(b.CreateOr(isYoung, inRem), stB, slowB, hotWeights);
     b.SetInsertPoint(stB);
-    stScoped(b, child, b.CreateInBoundsGEP(i8Ty, obj, byteOff), asPay, naPay);
+    auto *paySt = stScoped(b, child, b.CreateInBoundsGEP(i8Ty, obj, byteOff), asPay, naPay);
     b.CreateRetVoid();
     b.SetInsertPoint(slowB);
     {
@@ -3641,7 +3703,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
       sc->addFnAttr(llvm::Attribute::Cold);
     }
     b.CreateRetVoid();
-    inlineAllCallsToWrapper(orig, w);
+    inlineCompactCallsWithOffsetTbaa(orig, w, /*isC8=*/false, /*argIdx=*/3, /*isSlotIdx=*/false, paySt);
     if (orig->use_empty()) orig->eraseFromParent();
   }
 
