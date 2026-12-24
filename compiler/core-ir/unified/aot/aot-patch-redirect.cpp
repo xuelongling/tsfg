@@ -1495,22 +1495,30 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
         // Keep hot loop-bearing callees out of large non-loop setup callers under release-lto
         // so cold setup frames (e.g. createTask/alloc setup) don't swallow the hot loop before
         // its inner callees inline and blow L1i / caller frame budgets.
-        if (isLto && calleeInsts > 250 && callerAllocaBytes >= 1024u && !site.inCallerLoop) {
+        if (isLto && calleeInsts > 250) {
           auto &calleeLI = fam.getResult<llvm::LoopAnalysis>(*callee);
           if (!calleeLI.empty()) {
             bool calleeHasInternalCall = false;
+            bool calleeHasArrayAlloc = false;
             for (auto &cbb : *callee) {
               for (auto &ci : cbb) {
                 if (auto *ccb = llvm::dyn_cast<llvm::CallBase>(&ci)) {
-                  if (auto *cce = ccb->getCalledFunction(); cce && !cce->isDeclaration()) {
-                    calleeHasInternalCall = true;
-                    break;
+                  if (auto *cce = ccb->getCalledFunction()) {
+                    if (!cce->isDeclaration()) {
+                      calleeHasInternalCall = true;
+                    } else if (cce->getName() == "tsfg_rt_alloc_packed_array" ||
+                               cce->getName() == "tsfg_rt_alloc_array") {
+                      calleeHasArrayAlloc = true;
+                    }
                   }
                 }
               }
-              if (calleeHasInternalCall) break;
+              if (calleeHasInternalCall && calleeHasArrayAlloc) break;
             }
-            if (calleeHasInternalCall) continue;
+            if (calleeHasInternalCall && callerAllocaBytes >= 1024u && !site.inCallerLoop) continue;
+            // Avoid cloning large array-allocating loop helpers (e.g. removeConstraint,
+            // incrementalRemove) into non-trivial callers, which bloats L1i and spills hot loops.
+            if (calleeHasArrayAlloc && callerInsts > 250) continue;
           }
         }
         const uint64_t allocaCalleeCap = isLto ? 768u : 128u;

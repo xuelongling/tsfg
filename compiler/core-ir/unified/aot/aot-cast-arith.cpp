@@ -29,6 +29,28 @@ BoxedVal FnLowerer::emitBinary(llvm::StringRef op, llvm::StringRef resTy, llvm::
       }
       return sawAny;
     };
+    auto isPureRefOrNullType = [&](llvm::StringRef rawTy) -> bool {
+      if (rawTy.empty()) return false;
+      bool sawAny = false;
+      llvm::StringRef rest = rawTy;
+      while (!rest.empty()) {
+        auto [head, tail] = rest.split('|');
+        rest = tail;
+        llvm::StringRef p = head.trim();
+        if (p.empty()) continue;
+        sawAny = true;
+        if (p == "null") continue;
+        if (isDynamicTypeAot(p)) return false;
+        if (isArrayType(p) || isSpanType(p)) continue;
+        const auto *td = mb.prog.findType(p);
+        if (td && (td->kind == "class" || td->kind == "interface")) continue;
+        return false;
+      }
+      return sawAny;
+    };
+    const bool strictEqOp = (op == "===" || op == "!==");
+    const bool nullCmpL = (lhsTy.trim() == "null" && isPureRefOrNullType(rhsTy));
+    const bool nullCmpR = (rhsTy.trim() == "null" && isPureRefOrNullType(lhsTy));
     if (pureL && pureR && (lhsTy == "f64" || lhsTy == "number") && (rhsTy == "f64" || rhsTy == "number")) {
       auto lf = mb.payToF64(l.pay, lhsTy);
       auto rf = mb.payToF64(r.pay, rhsTy);
@@ -37,6 +59,9 @@ BoxedVal FnLowerer::emitBinary(llvm::StringRef op, llvm::StringRef resTy, llvm::
       auto lf = mb.payToF32(l.pay, lhsTy);
       auto rf = mb.payToF32(r.pay, rhsTy);
       eqBool = mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::OEQ, lf, rf);
+    } else if (strictEqOp && (nullCmpL || nullCmpR)) {
+      mlir::Value objPay = nullCmpL ? r.pay : l.pay;
+      eqBool = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, objPay, mb.cI64(0));
     } else if ((pureL && pureR &&
                 (((lhsTy == "i32" || lhsTy == "i16" || lhsTy == "i8") &&
                   (rhsTy == "i32" || rhsTy == "i16" || rhsTy == "i8")) ||
@@ -45,7 +70,7 @@ BoxedVal FnLowerer::emitBinary(llvm::StringRef op, llvm::StringRef resTy, llvm::
                  ((lhsTy == "i64" || lhsTy == "isize") && (rhsTy == "i64" || rhsTy == "isize")) ||
                  ((lhsTy == "u64" || lhsTy == "usize") && (rhsTy == "u64" || rhsTy == "usize")) ||
                  ((lhsTy == "bool" || lhsTy == "boolean") && (rhsTy == "bool" || rhsTy == "boolean")))) ||
-               ((op == "===" || op == "!==") && isIdentityEqOnlyType(lhsTy) && isIdentityEqOnlyType(rhsTy))) {
+               (strictEqOp && isIdentityEqOnlyType(lhsTy) && isIdentityEqOnlyType(rhsTy))) {
       auto eqTag = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, l.tag, r.tag);
       auto eqPay = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, l.pay, r.pay);
       eqBool = mlir::arith::AndIOp::create(mb.b, loc(), eqTag, eqPay);
@@ -344,6 +369,9 @@ BoxedVal FnLowerer::lowerCastConvertExpr(const HirExpr *e) {
   }
 
   if (dstTy == "f32") {
+    if (!dynSrc && srcTy == "f32") {
+      return {mb.cI16(TAG_F32), isChecked ? v.pay : mb.canonF32(mb.payToF32(v.pay, "f32"))};
+    }
     if (!dynSrc && (srcTy == "i8" || srcTy == "i16" || srcTy == "i32")) {
       auto f = mlir::arith::SIToFPOp::create(mb.b, loc(), mb.f32Ty, mb.payToI32(v.pay)).getResult();
       auto bits32 = mlir::arith::BitcastOp::create(mb.b, loc(), mb.i32Ty, f).getResult();
@@ -466,6 +494,22 @@ BoxedVal FnLowerer::lowerCastConvertExpr(const HirExpr *e) {
     };
 
     if (!dynSrc) {
+      if (srcTy == "f32" && dstTy == "i32") {
+        auto f = mb.payToF32(v.pay, "f32");
+        auto cF32 = [&](float fv) -> mlir::Value {
+          return mlir::arith::ConstantFloatOp::create(
+                     mb.b, loc(), llvm::cast<mlir::FloatType>(mb.f32Ty), llvm::APFloat(fv))
+              .getResult();
+        };
+        auto geLo = mlir::arith::CmpFOp::create(
+            mb.b, loc(), mlir::arith::CmpFPredicate::OGE, f, cF32(-2147483648.0f));
+        auto ltHi = mlir::arith::CmpFOp::create(
+            mb.b, loc(), mlir::arith::CmpFPredicate::OLT, f, cF32(2147483648.0f));
+        auto inRange = mlir::arith::AndIOp::create(mb.b, loc(), geLo, ltHi);
+        emitTrapIf(mlir::arith::XOrIOp::create(mb.b, loc(), inRange, mb.cI1(true)));
+        auto iv = mlir::arith::FPToSIOp::create(mb.b, loc(), mb.i32Ty, f);
+        return {mb.cI16(TAG_I32), mb.i32ToPay(iv)};
+      }
       if (srcTy == "f64" || srcTy == "number" || srcTy == "f32" || srcTy == "f16") {
         return emitFloatChecked(mb.payToF64(v.pay, srcTy));
       }

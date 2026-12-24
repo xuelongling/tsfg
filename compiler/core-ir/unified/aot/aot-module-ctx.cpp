@@ -2150,6 +2150,32 @@ void FnLowerer::emitOptimizedObjFieldSet(mlir::Value objPtr, int32_t fieldIndex,
       }
     }
   }
+  auto getGcChildPtr = [&]() -> mlir::Value {
+    llvm::StringRef vt = valType.trim();
+    if (vt == "null") return mb.cNullPtr();
+    if (!vt.empty()) {
+      bool sawAny = false;
+      bool pureRefOrNull = true;
+      llvm::StringRef rest = vt;
+      while (!rest.empty()) {
+        auto [head, tail] = rest.split('|');
+        rest = tail;
+        llvm::StringRef p = head.trim();
+        if (p.empty()) continue;
+        sawAny = true;
+        if (p == "null") continue;
+        if (isDynamicTypeAot(p)) { pureRefOrNull = false; break; }
+        if (isArrayType(p) || isSpanType(p)) continue;
+        const auto *td = mb.prog.findType(p);
+        if (td && (td->kind == "class" || td->kind == "interface")) continue;
+        pureRefOrNull = false;
+        break;
+      }
+      if (sawAny && pureRefOrNull) return mb.payToPtr(v.pay);
+    }
+    auto isRef = mb.isGcPtrTag(v.tag);
+    return mlir::arith::SelectOp::create(mb.b, loc(), isRef, mb.payToPtr(v.pay), mb.cNullPtr());
+  };
   const bool useC8 = mb.isCompact8Type(ownerType);
   const bool useC16 = !useC8 && mb.isCompact16Type(ownerType);
   if (const auto *cl = mb.findCompactClassLayout(ownerType)) {
@@ -2201,8 +2227,7 @@ void FnLowerer::emitOptimizedObjFieldSet(mlir::Value objPtr, int32_t fieldIndex,
       }
       int32_t eSlot = cl->fieldToEdgeSlot[static_cast<size_t>(fieldIndex)];
       if (eSlot >= 0) {
-        auto isRef = mb.isGcPtrTag(v.tag);
-        auto child = mlir::arith::SelectOp::create(mb.b, loc(), isRef, mb.payToPtr(v.pay), mb.cNullPtr());
+        auto child = getGcChildPtr();
         int32_t edgeByteOff = hdrBytes + 8 * static_cast<int32_t>(cl->numScalars) + 8 * eSlot;
         mb.callVoid(setRefSym,
                     {engArg, objPtr, mb.cI32(eSlot), mb.cI32(edgeByteOff), child});
@@ -2231,8 +2256,7 @@ void FnLowerer::emitOptimizedObjFieldSet(mlir::Value objPtr, int32_t fieldIndex,
       mb.isConfirmedNonGcField(ownerType, fieldIndex, fieldName)) {
     return;
   }
-  auto isRef = mb.isGcPtrTag(v.tag);
-  auto child = mlir::arith::SelectOp::create(mb.b, loc(), isRef, mb.payToPtr(v.pay), mb.cNullPtr());
+  auto child = getGcChildPtr();
   if (directFast && exactTotalFields > 0) {
     int32_t edgeByteOff = dirEdgeBase + 16 * exactTotalFields + 8 * fieldIndex;
     mb.callVoid(dirSetRefSym,
