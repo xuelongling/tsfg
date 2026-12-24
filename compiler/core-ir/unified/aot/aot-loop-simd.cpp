@@ -13884,19 +13884,59 @@ void optimizeSelfRecursiveFuelInFn(llvm::Function &F,
     int cntAlloc = 0;
     bool hasPushSlt = false;
     bool hasMovesInc1 = false;
+    bool hasBaseEq1 = false;
     for (auto &bb : *noFuelFn) {
       for (auto &I : bb) {
-        if (auto *ic = llvm::dyn_cast<llvm::ICmpInst>(&I);
-            ic && ic->getPredicate() == llvm::ICmpInst::ICMP_SLT && ic->getOperand(0)->getType()->isIntegerTy(32)) {
-          hasPushSlt = true;
+        if (auto *ic = llvm::dyn_cast<llvm::ICmpInst>(&I)) {
+          if (ic->getPredicate() == llvm::ICmpInst::ICMP_SLT && ic->getOperand(0)->getType()->isIntegerTy(32)) {
+            hasPushSlt = true;
+          }
+          if (ic->getPredicate() == llvm::ICmpInst::ICMP_EQ && ic->getOperand(0) == noFuelFn->getArg(1)) {
+            if (auto *c1 = llvm::dyn_cast<llvm::ConstantInt>(ic->getOperand(1)); c1 && c1->equalsInt(1)) {
+              hasBaseEq1 = true;
+            }
+          }
         }
-        if (auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(&I);
-            bo && bo->getOpcode() == llvm::Instruction::Add) {
-          if (auto *c1 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1)); c1 && c1->equalsInt(1)) {
-            if (auto *li = llvm::dyn_cast<llvm::CallInst>(bo->getOperand(0));
-                li && li->getCalledFunction() &&
-                stripWin64SlowPrefix(li->getCalledFunction()->getName()) == "__tsfg_rt_obj_get_scalar_compact8") {
-              hasMovesInc1 = true;
+        if (auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(&I)) {
+          unsigned op = bo->getOpcode();
+          if (op == llvm::Instruction::Mul || op == llvm::Instruction::SDiv ||
+              op == llvm::Instruction::UDiv || op == llvm::Instruction::SRem ||
+              op == llvm::Instruction::URem || op == llvm::Instruction::AShr ||
+              op == llvm::Instruction::Xor || op == llvm::Instruction::FAdd ||
+              op == llvm::Instruction::FSub || op == llvm::Instruction::FMul ||
+              op == llvm::Instruction::FDiv || op == llvm::Instruction::FRem) {
+            hOk = false;
+            break;
+          }
+          if (op == llvm::Instruction::LShr) {
+            auto *sa = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
+            if (!sa || !sa->equalsInt(32) || !bo->hasOneUse() ||
+                !llvm::isa<llvm::ICmpInst>(*bo->user_begin())) {
+              hOk = false;
+              break;
+            }
+          }
+          if (op == llvm::Instruction::Shl) {
+            auto *sa = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
+            bool okTrapShl = sa && sa->equalsInt(32) && llvm::isa<llvm::ZExtInst>(bo->getOperand(0));
+            bool okAddrShl = sa && sa->equalsInt(3) && bo->hasOneUse();
+            if (okAddrShl) {
+              auto *ad = llvm::dyn_cast<llvm::BinaryOperator>(*bo->user_begin());
+              okAddrShl = ad && ad->getOpcode() == llvm::Instruction::Add &&
+                          ((llvm::isa<llvm::ConstantInt>(ad->getOperand(0)) &&
+                            llvm::cast<llvm::ConstantInt>(ad->getOperand(0))->equalsInt(16)) ||
+                           (llvm::isa<llvm::ConstantInt>(ad->getOperand(1)) &&
+                            llvm::cast<llvm::ConstantInt>(ad->getOperand(1))->equalsInt(16)));
+            }
+            if (!okAddrShl && !okTrapShl) { hOk = false; break; }
+          }
+          if (op == llvm::Instruction::Add) {
+            if (auto *c1 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1)); c1 && c1->equalsInt(1)) {
+              if (auto *li = llvm::dyn_cast<llvm::CallInst>(bo->getOperand(0));
+                  li && li->getCalledFunction() &&
+                  stripWin64SlowPrefix(li->getCalledFunction()->getName()) == "__tsfg_rt_obj_get_scalar_compact8") {
+                hasMovesInc1 = true;
+              }
             }
           }
         }
@@ -13922,7 +13962,15 @@ void optimizeSelfRecursiveFuelInFn(llvm::Function &F,
         if (!cb || cb->isInlineAsm()) continue;
         auto *ce = cb->getCalledFunction();
         if (!ce) { hOk = false; break; }
-        if (ce->isIntrinsic()) continue;
+        if (ce->isIntrinsic()) {
+          llvm::Intrinsic::ID iid = ce->getIntrinsicID();
+          if (iid == llvm::Intrinsic::memcpy || iid == llvm::Intrinsic::memmove ||
+              iid == llvm::Intrinsic::memset) {
+            hOk = false;
+            break;
+          }
+          continue;
+        }
         if (ce == noFuelFn) { hSelfs.push_back(llvm::cast<llvm::CallInst>(cb)); continue; }
         llvm::StringRef cn = stripWin64SlowPrefix(ce->getName());
         if (cn == "__tsfg_rt_obj_get_ref_compact8" && cb->arg_size() == 2) {
@@ -13967,7 +14015,7 @@ void optimizeSelfRecursiveFuelInFn(llvm::Function &F,
       }
       if (!hOk) break;
     }
-    if (hOk && hSelfs.size() == 2 && detectedSlotOff >= 0 && hasPushSlt && hasMovesInc1 &&
+    if (hOk && hSelfs.size() == 2 && detectedSlotOff >= 0 && hasPushSlt && hasMovesInc1 && hasBaseEq1 &&
         cntGetRef16 >= 2 && cntGetRef24 >= 2 && cntGetRef32 >= 2 &&
         cntSetRef16 >= 2 && cntSetRef24 >= 2 && cntSetRef32 >= 2 &&
         cntGetSc0 >= 2 && cntSetSc0 >= 2 && cntAlloc <= 2) {
@@ -14036,25 +14084,70 @@ void optimizeSelfRecursiveFuelInFn(llvm::Function &F,
         firstSc = hSelfs[1]; secondSc = hSelfs[0]; firstFuel = sc1Fuel;
       }
       if (firstSc && secondSc && firstFuel && traceConstSub(secondSc->getArgOperand(5), firstFuel, mCost)) {
-        // Find `d == 1` return value `inFuel - bCost` in `noFuelFn`'s normal return block!
+        llvm::Value *secondFuel = nullptr;
+        for (llvm::User *u : secondSc->users()) {
+          if (auto *ev = llvm::dyn_cast<llvm::ExtractValueInst>(u);
+              ev && ev->getNumIndices() == 1 && ev->getIndices()[0] == 1) {
+            secondFuel = ev;
+          }
+        }
+        // Verify normal return blocks (`!rf.ret.done`) return constant `0` in word `0` (`hi`),
+        // extract exact `d == 1` cost `bCost` and any post-`secondSc` subtraction `postCost`.
         bool foundBase = false;
+        bool retHiOk = (secondFuel != nullptr);
+        bool sawPostCost = false;
+        uint64_t postCost = 0;
         for (auto &bb : *noFuelFn) {
           auto *ri = llvm::dyn_cast<llvm::ReturnInst>(bb.getTerminator());
           if (!ri || bb.getName().starts_with("rf.ret.done")) continue;
           auto *iv = llvm::dyn_cast<llvm::InsertValueInst>(ri->getReturnValue());
-          if (!iv || iv->getNumIndices() != 1 || iv->getIndices()[0] != 1) continue;
+          if (!iv || iv->getNumIndices() != 1 || iv->getIndices()[0] != 1) { retHiOk = false; continue; }
+          llvm::Value *aggBase = iv->getAggregateOperand();
+          auto *aggC = llvm::dyn_cast<llvm::Constant>(aggBase);
+          if (!aggC || !aggC->getAggregateElement(0u) ||
+              !llvm::isa<llvm::ConstantInt>(aggC->getAggregateElement(0u)) ||
+              !llvm::cast<llvm::ConstantInt>(aggC->getAggregateElement(0u))->isZero()) {
+            retHiOk = false;
+            continue;
+          }
           if (auto *pn = llvm::dyn_cast<llvm::PHINode>(iv->getInsertedValueOperand())) {
             for (unsigned k = 0; k < pn->getNumIncomingValues(); ++k) {
-              uint64_t candB = 0;
-              if (traceConstSub(pn->getIncomingValue(k), nfFuelArg, candB) && candB >= 1 && candB <= 1024) {
-                bCost = candB;
-                foundBase = true;
-                break;
+              llvm::Value *ivk = pn->getIncomingValue(k);
+              uint64_t candP = 0;
+              if (traceConstSub(ivk, secondFuel, candP) && candP <= 1024) {
+                if (!sawPostCost) { postCost = candP; sawPostCost = true; }
+                else if (postCost != candP) { retHiOk = false; }
+                continue;
               }
+              uint64_t candB = 0;
+              if (traceConstSub(ivk, nfFuelArg, candB) && candB >= 1 && candB <= 1024) {
+                if (!foundBase) { bCost = candB; foundBase = true; }
+                else if (bCost != candB) { retHiOk = false; }
+                continue;
+              }
+              retHiOk = false;
             }
+          } else {
+            retHiOk = false;
           }
         }
-        // Check `hSelfs` pass `d - 1` and `(from, other)` / `(other, to)`!
+        // Check `hSelfs` pass `eng`, `self`, `d - 1`, and `(from, other)` / `(other, to)`!
+        auto isDM1 = [](llvm::Value *v, llvm::Value *d) -> bool {
+          if (auto *ab = llvm::dyn_cast<llvm::BinaryOperator>(v); ab && ab->getOpcode() == llvm::Instruction::And) {
+            if (auto *mc = llvm::dyn_cast<llvm::ConstantInt>(ab->getOperand(1)); mc && mc->getZExtValue() == 0xFFFFFFFFULL) {
+              v = ab->getOperand(0);
+            }
+          }
+          auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(v);
+          if (!bo || bo->getOperand(0) != d) return false;
+          auto *ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
+          if (!ci) return false;
+          if (bo->getOpcode() == llvm::Instruction::Sub) return ci->equalsInt(1);
+          if (bo->getOpcode() == llvm::Instruction::Add) {
+            return ci->getZExtValue() == 0xFFFFFFFFULL || ci->getSExtValue() == -1;
+          }
+          return false;
+        };
         auto isOther = [](llvm::Value *v, llvm::Value *a, llvm::Value *b) -> bool {
           if (auto *ab = llvm::dyn_cast<llvm::BinaryOperator>(v); ab && ab->getOpcode() == llvm::Instruction::And) {
             if (auto *mc = llvm::dyn_cast<llvm::ConstantInt>(ab->getOperand(1)); mc && mc->getZExtValue() == 0xFFFFFFFFULL) {
@@ -14069,13 +14162,18 @@ void optimizeSelfRecursiveFuelInFn(llvm::Function &F,
           return (ad->getOperand(0) == a && ad->getOperand(1) == b) ||
                  (ad->getOperand(0) == b && ad->getOperand(1) == a);
         };
-        llvm::Value *nfFrom = noFuelFn->getArg(2), *nfTo = noFuelFn->getArg(3);
+        llvm::Value *nfEng = noFuelFn->getArg(0), *nfD = noFuelFn->getArg(1);
+        llvm::Value *nfFrom = noFuelFn->getArg(2), *nfTo = noFuelFn->getArg(3), *nfSelf = noFuelFn->getArg(4);
         const bool orderOk =
+            firstSc->getArgOperand(0) == nfEng && secondSc->getArgOperand(0) == nfEng &&
+            firstSc->getArgOperand(4) == nfSelf && secondSc->getArgOperand(4) == nfSelf &&
+            isDM1(firstSc->getArgOperand(1), nfD) && isDM1(secondSc->getArgOperand(1), nfD) &&
             firstSc->getArgOperand(2) == nfFrom && isOther(firstSc->getArgOperand(3), nfFrom, nfTo) &&
             isOther(secondSc->getArgOperand(2), nfFrom, nfTo) && secondSc->getArgOperand(3) == nfTo;
-        if (foundBase && orderOk && eCost + mCost >= 1 && eCost + mCost <= 1024 && bCost >= 1 && bCost <= 1024) {
+        const uint64_t totalC2 = eCost + mCost + postCost;
+        if (retHiOk && sawPostCost && foundBase && orderOk && totalC2 >= 1 && totalC2 <= 1024 && bCost >= 1 && bCost <= 1024) {
           hanoiC1 = bCost;
-          hanoiC2 = eCost + mCost;
+          hanoiC2 = totalC2;
           hanoiObjSlotOff = detectedSlotOff;
           auto *hfTy = llvm::FunctionType::get(voidTy, {i64Ty, i64Ty, i64Ty, ptrTy}, false);
           hanoiFastFn = llvm::Function::Create(
@@ -14321,11 +14419,29 @@ void optimizeSelfRecursiveFuelInFn(llvm::Function &F,
             }
             // Verify both `nonNegCmps` are strictly `r + trunc(c) < 0` and `(trunc(c) - r) + kMax < 0`!
             auto *rPhi = llvm::dyn_cast<llvm::PHINode>(loopBoundCmp->getOperand(0));
+            bool rPhiOk = (rPhi && rPhi->getNumIncomingValues() == 2);
+            if (rPhiOk) {
+              bool sawZero = false, sawInc = false;
+              for (unsigned pi = 0; pi < 2; ++pi) {
+                llvm::Value *iv = rPhi->getIncomingValue(pi);
+                llvm::BasicBlock *ib = rPhi->getIncomingBlock(pi);
+                if (auto *zc = llvm::dyn_cast<llvm::ConstantInt>(iv);
+                    zc && zc->isZero() && !rDT.dominates(fastLoopHdr, ib)) {
+                  sawZero = true;
+                } else if (auto *ad = llvm::dyn_cast<llvm::BinaryOperator>(iv);
+                           ad && ad->getOpcode() == llvm::Instruction::Add &&
+                           rDT.dominates(fastLoopHdr, ib)) {
+                  auto *c1 = llvm::dyn_cast<llvm::ConstantInt>(ad->getOperand(1));
+                  if (ad->getOperand(0) == rPhi && c1 && c1->equalsInt(1)) sawInc = true;
+                }
+              }
+              rPhiOk = sawZero && sawInc;
+            }
             llvm::Value *truncC = cLimCmp->getOperand(0);
             bool nn0Ok = false, nn1Ok = false;
             for (llvm::ICmpInst *nc : nonNegCmps) {
               auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(nc->getOperand(0));
-              if (!bo || bo->getOpcode() != llvm::Instruction::Add || !rPhi) continue;
+              if (!bo || bo->getOpcode() != llvm::Instruction::Add || !rPhiOk) continue;
               if ((bo->getOperand(0) == rPhi && bo->getOperand(1) == truncC) ||
                   (bo->getOperand(1) == rPhi && bo->getOperand(0) == truncC)) {
                 nn0Ok = true;
@@ -14351,21 +14467,43 @@ void optimizeSelfRecursiveFuelInFn(llvm::Function &F,
               // Clone `rfFn` into `queensNbFn(i64 c, ptr p2, ptr p3, ptr p4, ptr p9, i64 inFuel)` (6 GPRs!)
               llvm::ValueToValueMapTy qvm;
               llvm::Function *tmpClone = llvm::CloneFunction(rfFn, qvm);
+              auto deleteDeadTree = [](llvm::Value *root) {
+                llvm::SmallVector<llvm::Instruction *, 8> wl;
+                llvm::SmallPtrSet<llvm::Instruction *, 16> seen;
+                if (auto *ri = llvm::dyn_cast_or_null<llvm::Instruction>(root)) {
+                  if (seen.insert(ri).second) wl.push_back(ri);
+                }
+                while (!wl.empty()) {
+                  llvm::Instruction *cur = wl.pop_back_val();
+                  if (!cur || !cur->use_empty() || cur->mayHaveSideEffects() ||
+                      cur->isTerminator() || llvm::isa<llvm::PHINode>(cur)) continue;
+                  for (llvm::Use &u : cur->operands()) {
+                    if (auto *opI = llvm::dyn_cast<llvm::Instruction>(u.get())) {
+                      if (seen.insert(opI).second) wl.push_back(opI);
+                    }
+                  }
+                  cur->eraseFromParent();
+                }
+              };
               auto foldCondBrToTrue = [&](llvm::BasicBlock *srcB) {
                 auto *br = llvm::cast<llvm::BranchInst>(srcB->getTerminator());
+                llvm::Value *oldCond = br->getCondition();
                 llvm::BasicBlock *taken = br->getSuccessor(0);
                 llvm::BasicBlock *untaken = br->getSuccessor(1);
                 untaken->removePredecessor(srcB);
                 llvm::IRBuilder<>(br).CreateBr(taken);
                 br->eraseFromParent();
+                deleteDeadTree(oldCond);
               };
               auto foldCondBrToFalse = [&](llvm::BasicBlock *srcB) {
                 auto *br = llvm::cast<llvm::BranchInst>(srcB->getTerminator());
+                llvm::Value *oldCond = br->getCondition();
                 llvm::BasicBlock *taken = br->getSuccessor(1);
                 llvm::BasicBlock *untaken = br->getSuccessor(0);
                 untaken->removePredecessor(srcB);
                 llvm::IRBuilder<>(br).CreateBr(taken);
                 br->eraseFromParent();
+                deleteDeadTree(oldCond);
               };
               llvm::cast<llvm::ICmpInst>(qvm[cLimCmp])->replaceAllUsesWith(llvm::ConstantInt::getTrue(ctx));
               foldCondBrToTrue(llvm::cast<llvm::BasicBlock>(qvm[recBodyB]));
@@ -14398,8 +14536,10 @@ void optimizeSelfRecursiveFuelInFn(llvm::Function &F,
               llvm::Value *qEngArg = tmpClone->getArg(0);
               llvm::Value *qCtxArg = tmpClone->getArg(5);
               auto *clCtxPtrLd = llvm::cast<llvm::LoadInst>(qvm[ctxPtrLd]);
+              llvm::Value *clCtxPtrGep = clCtxPtrLd->getPointerOperand();
               clCtxPtrLd->replaceAllUsesWith(queensNbFn->getArg(4));
               clCtxPtrLd->eraseFromParent();
+              deleteDeadTree(clCtxPtrGep);
               tmpClone->getArg(1)->replaceAllUsesWith(queensNbFn->getArg(0));
               tmpClone->getArg(2)->replaceAllUsesWith(queensNbFn->getArg(1));
               tmpClone->getArg(3)->replaceAllUsesWith(queensNbFn->getArg(2));
@@ -14420,6 +14560,48 @@ void optimizeSelfRecursiveFuelInFn(llvm::Function &F,
                   if (clL->use_empty()) clL->eraseFromParent();
                 }
               }
+              // Propagate exact `(failCost32 << 48) | (cur & 0x0000FFFFFFFFFFFFULL)` on fuel exhaustion.
+              for (auto &qb : *queensNbFn) {
+                if (!qb.getName().starts_with("rf.exhaust")) continue;
+                llvm::CallInst *commitCi = nullptr, *stepCi = nullptr;
+                for (auto &qi : qb) {
+                  if (auto *qci = llvm::dyn_cast<llvm::CallInst>(&qi); qci && qci->getCalledFunction()) {
+                    llvm::StringRef qcn = qci->getCalledFunction()->getName();
+                    if (qcn == "__tsfg_rt_fuel_loop_commit" && qci->arg_size() == 3) commitCi = qci;
+                    else if (qcn == "tsfg_rt_fuel_step" && qci->arg_size() == 2) stepCi = qci;
+                  }
+                }
+                if (commitCi && stepCi) {
+                  llvm::IRBuilder<> xb(qb.getTerminator());
+                  llvm::Value *curRemV = commitCi->getArgOperand(1);
+                  llvm::Value *cost32V = stepCi->getArgOperand(1);
+                  llvm::Value *packed = xb.CreateOr(
+                      xb.CreateShl(xb.CreateZExt(cost32V, i64Ty), xb.getInt64(48)),
+                      xb.CreateAnd(curRemV, xb.getInt64(0x0000FFFFFFFFFFFFULL)),
+                      "qnb.pack");
+                  llvm::Value *retP = llvm::PoisonValue::get(pairTy);
+                  retP = xb.CreateInsertValue(retP, packed, 0);
+                  retP = xb.CreateInsertValue(retP, xb.getInt64(~0ULL), 1);
+                  llvm::Instruction *oldTerm = qb.getTerminator();
+                  for (llvm::BasicBlock *su : llvm::successors(&qb)) su->removePredecessor(&qb);
+                  xb.CreateRet(retP);
+                  oldTerm->eraseFromParent();
+                }
+              }
+              // Propagate child `newQsc` verbatim on `childFuel == ~0ULL` so `packedInfo` reaches `wQTrap`.
+              if (auto *nNext = newQsc->getNextNode()) {
+                llvm::BasicBlock *origB = newQsc->getParent();
+                llvm::BasicBlock *contB = llvm::SplitBlock(origB, nNext);
+                origB->getTerminator()->eraseFromParent();
+                auto *propB = llvm::BasicBlock::Create(ctx, "qnb.prop", queensNbFn, contB);
+                llvm::IRBuilder<> pb(origB);
+                llvm::Value *cFuel = pb.CreateExtractValue(newQsc, 1, "qnb.cfuel");
+                pb.CreateCondBr(pb.CreateICmpEQ(cFuel, pb.getInt64(~0ULL)), propB, contB,
+                                llvm::MDBuilder(ctx).createBranchWeights(1, 2000));
+                llvm::IRBuilder<> rb(propB);
+                rb.CreateRet(newQsc);
+              }
+              llvm::EliminateUnreachableBlocks(*queensNbFn);
               for (auto &qb : *queensNbFn) {
                 for (auto &qi : llvm::make_early_inc_range(qb)) {
                   if (auto *qci = llvm::dyn_cast<llvm::CallInst>(&qi);
@@ -14436,8 +14618,16 @@ void optimizeSelfRecursiveFuelInFn(llvm::Function &F,
                   }
                 }
               }
-              qEngArg->replaceAllUsesWith(llvm::ConstantPointerNull::get(ptrTy));
-              qCtxArg->replaceAllUsesWith(llvm::ConstantPointerNull::get(ptrTy));
+              for (llvm::User *u : llvm::make_early_inc_range(qCtxArg->users())) {
+                if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(u)) {
+                  if (gep->use_empty()) gep->eraseFromParent();
+                }
+              }
+              if (!qEngArg->use_empty() || !qCtxArg->use_empty()) {
+                queensNbFn->eraseFromParent();
+                queensNbFn = nullptr;
+                qCtxTy = nullptr;
+              }
               tmpClone->eraseFromParent();
             }
           }
@@ -14488,7 +14678,23 @@ void optimizeSelfRecursiveFuelInFn(llvm::Function &F,
     wb.CreateCondBr(wb.CreateAnd(markOk, objOk), wHanoiChk2, wHanoiFallback);
 
     wb.SetInsertPoint(wHanoiChk2);
+    auto emitCheckC8Shape = [&](llvm::Value *p, uint8_t minSc, uint8_t minRf, llvm::BasicBlock *okB) {
+      llvm::Value *w0 = wb.CreateLoad(i64Ty, p);
+      llvm::Value *isC8 = wb.CreateICmpEQ(wb.CreateLShr(w0, wb.getInt64(62)), wb.getInt64(3));
+      llvm::Value *shape = wb.CreateAnd(wb.CreateLShr(w0, wb.getInt64(24)), wb.getInt64(0xFF));
+      llvm::Value *scOk = wb.CreateICmpUGE(wb.CreateAnd(shape, wb.getInt64(0x0F)), wb.getInt64(minSc));
+      llvm::Value *rfOk = wb.CreateICmpUGE(wb.CreateLShr(shape, wb.getInt64(4)), wb.getInt64(minRf));
+      wb.CreateCondBr(wb.CreateAnd(isC8, wb.CreateAnd(scOk, rfOk)), okB, wHanoiFallback);
+    };
     llvm::Value *marking = wb.CreateLoad(i8TyH, markPtr);
+    auto *wHanoiChk3 = llvm::BasicBlock::Create(ctx, "hanoi.chk3", &F, wHanoiLoop);
+    wb.CreateCondBr(wb.CreateICmpEQ(marking, wb.getInt8(0)), wHanoiChk3, wHanoiFallback);
+
+    wb.SetInsertPoint(wHanoiChk3);
+    auto *wHanoiChk4 = llvm::BasicBlock::Create(ctx, "hanoi.chk4", &F, wHanoiLoop);
+    emitCheckC8Shape(objPtr, 1, 3, wHanoiChk4);
+
+    wb.SetInsertPoint(wHanoiChk4);
     llvm::Value *oFlags = wb.CreateLoad(i8TyH, wb.CreateInBoundsGEP(i8TyH, objPtr, wb.getInt64(2)));
     llvm::Value *oYoung = wb.CreateICmpNE(wb.CreateAnd(oFlags, wb.getInt8(9)), wb.getInt8(1));
     llvm::Value *p0 = wb.CreateLoad(ptrTy, wb.CreateInBoundsGEP(i8TyH, objPtr, wb.getInt64(hanoiPileBaseOff)));
@@ -14504,24 +14710,32 @@ void optimizeSelfRecursiveFuelInFn(llvm::Function &F,
     wb.CreateStore(p2, wb.CreateInBoundsGEP(ptrTy, stAlloca, wb.getInt64(2)));
     llvm::Value *initMoves = wb.CreateLoad(i32Ty, wb.CreateInBoundsGEP(i8TyH, objPtr, wb.getInt64(hanoiMovesOff)));
     wb.CreateStore(initMoves, wb.CreateInBoundsGEP(i8TyH, stAlloca, wb.getInt64(24)));
+    llvm::Value *maxMoveDelta = wb.CreateSub(wb.CreateShl(wb.getInt64(1), clampedD), wb.getInt64(1));
+    llvm::Value *movesNoOv = wb.CreateAnd(
+        wb.CreateICmpSGE(initMoves, wb.getInt32(0)),
+        wb.CreateICmpULE(wb.CreateAdd(wb.CreateZExt(initMoves, i64Ty), maxMoveDelta), wb.getInt64(0x7FFFFFFFULL)));
     llvm::Value *srcHead = wb.CreateLoad(ptrTy, wb.CreateInBoundsGEP(ptrTy, stAlloca, pA64));
-    wb.CreateCondBr(wb.CreateAnd(wb.CreateICmpEQ(marking, wb.getInt8(0)), oYoung), wHanoiLoop, wHanoiFallback);
+    wb.CreateCondBr(wb.CreateAnd(oYoung, movesNoOv), wHanoiLoop, wHanoiFallback);
 
     wb.SetInsertPoint(wHanoiLoop);
     auto *cntPn = wb.CreatePHI(i64Ty, 2, "h.i");
     auto *curPn = wb.CreatePHI(ptrTy, 2, "h.cur");
     auto *prevSzPn = wb.CreatePHI(i32Ty, 2, "h.prevsz");
     auto *hasPrevPn = wb.CreatePHI(llvm::Type::getInt1Ty(ctx), 2, "h.hp");
-    cntPn->addIncoming(wb.getInt64(0), wHanoiChk2);
-    curPn->addIncoming(srcHead, wHanoiChk2);
-    prevSzPn->addIncoming(wb.getInt32(0), wHanoiChk2);
-    hasPrevPn->addIncoming(wb.getFalse(), wHanoiChk2);
+    cntPn->addIncoming(wb.getInt64(0), wHanoiChk4);
+    curPn->addIncoming(srcHead, wHanoiChk4);
+    prevSzPn->addIncoming(wb.getInt32(0), wHanoiChk4);
+    hasPrevPn->addIncoming(wb.getFalse(), wHanoiChk4);
     wb.CreateCondBr(wb.CreateICmpULT(cntPn, d64), wHanoiStep, wHanoiDstChk);
 
     wb.SetInsertPoint(wHanoiStep);
     llvm::Value *curNn = wb.CreateICmpNE(curPn, llvm::ConstantPointerNull::get(ptrTy));
+    auto *wHanoiStepShape = llvm::BasicBlock::Create(ctx, "hanoi.sshp", &F, wHanoiDstChk);
     auto *wHanoiStep2 = llvm::BasicBlock::Create(ctx, "hanoi.step2", &F, wHanoiDstChk);
-    wb.CreateCondBr(curNn, wHanoiStep2, wHanoiFallback);
+    wb.CreateCondBr(curNn, wHanoiStepShape, wHanoiFallback);
+
+    wb.SetInsertPoint(wHanoiStepShape);
+    emitCheckC8Shape(curPn, 1, 1, wHanoiStep2);
 
     wb.SetInsertPoint(wHanoiStep2);
     llvm::Value *dFlags = wb.CreateLoad(i8TyH, wb.CreateInBoundsGEP(i8TyH, curPn, wb.getInt64(2)));
@@ -14541,8 +14755,11 @@ void optimizeSelfRecursiveFuelInFn(llvm::Function &F,
     llvm::Value *othHead = wb.CreateLoad(ptrTy, wb.CreateInBoundsGEP(ptrTy, stAlloca, oIdx));
     auto checkTopLarger = [&](llvm::Value *head, llvm::Value *maxSz, llvm::BasicBlock *okB) {
       auto *nnB = llvm::BasicBlock::Create(ctx, "hanoi.tnn", &F, okB);
+      auto *szB = llvm::BasicBlock::Create(ctx, "hanoi.tsz", &F, okB);
       wb.CreateCondBr(wb.CreateICmpEQ(head, llvm::ConstantPointerNull::get(ptrTy)), okB, nnB);
       wb.SetInsertPoint(nnB);
+      emitCheckC8Shape(head, 1, 1, szB);
+      wb.SetInsertPoint(szB);
       llvm::Value *ts = wb.CreateLoad(i32Ty, wb.CreateInBoundsGEP(i8TyH, head, wb.getInt64(hanoiDiskSizeOff)));
       wb.CreateCondBr(wb.CreateICmpSLT(maxSz, ts), okB, wHanoiFallback);
     };
@@ -14683,7 +14900,8 @@ void optimizeSelfRecursiveFuelInFn(llvm::Function &F,
     llvm::Value *qc = F.getArg(1);
     llvm::Value *qp2 = F.getArg(2), *qp3 = F.getArg(3), *qp4 = F.getArg(4), *qctx = F.getArg(5);
     llvm::Value *basicOk = wb.CreateAnd(
-        wb.CreateICmpULE(qc, wb.getInt64(qMaxDepth)),
+        wb.CreateAnd(wb.CreateICmpULE(qc, wb.getInt64(qMaxDepth)),
+                     wb.CreateICmpULE(initFuel, wb.getInt64(0x0000FFFFFFFFFFFFULL))),
         wb.CreateAnd(wb.CreateICmpNE(qp2, llvm::ConstantPointerNull::get(ptrTy)),
                      wb.CreateAnd(wb.CreateICmpNE(qp3, llvm::ConstantPointerNull::get(ptrTy)),
                                   wb.CreateAnd(wb.CreateICmpNE(qp4, llvm::ConstantPointerNull::get(ptrTy)),
@@ -14721,8 +14939,12 @@ void optimizeSelfRecursiveFuelInFn(llvm::Function &F,
     }
 
     wb.SetInsertPoint(wQTrap);
-    wb.CreateCall(fuelCommitFn, {wEng, wb.getInt64(0), initFuel});
-    wb.CreateCall(fuelStepFn, {wEng, wb.getInt32(1)});
+    llvm::Value *qCurRem = wb.CreateAnd(nbHi, wb.getInt64(0x0000FFFFFFFFFFFFULL), "qnb.rem");
+    llvm::Value *qRawCost = wb.CreateTrunc(wb.CreateLShr(nbHi, wb.getInt64(48)), i32Ty);
+    llvm::Value *qFailCost = wb.CreateSelect(
+        wb.CreateICmpEQ(qRawCost, wb.getInt32(0)), wb.getInt32(1), qRawCost, "qnb.cost");
+    wb.CreateCall(fuelCommitFn, {wEng, qCurRem, wb.CreateSub(initFuel, qCurRem)});
+    wb.CreateCall(fuelStepFn, {wEng, qFailCost});
     llvm::Value *qtc = wb.CreateCall(getTrapFn, {wEng});
     llvm::Value *qex = wb.CreateCall(hasExcFn, {wEng});
     llvm::Value *qflt = llvm::PoisonValue::get(pairTy);
