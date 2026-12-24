@@ -750,7 +750,7 @@ pub fn mapSet(rt: *R06Runtime, map_slot: *?*GcObject, key_in: TsfgVal, val_in: T
     m.scalars[4 * slot + 0] = packMeta(key.tag, key.flags, key.aux);
     if (key.isManaged()) {
         const kc = key.asGcPtr();
-        m.scalars[4 * slot + 1] = if (kc) |c| rt.gc.getOrAssignStableId(c) else 0;
+        m.scalars[4 * slot + 1] = if (kc) |c| (if (key.tag == values.TAG_STRING) c.id else rt.gc.getOrAssignStableId(c)) else 0;
         try writeEdgeChecked(rt, m, 2 * slot, kc);
     } else {
         m.scalars[4 * slot + 1] = key.payload;
@@ -815,8 +815,8 @@ pub fn mapEntriesArray(rt: *R06Runtime, map_slot: *?*GcObject) RuntimeError!*GcO
 // Managed Hash-Indexed `Set<T>` under GenGc (`.set_obj`)
 // ------------------------------------------------------------------------
 pub fn allocSet(rt: *R06Runtime) RuntimeError!*GcObject {
-    const init_cap: usize = 4;
-    const init_buckets: usize = 8;
+    const init_cap: usize = 2;
+    const init_buckets: usize = 4;
     const obj = try rt.gc.allocFull(0, .set_obj, init_cap * 2, init_cap, init_buckets * 4);
     obj.aux_u32 = 0; // live size
     obj.aux_u32_2 = 0; // entries_used
@@ -1327,7 +1327,7 @@ pub fn setAdd(rt: *R06Runtime, set_slot: *?*GcObject, val_in: TsfgVal) RuntimeEr
     s.scalars[2 * slot + 0] = packMeta(val.tag, val.flags, val.aux);
     if (val.isManaged()) {
         const vc = val.asGcPtr();
-        s.scalars[2 * slot + 1] = if (vc) |c| rt.gc.getOrAssignStableId(c) else 0;
+        s.scalars[2 * slot + 1] = if (vc) |c| (if (val.tag == values.TAG_STRING) c.id else rt.gc.getOrAssignStableId(c)) else 0;
         try writeEdgeChecked(rt, s, slot, vc);
     } else {
         s.scalars[2 * slot + 1] = val.payload;
@@ -1346,6 +1346,9 @@ pub fn setAdd(rt: *R06Runtime, set_slot: *?*GcObject, val_in: TsfgVal) RuntimeEr
 pub fn setValuesArray(rt: *R06Runtime, set_slot: *?*GcObject) RuntimeError!*GcObject {
     const s0 = set_slot.* orelse return error.InvalidObject;
     if (s0.kind != .set_obj) return error.InvalidObject;
+    if (s0.aux_u32 == 0) {
+        return array_ops.allocPackedArray(rt, 6, 0, 0);
+    }
 
     var all_i32 = true;
     const init_used: usize = s0.aux_u32_2;
@@ -1355,6 +1358,25 @@ pub fn setValuesArray(rt: *R06Runtime, set_slot: *?*GcObject) RuntimeError!*GcOb
         if (etag != values.TAG_I32) {
             all_i32 = false;
             break;
+        }
+    }
+
+    if (all_i32) {
+        const live_cnt = s0.aux_u32;
+        const cap_elems: usize = @max(@as(usize, live_cnt), 4);
+        if (rt.gc.allocNurseryFullFast(0, .array_backing, 0, 0, cap_elems * 4)) |out_pk| {
+            out_pk.aux_u32 = live_cnt;
+            out_pk.aux_u32_2 = 0;
+            out_pk.aux_u64 = 6;
+            var widx: usize = 0;
+            for (0..init_used) |r| {
+                const etag: u16 = @truncate(s0.scalars[2 * r]);
+                if (etag == TAG_DELETED_SLOT) continue;
+                const iv: i32 = @bitCast(@as(u32, @truncate(s0.scalars[2 * r + 1])));
+                std.mem.writeInt(i32, out_pk.bytes[widx * 4 ..][0..4], iv, .little);
+                widx += 1;
+            }
+            return out_pk;
         }
     }
 
