@@ -1864,7 +1864,8 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
               }
             }
           }
-          // Re-verify all members only feed ret or other members (in case of late discovery).
+          // Re-verify all members only feed ret or other members (in case of late discovery)
+          // and that PHI fallback insertions never land before an InvokeInst / terminator def.
           if (canPushAll) {
             for (llvm::Instruction *ai : retOnlyAggs) {
               for (const llvm::User *u : ai->users()) {
@@ -1875,6 +1876,20 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
                   break;
                 }
               }
+              if (canPushAll) {
+                if (auto *pn = llvm::dyn_cast<llvm::PHINode>(ai)) {
+                  for (unsigned k = 0; k < pn->getNumIncomingValues(); ++k) {
+                    llvm::Value *inV = pn->getIncomingValue(k);
+                    auto *inI = llvm::dyn_cast<llvm::Instruction>(inV);
+                    if (inI && retOnlyAggs.count(inI)) continue;
+                    llvm::Instruction *term = pn->getIncomingBlock(k)->getTerminator();
+                    if (inV == term || llvm::isa<llvm::InvokeInst>(term)) {
+                      canPushAll = false;
+                      break;
+                    }
+                  }
+                }
+              }
               if (!canPushAll) break;
             }
           }
@@ -1882,17 +1897,29 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
           if (canPushAll && !retOnlyAggs.empty()) {
             for (llvm::Instruction *ai : retOnlyAggs) {
               if (auto *pn = llvm::dyn_cast<llvm::PHINode>(ai)) {
+                llvm::DenseMap<std::pair<llvm::BasicBlock *, llvm::Value *>, llvm::Value *>
+                    phiMaskedCache;
                 for (unsigned k = 0; k < pn->getNumIncomingValues(); ++k) {
                   llvm::Value *inV = pn->getIncomingValue(k);
                   auto *inI = llvm::dyn_cast<llvm::Instruction>(inV);
                   if (inI && retOnlyAggs.count(inI)) continue;
-                  llvm::Instruction *term = pn->getIncomingBlock(k)->getTerminator();
+                  llvm::BasicBlock *predBB = pn->getIncomingBlock(k);
+                  auto key = std::make_pair(predBB, inV);
+                  auto cit = phiMaskedCache.find(key);
+                  if (cit != phiMaskedCache.end()) {
+                    pn->setIncomingValue(k, cit->second);
+                    continue;
+                  }
+                  llvm::Instruction *term = predBB->getTerminator();
+                  llvm::Value *masked = inV;
                   if (auto *cs = llvm::dyn_cast<llvm::ConstantStruct>(inV)) {
-                    pn->setIncomingValue(k, maskAggLeaf(cs, term));
+                    masked = maskAggLeaf(cs, term);
                   } else if (!llvm::isa<llvm::ConstantAggregateZero>(inV) &&
                              !llvm::isa<llvm::UndefValue>(inV)) {
-                    pn->setIncomingValue(k, maskAggLeaf(inV, term));
+                    masked = maskAggLeaf(inV, term);
                   }
+                  phiMaskedCache[key] = masked;
+                  pn->setIncomingValue(k, masked);
                 }
               } else if (auto *si = llvm::dyn_cast<llvm::SelectInst>(ai)) {
                 for (unsigned opIdx : {1u, 2u}) {
