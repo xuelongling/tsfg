@@ -6,6 +6,12 @@
 
 Drive `tsfg-aot` from Round 15 (`0.746 ms` Best GeoMean on Linux x64, `1.37x` live `clang++ -O2`; `10.502 ms` pre-Wave-1a Win64) past bare-metal `clang++ 22.1.6 -O2 -march=x86-64-v2 -fno-fast-math` on Windows x64 and Linux x64 while upholding all five non-negotiable engineering redlines.
 
+## Status: COMPLETED & ARCHIVED (`f7b6b03e`)
+
+- **Final Result (Win64 Tier-6, CPU-0 pinned)**: **`0.727 ms`** Best vs live `clang++ -O2` **`0.886 ms`** (**`0.820x`**, strict-checksum Best **`0.825x`**, `tsfg-aot-avx2` alone **`0.850x`**, `14.4x` faster than Win64 baseline `10.502 ms`).
+- **Tail & Distribution**: **`0/22 > 1.35x`** (worst workload `1.311x` on `awfy-list`, `awfy-richards 1.300x`), **`11/22`** winning/tying C++20 `-O2`, 3/4 categories beating C++ (CLBG `0.560x`, AWFY Micro `0.764x`, Game `0.917x`, AWFY Macro `1.048x`).
+- **Verification**: `1,211/1,211` Zig tests (`0` leaks), `22/22` 4-profile gates (incl. `dev-hotreload`, `FMA=0`, `0` `CompactObj8` `0x98`), `22/22` `--gc-stress`, `22/22` `Idio <= Orig (+10%)`, `20/20` `--assert-opt-goals` (`aotTotal: 0`), Redlines 1–5 PASS.
+
 ## Five Non-Negotiable Redlines
 
 1. **Zero governed diffs**: zero diff relative to `f864b3fdd2579b908a31e6238bfc18129a369c8e` on `eng/build-inputs.json`, `contracts/*`, `compiler/core-ir/sources.json`, and zero new unregistered `.cpp`/`.h`/`.zig` files.
