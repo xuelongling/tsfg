@@ -1263,6 +1263,7 @@ pub const RegionChunk = struct {
     used_bytes: usize = 0,
     has_edges: bool = true,
     has_detached: bool = false,
+    detached_limit: usize = ~@as(usize, 0),
 };
 
 pub const RegionMark = struct {
@@ -1316,22 +1317,24 @@ pub const RegionArena = struct {
         for (self.active_chunks.items, 0..) |*ch, ci| {
             const base = @intFromPtr(ch.buf.ptr);
             if (addr >= base and addr < base + ch.buf.len) {
-                const was_detached = ch.has_detached;
                 ch.has_detached = true;
+                // Strictly step `detached_limit` down by 8B and encode the sentinel at `cand - 1`
+                // (`% 8 == 7`, preventing inline bumps from consuming the reserved slot) or
+                // `cur_addr + 1` (`% 8 == 1`) so nested scopes and mid-scope GCs always observe
+                // `nowEnd != savedEnd` and take `rewindSlowFn` -> `freeDetachedInRange`.
                 if (ci + 1 == count) {
-                    // Odd sentinel forces inline rewind slow-path (`freeDetachedInRange`) while
-                    // preserving remaining inline bump capacity (stepping down by 8B on repeated
-                    // detaches so nested scopes also observe `nowEnd != savedEnd`).
                     if (self.cur_ptr) |cur| {
                         const cur_addr = @intFromPtr(cur);
-                        const cur_end = if (self.end_ptr) |ep| @intFromPtr(ep) & ~@as(usize, 7) else cur_addr;
-                        if (cur_end >= cur_addr + 16) {
-                            const next_end = cur_end - 8;
-                            self.end_ptr = @ptrFromInt(next_end | 1);
-                        } else if (!was_detached or cur_end > cur_addr) {
-                            self.end_ptr = @ptrFromInt(cur_addr + 1);
-                        }
+                        const cur_raw = if (self.end_ptr) |ep|
+                            (if ((@intFromPtr(ep) & 7) == 7) (@intFromPtr(ep) + 1) else (@intFromPtr(ep) & ~@as(usize, 7)))
+                        else
+                            (base + ch.buf.len);
+                        ch.detached_limit = @min(ch.detached_limit, cur_raw) -| 8;
+                        const cand = ch.detached_limit & ~@as(usize, 7);
+                        self.end_ptr = @ptrFromInt(if (cand >= cur_addr + 8) (cand - 1) else (cur_addr + 1));
                     }
+                } else {
+                    ch.detached_limit = @min(ch.detached_limit, base + ch.buf.len) -| 8;
                 }
                 return;
             }
@@ -1402,21 +1405,22 @@ pub const RegionArena = struct {
             self.end_ptr = null;
             return;
         };
-        if (gc.gc_stress_mode or gc.stats.live_bytes >= gc.max_heap_bytes) {
-            self.end_ptr = @ptrCast(cur);
-            return;
-        }
         const last = self.active_chunks.items[self.active_chunks.items.len - 1];
-        const chunk_end = @intFromPtr(last.buf.ptr) + last.buf.len;
-        const rem_heap = gc.max_heap_bytes - gc.stats.live_bytes;
-        const budget_end = @intFromPtr(cur) +| rem_heap;
-        const aligned_end = @min(chunk_end, budget_end) & ~@as(usize, 7);
-        if (last.has_detached) {
-            const cur_addr = @intFromPtr(cur);
-            self.end_ptr = @ptrFromInt(if (aligned_end >= cur_addr + 16) ((aligned_end - 8) | 1) else (cur_addr + 1));
+        const cur_addr = @intFromPtr(cur);
+        const raw_aligned: usize = if (gc.gc_stress_mode or gc.stats.live_bytes >= gc.max_heap_bytes)
+            cur_addr
+        else blk: {
+            const chunk_end = @intFromPtr(last.buf.ptr) + last.buf.len;
+            const rem_heap = gc.max_heap_bytes - gc.stats.live_bytes;
+            const budget_end = cur_addr +| rem_heap;
+            break :blk @min(chunk_end, budget_end) & ~@as(usize, 7);
+        };
+        if (!last.has_detached) {
+            self.end_ptr = @ptrFromInt(raw_aligned);
             return;
         }
-        self.end_ptr = @ptrFromInt(aligned_end);
+        const cand = @min(raw_aligned, last.detached_limit) & ~@as(usize, 7);
+        self.end_ptr = @ptrFromInt(if (cand >= cur_addr + 8) (cand - 1) else (cur_addr + 1));
     }
 
     pub inline fn enter(self: *RegionArena) RegionMark {
@@ -1534,6 +1538,7 @@ pub const RegionArena = struct {
                     } else popped.used_bytes;
                     _ = freeDetachedInRange(gc.allocator, &gc.stats.live_bytes, popped.buf, 0, end_off);
                     popped.has_detached = false;
+                    popped.detached_limit = ~@as(usize, 0);
                 }
                 pruneExtIdsInRange(gc, base, base + popped.buf.len);
                 self.recycleChunk(gc.allocator, popped);
@@ -1548,6 +1553,7 @@ pub const RegionArena = struct {
                     } else ch0.used_bytes;
                     _ = freeDetachedInRange(gc.allocator, &gc.stats.live_bytes, ch0.buf, 0, end_off0);
                     ch0.has_detached = false;
+                    ch0.detached_limit = ~@as(usize, 0);
                 }
                 pruneExtIdsInRange(gc, base0, base0 + ch0.buf.len);
                 ch0.used_bytes = 0;
@@ -1603,6 +1609,7 @@ pub const RegionArena = struct {
                 break :blk if (cur_addr >= kept_base) cur_addr - kept_base else 0;
             } else kept.used_bytes;
             kept.has_detached = freeDetachedInRange(gc.allocator, &gc.stats.live_bytes, kept.buf, target_addr - kept_base, end_off);
+            if (!kept.has_detached) kept.detached_limit = ~@as(usize, 0);
         }
         pruneExtIdsInRange(gc, target_addr, kept_end);
         kept.used_bytes = 0;
