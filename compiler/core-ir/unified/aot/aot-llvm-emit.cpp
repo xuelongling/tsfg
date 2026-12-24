@@ -686,6 +686,73 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     auto *m = b.getInt64(0xC000000000000000ULL);
     return b.CreateICmpEQ(b.CreateAnd(w0, m), m);
   };
+  // Outlined cold old->old write-barrier skip helper: returns true when `child` is `.old`
+  // across 8B CompactObj8 (+2), 16B CompactObj16 (+14), and 112B GcObject (+105).
+  // Kept `noinline cold` so inline barrier sites shrink instead of duplicating 4 blocks each.
+  llvm::Function *wbChildIsOldFn = nullptr;
+  auto getOrCreateWbChildIsOldFn = [&]() -> llvm::Function * {
+    if (wbChildIsOldFn) return wbChildIsOldFn;
+    if (auto *existing = llvmMod.getFunction("__tsfg_wb_child_is_old")) {
+      wbChildIsOldFn = existing;
+      return existing;
+    }
+    auto *i1Ty = llvm::Type::getInt1Ty(ctx);
+    auto *ft = llvm::FunctionType::get(i1Ty, {ptrTy}, false);
+    auto *fn = llvm::Function::Create(ft, llvm::GlobalValue::InternalLinkage,
+                                      "__tsfg_wb_child_is_old", &llvmMod);
+    stampFastInlineHelperAttrs(fn, targetCpu, defaultFeatures);
+    fn->removeFnAttr(llvm::Attribute::AlwaysInline);
+    fn->addFnAttr(llvm::Attribute::NoInline);
+    fn->addFnAttr(llvm::Attribute::Cold);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::WillReturn);
+    fn->addFnAttr(llvm::Attribute::NoFree);
+    fn->setMemoryEffects(llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref));
+    fn->setCallingConv(llvm::CallingConv::PreserveMost);
+    llvm::Value *c = fn->getArg(0);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", fn);
+    auto *notC8B = llvm::BasicBlock::Create(ctx, "nc8", fn);
+    auto *c16B = llvm::BasicBlock::Create(ctx, "c16", fn);
+    auto *gcB = llvm::BasicBlock::Create(ctx, "gc", fn);
+    llvm::IRBuilder<> hb(entry);
+    auto *cid = ldScoped(hb, i64Ty, c, asGcHdr, naGcHdr);
+    if (useC8) {
+      auto *c8B = llvm::BasicBlock::Create(ctx, "c8", fn);
+      hb.CreateCondBr(isCompact8Word(hb, cid), c8B, notC8B);
+      hb.SetInsertPoint(c8B);
+      auto *cf8 = ldScoped(hb, i8Ty, gepByteOffset(hb, i8Ty, c, 2), asGcHdr, naGcHdr);
+      hb.CreateRet(hb.CreateICmpNE(hb.CreateAnd(cf8, hb.getInt8(0x01)), hb.getInt8(0)));
+    } else {
+      hb.CreateBr(notC8B);
+    }
+    hb.SetInsertPoint(notC8B);
+    hb.CreateCondBr(hb.CreateICmpSLT(cid, hb.getInt64(0)), c16B, gcB);
+    hb.SetInsertPoint(c16B);
+    auto *cf16 = ldScoped(hb, i8Ty, gepByteOffset(hb, i8Ty, c, 14), asGcHdr, naGcHdr);
+    hb.CreateRet(hb.CreateICmpNE(hb.CreateAnd(cf16, hb.getInt8(0x01)), hb.getInt8(0)));
+    hb.SetInsertPoint(gcB);
+    auto *cg = ldScoped(hb, i8Ty, gepByteOffset(hb, i8Ty, c, 105), asGcHdr, naGcHdr);
+    hb.CreateRet(hb.CreateICmpNE(cg, hb.getInt8(0)));
+    wbChildIsOldFn = fn;
+    return fn;
+  };
+  auto emitChildIsOldBranch = [&](llvm::IRBuilder<> &b, llvm::Function *w, llvm::Value *child,
+                                  llvm::BasicBlock *oldB, llvm::BasicBlock *youngB,
+                                  bool checkNull, const char *pfx) {
+    llvm::BasicBlock *chkB = b.GetInsertBlock();
+    if (checkNull) {
+      auto *nnB = llvm::BasicBlock::Create(ctx, std::string(pfx) + ".cnn", w);
+      b.CreateCondBr(b.CreateICmpEQ(child, llvm::ConstantPointerNull::get(ptrTy)), oldB, nnB, hotWeights);
+      chkB = nnB;
+    }
+    b.SetInsertPoint(chkB);
+    auto *cc = b.CreateCall(getOrCreateWbChildIsOldFn(), {child});
+    cc->setCallingConv(llvm::CallingConv::PreserveMost);
+    cc->addFnAttr(llvm::Attribute::NoInline);
+    cc->addFnAttr(llvm::Attribute::Cold);
+    tagScope(cc, asGcHdr, naGcHdr);
+    b.CreateCondBr(cc, oldB, youngB, hotWeights);
+  };
   // 4. tsfg_rt_obj_type_id(ptr obj) -> i64 (supports 8B CompactObj8, 16B CompactObj16, and 112B GcObject!)
   if (auto *orig = llvmMod.getFunction("tsfg_rt_obj_type_id"); orig && orig->isDeclaration() && !orig->use_empty()) {
     auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
@@ -907,13 +974,16 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     b.CreateCondBr(b.CreateICmpULT(idx64, c8ELen), c8WbB, oobChkB, hotWeights);
 
     b.SetInsertPoint(c8WbB);
-    auto *c8Marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcCtrl, naGcCtrl);
+    auto *c8Marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcMark, naGcMark);
     auto *c8Flags = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, obj, 2), asGcHdr, naGcHdr);
-    auto *c8IsYoung = b.CreateICmpEQ(b.CreateAnd(c8Flags, b.getInt8(0x01)), b.getInt8(0));
-    auto *c8InRem = b.CreateICmpNE(b.CreateAnd(c8Flags, b.getInt8(0x08)), b.getInt8(0));
-    auto *c8NoOldWb = b.CreateOr(c8IsYoung, b.CreateOr(b.CreateICmpEQ(child, nullPtr), c8InRem));
-    auto *c8FastOk = b.CreateAnd(b.CreateICmpEQ(c8Marking, b.getInt8(0)), c8NoOldWb);
-    b.CreateCondBr(c8FastOk, c8StB, slowB, hotWeights);
+    auto *c8NoRemChk = llvm::BasicBlock::Create(ctx, "c8.norem", w);
+    auto *c8ChildChk = llvm::BasicBlock::Create(ctx, "c8.cchk", w);
+    b.CreateCondBr(b.CreateICmpEQ(c8Marking, b.getInt8(0)), c8NoRemChk, slowB, hotWeights);
+    b.SetInsertPoint(c8NoRemChk);
+    b.CreateCondBr(b.CreateICmpNE(b.CreateAnd(c8Flags, b.getInt8(0x09)), b.getInt8(0x01)),
+                   c8StB, c8ChildChk, hotWeights);
+    b.SetInsertPoint(c8ChildChk);
+    emitChildIsOldBranch(b, w, child, c8StB, slowB, /*checkNull=*/true, "c8");
 
     b.SetInsertPoint(c8StB);
     auto *c8SLen = b.CreateAnd(c8Shape, b.getInt64(0xFULL));
@@ -930,13 +1000,16 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     b.CreateCondBr(b.CreateICmpULT(idx64, c16ELen), c16WbB, oobChkB, hotWeights);
 
     b.SetInsertPoint(c16WbB);
-    auto *c16Marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcCtrl, naGcCtrl);
+    auto *c16Marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcMark, naGcMark);
     auto *c16Flags = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, obj, 14), asGcHdr, naGcHdr);
-    auto *c16IsYoung = b.CreateICmpEQ(b.CreateAnd(c16Flags, b.getInt8(0x01)), b.getInt8(0));
-    auto *c16InRem = b.CreateICmpNE(b.CreateAnd(c16Flags, b.getInt8(0x08)), b.getInt8(0));
-    auto *c16NoOldWb = b.CreateOr(c16IsYoung, b.CreateOr(b.CreateICmpEQ(child, nullPtr), c16InRem));
-    auto *c16FastOk = b.CreateAnd(b.CreateICmpEQ(c16Marking, b.getInt8(0)), c16NoOldWb);
-    b.CreateCondBr(c16FastOk, c16StB, slowB, hotWeights);
+    auto *c16NoRemChk = llvm::BasicBlock::Create(ctx, "c16.norem", w);
+    auto *c16ChildChk = llvm::BasicBlock::Create(ctx, "c16.cchk", w);
+    b.CreateCondBr(b.CreateICmpEQ(c16Marking, b.getInt8(0)), c16NoRemChk, slowB, hotWeights);
+    b.SetInsertPoint(c16NoRemChk);
+    b.CreateCondBr(b.CreateICmpNE(b.CreateAnd(c16Flags, b.getInt8(0x09)), b.getInt8(0x01)),
+                   c16StB, c16ChildChk, hotWeights);
+    b.SetInsertPoint(c16ChildChk);
+    emitChildIsOldBranch(b, w, child, c16StB, slowB, /*checkNull=*/true, "c16");
 
     b.SetInsertPoint(c16StB);
     auto *c16SLen = b.CreateZExt(ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, obj, 12), asGcHdr, naGcHdr), i64Ty);
@@ -953,14 +1026,17 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     b.SetInsertPoint(noopDoneB);
     b.CreateRetVoid();
     b.SetInsertPoint(wbB);
-    auto *marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcCtrl, naGcCtrl);
+    auto *marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcMark, naGcMark);
     auto *gen = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, obj, 105), asGcHdr, naGcHdr);
     auto *inRem = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, obj, 108), asGcHdr, naGcHdr);
-    auto *noOldBarrier = b.CreateOr(
-        b.CreateICmpEQ(gen, b.getInt8(0)),
-        b.CreateOr(b.CreateICmpEQ(child, nullPtr), b.CreateICmpNE(inRem, b.getInt8(0))));
-    auto *fastOk = b.CreateAnd(b.CreateICmpEQ(marking, b.getInt8(0)), noOldBarrier);
-    b.CreateCondBr(fastOk, stB, slowB, hotWeights);
+    auto *wbNoMarkB = llvm::BasicBlock::Create(ctx, "wb.nomark", w);
+    auto *wbChildChk = llvm::BasicBlock::Create(ctx, "wb.cchk", w);
+    b.CreateCondBr(b.CreateICmpEQ(marking, b.getInt8(0)), wbNoMarkB, slowB, hotWeights);
+    b.SetInsertPoint(wbNoMarkB);
+    b.CreateCondBr(b.CreateOr(b.CreateICmpEQ(gen, b.getInt8(0)), b.CreateICmpNE(inRem, b.getInt8(0))),
+                   stB, wbChildChk, hotWeights);
+    b.SetInsertPoint(wbChildChk);
+    emitChildIsOldBranch(b, w, child, stB, slowB, /*checkNull=*/true, "g112");
     b.SetInsertPoint(stB);
     auto *eptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, obj, 32), asGcHdr, naGcHdr);
     stScoped(b, child, b.CreateInBoundsGEP(ptrTy, eptr, idx64), asPay, naPay);
@@ -1071,13 +1147,17 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     auto *elen = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, obj, 40), asGcHdr, naGcHdr);
     b.CreateCondBr(b.CreateICmpULT(idx64, elen), wbB, slowB, hotWeights);
     b.SetInsertPoint(wbB);
-    auto *marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcCtrl, naGcCtrl);
+    auto *marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcMark, naGcMark);
     auto *gen = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, obj, 105), asGcHdr, naGcHdr);
     auto *inRem = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, obj, 108), asGcHdr, naGcHdr);
-    auto *noOldBarrier = b.CreateOr(
-        b.CreateICmpEQ(gen, b.getInt8(0)),
-        b.CreateOr(b.CreateICmpEQ(child, nullPtr), b.CreateICmpNE(inRem, b.getInt8(0))));
-    b.CreateCondBr(b.CreateAnd(b.CreateICmpEQ(marking, b.getInt8(0)), noOldBarrier), stB, slowB, hotWeights);
+    auto *wbNoMarkB = llvm::BasicBlock::Create(ctx, "wb.nomark", w);
+    auto *wbChildChk = llvm::BasicBlock::Create(ctx, "wb.cchk", w);
+    b.CreateCondBr(b.CreateICmpEQ(marking, b.getInt8(0)), wbNoMarkB, slowB, hotWeights);
+    b.SetInsertPoint(wbNoMarkB);
+    b.CreateCondBr(b.CreateOr(b.CreateICmpEQ(gen, b.getInt8(0)), b.CreateICmpNE(inRem, b.getInt8(0))),
+                   stB, wbChildChk, hotWeights);
+    b.SetInsertPoint(wbChildChk);
+    emitChildIsOldBranch(b, w, child, stB, slowB, /*checkNull=*/true, "g112f");
     b.SetInsertPoint(stB);
     auto *eptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, obj, 32), asGcHdr, naGcHdr);
     stScoped(b, child, b.CreateInBoundsGEP(ptrTy, eptr, idx64), asPay, naPay);
@@ -1638,7 +1718,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
       b.SetInsertPoint(boxB);
       auto *elen = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, arr, 40), asGcHdr, naGcHdr);
       auto *slen = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, arr, 24), asGcHdr, naGcHdr);
-      auto *marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcCtrl, naGcCtrl);
+      auto *marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcMark, naGcMark);
       auto *i2 = b.CreateShl(idx64, b.getInt64(1));
       auto *i2p1 = b.CreateOr(i2, b.getInt64(1));
       auto *capOk = b.CreateAnd(
@@ -1657,10 +1737,12 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
       auto *child = b.CreateIntToPtr(hi, ptrTy);
       auto *gen = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, arr, 105), asGcHdr, naGcHdr);
       auto *inRem = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, arr, 108), asGcHdr, naGcHdr);
-      auto *wbOk = b.CreateOr(b.CreateICmpEQ(gen, b.getInt8(0)),
-                              b.CreateOr(b.CreateICmpEQ(child, nullPtr), b.CreateICmpNE(inRem, b.getInt8(0))));
       auto *mngIdB = llvm::BasicBlock::Create(ctx, "ap.mng.id", w);
-      b.CreateCondBr(wbOk, mngIdB, slowB, hotWeights);
+      auto *mngChildChk = llvm::BasicBlock::Create(ctx, "ap.mng.cchk", w);
+      b.CreateCondBr(b.CreateOr(b.CreateICmpEQ(gen, b.getInt8(0)), b.CreateICmpNE(inRem, b.getInt8(0))),
+                     mngIdB, mngChildChk, hotWeights);
+      b.SetInsertPoint(mngChildChk);
+      emitChildIsOldBranch(b, w, child, mngIdB, slowB, /*checkNull=*/true, "apbox");
 
       b.SetInsertPoint(mngIdB);
       auto *nnB = llvm::BasicBlock::Create(ctx, "ap.mng.nn", w);
@@ -1738,7 +1820,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     if (ref12B) {
       b.SetInsertPoint(ref12B);
       auto *elen = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, arr, 40), asGcHdr, naGcHdr);
-      auto *marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcCtrl, naGcCtrl);
+      auto *marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcMark, naGcMark);
       auto *capOk = b.CreateAnd(b.CreateICmpEQ(marking, b.getInt8(0)), b.CreateICmpULT(idx64, elen));
       auto *tagB = llvm::BasicBlock::Create(ctx, "ap.ref12.tag", w);
       auto *nullB = llvm::BasicBlock::Create(ctx, "ap.ref12.null", w);
@@ -1763,8 +1845,11 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
       b.SetInsertPoint(ptrWbB);
       auto *gen = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, arr, 105), asGcHdr, naGcHdr);
       auto *inRem = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, arr, 108), asGcHdr, naGcHdr);
-      auto *wbOk = b.CreateOr(b.CreateICmpEQ(gen, b.getInt8(0)), b.CreateICmpNE(inRem, b.getInt8(0)));
-      b.CreateCondBr(wbOk, ptrStB, slowB, hotWeights);
+      auto *ptrChildChk = llvm::BasicBlock::Create(ctx, "ap.ref12.cchk", w);
+      b.CreateCondBr(b.CreateOr(b.CreateICmpEQ(gen, b.getInt8(0)), b.CreateICmpNE(inRem, b.getInt8(0))),
+                     ptrStB, ptrChildChk, hotWeights);
+      b.SetInsertPoint(ptrChildChk);
+      emitChildIsOldBranch(b, w, b.CreateIntToPtr(hi, ptrTy), ptrStB, slowB, /*checkNull=*/false, "apr12");
 
       b.SetInsertPoint(ptrStB);
       auto *eptrP = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, arr, 32), asGcHdr, naGcHdr);
@@ -2514,9 +2599,10 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     b.CreateCondBr(b.CreateAnd(b.CreateICmpNE(eng, nullPtr), b.CreateICmpNE(obj, nullPtr)),
                    wbB, slowB, hotWeights);
     b.SetInsertPoint(wbB);
-    auto *marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcCtrl, naGcCtrl);
+    auto *marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcMark, naGcMark);
     auto *noMarkB = llvm::BasicBlock::Create(ctx, "wb.nomark", w);
     auto *hdrChkB = llvm::BasicBlock::Create(ctx, "wb.hdr", w);
+    auto *childChkB = llvm::BasicBlock::Create(ctx, "wb.cchk", w);
     b.CreateCondBr(b.CreateICmpEQ(marking, b.getInt8(0)), noMarkB, slowB, hotWeights);
     b.SetInsertPoint(noMarkB);
     b.CreateCondBr(b.CreateICmpEQ(child, nullPtr), stB, hdrChkB);
@@ -2524,7 +2610,9 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     auto *gen = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, obj, 105), asGcHdr, naGcHdr);
     auto *inRem = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, obj, 108), asGcHdr, naGcHdr);
     b.CreateCondBr(b.CreateOr(b.CreateICmpEQ(gen, b.getInt8(0)), b.CreateICmpNE(inRem, b.getInt8(0))),
-                   stB, slowB, hotWeights);
+                   stB, childChkB, hotWeights);
+    b.SetInsertPoint(childChkB);
+    emitChildIsOldBranch(b, w, child, stB, slowB, /*checkNull=*/false, "dir");
     b.SetInsertPoint(stB);
     stScoped(b, child, b.CreateInBoundsGEP(i8Ty, obj, byteOff), asPay, naPay);
     b.CreateRetVoid();
@@ -3595,9 +3683,11 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     b.CreateCondBr(b.CreateICmpEQ(child, nullPtr), stB, hdrChkB);
     b.SetInsertPoint(hdrChkB);
     auto *flags = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, obj, 2), asGcHdr, naGcHdr);
-    auto *isYoung = b.CreateICmpEQ(b.CreateAnd(flags, b.getInt8(0x01)), b.getInt8(0));
-    auto *inRem = b.CreateICmpNE(b.CreateAnd(flags, b.getInt8(0x08)), b.getInt8(0));
-    b.CreateCondBr(b.CreateOr(isYoung, inRem), stB, slowB, hotWeights);
+    auto *childChkB = llvm::BasicBlock::Create(ctx, "wb.cchk", w);
+    b.CreateCondBr(b.CreateICmpNE(b.CreateAnd(flags, b.getInt8(0x09)), b.getInt8(0x01)),
+                   stB, childChkB, hotWeights);
+    b.SetInsertPoint(childChkB);
+    emitChildIsOldBranch(b, w, child, stB, slowB, /*checkNull=*/false, "c8");
     b.SetInsertPoint(stB);
     auto *paySt = stScoped(b, child, b.CreateInBoundsGEP(i8Ty, obj, byteOff), asPay, naPay);
     b.CreateRetVoid();
@@ -3708,9 +3798,11 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     b.CreateCondBr(b.CreateICmpEQ(child, nullPtr), stB, hdrChkB);
     b.SetInsertPoint(hdrChkB);
     auto *flags = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, obj, 14), asGcHdr, naGcHdr);
-    auto *isYoung = b.CreateICmpEQ(b.CreateAnd(flags, b.getInt8(0x01)), b.getInt8(0));
-    auto *inRem = b.CreateICmpNE(b.CreateAnd(flags, b.getInt8(0x08)), b.getInt8(0));
-    b.CreateCondBr(b.CreateOr(isYoung, inRem), stB, slowB, hotWeights);
+    auto *childChkB = llvm::BasicBlock::Create(ctx, "wb.cchk", w);
+    b.CreateCondBr(b.CreateICmpNE(b.CreateAnd(flags, b.getInt8(0x09)), b.getInt8(0x01)),
+                   stB, childChkB, hotWeights);
+    b.SetInsertPoint(childChkB);
+    emitChildIsOldBranch(b, w, child, stB, slowB, /*checkNull=*/false, "c16");
     b.SetInsertPoint(stB);
     auto *paySt = stScoped(b, child, b.CreateInBoundsGEP(i8Ty, obj, byteOff), asPay, naPay);
     b.CreateRetVoid();
@@ -4652,11 +4744,12 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
       b.SetInsertPoint(kRef12);
       auto *nullPtr = llvm::ConstantPointerNull::get(ptrTy);
       auto *elen = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, arr, 40), asGcHdr, naGcHdr);
-      auto *marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcCtrl, naGcCtrl);
+      auto *marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcMark, naGcMark);
       auto *tagB = llvm::BasicBlock::Create(ctx, "pk.w.ref12.tag", w);
       auto *nullStB = llvm::BasicBlock::Create(ctx, "pk.w.ref12.null", w);
       auto *ptrChkB = llvm::BasicBlock::Create(ctx, "pk.w.ref12.pchk", w);
       auto *ptrWbB = llvm::BasicBlock::Create(ctx, "pk.w.ref12.wb", w);
+      auto *ptrChildChk = llvm::BasicBlock::Create(ctx, "pk.w.ref12.cchk", w);
       auto *ptrStB = llvm::BasicBlock::Create(ctx, "pk.w.ref12.st", w);
       b.CreateCondBr(b.CreateAnd(b.CreateICmpULT(idx64, elen), b.CreateICmpEQ(marking, b.getInt8(0))),
                      tagB, slowB, hotWeights);
@@ -4673,7 +4766,9 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
       auto *gen = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, arr, 105), asGcHdr, naGcHdr);
       auto *inRem = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, arr, 108), asGcHdr, naGcHdr);
       b.CreateCondBr(b.CreateOr(b.CreateICmpEQ(gen, b.getInt8(0)), b.CreateICmpNE(inRem, b.getInt8(0))),
-                     ptrStB, slowB, hotWeights);
+                     ptrStB, ptrChildChk, hotWeights);
+      b.SetInsertPoint(ptrChildChk);
+      emitChildIsOldBranch(b, w, b.CreateIntToPtr(hi, ptrTy), ptrStB, slowB, /*checkNull=*/false, "pkwr12");
       b.SetInsertPoint(ptrStB);
       auto *eptrP = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, arr, 32), asGcHdr, naGcHdr);
       stScoped(b, b.CreateIntToPtr(hi, ptrTy), b.CreateInBoundsGEP(ptrTy, eptrP, idx64), asPay, naPay);
@@ -4791,11 +4886,12 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     {
       b.SetInsertPoint(kRef12);
       auto *elen = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, arr, 40), asGcHdr, naGcHdr);
-      auto *marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcCtrl, naGcCtrl);
+      auto *marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcMark, naGcMark);
       auto *tagB = llvm::BasicBlock::Create(ctx, "pk.ps.ref12.tag", w);
       auto *nullStB = llvm::BasicBlock::Create(ctx, "pk.ps.ref12.null", w);
       auto *ptrChkB = llvm::BasicBlock::Create(ctx, "pk.ps.ref12.pchk", w);
       auto *ptrWbB = llvm::BasicBlock::Create(ctx, "pk.ps.ref12.wb", w);
+      auto *ptrChildChk = llvm::BasicBlock::Create(ctx, "pk.ps.ref12.cchk", w);
       auto *ptrStB = llvm::BasicBlock::Create(ctx, "pk.ps.ref12.st", w);
       b.CreateCondBr(b.CreateAnd(b.CreateICmpULT(idx64, elen), b.CreateICmpEQ(marking, b.getInt8(0))),
                      tagB, slowB, hotWeights);
@@ -4813,7 +4909,9 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
       auto *gen = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, arr, 105), asGcHdr, naGcHdr);
       auto *inRem = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, arr, 108), asGcHdr, naGcHdr);
       b.CreateCondBr(b.CreateOr(b.CreateICmpEQ(gen, b.getInt8(0)), b.CreateICmpNE(inRem, b.getInt8(0))),
-                     ptrStB, slowB, hotWeights);
+                     ptrStB, ptrChildChk, hotWeights);
+      b.SetInsertPoint(ptrChildChk);
+      emitChildIsOldBranch(b, w, b.CreateIntToPtr(hi, ptrTy), ptrStB, slowB, /*checkNull=*/false, "pkpsr12");
       b.SetInsertPoint(ptrStB);
       auto *eptrP = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, arr, 32), asGcHdr, naGcHdr);
       stScoped(b, b.CreateIntToPtr(hi, ptrTy), b.CreateInBoundsGEP(ptrTy, eptrP, idx64), asPay, naPay);
@@ -6331,7 +6429,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     auto *loadLhs = b.CreateMul(b.CreateAdd(b.CreateAdd(b.CreateZExt(live32, i64Ty), tombs64), b.getInt64(1)),
                                 b.getInt64(10));
     auto *loadRhs = b.CreateMul(bcount, b.getInt64(7));
-    auto *marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcCtrl, naGcCtrl);
+    auto *marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcMark, naGcMark);
     auto *gen = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, s, 105), asGcHdr, naGcHdr);
     auto *inRem = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, s, 108), asGcHdr, naGcHdr);
     auto *wbOk = b.CreateAnd(b.CreateICmpEQ(marking, b.getInt8(0)),
@@ -6412,7 +6510,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     auto *loadLhs = b.CreateMul(b.CreateAdd(b.CreateAdd(b.CreateZExt(live32, i64Ty), tombs64), b.getInt64(1)),
                                 b.getInt64(10));
     auto *loadRhs = b.CreateMul(bcount, b.getInt64(7));
-    auto *marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcCtrl, naGcCtrl);
+    auto *marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcMark, naGcMark);
     auto *canIns = b.CreateAnd(b.CreateICmpEQ(marking, b.getInt8(0)),
                                b.CreateAnd(b.CreateICmpULT(used64, cap64), b.CreateICmpULT(loadLhs, loadRhs)));
     b.CreateCondBr(canIns, insDoB, slowB, hotWeights);
@@ -6519,7 +6617,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     auto *kind = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, m, 104), asGcHdr, naGcHdr);
     auto *blen = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, m, 56), asGcHdr, naGcHdr);
     auto *bcount = b.CreateLShr(blen, b.getInt64(2));
-    auto *marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcCtrl, naGcCtrl);
+    auto *marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcMark, naGcMark);
     auto *gen = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, m, 105), asGcHdr, naGcHdr);
     auto *inRem = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, m, 108), asGcHdr, naGcHdr);
     auto *wbAllOk = b.CreateAnd(b.CreateICmpEQ(marking, b.getInt8(0)),
@@ -6625,7 +6723,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     auto *kind = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, m, 104), asGcHdr, naGcHdr);
     auto *blen = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, m, 56), asGcHdr, naGcHdr);
     auto *bcount = b.CreateLShr(blen, b.getInt64(2));
-    auto *marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcCtrl, naGcCtrl);
+    auto *marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcMark, naGcMark);
     auto *gen = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, m, 105), asGcHdr, naGcHdr);
     auto *inRem = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, m, 108), asGcHdr, naGcHdr);
     auto *vIsMng = emitIsManagedTag16(b, b.CreateTrunc(vlo, i16Ty));
@@ -6811,7 +6909,8 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
            cn == "tsfg_rt_get_trap" || cn == "tsfg_rt_has_exc" ||
            cn == "tsfg_rt_string_eq" || cn == "tsfg_rt_array_len" ||
            cn == "__tsfg_rt_fuel_loop_begin" || cn == "__tsfg_rt_fuel_loop_commit" ||
-           cn == "tsfg_rt_push_shadow_frame" || cn == "tsfg_rt_pop_shadow_frame";
+           cn == "tsfg_rt_push_shadow_frame" || cn == "tsfg_rt_pop_shadow_frame" ||
+           cn == "__tsfg_wb_child_is_old";
   };
   for (llvm::Function &f : llvmMod) {
     if (f.isDeclaration() || f.empty() || f.arg_size() < 1) continue;
