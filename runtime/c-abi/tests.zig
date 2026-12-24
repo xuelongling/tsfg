@@ -3310,3 +3310,74 @@ test "Track C Wave 3a: allocSet 2/4 growth to 8/16, tombstones, and zero-RootFra
     try std.testing.expectEqual(@as(i32, 33), std.mem.readInt(i32, vals.bytes[4..8], .little));
     try std.testing.expectEqual(@as(i32, 44), std.mem.readInt(i32, vals.bytes[8..12], .little));
 }
+
+test "Track C Wave 4a: immutable ASCII string singletons under GC and mapRehashAndGrow with zero-tombstone deleted slot" {
+    const alloc = std.testing.allocator;
+    const rt_inst = try core_rt.R06Runtime.create(alloc, 4 * 1024 * 1024, 4096);
+    defer rt_inst.destroy();
+    const sops = core_rt.string_ops;
+    const col = core_rt.collection_ops;
+
+    // 1. Static empty & 1-byte ASCII singletons: pointer identity, zero GC heap alloc, non-zero cached Wyhash, GC-safe
+    const young_before = rt_inst.gc.young.items.len;
+    const e1 = try sops.allocStringUtf8(rt_inst, "");
+    const e2 = try sops.allocStringU16(rt_inst, &.{});
+    const a1 = try sops.allocStringUtf8(rt_inst, "a");
+    const a2 = try sops.allocStringU16(rt_inst, &.{'a'});
+    const src = try sops.allocStringUtf8(rt_inst, "ab");
+    var src_slot: ?*gc.GcObject = src;
+    const s_empty = try sops.stringSlice(rt_inst, &src_slot, 1, 1);
+    const s_a = try sops.stringSlice(rt_inst, &src_slot, 0, 1);
+    try std.testing.expectEqual(e1, e2);
+    try std.testing.expectEqual(e1, s_empty);
+    try std.testing.expectEqual(a1, a2);
+    try std.testing.expectEqual(a1, s_a);
+    try std.testing.expectEqual(young_before + 1, rt_inst.gc.young.items.len); // only "ab" allocated
+    try std.testing.expect(e1.aux_u64 != 0 and a1.aux_u64 != 0);
+    try std.testing.expectEqual(e1.aux_u64, sops.stringHash(e1));
+    try std.testing.expectEqual(a1.aux_u64, sops.stringHash(a1));
+    try std.testing.expect(!e1.isCompact8() and !a1.isCompact8());
+
+    var slots = [_]gc.RootSlot{
+        .{ .kind = .live_ref, .ptr = e1 },
+        .{ .kind = .live_ref, .ptr = a1 },
+        .{ .kind = .nullable_ref, .ptr = try col.allocMap(rt_inst) },
+        .{ .kind = .nullable_ref, .ptr = try col.allocSet(rt_inst) },
+    };
+    var rf = gc.RootFrame{ .slots = &slots };
+    rt_inst.gc.pushRootFrame(&rf);
+    defer rt_inst.gc.popRootFrame(&rf);
+
+    try col.mapSet(rt_inst, &slots[2].ptr, TsfgVal.fromManaged(core_rt.TAG_STRING, e1), TsfgVal.fromI32(1));
+    try col.mapSet(rt_inst, &slots[2].ptr, TsfgVal.fromManaged(core_rt.TAG_STRING, a1), TsfgVal.fromI32(2));
+    try col.setAddI32(rt_inst, &slots[3].ptr, 7);
+    try std.testing.expectEqual(@as(u32, 1), col.setSize(slots[3].ptr.?));
+    try std.testing.expect(try col.setHasI32(slots[3].ptr.?, 7));
+
+    try rt_inst.gc.collectMinor();
+    try rt_inst.gc.collectMajorFull();
+    try std.testing.expectEqual(e1, slots[0].ptr.?);
+    try std.testing.expectEqual(a1, slots[1].ptr.?);
+    try std.testing.expectEqual(@as(i32, 1), (try col.mapGetGc(&rt_inst.gc, slots[2].ptr.?, TsfgVal.fromManaged(core_rt.TAG_STRING, e2))).asI32());
+    try std.testing.expectEqual(@as(i32, 2), (try col.mapGetGc(&rt_inst.gc, slots[2].ptr.?, TsfgVal.fromManaged(core_rt.TAG_STRING, a2))).asI32());
+
+    // 2. mapRehashAndGrow with `aux_u64 == 0` and `aux_u32 < aux_u32_2` (deleted slot whose bucket restored to EMPTY)
+    var m_slot: ?*gc.GcObject = try col.allocMap(rt_inst);
+    try col.mapSetI32(rt_inst, &m_slot, 10, TsfgVal.fromI32(100));
+    try col.mapSetI32(rt_inst, &m_slot, 20, TsfgVal.fromI32(200));
+    try col.mapSetI32(rt_inst, &m_slot, 30, TsfgVal.fromI32(300));
+    // Delete keys until at least one deletion leaves aux_u32 < aux_u32_2 with aux_u64 == 0
+    _ = try col.mapDelete(rt_inst, m_slot.?, TsfgVal.fromI32(20));
+    m_slot.?.aux_u64 = 0; // force zero-tombstone state when slot compaction is still required
+    try std.testing.expect(m_slot.?.aux_u32 < m_slot.?.aux_u32_2);
+    // Insert enough new keys to trigger mapRehashAndGrow and compact out TAG_DELETED_SLOT
+    try col.mapSetI32(rt_inst, &m_slot, 40, TsfgVal.fromI32(400));
+    try col.mapSetI32(rt_inst, &m_slot, 50, TsfgVal.fromI32(500));
+    try col.mapSetI32(rt_inst, &m_slot, 60, TsfgVal.fromI32(600));
+    try std.testing.expectEqual(m_slot.?.aux_u32, m_slot.?.aux_u32_2);
+    try std.testing.expectEqual(@as(u32, 5), col.mapSize(m_slot.?));
+    try std.testing.expectEqual(@as(i32, 100), (try col.mapGetI32(m_slot.?, 10)).asI32());
+    try std.testing.expectEqual(core_rt.TAG_UNDEFINED, (try col.mapGetI32(m_slot.?, 20)).tag);
+    try std.testing.expectEqual(@as(i32, 300), (try col.mapGetI32(m_slot.?, 30)).asI32());
+    try std.testing.expectEqual(@as(i32, 600), (try col.mapGetI32(m_slot.?, 60)).asI32());
+}
