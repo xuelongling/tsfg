@@ -327,6 +327,13 @@ inline int32_t packedArrayKindForElemType(llvm::StringRef elemTy) {
   return 0;
 }
 
+inline std::string stripGenericTypeKey(llvm::StringRef raw) {
+  std::string s = stripNullish(raw);
+  size_t lt = s.find('<');
+  if (lt != std::string::npos) s = llvm::StringRef(s).slice(0, lt).trim().str();
+  return s;
+}
+
 struct RawOp {
   uint8_t op = 0;
   uint16_t dst = 0;
@@ -365,6 +372,7 @@ struct RawFn {
   uint16_t paramCount = 0;
   uint16_t regCount = 0;
   uint64_t refRegMask = 0;
+  std::array<uint8_t, 512> isNamedLocal{};
   std::vector<RawHandler> handlers;
   std::vector<RawOp> ops;
 };

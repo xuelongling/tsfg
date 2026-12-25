@@ -604,12 +604,14 @@ void FnCompiler::compileStmt(const HirStmt &s) {
   if (s.kind == "return") {
     if (!inlineFrames.empty()) {
       auto &frame = inlineFrames.back();
-      if (s.expr) {
-        if (!(frame.returnType == "void" && s.expr->kind == "this")) {
-          uint16_t raw = compileExpr(s.expr.get(), frame.dstReg);
-          emitValueCloneIfNeeded(frame.dstReg, raw, frame.returnType, s.expr.get(), sp);
+      if (frame.dstReg == 0xFFFF) {
+        if (s.expr && s.expr->kind != "this") {
+          compileExpr(s.expr.get());
         }
-      } else if (frame.returnType != "void") {
+      } else if (s.expr) {
+        uint16_t raw = compileExpr(s.expr.get(), frame.dstReg);
+        emitValueCloneIfNeeded(frame.dstReg, raw, frame.returnType, s.expr.get(), sp);
+      } else {
         emit(OP_CONST_UNDEF, frame.dstReg, 0, 0, 0, sp);
       }
       frame.returnPatches.push_back(emit(OP_BR, 0, 0, 0, 0, sp));

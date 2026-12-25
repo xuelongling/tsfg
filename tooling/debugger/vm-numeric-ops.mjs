@@ -521,6 +521,127 @@ export function stepNumericOp(session, frame, ins) {
       frame.pc += 1;
       return { status: 'ok' };
     }
+    case 'macro_arith_i32': {
+      const sub = ins.imm32 & 7;
+      const imm29 = ins.imm32 >> 3;
+      const regC = (ins.imm32 >>> 3) & 0x3ff;
+      const av = asI32(regs[ins.a]);
+      const bv = asI32(regs[ins.b]);
+      let res = 0;
+      switch (sub) {
+        case 0: res = (Math.imul(av, bv) + asI32(regs[regC])) | 0; break;
+        case 1: res = (Math.imul(av, bv) - asI32(regs[regC])) | 0; break;
+        case 2: res = Math.imul((av + bv) | 0, imm29); break;
+        case 3: res = (Math.imul(av, bv) + imm29) | 0; break;
+        case 4: res = (Math.imul(av, imm29) + bv) | 0; break;
+        case 5: res = (Math.imul(av, imm29) - bv) | 0; break;
+        case 6:
+          if (bv < 0 || bv >= 32) return session._trap('r01-t-shift-count');
+          res = ((av << bv) + asI32(regs[regC])) | 0;
+          break;
+        case 7: {
+          const hi = asI32(regs[regC]);
+          const lo = av < bv ? bv : av;
+          res = lo > hi ? hi : lo;
+          break;
+        }
+        default: return session._trap(`r05-invalid-macro-i32:${sub}`);
+      }
+      regs[ins.dst] = tvI32(res);
+      session._recordDstVarBinding(frame, ins.dst, ins.span);
+      frame.pc += 1;
+      return { status: 'ok' };
+    }
+    case 'macro_arith_f32': {
+      const sub = ins.imm32 & 7;
+      const regC = (ins.imm32 >>> 3) & 0x3ff;
+      const regD = (ins.imm32 >>> 13) & 0x3ff;
+      const av = asF32(regs[ins.a]);
+      const bv = asF32(regs[ins.b]);
+      const f = Math.fround;
+      const clampF = (x, lo, hi) => (Number.isNaN(x) || Number.isNaN(lo) || Number.isNaN(hi) ? NaN : (x < lo ? lo : (x > hi ? hi : x)));
+      let res = 0;
+      switch (sub) {
+        case 0: res = f(f(av * bv) + asF32(regs[regC])); break;
+        case 1: res = f(f(av * bv) - asF32(regs[regC])); break;
+        case 2: res = f(asF32(regs[regC]) - f(av * bv)); break;
+        case 3: res = f(av + f(f(bv - av) * asF32(regs[regC]))); break;
+        case 4: res = f(clampF(av, bv, asF32(regs[regC]))); break;
+        case 5: {
+          const t = f(clampF(asF32(regs[regC]), 0, 1));
+          res = f(av + f(f(bv - av) * t));
+          break;
+        }
+        case 6: {
+          const vNext = f(av + f(bv * asF32(regs[regC])));
+          res = f(vNext * asF32(regs[regD]));
+          break;
+        }
+        case 7: res = f(f(av * av) + f(bv * bv)); break;
+        default: return session._trap(`r05-invalid-macro-f32:${sub}`);
+      }
+      regs[ins.dst] = tvF32(res);
+      frame.pc += 1;
+      return { status: 'ok' };
+    }
+    case 'macro_arith_f64': {
+      const sub = ins.imm32 & 7;
+      const imm29 = ins.imm32 >> 3;
+      const regC = (ins.imm32 >>> 3) & 0x3ff;
+      if (sub === 6) {
+        regs[ins.dst] = tvI64(asI64(regs[ins.a]) * asI64(regs[ins.b]) + asI64(regs[regC]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      if (sub === 7) {
+        regs[ins.dst] = tvI64(asI64(regs[ins.a]) + BigInt(imm29));
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      const av = asNum(regs[ins.a]);
+      const bv = asNum(regs[ins.b]);
+      const clampD = (x, lo, hi) => (Number.isNaN(x) || Number.isNaN(lo) || Number.isNaN(hi) ? NaN : (x < lo ? lo : (x > hi ? hi : x)));
+      let res = 0;
+      switch (sub) {
+        case 0: res = av * bv + asNum(regs[regC]); break;
+        case 1: res = av * bv - asNum(regs[regC]); break;
+        case 2: res = asNum(regs[regC]) - av * bv; break;
+        case 3: res = av + (bv - av) * asNum(regs[regC]); break;
+        case 4: res = clampD(av, bv, asNum(regs[regC])); break;
+        case 5: res = av * av + bv * bv; break;
+        default: return session._trap(`r05-invalid-macro-f64:${sub}`);
+      }
+      regs[ins.dst] = tvF64(res);
+      frame.pc += 1;
+      return { status: 'ok' };
+    }
+    case 'macro_branch_loop': {
+      const sub = ins.imm32 & 7;
+      const imm29 = ins.imm32 >> 3;
+      const av = asI32(regs[ins.a]);
+      let taken = false;
+      switch (sub) {
+        case 0: taken = av < asI32(regs[ins.b]); break;
+        case 1: taken = av <= asI32(regs[ins.b]); break;
+        case 2: taken = av >= asI32(regs[ins.b]); break;
+        case 3: taken = av > asI32(regs[ins.b]); break;
+        case 4: taken = av === asI32(regs[ins.b]); break;
+        case 5: taken = av !== asI32(regs[ins.b]); break;
+        case 6: taken = av < imm29; break;
+        case 7: {
+          if (session.fuelRemaining === 0) return session._trap('r01-t-fuel');
+          session.fuelRemaining -= 1;
+          session.fuelConsumed += 1;
+          const nextV = (av + imm29) | 0;
+          regs[ins.a] = tvI32(nextV);
+          taken = nextV < asI32(regs[ins.b]);
+          break;
+        }
+        default: return session._trap(`r05-invalid-macro-branch:${sub}`);
+      }
+      frame.pc = taken ? ins.dst : frame.pc + 1;
+      return { status: 'ok' };
+    }
     case 'super_add_i32_imm':
     case 'super_inc_local_i32':
       regs[ins.dst] = tvI32((asI32(regs[ins.a]) + (ins.imm32 | 0)) | 0);

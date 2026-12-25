@@ -111,7 +111,9 @@ ModuleCompiler::ModuleCompiler(const HirProgram &p, const BytecodeEmitOptions &o
   }
   for (const auto &td : prog.types) {
     if (!td.baseClass.empty()) {
-      subclassesByBase[td.baseClass].push_back(td.id);
+      std::string baseKey = stripGenericTypeKey(td.baseClass);
+      if (!baseKey.empty()) subclassesByBase[baseKey].push_back(td.id);
+      if (baseKey != td.baseClass) subclassesByBase[td.baseClass].push_back(td.id);
     }
     for (const auto &sf : td.staticFields) {
       staticFieldGlobalSlot[td.id + "#" + sf.name] = totalGlobals++;
@@ -341,6 +343,7 @@ uint16_t FnCompiler::lookupLocal(const std::string &name) const {
 void FnCompiler::defineLocal(const std::string &name, uint16_t reg, const std::string &ty) {
   scopes.back()[name] = reg;
   localTypes[name] = ty;
+  if (inlineFrames.empty() && reg < 512) out.isNamedLocal[reg] = 1;
 }
 
 uint16_t FnCompiler::currentClosureEnvReg() const {
