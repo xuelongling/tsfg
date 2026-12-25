@@ -308,13 +308,11 @@ test "S2 O(1) GC Skip: pure-scalar call stack frames skip with 0 slots scanned a
     try std.testing.expectEqual(@as(i32, 913), out.value.asI32());
 
     const stats = inst.getGcScanStats();
-    // Pure-scalar frames (`scalar_rec_full`, 20 slots x 9 deep) are never pushed onto `reg_file.frames`
-    // (Wave V3A `pushed_active_frame = false`), so only `driver` + `gcLeaf` (2 frames x 4 safepoints = 8)
-    // are visited, scanning 0 pure-scalar frames/slots (down from 776+ live slots pre-V3A).
-    try std.testing.expectEqual(@as(u64, 0), stats.frames_skipped_pure_scalar);
-    try std.testing.expectEqual(@as(u64, 8), stats.frames_visited);
-    try std.testing.expect(stats.total_live_slots > 0 and stats.total_live_slots <= 4 * 20);
-    try std.testing.expect(stats.slots_scanned <= stats.total_live_slots);
+    // `scalar_rec_full` transitively calls `gcLeaf` (non-pure), so our sound fixed-point sets
+    // `can_elide_active_frame == false` and keeps its `ActiveRegFrame` (skipped O(1) at GC time!).
+    try std.testing.expect(stats.frames_skipped_pure_scalar >= 36);
+    try std.testing.expect(stats.frames_visited >= 44);
+    try std.testing.expect(stats.slots_scanned * 2 <= stats.total_live_slots);
 }
 
 test "S2 Dynamic Promotion: pure-scalar caller receiving managed ref roots & relocates across moving GC" {
@@ -2193,4 +2191,111 @@ test "Wave V3A: pure-scalar no-ActiveRegFrame self-recursion, depth/fuel traps, 
     const v_ok = vm_eval.eval_bytecode(rt, &mod, makeFnId(253), &.{}, &rt.capabilities, .{ .semantic_fuel = 1000, .use_superinstructions = true });
     try std.testing.expectEqual(OutcomeStatus.ok, v_ok.status);
     try std.testing.expectEqual(@as(i32, 8), v_ok.value.asI32());
+}
+
+test "Wave V3A: statically-pure wrapper returning ref from callee never elides ActiveRegFrame" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 2 * 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    // Fn 0: makeObj(x: i32) -> Obj { o = new Obj(1,0); o.f0 = x; return o; }
+    const fn_make = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .new_obj, .dst = 1, .a = 1, .b = 0, .imm32 = 1 },
+        .{ .op = .field_set, .a = 1, .b = 0, .dst = 0 },
+        .{ .op = .ret, .a = 1 },
+    };
+    // Fn 1: wrap(x: i32) -> Obj { return makeObj(x); } (is_pure_scalar_frame == true, can_elide_active_frame == false!)
+    const fn_wrap = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .call_direct, .dst = 1, .a = 0, .b = 1, .imm32 = 0 },
+        .{ .op = .ret, .a = 1 },
+    };
+    // Fn 2: main(x: i32) -> i32 { o = wrap(x); return o.f0; }
+    const fn_main = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .call_direct, .dst = 1, .a = 0, .b = 1, .imm32 = 1 },
+        .{ .op = .field_get, .dst = 2, .a = 1, .b = 0 },
+        .{ .op = .ret, .a = 2 },
+    };
+    // Fn 3: pure_wrap(x: i32) -> i32 { return pure_leaf(x); } (both can_elide_active_frame == true!)
+    const fn_pure_leaf = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 7 },
+        .{ .op = .add_i32, .dst = 2, .a = 0, .b = 1 },
+        .{ .op = .ret, .a = 2 },
+    };
+    const fn_pure_wrap = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .call_direct, .dst = 1, .a = 0, .b = 1, .imm32 = 3 },
+        .{ .op = .ret, .a = 1 },
+    };
+    // Fn 5: bool ScratchSpan non-0/1 byte normalization via OP_SCRATCH_GET_SS
+    const fn_bool_sc = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 0, .imm32 = 2 },
+        .{ .op = .scratch_alloc_span, .dst = 1, .a = 0, .b = rt_mod.values.SCRATCH_ELEM_BOOL, .imm32 = 1 },
+        .{ .op = .const_u32, .dst = 2, .imm32 = 0 },
+        .{ .op = .const_bool, .dst = 3, .imm32 = 1 },
+        .{ .op = .scratch_span_set, .a = 1, .b = 2, .dst = 3 },
+        .{ .op = .scratch_span_get, .dst = 4, .a = 1, .b = 2 }, // 6
+        .{ .op = .cond_br, .a = 4, .imm32 = 10 }, // 7 -> 10 (42)
+        .{ .op = .const_i32, .dst = 5, .imm32 = -1 }, // 8
+        .{ .op = .ret, .a = 5 }, // 9
+        .{ .op = .const_i32, .dst = 5, .imm32 = 42 }, // 10
+        .{ .op = .ret, .a = 5 }, // 11
+    };
+
+    const mod_bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = [_]u8{0x94} ** 32,
+        .abi_hash = [_]u8{0x01} ** 32,
+        .static_schema_hash = [_]u8{0x02} ** 32,
+        .type_table = &.{
+            .{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 1, .ref_fields = 0, .vtable_fn_indices = &.{} },
+        },
+        .functions = &.{
+            .{ .function_id = makeFnId(241), .param_count = 1, .reg_count = 2, .ops = &fn_make },
+            .{ .function_id = makeFnId(242), .param_count = 1, .reg_count = 2, .ops = &fn_wrap },
+            .{ .function_id = makeFnId(243), .param_count = 1, .reg_count = 3, .ops = &fn_main },
+            .{ .function_id = makeFnId(244), .param_count = 1, .reg_count = 3, .ops = &fn_pure_leaf },
+            .{ .function_id = makeFnId(245), .param_count = 1, .reg_count = 2, .ops = &fn_pure_wrap },
+            .{ .function_id = makeFnId(246), .param_count = 0, .reg_count = 6, .ops = &fn_bool_sc },
+        },
+    });
+    defer alloc.free(mod_bytes);
+    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, [_]u8{0x01} ** 32);
+    defer mod.deinit();
+
+    // Verify fixed-point soundness flag
+    try std.testing.expect(mod.functions[1].predecoded.is_pure_scalar_frame);
+    try std.testing.expect(!mod.functions[1].predecoded.can_elide_active_frame);
+    try std.testing.expect(mod.functions[3].predecoded.can_elide_active_frame);
+    try std.testing.expect(mod.functions[4].predecoded.can_elide_active_frame);
+
+    for ([_]struct { super: bool, stress: u32 }{
+        .{ .super = true, .stress = 0 },
+        .{ .super = true, .stress = 1 },
+        .{ .super = false, .stress = 0 },
+    }) |cfg| {
+        const res = vm_eval.eval_bytecode(rt, &mod, makeFnId(243), &.{TypedVal.fromI32(123)}, &rt.capabilities, .{
+            .semantic_fuel = 1000,
+            .use_superinstructions = cfg.super,
+            .gc_stress_interval = cfg.stress,
+        });
+        try std.testing.expectEqual(OutcomeStatus.ok, res.status);
+        try std.testing.expectEqual(@as(i32, 123), res.value.asI32());
+    }
+    const pr = vm_eval.eval_bytecode(rt, &mod, makeFnId(245), &.{TypedVal.fromI32(35)}, &rt.capabilities, .{
+        .semantic_fuel = 1000,
+        .use_superinstructions = true,
+    });
+    try std.testing.expectEqual(OutcomeStatus.ok, pr.status);
+    try std.testing.expectEqual(@as(i32, 42), pr.value.asI32());
+    const br = vm_eval.eval_bytecode(rt, &mod, makeFnId(246), &.{}, &rt.capabilities, .{
+        .semantic_fuel = 1000,
+        .use_superinstructions = true,
+    });
+    try std.testing.expectEqual(OutcomeStatus.ok, br.status);
+    try std.testing.expectEqual(@as(i32, 42), br.value.asI32());
 }

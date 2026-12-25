@@ -879,6 +879,11 @@ pub inline fn execScratchSpanSetLeafMru(fs: *dispatch_fast.LoopFrameState, vals:
         std.mem.writeInt(u32, (view.ptr + i * 4)[0..4], if (f != f) types.CANON_NAN_F32 else raw32, .little);
         return true;
     }
+    if (view.elem_kind == values.SCRATCH_ELEM_U8 or view.elem_kind == values.SCRATCH_ELEM_I8) {
+        if (vt != .i32 and vt != .u32) return false;
+        view.ptr[i] = @truncate(raw);
+        return true;
+    }
     if (view.elem_kind == values.SCRATCH_ELEM_F64) {
         if (vt != .f64) return false;
         const d: f64 = @bitCast(raw);

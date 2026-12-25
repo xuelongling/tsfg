@@ -680,7 +680,12 @@ fn execStateCallPush(ip_in: [*]const Inst8, vals_in: [*]u64, tags_in: [*]ValTag,
         }
     }
 
-    const skip_active_frame = c_pure and fs.hot_slot == 0xFFFF_FFFF and !fs.prepend_env;
+    const skip_active_frame = c_pure and
+        callee_func.predecoded.can_elide_active_frame and
+        self.code_version_epoch == 1 and
+        self.total_hot_patches == 0 and
+        fs.hot_slot == 0xFFFF_FFFF and
+        !fs.prepend_env;
     var new_frame_idx: usize = call_frames_mod.NO_ACTIVE_FRAME;
     if (!skip_active_frame) {
         new_frame_idx = self.reg_file.frames.items.len;
@@ -2433,12 +2438,27 @@ inline fn execHotLeafArm(
                 if (ins.imm32 == 0) {
                     if (tags[ins.a] == .array) {
                         if (ptrFromRaw(vals[ins.a])) |arr| {
-                            if (!arr.isCompact() and arr.kind == .array_backing and arr.aux_u64 == 6 and ii < arr.aux_u32 and jj < arr.aux_u32) {
+                            if (!arr.isCompact() and arr.kind == .array_backing and (arr.aux_u64 == 6 or arr.aux_u64 == 7) and ii < arr.aux_u32 and jj < arr.aux_u32) {
                                 const pi = (arr.bytes.ptr + @as(usize, ii) * 4)[0..4];
                                 const pj = (arr.bytes.ptr + @as(usize, jj) * 4)[0..4];
                                 const tmp = std.mem.readInt(u32, pi, .little);
                                 std.mem.writeInt(u32, pi, std.mem.readInt(u32, pj, .little), .little);
                                 std.mem.writeInt(u32, pj, tmp, .little);
+                                ip += 1;
+                                @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+                                return;
+                            }
+                        }
+                    }
+                } else if (ins.imm32 == 2) {
+                    if (tags[ins.a] == .array) {
+                        if (ptrFromRaw(vals[ins.a])) |arr| {
+                            if (!arr.isCompact() and arr.kind == .array_backing and arr.aux_u64 == 11 and ii < arr.aux_u32 and jj < arr.aux_u32) {
+                                const pi = (arr.bytes.ptr + @as(usize, ii) * 8)[0..8];
+                                const pj = (arr.bytes.ptr + @as(usize, jj) * 8)[0..8];
+                                const tmp = std.mem.readInt(u64, pi, .little);
+                                std.mem.writeInt(u64, pi, std.mem.readInt(u64, pj, .little), .little);
+                                std.mem.writeInt(u64, pj, tmp, .little);
                                 ip += 1;
                                 @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
                                 return;
@@ -2488,8 +2508,14 @@ inline fn execHotLeafArm(
                             @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
                             return;
                         }
-                        if (ek == values.SCRATCH_ELEM_U8 or ek == values.SCRATCH_ELEM_BOOL) {
+                        if (ek == values.SCRATCH_ELEM_U8) {
                             vals[ins.dst] = view.ptr[i];
+                            ip += 1;
+                            @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+                            return;
+                        }
+                        if (ek == values.SCRATCH_ELEM_BOOL) {
+                            vals[ins.dst] = if (view.ptr[i] != 0) 1 else 0;
                             ip += 1;
                             @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
                             return;
@@ -2732,6 +2758,7 @@ inline fn execHotLeafArm(
                 const callee_base_sp: usize = if (can_overlap) fs.cur_base_sp + ins.a else sp_before;
                 const et = callee_func.predecoded.entry_tags;
                 if (callee_func.predecoded.has_inst8 and
+                    callee_func.predecoded.can_elide_active_frame and
                     !callee_func.predecoded.has_uninit_scalars and
                     callee_reg_count <= et.len and
                     callee_base_sp + aligned_count <= self.reg_file.scalars.len)

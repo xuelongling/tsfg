@@ -234,6 +234,10 @@ pub const PredecodedFunction = struct {
     max_ref_reg: u16 = 0,
     /// True iff `may_hold_ref.count() == 0` (enables O(1) GC frame skip).
     is_pure_scalar_frame: bool = true,
+    /// True iff `is_pure_scalar_frame` AND module-wide fixed point proves no call/host/vtable site
+    /// in this function (or its transitive `call_direct`/`call_hot` callees) can return a managed ref,
+    /// so `ActiveRegFrame` push may be soundly elided under `code_version_epoch == 1 and total_hot_patches == 0`.
+    can_elide_active_frame: bool = false,
     /// Entry-time tag template: static-scalar slots hold their deterministic `ValTag`, dynamic slots hold `.@"undefined"`.
     entry_tags: []const bc.ValTag = &.{},
     /// Bitset of registers statically proven single-tag scalar and never read before write.
@@ -951,8 +955,18 @@ pub fn buildPredecodedFunctionWithCompact(
                 },
                 @intFromEnum(bc.Op.array_set) => {
                     if ((ins.extra & super_mod.ARRAY_SET_EXTRA_SWAP) != 0) {
-                        out_op = regtypes.OP_ARRAY_SWAP_I32_IC;
-                        out_imm32 = if ((ins.extra & super_mod.ARRAY_SET_EXTRA_SWAP_SCRATCH) != 0) 1 else 0;
+                        if ((ins.extra & super_mod.ARRAY_SET_EXTRA_SWAP_SCRATCH) != 0) {
+                            out_op = regtypes.OP_ARRAY_SWAP_I32_IC;
+                            out_imm32 = 1;
+                        } else if (ins.a < bc.MAX_REGS and local_arr_kinds[ins.a] == 6) {
+                            out_op = regtypes.OP_ARRAY_SWAP_I32_IC;
+                            out_imm32 = 0;
+                        } else if (ins.a < bc.MAX_REGS and local_arr_kinds[ins.a] == 11) {
+                            out_op = regtypes.OP_ARRAY_SWAP_I32_IC;
+                            out_imm32 = 2;
+                        } else {
+                            out_op = regtypes.OP_COLD_SIDECAR;
+                        }
                     }
                 },
                 regtypes.OP_ARRAY_GET_IC => {
@@ -1824,7 +1838,7 @@ pub fn emitVmOptGoalsJsonAlloc(allocator: std.mem.Allocator, mod: *const bc.Veri
         var arr_op_cnt: usize = 0;
         var first_cold_name: []const u8 = "";
 
-        for (f.predecoded.fused_stream) |ins| {
+        for (f.predecoded.fused_stream, 0..) |ins, pc| {
             switch (classifyVmOptGoalOpcode(ins.op)) {
                 .fast_inline => {},
                 .untyped_dyn => {
@@ -1844,7 +1858,12 @@ pub fn emitVmOptGoalsJsonAlloc(allocator: std.mem.Allocator, mod: *const bc.Veri
             if (ins.op == @intFromEnum(Op.array_get) or ins.op == @intFromEnum(Op.array_set) or
                 ins.op == @intFromEnum(Op.super_span_get_const) or ins.op == @intFromEnum(Op.super_span_get_add))
             {
-                arr_op_cnt += 1;
+                const is_fused_swap_fast = (ins.op == @intFromEnum(Op.array_set) and
+                    f.predecoded.has_inst8 and
+                    pc < f.predecoded.inst8_stream.len and
+                    f.predecoded.inst8_stream[pc].op == regtypes.OP_ARRAY_SWAP_I32_IC and
+                    (ins.extra & super_mod.ARRAY_SET_EXTRA_SWAP) != 0);
+                if (!is_fused_swap_fast) arr_op_cnt += 1;
             }
         }
 
@@ -3087,6 +3106,51 @@ fn fnHasByteViewNew(ops: []const bc.DecodedOp) bool {
 ///   2. Rewrites eligible intra-module pure-scalar `call_direct`/`call_method`/`call_hot` sites to
 ///      `OP_CALL_INTRA_SCALAR_FAST` (keeping `CALL_IMM_OVERLAP_BIT` in bit 30 and `side16` intact).
 pub fn finalizeInst8CrossFnHints(functions: []bc.VerifiedFunction) void {
+    // 1. Fixed-point soundness proof for `can_elide_active_frame`:
+    //    `opMayWriteManagedRefStatic` excludes `call_direct`/`call_hot`/`call_host`/`host_call`,
+    //    so a pure-looking wrapper calling a ref-returning function MUST keep an `ActiveRegFrame`
+    //    for `promoteSlotToRef` (never `NO_ACTIVE_FRAME`).
+    for (functions) |*f| {
+        var ok = f.predecoded.is_pure_scalar_frame;
+        if (ok) {
+            for (f.unfused_ops) |uins| {
+                const u_op: bc.Op = @enumFromInt(uins.op);
+                switch (u_op) {
+                    .call_host, .host_call, .call_indirect, .call_vtable, .call_method, .byte_view_new => {
+                        ok = false;
+                        break;
+                    },
+                    .call_direct, .call_hot => {
+                        if (uins.imm32 < 0 or @as(usize, @intCast(uins.imm32)) >= functions.len) {
+                            ok = false;
+                            break;
+                        }
+                    },
+                    else => {},
+                }
+            }
+        }
+        f.predecoded.can_elide_active_frame = ok;
+    }
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (functions) |*f| {
+            if (!f.predecoded.can_elide_active_frame) continue;
+            for (f.unfused_ops) |uins| {
+                const u_op: bc.Op = @enumFromInt(uins.op);
+                if (u_op == .call_direct or u_op == .call_hot) {
+                    const tidx: usize = @intCast(uins.imm32);
+                    if (!functions[tidx].predecoded.can_elide_active_frame) {
+                        f.predecoded.can_elide_active_frame = false;
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     var running_ic_base: u32 = 0;
     for (functions) |*f| {
         const fn_ic_base = running_ic_base;
