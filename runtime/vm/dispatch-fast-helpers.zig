@@ -112,6 +112,12 @@ pub inline fn writeRefKeepTag(vals: [*]u64, tags: [*]ValTag, dst: usize, tag: Va
     tags[dst] = tag;
 }
 
+pub inline fn isManagedRefTagFast(tag: ValTag) bool {
+    @setRuntimeSafety(false);
+    const tb: u8 = @intFromEnum(tag);
+    return ((@as(u32, 0xC3E0) >> @as(u5, @truncate(tb))) & 1) != 0;
+}
+
 pub inline fn readObjTypeIdFast(obj: *const gc_mod.GcObject) u64 {
     @setRuntimeSafety(false);
     const w0 = obj.id;
@@ -273,6 +279,7 @@ pub inline fn evalStrictEqRegs(vals: [*]u64, tags: [*]ValTag, a: usize, b: usize
 /// Zero-call leaf strict equality: returns `null` ONLY when two distinct non-null `.string` pointers
 /// require content comparison (`stringEquals`), keeping hot leaf handlers 100% free of `callq`!
 pub inline fn evalStrictEqLeaf(vals: [*]u64, tags: [*]ValTag, a: usize, b: usize, is_ne: bool) ?bool {
+    @setEvalBranchQuota(10_000);
     @setRuntimeSafety(false);
     const tl = tags[a];
     const tr = tags[b];
@@ -628,16 +635,28 @@ pub inline fn execSuperSpanGetAddIcLeaf(array_ics: [*]const u8, vals: [*]u64, ta
 }
 
 /// Zero-call leaf fast path for `super_field_get_ic_arith` (210).
-pub inline fn execSuperFieldGetIcArithLeaf(vals: [*]u64, tags: [*]ValTag, s16: PredecodedInst) bool {
+pub inline fn execSuperFieldGetIcArithLeaf(mod: *const bc.VerifiedModule, vals: [*]u64, tags: [*]ValTag, s16: PredecodedInst) bool {
     @setRuntimeSafety(false);
-    if (!tags[s16.a].isManagedRef()) return false;
+    if (!isManagedRefTagFast(tags[s16.a])) return false;
     const obj = ptrFromRaw(vals[s16.a]) orelse return false;
-    if (obj.isCompact()) return false;
     const fidx: usize = @intCast(s16.imm32);
-    if (obj.kind != .class_instance or 1 + 2 * fidx + 1 >= obj.scalars.len) return false;
-    const sp = objFixedScalarsConst(obj);
-    const rt: u8 = @truncate(sp[1 + 2 * fidx]);
-    const fraw = sp[1 + 2 * fidx + 1];
+    var rt: u8 = 0;
+    var fraw: u64 = 0;
+    if (obj.isCompact()) {
+        if (!obj.isCompact8()) return false;
+        const desc = mod.findCompactClassDesc(obj.asCompact8Const().type_id) orelse return false;
+        if (fidx >= desc.fields.len) return false;
+        const fm = desc.fields[fidx];
+        if (fm.is_edge != 0) return false;
+        const p: [*]align(8) const u64 = @ptrCast(@alignCast(obj));
+        rt = @intFromEnum(fm.static_tag);
+        fraw = p[fm.word_offset];
+    } else {
+        if (obj.kind != .class_instance or 1 + 2 * fidx + 1 >= obj.scalars.len) return false;
+        const sp = objFixedScalarsConst(obj);
+        rt = @truncate(sp[1 + 2 * fidx]);
+        fraw = sp[1 + 2 * fidx + 1];
+    }
     const has_imm = ((s16.extra >> 24) & 1) != 0;
     const ak: ArithKind = @enumFromInt(@as(u8, @truncate((s16.extra >> 8) & 0xFF)));
     const lhs_is_field = ((s16.extra >> 16) & 1) != 0;
@@ -686,16 +705,29 @@ pub inline fn execSuperFieldGetIcArithLeaf(vals: [*]u64, tags: [*]ValTag, s16: P
 }
 
 /// Zero-call leaf fast path for `super_field_inc_ic` (211).
-pub inline fn execSuperFieldIncIcLeaf(vals: [*]u64, tags: [*]ValTag, s16: PredecodedInst) bool {
+pub inline fn execSuperFieldIncIcLeaf(mod: *const bc.VerifiedModule, vals: [*]u64, tags: [*]ValTag, s16: PredecodedInst) bool {
     @setRuntimeSafety(false);
-    if (!tags[s16.a].isManagedRef()) return false;
+    if (!isManagedRefTagFast(tags[s16.a])) return false;
     const obj = ptrFromRaw(vals[s16.a]) orelse return false;
-    if (obj.isCompact()) return false;
     const fidx: usize = @intCast(s16.imm32);
-    if (obj.kind != .class_instance or 1 + 2 * fidx + 1 >= obj.scalars.len) return false;
-    const sp = objFixedScalarsMut(obj);
-    const rt: u8 = @truncate(sp[1 + 2 * fidx]);
-    const fraw = sp[1 + 2 * fidx + 1];
+    var slot_ptr: *u64 = undefined;
+    var rt: u8 = 0;
+    if (obj.isCompact()) {
+        if (!obj.isCompact8()) return false;
+        const desc = mod.findCompactClassDesc(obj.asCompact8Const().type_id) orelse return false;
+        if (fidx >= desc.fields.len) return false;
+        const fm = desc.fields[fidx];
+        if (fm.is_edge != 0) return false;
+        const p: [*]align(8) u64 = @ptrCast(@alignCast(obj));
+        rt = @intFromEnum(fm.static_tag);
+        slot_ptr = &p[fm.word_offset];
+    } else {
+        if (obj.kind != .class_instance or 1 + 2 * fidx + 1 >= obj.scalars.len) return false;
+        const sp = objFixedScalarsMut(obj);
+        rt = @truncate(sp[1 + 2 * fidx]);
+        slot_ptr = &sp[1 + 2 * fidx + 1];
+    }
+    const fraw = slot_ptr.*;
     const has_imm = ((s16.extra >> 24) & 1) != 0;
     const ak: ArithKind = @enumFromInt(@as(u8, @truncate((s16.extra >> 16) & 0xFF)));
     if (has_imm) {
@@ -705,7 +737,7 @@ pub inline fn execSuperFieldIncIcLeaf(vals: [*]u64, tags: [*]ValTag, s16: Predec
             const res: i32 = if (ak == .sub_i32) (fv -% ov) else (fv +% ov);
             const bits: u64 = @as(u32, @bitCast(res));
             if (s16.dst != 0xFFFF) writeDyn(vals, tags, s16.dst, .i32, bits);
-            sp[1 + 2 * fidx + 1] = bits;
+            slot_ptr.* = bits;
             return true;
         }
         return false;
@@ -722,7 +754,7 @@ pub inline fn execSuperFieldIncIcLeaf(vals: [*]u64, tags: [*]ValTag, s16: Predec
         };
         const bits: u64 = @as(u32, @bitCast(res));
         if (s16.dst != 0xFFFF) writeDyn(vals, tags, s16.dst, .i32, bits);
-        sp[1 + 2 * fidx + 1] = bits;
+        slot_ptr.* = bits;
         return true;
     }
     if (rt == @intFromEnum(ValTag.f64) and otag == .f64) {
@@ -737,7 +769,7 @@ pub inline fn execSuperFieldIncIcLeaf(vals: [*]u64, tags: [*]ValTag, s16: Predec
         };
         const bits: u64 = if (res != res) types.CANON_NAN_F64 else @bitCast(res);
         if (s16.dst != 0xFFFF) writeDyn(vals, tags, s16.dst, .f64, bits);
-        sp[1 + 2 * fidx + 1] = bits;
+        slot_ptr.* = bits;
         return true;
     }
     return false;
@@ -1619,8 +1651,16 @@ pub inline fn execMacroVecMathFast(vals: [*]u64, tags: [*]ValTag, ins: Predecode
     return true;
 }
 
-inline fn readObjScalarFast(obj: *gc_mod.GcObject, fidx: usize) ?TypedVal {
-    if (obj.isCompact()) return null;
+inline fn readObjScalarFast(mod: *const bc.VerifiedModule, obj: *gc_mod.GcObject, fidx: usize) ?TypedVal {
+    if (obj.isCompact()) {
+        if (!obj.isCompact8()) return null;
+        const desc = mod.findCompactClassDesc(obj.asCompact8Const().type_id) orelse return null;
+        if (fidx >= desc.fields.len) return TypedVal.undef();
+        const fm = desc.fields[fidx];
+        if (fm.is_edge != 0) return null;
+        const p: [*]align(8) const u64 = @ptrCast(@alignCast(obj));
+        return .{ .tag = fm.static_tag, .payload = p[fm.word_offset] };
+    }
     if (1 + 2 * fidx + 1 >= obj.scalars.len) return TypedVal.undef();
     const sp: [*]const u64 = if (obj.kind == .class_instance) objFixedScalarsConst(obj) else obj.scalars.ptr;
     const raw_tag: u8 = @truncate(sp[1 + 2 * fidx]);
@@ -1629,67 +1669,85 @@ inline fn readObjScalarFast(obj: *gc_mod.GcObject, fidx: usize) ?TypedVal {
     return .{ .tag = tag, .payload = sp[1 + 2 * fidx + 1] };
 }
 
-pub inline fn execMacroFieldIcFast(self: *VmInstance, vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) bool {
+pub inline fn execMacroFieldIcFast(self: *VmInstance, mod: *const bc.VerifiedModule, vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) bool {
     @setRuntimeSafety(false);
-    if (!tags[ins.a].isManagedRef()) return false;
+    if (!isManagedRefTagFast(tags[ins.a])) return false;
     const obj = ptrFromRaw(vals[ins.a]) orelse return false;
-    if (obj.isCompact()) return false;
+    if (obj.isCompact() and !obj.isCompact8()) return false;
     const sub: bc.MacroFieldIc = @enumFromInt(bc.unpackMacroSub(ins.imm32));
     switch (sub) {
         .field_get_i32_add => {
-            const f0 = readObjScalarFast(obj, bc.unpackMacroRegC(ins.imm32)) orelse return false;
+            const f0 = readObjScalarFast(mod, obj, bc.unpackMacroRegC(ins.imm32)) orelse return false;
             writeDyn(vals, tags, ins.dst, .i32, @as(u32, @bitCast(f0.asI32() +% rI32(vals, ins.b))));
         },
         .field_get_f32_add => {
-            const f0 = readObjScalarFast(obj, bc.unpackMacroRegC(ins.imm32)) orelse return false;
+            const f0 = readObjScalarFast(mod, obj, bc.unpackMacroRegC(ins.imm32)) orelse return false;
             writeDyn(vals, tags, ins.dst, .f32, numeric_ops.strictAddF32(f0.asF32(), rF32(vals, ins.b)));
         },
         .field_get_f64_add => {
-            const f0 = readObjScalarFast(obj, bc.unpackMacroRegC(ins.imm32)) orelse return false;
+            const f0 = readObjScalarFast(mod, obj, bc.unpackMacroRegC(ins.imm32)) orelse return false;
             writeDyn(vals, tags, ins.dst, .f64, numeric_ops.strictAddF64(f0.asF64(), rF64(vals, tags, ins.b)));
         },
         .field_add_i32_store => {
             const fidx: usize = bc.unpackMacroRegC(ins.imm32);
-            if (1 + 2 * fidx + 1 >= obj.scalars.len) return false;
-            const f0 = readObjScalarFast(obj, fidx) orelse return false;
+            const f0 = readObjScalarFast(mod, obj, fidx) orelse return false;
             const next_v = f0.asI32() +% rI32(vals, ins.b);
-            const sp: [*]u64 = if (obj.kind == .class_instance) objFixedScalarsMut(obj) else obj.scalars.ptr;
-            sp[1 + 2 * fidx] = @intFromEnum(ValTag.i32);
-            sp[1 + 2 * fidx + 1] = @as(u32, @bitCast(next_v));
-            if (fidx < obj.edges.len and obj.edges.ptr[fidx] != null) {
-                if (!canWriteEdgeLeaf(&self.rt.gc, obj, fidx, null)) return false;
-                obj.edges.ptr[fidx] = null;
+            if (obj.isCompact8()) {
+                const desc = mod.findCompactClassDesc(obj.asCompact8Const().type_id) orelse return false;
+                if (fidx >= desc.fields.len) return false;
+                const fm = desc.fields[fidx];
+                if (fm.is_edge != 0 or fm.static_tag != .i32) return false;
+                const p: [*]align(8) u64 = @ptrCast(@alignCast(obj));
+                p[fm.word_offset] = @as(u32, @bitCast(next_v));
+            } else {
+                if (1 + 2 * fidx + 1 >= obj.scalars.len) return false;
+                const sp: [*]u64 = if (obj.kind == .class_instance) objFixedScalarsMut(obj) else obj.scalars.ptr;
+                sp[1 + 2 * fidx] = @intFromEnum(ValTag.i32);
+                sp[1 + 2 * fidx + 1] = @as(u32, @bitCast(next_v));
+                if (fidx < obj.edges.len and obj.edges.ptr[fidx] != null) {
+                    if (!canWriteEdgeLeaf(&self.rt.gc, obj, fidx, null)) return false;
+                    obj.edges.ptr[fidx] = null;
+                }
             }
             if (ins.dst != 0xFFFF) writeDyn(vals, tags, ins.dst, .i32, @as(u32, @bitCast(next_v)));
         },
         .field_add_f32_store => {
             const fidx: usize = bc.unpackMacroRegC(ins.imm32);
-            if (1 + 2 * fidx + 1 >= obj.scalars.len) return false;
-            const f0 = readObjScalarFast(obj, fidx) orelse return false;
+            const f0 = readObjScalarFast(mod, obj, fidx) orelse return false;
             const next_bits = numeric_ops.strictAddF32(f0.asF32(), rF32(vals, ins.b));
-            const sp: [*]u64 = if (obj.kind == .class_instance) objFixedScalarsMut(obj) else obj.scalars.ptr;
-            sp[1 + 2 * fidx] = @intFromEnum(ValTag.f32);
-            sp[1 + 2 * fidx + 1] = next_bits;
-            if (fidx < obj.edges.len and obj.edges.ptr[fidx] != null) {
-                if (!canWriteEdgeLeaf(&self.rt.gc, obj, fidx, null)) return false;
-                obj.edges.ptr[fidx] = null;
+            if (obj.isCompact8()) {
+                const desc = mod.findCompactClassDesc(obj.asCompact8Const().type_id) orelse return false;
+                if (fidx >= desc.fields.len) return false;
+                const fm = desc.fields[fidx];
+                if (fm.is_edge != 0 or fm.static_tag != .f32) return false;
+                const p: [*]align(8) u64 = @ptrCast(@alignCast(obj));
+                p[fm.word_offset] = next_bits;
+            } else {
+                if (1 + 2 * fidx + 1 >= obj.scalars.len) return false;
+                const sp: [*]u64 = if (obj.kind == .class_instance) objFixedScalarsMut(obj) else obj.scalars.ptr;
+                sp[1 + 2 * fidx] = @intFromEnum(ValTag.f32);
+                sp[1 + 2 * fidx + 1] = next_bits;
+                if (fidx < obj.edges.len and obj.edges.ptr[fidx] != null) {
+                    if (!canWriteEdgeLeaf(&self.rt.gc, obj, fidx, null)) return false;
+                    obj.edges.ptr[fidx] = null;
+                }
             }
             if (ins.dst != 0xFFFF) writeDyn(vals, tags, ins.dst, .f32, next_bits);
         },
         .field_get2_add_i32 => {
-            const f0 = readObjScalarFast(obj, ins.b) orelse return false;
-            const f1 = readObjScalarFast(obj, bc.unpackMacroRegC(ins.imm32)) orelse return false;
+            const f0 = readObjScalarFast(mod, obj, ins.b) orelse return false;
+            const f1 = readObjScalarFast(mod, obj, bc.unpackMacroRegC(ins.imm32)) orelse return false;
             writeDyn(vals, tags, ins.dst, .i32, @as(u32, @bitCast(f0.asI32() +% f1.asI32())));
         },
         .field_get2_madd_f32 => {
-            const f0 = readObjScalarFast(obj, ins.b) orelse return false;
-            const f1 = readObjScalarFast(obj, bc.unpackMacroRegC(ins.imm32)) orelse return false;
+            const f0 = readObjScalarFast(mod, obj, ins.b) orelse return false;
+            const f1 = readObjScalarFast(mod, obj, bc.unpackMacroRegC(ins.imm32)) orelse return false;
             const mul_v = rF32(vals, bc.unpackMacroRegD(ins.imm32));
             writeDyn(vals, tags, ins.dst, .f32, numeric_ops.strictAddF32(@bitCast(numeric_ops.strictMulF32(f0.asF32(), mul_v)), f1.asF32()));
         },
         .field_get_mul_add_i32 => {
-            const f0 = readObjScalarFast(obj, bc.unpackMacroRegC(ins.imm32)) orelse return false;
-            const f1 = readObjScalarFast(obj, bc.unpackMacroRegD(ins.imm32)) orelse return false;
+            const f0 = readObjScalarFast(mod, obj, bc.unpackMacroRegC(ins.imm32)) orelse return false;
+            const f1 = readObjScalarFast(mod, obj, bc.unpackMacroRegD(ins.imm32)) orelse return false;
             writeDyn(vals, tags, ins.dst, .i32, @as(u32, @bitCast((f0.asI32() *% rI32(vals, ins.b)) +% f1.asI32())));
         },
     }
@@ -2306,14 +2364,23 @@ pub fn execEcsColSetFast(self: *VmInstance, vals: [*]u64, ins: PredecodedInst) b
     return true;
 }
 
-pub fn execSuperFieldGetIcArithFull(vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) bool {
-    if (!tags[ins.a].isManagedRef()) return false;
+pub fn execSuperFieldGetIcArithFull(mod: *const bc.VerifiedModule, vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) bool {
+    if (!isManagedRefTagFast(tags[ins.a])) return false;
     const obj = ptrFromRaw(vals[ins.a]) orelse return false;
-    if (obj.isCompact()) return false;
     const fidx: usize = @intCast(ins.imm32);
     var ftag: ValTag = .@"undefined";
     var fraw: u64 = 0;
-    if (1 + 2 * fidx + 1 < obj.scalars.len) {
+    if (obj.isCompact()) {
+        if (!obj.isCompact8()) return false;
+        const desc = mod.findCompactClassDesc(obj.asCompact8Const().type_id) orelse return false;
+        if (fidx < desc.fields.len) {
+            const fm = desc.fields[fidx];
+            if (fm.is_edge != 0) return false;
+            const p: [*]align(8) const u64 = @ptrCast(@alignCast(obj));
+            ftag = fm.static_tag;
+            fraw = p[fm.word_offset];
+        }
+    } else if (1 + 2 * fidx + 1 < obj.scalars.len) {
         const rt: u8 = @truncate(obj.scalars[1 + 2 * fidx]);
         ftag = if (rt <= 23) @enumFromInt(rt) else .@"undefined";
         if (ftag.isManagedRef()) return false;
@@ -2330,21 +2397,33 @@ pub fn execSuperFieldGetIcArithFull(vals: [*]u64, tags: [*]ValTag, ins: Predecod
     return true;
 }
 
-pub fn execSuperFieldIncIcFull(self: *VmInstance, vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) bool {
-    if (!tags[ins.a].isManagedRef()) return false;
+pub fn execSuperFieldIncIcFull(self: *VmInstance, mod: *const bc.VerifiedModule, vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) bool {
+    if (!isManagedRefTagFast(tags[ins.a])) return false;
     const obj = ptrFromRaw(vals[ins.a]) orelse return false;
-    if (obj.isCompact()) return false;
     const fidx: usize = @intCast(ins.imm32);
-    if (1 + 2 * fidx + 1 >= obj.scalars.len) return false;
-    const rt: u8 = @truncate(obj.scalars[1 + 2 * fidx]);
-    const ftag: ValTag = if (rt <= 23) @enumFromInt(rt) else .@"undefined";
-    if (ftag.isManagedRef()) return false;
-    const fraw = obj.scalars[1 + 2 * fidx + 1];
     const has_imm = ((ins.extra >> 24) & 1) != 0;
     const otag: ValTag = if (has_imm) .i32 else tags[ins.b];
     if (otag.isManagedRef()) return false;
     const oraw: u64 = if (has_imm) @as(u32, @bitCast(@as(i32, @as(i16, @bitCast(ins.b))))) else vals[ins.b];
     const ak: ArithKind = @enumFromInt(@as(u8, @truncate((ins.extra >> 16) & 0xFF)));
+    if (obj.isCompact()) {
+        if (!obj.isCompact8()) return false;
+        const desc = mod.findCompactClassDesc(obj.asCompact8Const().type_id) orelse return false;
+        if (fidx >= desc.fields.len) return false;
+        const fm = desc.fields[fidx];
+        if (fm.is_edge != 0) return false;
+        const p: [*]align(8) u64 = @ptrCast(@alignCast(obj));
+        const res = evalSuperArithBits(ak, fm.static_tag, p[fm.word_offset], otag, oraw);
+        if (res.tag != fm.static_tag) return false;
+        if (ins.dst != 0xFFFF) writeDyn(vals, tags, ins.dst, res.tag, res.bits);
+        p[fm.word_offset] = res.bits;
+        return true;
+    }
+    if (1 + 2 * fidx + 1 >= obj.scalars.len) return false;
+    const rt: u8 = @truncate(obj.scalars[1 + 2 * fidx]);
+    const ftag: ValTag = if (rt <= 23) @enumFromInt(rt) else .@"undefined";
+    if (ftag.isManagedRef()) return false;
+    const fraw = obj.scalars[1 + 2 * fidx + 1];
     const res = evalSuperArithBits(ak, ftag, fraw, otag, oraw);
     if (ins.dst != 0xFFFF) writeDyn(vals, tags, ins.dst, res.tag, res.bits);
     obj.scalars[1 + 2 * fidx] = @intFromEnum(res.tag);

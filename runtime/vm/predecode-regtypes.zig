@@ -82,6 +82,56 @@ pub const OP_FIELD_SET_COMPACT_SCALAR: u8 = 130;
 pub const OP_FIELD_SET_COMPACT_REF: u8 = 131;
 pub const OP_CALL_INTRA_SCALAR_FAST: u8 = 132;
 
+// Wave V2A sidecar-free `Inst8` superinstructions & strict zero-FMA float opcodes
+// (skip 157 = hot `Op.str_view_byte_at`; colliding canonical ops map to `OP_COLD_SIDECAR`).
+pub const OP_ADD_I32_IMM_SS: u8 = 133;
+pub const OP_SUB_I32_IMM_SS: u8 = 134;
+pub const OP_MUL_I32_IMM_SS: u8 = 139;
+pub const OP_BR_IF_LT_I32_FAST: u8 = 140;
+pub const OP_BR_IF_LE_I32_FAST: u8 = 141;
+pub const OP_BR_IF_EQ_I32_FAST: u8 = 142;
+pub const OP_BR_IF_NE_I32_FAST: u8 = 143;
+pub const OP_FUEL_BR_IF_LT_I32_FAST: u8 = 144;
+pub const OP_FUEL_BR_IF_LE_I32_FAST: u8 = 148;
+pub const OP_FUEL_BR_IF_EQ_I32_FAST: u8 = 149;
+pub const OP_FUEL_BR_IF_NE_I32_FAST: u8 = 150;
+pub const OP_FOR_INC_STRIDE_LT_I32_SS: u8 = 151;
+pub const OP_FUEL_FOR_INC_STRIDE_LT_I32_SS: u8 = 152;
+pub const OP_FMUL_FADD_F64_SS: u8 = 153;
+pub const OP_FMUL_FSUB_F64_SS: u8 = 154;
+pub const OP_FMUL_FADD_F32_SS: u8 = 155;
+pub const OP_FMUL_FSUB_F32_SS: u8 = 156;
+pub const OP_BR_IF_LT_F64_SS: u8 = 158;
+pub const OP_BR_IF_NLT_F64_SS: u8 = 159;
+pub const OP_FUEL_BR_IF_LT_F64_SS: u8 = 160;
+pub const OP_FUEL_BR_IF_NLT_F64_SS: u8 = 161;
+pub const OP_BR_IF_LT_F32_SS: u8 = 162;
+pub const OP_BR_IF_NLT_F32_SS: u8 = 163;
+pub const OP_FUEL_BR_IF_LT_F32_SS: u8 = 164;
+pub const OP_BR_IF_LT_U32_FAST: u8 = 183;
+pub const OP_BR_IF_LE_U32_FAST: u8 = 184;
+pub const OP_FUEL_BR_IF_LT_U32_FAST: u8 = 185;
+pub const OP_FUEL_BR_IF_LE_U32_FAST: u8 = 186;
+pub const OP_BR_IF_LE_F64_SS: u8 = 187;
+pub const OP_BR_IF_NLE_F64_SS: u8 = 188;
+pub const OP_FUEL_BR_IF_LE_F64_SS: u8 = 189;
+pub const OP_FUEL_BR_IF_NLE_F64_SS: u8 = 190;
+pub const OP_BR_IF_LE_F32_SS: u8 = 191;
+pub const OP_BR_IF_NLE_F32_SS: u8 = 192;
+pub const OP_FUEL_BR_IF_LE_F32_SS: u8 = 193;
+pub const OP_FUEL_BR_IF_NLE_F32_SS: u8 = 194;
+pub const OP_FUEL_BR_IF_NLT_F32_SS: u8 = 195;
+
+/// True iff `opc` is reused inside `inst8_stream` for an internal alias whose colliding canonical
+/// `bc.Op` must be redirected to `OP_COLD_SIDECAR` before internal `inst8` rewrites run.
+pub inline fn isInternalInst8Alias(opc: u8) bool {
+    return (opc >= 126 and opc <= 134) or
+        (opc >= 139 and opc <= 144) or
+        (opc >= 148 and opc <= 156) or
+        (opc >= 158 and opc <= 164) or
+        (opc >= 183 and opc <= 195);
+}
+
 /// Single source of truth for dedicated `DISPATCH_TABLE` hot leaf handlers in `Inst8.op` space.
 /// All non-hot opcodes are rewritten to `OP_COLD_SIDECAR` (212) inside `inst8_stream`, keeping
 /// `side16_base[pc].op` intact and unlocking 60+ `u8` slots for specialized hot handlers.
@@ -140,6 +190,43 @@ pub fn isHotInst8Opcode(comptime opc: u8) bool {
         OP_FIELD_SET_COMPACT_SCALAR,
         OP_FIELD_SET_COMPACT_REF,
         OP_CALL_INTRA_SCALAR_FAST,
+        OP_ADD_I32_IMM_SS,
+        OP_SUB_I32_IMM_SS,
+        OP_MUL_I32_IMM_SS,
+        OP_BR_IF_LT_I32_FAST,
+        OP_BR_IF_LE_I32_FAST,
+        OP_BR_IF_EQ_I32_FAST,
+        OP_BR_IF_NE_I32_FAST,
+        OP_FUEL_BR_IF_LT_I32_FAST,
+        OP_FUEL_BR_IF_LE_I32_FAST,
+        OP_FUEL_BR_IF_EQ_I32_FAST,
+        OP_FUEL_BR_IF_NE_I32_FAST,
+        OP_FOR_INC_STRIDE_LT_I32_SS,
+        OP_FUEL_FOR_INC_STRIDE_LT_I32_SS,
+        OP_FMUL_FADD_F64_SS,
+        OP_FMUL_FSUB_F64_SS,
+        OP_FMUL_FADD_F32_SS,
+        OP_FMUL_FSUB_F32_SS,
+        OP_BR_IF_LT_F64_SS,
+        OP_BR_IF_NLT_F64_SS,
+        OP_FUEL_BR_IF_LT_F64_SS,
+        OP_FUEL_BR_IF_NLT_F64_SS,
+        OP_BR_IF_LT_F32_SS,
+        OP_BR_IF_NLT_F32_SS,
+        OP_FUEL_BR_IF_LT_F32_SS,
+        OP_BR_IF_LT_U32_FAST,
+        OP_BR_IF_LE_U32_FAST,
+        OP_FUEL_BR_IF_LT_U32_FAST,
+        OP_FUEL_BR_IF_LE_U32_FAST,
+        OP_BR_IF_LE_F64_SS,
+        OP_BR_IF_NLE_F64_SS,
+        OP_FUEL_BR_IF_LE_F64_SS,
+        OP_FUEL_BR_IF_NLE_F64_SS,
+        OP_BR_IF_LE_F32_SS,
+        OP_BR_IF_NLE_F32_SS,
+        OP_FUEL_BR_IF_LE_F32_SS,
+        OP_FUEL_BR_IF_NLE_F32_SS,
+        OP_FUEL_BR_IF_NLT_F32_SS,
         @intFromEnum(Op.nop),
         @intFromEnum(Op.fuel),
         @intFromEnum(Op.const_i32),
@@ -182,8 +269,6 @@ pub fn isHotInst8Opcode(comptime opc: u8) bool {
         @intFromEnum(Op.super_sub_mul_i32_imm),
         @intFromEnum(Op.super_local_arith_mov),
         @intFromEnum(Op.super_br_if_lt_i32),
-        @intFromEnum(Op.super_br_if_cmp_i32),
-        @intFromEnum(Op.super_fuel_br_if_cmp),
         @intFromEnum(Op.guard_fn_id),
         @intFromEnum(Op.guard_shape),
         @intFromEnum(Op.call_hot),
@@ -216,7 +301,6 @@ pub fn isHotInst8Opcode(comptime opc: u8) bool {
         @intFromEnum(Op.macro_arith_f32),
         @intFromEnum(Op.macro_arith_f64),
         @intFromEnum(Op.macro_vec_math),
-        @intFromEnum(Op.macro_field_ic),
         @intFromEnum(Op.macro_array_span),
         @intFromEnum(Op.vec_op),
         @intFromEnum(Op.vec_field_get),
@@ -938,7 +1022,7 @@ pub fn splitPolymorphicScalarWebs(
     ref_reg_mask: u64,
 ) bc.VerifyError!void {
     const n = unfused.len;
-    if (n == 0 or n > 2048 or reg_count.* >= bc.MAX_REGS or param_count >= reg_count.*) return;
+    if (n == 0 or n > bc.MAX_OPS_PER_FN or reg_count.* >= bc.MAX_REGS or param_count >= reg_count.*) return;
     if (reg_count.* > 255) compactUnusedHighRegs(unfused, param_count, reg_count);
     const split_reg_cap: u16 = if (reg_count.* <= 255) 255 else bc.MAX_REGS;
 
@@ -1190,6 +1274,88 @@ pub fn splitPolymorphicScalarWebs(
                     split_any_in_round = true;
                 }
             } else {
+                // Unobservable `const_undef rX` typed-zero specialization on single-scalar-tag webs (`rX >= param_count`).
+                for (0..d_len) |di| {
+                    const d_pc_u = def_pcs.items[di];
+                    const d_ins = unfused[d_pc_u];
+                    if (d_ins.op != @intFromEnum(Op.const_undef) or d_ins.dst != r) continue;
+                    const u_root = ufFind(parent.items, @intCast(di));
+                    if (u_root == entry_root) continue;
+                    var inferred_tag: ?ValTag = null;
+                    var all_other_same_scalar = true;
+                    var other_cnt: usize = 0;
+                    for (def_pcs.items, 0..) |od_pc, odi| {
+                        if (ufFind(parent.items, @intCast(odi)) != u_root) continue;
+                        const oins = unfused[od_pc];
+                        if (oins.op == @intFromEnum(Op.const_undef) and oins.dst == r) continue;
+                        if (oins.op == @intFromEnum(Op.mov) and oins.a == r) continue;
+                        if (inferDefScalarTag(oins, r, &span_elem_tags, &prelim)) |st| {
+                            if (st != .i32 and st != .u32 and st != .bool and st != .f32) {
+                                all_other_same_scalar = false;
+                                break;
+                            }
+                            if (inferred_tag) |prev_t| {
+                                if (prev_t != st) {
+                                    all_other_same_scalar = false;
+                                    break;
+                                }
+                            } else {
+                                inferred_tag = st;
+                            }
+                            other_cnt += 1;
+                        } else {
+                            all_other_same_scalar = false;
+                            break;
+                        }
+                    }
+                    if (!all_other_same_scalar or other_cnt == 0 or inferred_tag == null) continue;
+                    const t_zero = inferred_tag.?;
+                    var undef_observable = false;
+                    @memset(visited, false);
+                    work.clearRetainingCapacity();
+                    try enqueueNormalSuccs(allocator, unfused, d_pc_u, visited, &work);
+                    while (work.pop()) |p| {
+                        const p_ins = unfused[p];
+                        if (predecode.opReadsReg(p_ins, r)) {
+                            const pop: Op = @enumFromInt(p_ins.op);
+                            const safe_zero_read = switch (pop) {
+                                .add_i32, .sub_i32, .mul_i32, .div_i32, .rem_i32, .div_u32, .rem_u32, .neg_i32,
+                                .bit_and, .bit_or, .bit_xor, .bit_not, .shl_i32, .shr_i32, .ushr_i32,
+                                .lt_i32, .le_i32, .gt_i32, .ge_i32, .lt_u32, .le_u32, .gt_u32, .ge_u32,
+                                .add_f32, .sub_f32, .mul_f32, .div_f32, .neg_f32, .lt_f32, .le_f32, .gt_f32, .ge_f32,
+                                .cond_br, .bool_not, .int_wrap,
+                                => true,
+                                else => false,
+                            };
+                            if (!safe_zero_read) {
+                                undef_observable = true;
+                                break;
+                            }
+                        }
+                        if (predecode.opCanThrow(@enumFromInt(p_ins.op))) {
+                            if (predecode.findHandlerForPc(handlers, p)) |hpc| {
+                                if (hpc < n and !visited[hpc]) {
+                                    undef_observable = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (predecode.opKillsRegOnNormalFlow(p_ins, r)) continue;
+                        try enqueueNormalSuccs(allocator, unfused, p, visited, &work);
+                    }
+                    if (!undef_observable) {
+                        unfused[d_pc_u].op = switch (t_zero) {
+                            .i32 => @intFromEnum(Op.const_i32),
+                            .u32 => @intFromEnum(Op.const_u32),
+                            .bool => @intFromEnum(Op.const_bool),
+                            .f32 => @intFromEnum(Op.const_f32),
+                            else => unreachable,
+                        };
+                        unfused[d_pc_u].imm32 = 0;
+                        split_any_in_round = true;
+                    }
+                }
+
                 var must_vacate_r = in_ref_mask or entry_has_use;
                 if (!must_vacate_r) {
                     for (0..d_len) |di| {
@@ -1239,6 +1405,111 @@ pub fn splitPolymorphicScalarWebs(
                 if (target_r != 0xFFFF and target_r != r) {
                     unfused[d_pc].dst = target_r;
                 }
+            }
+        }
+        // Relocate contiguous single-call-site argument spans `[arg_base .. arg_base + argc)` when
+        // pinned call sites collide on overlapping windows and `reg_count + argc <= split_reg_cap`.
+        if (!split_any_in_round and reg_count.* < split_reg_cap) {
+            const cur_r2: usize = reg_count.*;
+            var call_pc: usize = 0;
+            while (call_pc < n and reg_count.* < split_reg_cap) : (call_pc += 1) {
+                const c_ins = unfused[call_pc];
+                const cop: Op = @enumFromInt(c_ins.op);
+                if (cop != .call_direct and cop != .call_method and cop != .call_hot and cop != .call_vtable and cop != .call_host) continue;
+                const ab: usize = c_ins.a;
+                const ac: usize = c_ins.b;
+                if (ac == 0 or ac > 16 or ab < param_count or ab + ac > cur_r2) continue;
+                if (@as(usize, reg_count.*) + ac > split_reg_cap) continue;
+                var has_conflict = false;
+                for (ab..ab + ac) |ar| {
+                    if (ar < prelim.entry_tags.len and !prelim.is_static_scalar.isSet(ar)) {
+                        has_conflict = true;
+                        break;
+                    }
+                }
+                if (!has_conflict) continue;
+
+                // Collect unique immediate reaching defs strictly feeding this single call site (no other reads or kills in between).
+                var def_for_slot = [_]usize{std.math.maxInt(usize)} ** 16;
+                var can_reloc = true;
+                for (0..ac) |k| {
+                    const slot_r: u16 = @intCast(ab + k);
+                    if (ref_info.mask.isSet(slot_r)) {
+                        // Allow relocating only non-pinned non-ref-mask scalar-conflict slots cleanly.
+                    }
+                    var scan = call_pc;
+                    var found_def = false;
+                    var steps: usize = 0;
+                    while (scan > 0 and steps < 24) : (steps += 1) {
+                        scan -= 1;
+                        const s_ins = unfused[scan];
+                        const s_op: Op = @enumFromInt(s_ins.op);
+                        if (s_op == .br or s_op == .cond_br or s_op == .ret or s_op == .throw_exc or
+                            s_op == .call_direct or s_op == .call_method or s_op == .call_hot or s_op == .call_vtable or
+                            s_op == .call_host or s_op == .call_indirect or s_op == .guard_fn_id or s_op == .guard_shape or
+                            s_op == .macro_branch_loop or s_op == .host_call or s_op == .unreachable_trap) break;
+                        if (predecode.opCanThrow(s_op) and predecode.findHandlerForPc(handlers, scan) != null) break;
+                        if (predecode.opReadsReg(s_ins, slot_r)) {
+                            can_reloc = false;
+                            break;
+                        }
+                        if (predecode.opKillsRegOnNormalFlow(s_ins, slot_r)) {
+                            if (isOpDefPinnedForReg(s_ins, slot_r)) {
+                                can_reloc = false;
+                            } else {
+                                // Confirm `slot_r` is dead immediately after `call_pc` AND on any exception handler
+                                // reachable if `call_pc` throws (note `c_ins.dst` is not written when `call_pc` throws).
+                                var dead_after = try predecode.isRegDeadAfter(allocator, unfused, handlers, call_pc + 1, slot_r);
+                                if (dead_after) {
+                                    if (predecode.findHandlerForPc(handlers, call_pc)) |hpc| {
+                                        dead_after = try predecode.isRegDeadAfter(allocator, unfused, handlers, hpc, slot_r);
+                                    }
+                                }
+                                // Ensure `scan` is not jumped over by any branch/guard/macro_branch_loop/handler target in `(scan .. call_pc]`.
+                                var any_tgt = false;
+                                if (dead_after) {
+                                    for (unfused) |tj| {
+                                        const top: Op = @enumFromInt(tj.op);
+                                        if ((top == .br or top == .cond_br) and tj.imm32 > @as(i32, @intCast(scan)) and tj.imm32 <= @as(i32, @intCast(call_pc))) {
+                                            any_tgt = true;
+                                            break;
+                                        }
+                                        if ((top == .guard_fn_id or top == .guard_shape or top == .macro_branch_loop) and tj.dst > scan and tj.dst <= call_pc) {
+                                            any_tgt = true;
+                                            break;
+                                        }
+                                    }
+                                    for (handlers) |h| {
+                                        if (h.handler_pc > scan and h.handler_pc <= call_pc) {
+                                            any_tgt = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (dead_after and !any_tgt and s_ins.dst == slot_r) {
+                                    def_for_slot[k] = scan;
+                                    found_def = true;
+                                } else {
+                                    can_reloc = false;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    if (!can_reloc or !found_def) {
+                        can_reloc = false;
+                        break;
+                    }
+                }
+                if (!can_reloc) continue;
+                const fresh_base = reg_count.*;
+                reg_count.* += @intCast(ac);
+                for (0..ac) |k| {
+                    unfused[def_for_slot[k]].dst = fresh_base + @as(u16, @intCast(k));
+                }
+                unfused[call_pc].a = fresh_base;
+                split_any_in_round = true;
+                break;
             }
         }
         if (!split_any_in_round) break;
@@ -1966,16 +2237,21 @@ pub fn specializeFusedStream(
                 if (ok) ins.op = OP_SUPER_LOCAL_ARITH_MOV_SS;
             },
             .super_for_inc_lt_backedge => {
-                const is_u32 = ((ins.extra >> 30) & 1) != 0;
-                if ((is_u32 and isStaticTag(info, ins.dst, .u32)) or (!is_u32 and isStaticTag(info, ins.dst, .i32))) {
-                    const is_gt = ((ins.extra >> 31) & 1) != 0;
-                    const is_le = ((ins.extra >> 14) & 1) != 0;
-                    const has_fuel = ((ins.extra >> 15) & 1) != 0;
-                    const exit_pc: usize = (ins.extra >> 16) & 0x3FFF;
-                    if (!is_u32 and !is_gt and !is_le and has_fuel and ins.b == 1 and exit_pc == fpc + 1) {
-                        ins.op = OP_SUPER_FOR_INC1_LT_I32_SS;
-                    } else {
-                        ins.op = OP_SUPER_FOR_INC_LT_BACKEDGE_SS;
+                if ((@as(u32, @bitCast(ins.imm32)) & super_mod.STRIDE_REG_BIT) != 0) {
+                    // Stride-register loop stays `super_for_inc_lt_backedge` in `fused_stream`;
+                    // `predecode.zig` emits `OP_FOR_INC_STRIDE_LT_I32_SS` / `OP_FUEL_FOR_INC_STRIDE_LT_I32_SS` in `inst8_stream`.
+                } else {
+                    const is_u32 = ((ins.extra >> 30) & 1) != 0;
+                    if ((is_u32 and isStaticTag(info, ins.dst, .u32)) or (!is_u32 and isStaticTag(info, ins.dst, .i32))) {
+                        const is_gt = ((ins.extra >> 31) & 1) != 0;
+                        const is_le = ((ins.extra >> 14) & 1) != 0;
+                        const has_fuel = ((ins.extra >> 15) & 1) != 0;
+                        const exit_pc: usize = (ins.extra >> 16) & 0x3FFF;
+                        if (!is_u32 and !is_gt and !is_le and has_fuel and ins.b == 1 and exit_pc == fpc + 1) {
+                            ins.op = OP_SUPER_FOR_INC1_LT_I32_SS;
+                        } else {
+                            ins.op = OP_SUPER_FOR_INC_LT_BACKEDGE_SS;
+                        }
                     }
                 }
             },
