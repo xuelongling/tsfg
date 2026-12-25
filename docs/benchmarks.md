@@ -583,3 +583,108 @@ Historical `clang++ 22.1.6` reference on the same `AMD EPYC 9754` Win64 machine 
 - **4-profile parity (`dev-hotreload`, `release-patchable`, `release`, `release-lto`)**: **`22/22 PASS`**, exact 3-release `fuelConsumed`, single-step `r01-t-fuel` (`exactFuel` ok, `exactFuel - 1` traps), **`0` FMA**, **`0` `CompactObj8` `0x98`**.
 - **Explicit `--gc-stress`**: **`24/24 PASS`** bit-exact (`i32` + `fuelConsumed`) across all 22 `release-lto` executables plus `awfy-cd(10)` (`gcDelta=6 -> 4,726`, `i32=390`, `fuel=602350`) and `awfy-deltablue(500)` (`gcDelta=1,529 -> 4,555`, `i32=1624849`, `fuel=257338`).
 - **Contract & regression gates**: **`22/22` `Idio <= Orig (+10%)` PASS (`tsfg-aot-v2` + `tsfg-aot-avx2`)**, **`20/20` `--assert-opt-goals` PASS (`aotTotal: 0`, `vmTotal: 45`)**, **`38/38` E2E test files PASS** (5 affected suites re-verified **`19/19 PASS`** post-fix), Redline 1 (zero governed diffs / zero unregistered sources), Redline 2 (zero `LLVMipo`), Redline 3 (Round 11 section byte-exact `9,798 B`, SHA-256 `10559884f5eb31ea70e3b62ca59a125cde7765e3019953b4aabf4b5d946a795e`), and Redline 4 (`FastAotHeader` `+232/+240/+248` reserved, `totalFields: 35`).
+
+---
+
+## Wave V4 Refresh: Pure `tsfg-vm`, Opt-In Tier-0.5 W^X `--stencil` & Full 17-Target Ecosystem (`AMD EPYC 9754`, Windows x64, CPU-0 Pinned)
+
+- **Commit**: `7fed6ca8` (`swarm/vm-stencil` merged into `dev`, paired with Wave V3.5B `tsfgc` / `tsfg_core_ir.dll` from `75190246`; redline anchor `f864b3fd`).
+- **Methodology**: Locked single-core CPU-0 (`--pin-cpu 0`), `2` warmup + `7` measured runs (`suites-tsfg` 22 canonical workloads + `vec3d-trs-skinning`; `quickjs`/`v8-jitless`/`v8-jit`/`ts-v8-jit`/`jsc-jit` and `tsfg-aot-avx2-orig` on JS-compatible `Orig` `tests/bench/suites`). Pure G1 interpreters (`tsfg-vm-norm`, `tsfg-vm-nofuel`, `tsfg-vm-fast`, `0` executable memory allocations) are strictly separated from opt-in Tier-0.5 W^X `Copy-and-Patch` Stencil (`--stencil` / `TSFG_VM_STENCIL=1`, 2-phase `PAGE_READWRITE -> PAGE_EXECUTE_READ` + `FlushInstructionCache`, zero RWX).
+- **Headline Results**:
+  - **Pure G1 Interpreter (`tsfg-vm-fast`, zero JIT / zero `PROT_EXEC`)**: `GM22` dropped **`27.441 -> 18.017 ms` (`1.523x` vs V0 baseline; `1.72x` faster than `V8 --jitless` `31.022 ms`, `3.42x` faster than `QuickJS` `61.644 ms`)**; `GM21` **`19.500 ms`** (`1.083x` of `LuaJIT 2.1 -joff` `18.007 ms`).
+  - **Opt-In Tier-0.5 W^X Stencil (`tsfg-vm-fast --stencil`)**: **`GM21 = 16.595 ms` (`1.085x` faster than hand-written assembly `LuaJIT 2.1 -joff` `18.007 ms`!)**, **`GM22 = 15.501 ms` (`1.770x` vs V0 baseline `27.441 ms`, `1.162x` vs pure `tsfg-vm-fast`, `2.001x` faster than `V8 --jitless`, `3.977x` faster than `QuickJS`)**. Even fuel-metered **`tsfg-vm-norm --stencil` (`GM21 = 17.790 ms`)** beats `LuaJIT 2.1 -joff` (`18.007 ms`).
+  - **Native AOT (`tsfg-aot-avx2` strict R01 `Idio`)**: **`GM22 = 0.748 ms`** vs live `clang++ 22.1.6 -O2` **`0.885 ms` (`0.844x`)** and `clang++ -O3 -march=native` **`0.906 ms` (`0.825x`)**; `Idio <= Orig (+10%)` PASS.
+  - **Gates & Audits**: G1 PASS (redlines `5/5`, policy OK), G2 PASS (`runtime 1,313/1,313`, `tsfgc 51/51`, `0` leaks), G3 PASS (`22/22` checksum + exact `fuelConsumed` + exact `instructions` across `unfused`, `norm`, `nofuel`, `fast`, `norm --stencil`, `fast --stencil` + `vec3d-trs-skinning` `1023377803`), G4 PASS (`7/7` exact `fuel - 1` `r01-t-fuel` + `SourceSpan` across all 5 tiers), G5 PASS (`0` FMA in `tsfg-vm.exe` fast/safe + strict AOT `.obj`), G6 PASS (`500` rounds × 4 benches + `2` rounds `awfy-havlak` in both pure and `--stencil`), G7/E2E (`51/58` product suites pass, `0` V4 regressions; 7 non-zero suites are pre-existing SDK/platform/governed-table items), G8 PASS (**`0/0/0/0` `opt-goals`** across all 22 benches, L1i **`181` `DISPATCH_TABLE.run` handlers / `30,224 B` / `29.52 KiB <= 32,768 B`**, `0` `callq`, `0` stack spills).
+
+### V4-A. Multi-Target Category GeoMeans (ms — Lower Is Faster)
+
+| Target | GM22 | GM21 | `awfy-micro` (9) | `awfy-macro` (5) | `clbg` (3) | `game` (5 / 4 LJ) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `tsfg-vm-norm` (Pure G1, Fuel) | 20.080 | 21.761 | 16.086 | 23.460 | 26.121 | 21.879 |
+| `tsfg-vm-nofuel` (Pure G1, `--no-fuel`) | 20.055 | 21.741 | 16.077 | 23.474 | 25.896 | 21.882 |
+| `tsfg-vm-fast` (Pure G1, ReleaseFast) | 18.017 | 19.500 | 14.287 | 21.096 | 23.128 | 20.109 |
+| **`tsfg-vm-norm --stencil` (Opt-in W^X Tier-0.5, Fuel)** | 16.574 | 17.790 | 11.769 | 24.320 | 14.691 | 22.490 |
+| **`tsfg-vm-fast --stencil` (Opt-in W^X Tier-0.5)** | 15.501 | 16.595 | 11.242 | 21.772 | 14.038 | 20.884 |
+| `luajit-interp` (`-joff`, `n=21`) | — | 18.006 | 12.322 | 14.332 | 13.684 | 69.091 |
+| `v8-jitless` (`Orig`) | 31.021 | 33.053 | 23.378 | 18.563 | 35.772 | 79.195 |
+| `quickjs` (`Orig`) | 61.644 | 65.988 | 45.135 | 48.477 | 64.922 | 133.171 |
+| `jsc-jit` (`Orig`) | 3.937 | 3.948 | 3.881 | 5.152 | 3.255 | 3.463 |
+| `luajit-jit` (`n=21`) | — | 3.396 | 2.622 | 4.870 | 3.161 | 4.088 |
+| `ts-v8-jit` (`Orig`) | 1.861 | 2.058 | 1.726 | 1.879 | 3.054 | 1.570 |
+| `v8-jit` (`Orig`) | 1.823 | 2.015 | 1.717 | 1.749 | 3.006 | 1.569 |
+| `tsfg-aot-avx2` (`Orig`) | 1.471 | 1.624 | 1.055 | 1.557 | 1.515 | 2.482 |
+| `tsfg-aot-v2` (`Idio`) | 1.299 | 1.385 | 0.900 | 2.384 | 2.483 | 0.929 |
+| `cpp-o3-native` (`clang++ -O3`) | 0.906 | 1.002 | 0.658 | 1.248 | 2.025 | 0.721 |
+| `cpp-o2-v2` (`clang++ -O2`) | 0.885 | 0.978 | 0.604 | 1.254 | 2.041 | 0.753 |
+| `tsfg-aot-avx2-fastmath` (`@fast_math`) | 0.842 | 0.933 | 0.522 | 1.618 | 1.420 | 0.756 |
+| **`tsfg-aot-avx2` (`Idio`, strict R01)** | 0.748 | 0.824 | 0.482 | 1.295 | 1.177 | 0.723 |
+
+### V4-B. All 22 Workloads × Pure `tsfg-vm`, Tier-0.5 `--stencil` & Pure Interpreters (ms)
+
+| Benchmark | Checksum | `VM Norm` | `VM NoFuel` | `VM Fast` | `Norm --stencil` | `Fast --stencil` | `Pure / Stencil` | `LuaJIT -joff` | `StFast / LJ` | `V8 --jitless` | `QuickJS` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `awfy-bounce` | `13310` | 3.546 | 3.533 | 3.257 | 1.813 | **1.793** | `1.817x` | 4.853 | `0.369x` | 8.248 | 15.066 |
+| `awfy-cd` | `42` | 7.126 | 7.160 | 6.561 | 7.409 | **6.877** | `0.954x` | 3.469 | `1.983x` | 5.065 | 14.930 |
+| `awfy-deltablue` | `227449` | 3.318 | 3.313 | 2.995 | 3.569 | **3.200** | `0.936x` | 1.936 | `1.652x` | 2.822 | 6.534 |
+| `awfy-havlak` | `16055213` | 972.236 | 979.279 | 822.538 | 1010.921 | **855.563** | `0.961x` | 665.546 | `1.286x` | 940.734 | 3631.674 |
+| `awfy-json` | `2022701561` | 7.672 | 7.605 | 7.143 | 7.607 | **7.056** | `1.012x` | 5.626 | `1.254x` | 6.213 | 14.048 |
+| `awfy-list` | `100` | 7.897 | 7.716 | 6.852 | 6.865 | **6.537** | `1.048x` | 3.537 | `1.848x` | 4.940 | 11.789 |
+| `awfy-mandelbrot` | `191` | 325.042 | 324.736 | 273.427 | 152.353 | **154.326** | `1.772x` | 230.621 | `0.669x` | 722.101 | 1005.933 |
+| `awfy-nbody` | `-169085989` | 448.688 | 451.497 | 421.617 | 241.474 | **240.396** | `1.754x` | 473.094 | `0.508x` | 1383.346 | 1697.799 |
+| `awfy-permute` | `86600` | 12.916 | 13.046 | 11.436 | 13.378 | **11.881** | `0.962x` | 8.053 | `1.475x` | 14.738 | 25.091 |
+| `awfy-queens` | `10` | 5.293 | 5.359 | 4.371 | 4.356 | **4.259** | `1.026x` | 6.396 | `0.666x` | 9.481 | 17.265 |
+| `awfy-richards` | `729923` | 40.292 | 40.344 | 36.190 | 41.838 | **36.830** | `0.983x` | 24.044 | `1.532x` | 26.382 | 53.792 |
+| `awfy-sieve` | `6690` | 3.666 | 3.666 | 3.366 | 2.144 | **2.131** | `1.580x` | 1.926 | `1.107x` | 6.993 | 13.239 |
+| `awfy-storage` | `5461` | 1.924 | 1.913 | 1.790 | 2.030 | **1.841** | `0.973x` | 2.250 | `0.818x` | 2.445 | 12.005 |
+| `awfy-towers` | `81910` | 36.601 | 36.621 | 32.009 | 37.313 | **33.245** | `0.963x` | 15.660 | `2.123x` | 21.450 | 37.220 |
+| `clbg-binary-trees` | `4398` | 1.108 | 1.109 | 0.967 | 1.118 | **1.014** | `0.954x` | 0.376 | `2.695x` | 0.776 | 2.697 |
+| `clbg-fannkuch-redux` | `8629030` | 260.955 | 255.742 | 239.168 | 113.955 | **113.973** | `2.098x` | 204.739 | `0.557x` | 577.451 | 776.451 |
+| `clbg-spectral-norm` | `127422287` | 61.620 | 61.245 | 53.493 | 24.878 | **23.940** | `2.234x` | 33.271 | `0.720x` | 102.153 | 130.689 |
+| `game-aabb-raycast` | `-2001084677` | 37.923 | 37.826 | 33.569 | 38.479 | **33.914** | `0.990x` | 19.383 | `1.750x` | 166.732 | 296.323 |
+| `game-ecs-boids` | `-1705226659` | 34.436 | 34.502 | 33.019 | 34.963 | **32.874** | `1.004x` | 298.778 | `0.110x` | 169.570 | 272.121 |
+| `game-grid-astar` | `1952325420` | 95.453 | 95.865 | 85.979 | 98.129 | **89.909** | `0.956x` | 64.465 | `1.395x` | 251.266 | 397.666 |
+| `game-host-c-abi` | `-357437796` | 3.711 | 3.683 | 3.421 | 3.750 | **3.705** | `0.923x` | — | — | 8.187 | 14.749 |
+| `game-packet-codec` | `1033396843` | 10.837 | 10.887 | 10.086 | 11.622 | **10.696** | `0.943x` | 61.036 | `0.175x` | 53.564 | 88.560 |
+
+### V4-C. All 22 Workloads × `tsfg-aot`, Mainstream JITs & C++20 `-O2`/`-O3` (ms)
+
+| Benchmark | `AOT Orig` | `AOT v2` | `AOT AVX2` | `AOT @fm` | `LuaJIT JIT` | `V8 JIT` | `tsc + V8` | `Bun JSC` | `C++ O2` | `C++ O3` | `AVX2 / C++ O2` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `awfy-bounce` | 0.340 | 0.067 | **0.047** | 0.047 | 0.684 | 0.369 | 0.366 | 1.777 | 0.112 | 0.216 | `0.423x` |
+| `awfy-cd` | 0.395 | 0.767 | **0.224** | 0.392 | 2.451 | 0.429 | 0.557 | 2.179 | 0.271 | 0.272 | `0.824x` |
+| `awfy-deltablue` | 0.202 | 0.354 | **0.205** | 0.209 | 0.520 | 0.535 | 0.582 | 1.159 | 0.176 | 0.177 | `1.168x` |
+| `awfy-havlak` | 300.404 | 236.868 | **218.114** | 219.226 | 336.054 | 126.233 | 128.281 | 228.323 | 210.427 | 208.140 | `1.037x` |
+| `awfy-json` | 0.630 | 0.720 | **0.600** | 0.610 | 0.998 | 0.435 | 0.433 | 1.982 | 0.646 | 0.646 | `0.929x` |
+| `awfy-list` | 0.287 | 0.458 | **0.287** | 0.286 | 1.024 | 0.479 | 0.472 | 1.338 | 0.218 | 0.218 | `1.318x` |
+| `awfy-mandelbrot` | 47.077 | 44.520 | **44.317** | 38.705 | 49.460 | 44.230 | 44.258 | 44.083 | 44.360 | 43.626 | `0.999x` |
+| `awfy-nbody` | 135.743 | 28.763 | **28.034** | 19.334 | 53.941 | 217.893 | 218.264 | 34.950 | 16.236 | 16.785 | `1.727x` |
+| `awfy-permute` | 0.254 | 0.361 | **0.254** | 0.255 | 1.464 | 0.771 | 0.767 | 2.872 | 0.220 | 0.221 | `1.154x` |
+| `awfy-queens` | 0.674 | 0.266 | **0.156** | 0.161 | 1.411 | 0.542 | 0.540 | 3.171 | 0.129 | 0.127 | `1.210x` |
+| `awfy-richards` | 0.607 | 1.659 | **0.606** | 1.010 | 6.414 | 1.299 | 1.300 | 3.175 | 0.478 | 0.469 | `1.268x` |
+| `awfy-sieve` | 0.600 | 0.085 | **0.084** | 0.085 | 0.432 | 0.652 | 0.659 | 2.514 | 0.081 | 0.088 | `1.041x` |
+| `awfy-storage` | 0.208 | 0.900 | **0.209** | 0.662 | 1.561 | 0.246 | 0.264 | 1.133 | 1.002 | 1.011 | `0.208x` |
+| `awfy-towers` | 0.121 | 1.340 | **0.121** | 0.124 | 2.245 | 1.139 | 1.130 | 2.102 | 0.267 | 0.269 | `0.452x` |
+| `clbg-binary-trees` | 0.042 | 0.326 | **0.041** | 0.066 | 0.279 | 0.081 | 0.085 | 0.383 | 0.262 | 0.261 | `0.158x` |
+| `clbg-fannkuch-redux` | 61.357 | 26.122 | **28.903** | 31.483 | 49.297 | 29.740 | 29.726 | 30.296 | 24.015 | 23.406 | `1.204x` |
+| `clbg-spectral-norm` | 1.366 | 1.801 | **1.365** | 1.388 | 2.293 | 11.238 | 11.245 | 2.974 | 1.350 | 1.362 | `1.011x` |
+| `game-aabb-raycast` | 0.896 | 0.821 | **0.786** | 1.217 | 4.839 | 3.202 | 3.152 | 3.682 | 1.472 | 1.291 | `0.534x` |
+| `game-ecs-boids` | 1.096 | 0.917 | **0.929** | 0.762 | 2.166 | 2.041 | 2.052 | 2.641 | 0.787 | 0.817 | `1.180x` |
+| `game-grid-astar` | 80.982 | 7.367 | **7.401** | 7.422 | 15.789 | 9.368 | 9.397 | 9.684 | 6.101 | 5.635 | `1.213x` |
+| `game-host-c-abi` | 0.183 | 0.336 | **0.098** | 0.098 | — | 0.225 | 0.225 | 3.729 | 0.110 | 0.109 | `0.890x` |
+| `game-packet-codec` | 6.464 | 0.371 | **0.376** | 0.368 | 1.688 | 0.691 | 0.697 | 1.418 | 0.312 | 0.301 | `1.204x` |
+
+### V4-D. 3D TRS Skinning (`vec3d-trs-skinning`, `chk=1023377803`)
+
+- `tsfg-vm-norm`: `125.97 ms` · `tsfg-vm-nofuel`: `126.69 ms` · `tsfg-vm-fast`: `112.47 ms` · `tsfg-vm-norm --stencil`: `130.67 ms` · `tsfg-vm-fast --stencil`: `118.06 ms`
+- `tsfg-aot-v2`: `1.804 ms` · `tsfg-aot-avx2`: `1.777 ms` · `tsfg-aot-avx2-fastmath`: `1.594 ms`
+
+### V4-E. Stencil Coverage & Partial-Fallback Opcodes (Next Iteration Notes)
+
+- **100% Stencil Hot Kernels**: `clbg-spectral-norm` (`2.23x` vs pure), `clbg-fannkuch-redux` (`2.10x`), `awfy-bounce` (`1.82x`), `awfy-mandelbrot` (`1.77x`), `awfy-nbody` (`1.75x`), `awfy-sieve` (`1.58x`), `awfy-list` (`1.05x`), `awfy-queens` (`1.03x`).
+- **Partial / Skipped Stencil Functions (1–2 Fallback Opcodes)**:
+  - `game-aabb-raycast`, `game-ecs-boids`, `vec3d-trs-skinning`: `vec_op`, `vec_field_get`.
+  - `game-packet-codec`, `game-host-c-abi`: `byte_view_new`, `byte_op`.
+  - `awfy-json`: `str_view_byte_at`, `const_str`.
+  - `awfy-permute`, `game-grid-astar`: `OP_ARRAY_GET_IC` / `OP_ARRAY_SET_IC` on param/field arrays (`inferLocalArrayKinds == 0xFF`).
+  - `awfy-deltablue`, `awfy-richards`, `awfy-havlak`: non-`CompactObj8` (`>8`-word) `field_get` / `field_set` + `array_push` / `set_add`.
+  - `awfy-cd`, `awfy-towers`, `clbg-binary-trees`, `awfy-storage`: leaf stencils compiled; recursive ref-holding calls cross the 256B Trampoline Island (`execStateCallPush` / `execStateReturn`).

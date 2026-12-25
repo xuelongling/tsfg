@@ -2,7 +2,7 @@
 
 # tsfg-vm 解释执行引擎深度优化与超越 LuaJIT `-joff` 方案
 
-- **专项代号**：`2026-12-vm-surpass-luajit-interp`
+- **专项代号**：`2026-12-vm-surpass-luajit-interp`（**已完结归档，合入 `dev` `6b90263e`**）
 - **目标基线**：`dev` `8ecdff3c46cf28438114a0a60bdb8ca48206b794`（受管红线锚点 `f864b3fdd2579b908a31e6238bfc18129a369c8e`）
 - **核心模块**：`runtime/vm/`、`runtime/gen-gc.zig`、`runtime/gc/nursery.zig`、`runtime/tsfg-bytecode.zig`、`runtime/tsfg-vm-cli.zig`、`compiler/core-ir/unified/bytecode/`
 

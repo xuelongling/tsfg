@@ -28,7 +28,6 @@ docs/plans/
 | 专项 | 周期 | 当前阶段 | 入口 |
 | :--- | :--- | :--- | :--- |
 | tsfg `v1.0.0` 生产化收口与零拷贝 FFI（P2 + P3） | 2026-12 | Linux x64 全量验收与 Review & Fix 已同步 `origin/dev`（待异构补验归档） | [plan.md](active/2026-12-v1-p2-p3-roadmap/plan.md) / [progress.md](active/2026-12-v1-p2-p3-roadmap/progress.md) |
-| `tsfg-vm` 解释执行引擎深度优化与超越 LuaJIT `-joff`（Wave V1–V4） | 2026-12 | Wave V3.5 已验收合入本地 `dev`（22 项 `fast` `17.784 ms` `1.543x`，21 项 LuaJIT **`1.060x`**、`opt-goals 80 -> 0`、L1i `31,552 B <= 32 KiB`） | [plan.md](active/2026-12-vm-surpass-luajit-interp/plan.md) / [progress.md](active/2026-12-vm-surpass-luajit-interp/progress.md) |
 
 ## 已归档专项（Archive）
 
@@ -43,6 +42,7 @@ docs/plans/
 | 宿主解耦、批次热重载、`.tpak` 线上热更与解释器 PGO / 混合执行（`ECP 2026-0013` + `ECP 2026-0014`） | 2026-12-14 | Phase 0–6 / `S1`–`S12` + 12 契约族 + `ADR-0024`/`ADR-0025` + Linux x64 拆分 SDK 审计全量验收通过 | [plan.md](archive/2026-12-live-patching-and-mixed-tier-vm/plan.md) / [progress.md](archive/2026-12-live-patching-and-mixed-tier-vm/progress.md) |
 | tsfg ARM64 多平台扩展（Tier 1 `linux-aarch64-gnu` + Tier 2 `macos-arm64` / `android-arm64` / `ios-arm64` + `ios-arm64-sim`，`ECP 2026-0016` / `ADR-0027`） | 2026-12-16 | Phase 1 契约 `1.3.0` + 9 目标运行时矩阵 + `v1.0.0-rc.7` 预发布（11/11 资产）+ `in-dreaming/dong` 全量与 `qemu-aarch64` 实机仿真验收通过 | [plan.md](archive/2026-12-arm64-linux-macos-mobile/plan.md) / [progress.md](archive/2026-12-arm64-linux-macos-mobile/progress.md) |
 | tsfg 解释器/运行时性能攻坚与跨语言双基线 Benchmark（`P1`–`P9` + `B10`） | 2026-12-16 | Phase 0–4 全量验收通过：22 负载 × 16 目标 0 Checksum 偏差；VM 总 GeoMean `2.44x`（Game `4.09x`，10/22 超越 QuickJS），AOT 总 GeoMean `7.21x`（分配型 `199x–1,463x`） | [plan.md](archive/2026-12-vm-perf-and-cross-bench/plan.md) / [progress.md](archive/2026-12-vm-perf-and-cross-bench/progress.md) |
+| `tsfg-vm` 解释执行引擎深度优化与超越 LuaJIT `-joff`（Wave V1–V4 + opt-in Tier-0.5 `--stencil`） | 2026-12-25 | Wave V1–V4 全量验收通过：纯解释 `GM22` `27.441 -> 18.017 ms` (`1.523x`)，opt-in `--stencil` `GM21` `16.595 ms` 反超 `LuaJIT 2.1 -joff` (`18.007 ms`) **`1.085x`**（`GM22` `15.501 ms` / `1.770x`）；`opt-goals 80 -> 0`；L1i `30,224 B <= 32 KiB` | [plan.md](archive/2026-12-vm-surpass-luajit-interp/plan.md) / [progress.md](archive/2026-12-vm-surpass-luajit-interp/progress.md) |
 
 完整归档索引见 [archive/README.md](archive/README.md)。
 
