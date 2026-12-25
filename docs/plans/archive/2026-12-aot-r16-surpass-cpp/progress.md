@@ -19,7 +19,8 @@
 - **Wave 6 FULL (`A+B+C+D`)**: `25cec73efcd40141fddad3678b97fcff1188d595` (`1,211/1,211` Zig tests, `0` leaks, `22/22` 4-profile gates, `22/22` `Idio <= Orig`, `20/20` opt-goals `aotTotal: 0`, Redlines 1–5 PASS; **Best `0.746 ms / 0.888 ms = 0.840x`**, **`avx2` alone `0.772 ms = 0.870x`**, **`fastmath` alone `0.876 ms = 0.986x`**, **3/4 categories beat C++**: CLBG `0.560x`, Micro `0.787x`, Game `0.917x`, Macro `1.101x`; `11/22` wins/ties, `3/22` `> 1.35x`)
 - **Wave 6b (B `awfy-list` TRE)**: `8cdd866e7b250f394e1a3713730f79f78a469c72` (pushed to `origin/dev`; `awfy-list 0.289 ms / 1.32x`)
 - **Wave 7 FINAL (`ALL 22 <= 1.311x`, ARCHIVED)**: `f7b6b03eb7bd71d1c9c5ff1fd038520b1039663f` (`2b893226` -> `fa1704e9`, `c2bf473f` -> `572461d7`, `56484da7` -> `73946b49`, `ad06bb13` -> `49b18196`, `a12d9bec` -> `f7b6b03e`; **`0.727 ms / 0.886 ms = 0.820x`**, strict-chk **`0.825x`**, `avx2` alone **`0.850x`**, `0/22 > 1.35x`, max **`1.311x`**, `11/22` wins/ties, `1,211/1,211` Zig tests, `22/22` 4-profile gates, `22/22` `--gc-stress`, `22/22` `Idio <= Orig`, `20/20` opt-goals `aotTotal: 0`, Redlines 1–5 PASS).
-- **Current status**: **COMPLETE & ARCHIVED** under `docs/plans/archive/2026-12-aot-r16-surpass-cpp/`.
+- **Review & Fix (`f864b3fd...HEAD` on `dev`)**: `1,217/1,217` Zig tests (`0` leaks), `38/38` E2E test files PASS (5 affected suites re-verified `19/19`), `22/22` 4-profile gates (`FMA=0`, `0` `CompactObj8` `0x98`), `24/24` `--gc-stress` PASS, `22/22` `Idio <= Orig (+10%)` on both `tsfg-aot-v2` and `tsfg-aot-avx2`, `20/20` opt-goals (`aotTotal: 0`, `vmTotal: 45`), **Strict-Checksum Best `0.741 ms / 0.882 ms = 0.841x`** (`avx2` alone **`0.867x`**, opt-in `fm` incl. `mandelbrot` `chk=-1`: `0.836x`), **`0/22 > 1.35x`** (worst `awfy-havlak 1.309x`, `awfy-list 1.307x`, `awfy-richards 1.304x`), `10/22` wins/ties, Redlines 1–5 PASS.
+- **Current status**: **COMPLETE, REVIEWED & FIXED, ARCHIVED** under `docs/plans/archive/2026-12-aot-r16-surpass-cpp/`.
 
 ## Commit & Gate Log
 
@@ -41,6 +42,7 @@
 | **Wave 6 FULL (A+B+C+D)** | **`25cec73e`** | `54be79d7` + `5a7670c4` + `b6751a12` + `aa1ae98b` + `5f494e0d` | **`1,211/1,211`** | **`0 / 45`** | **`0.746`** | **`0.888`** | **`0.840x`** | **`16.0% FASTER` than C++20 `-O2`!** `avx2` **`0.870x`**, `fm` **`0.986x`**; CLBG **`0.560x`**, Micro **`0.787x`**, Game **`0.917x`**, Macro **`1.101x`**; `11/22` wins/ties (`towers 0.45x`, `cd 0.89x`, `json 0.91x`, `havlak 1.04x`, `queens 1.18x`); `3/22` `> 1.35x` |
 | Wave 6b (B `awfy-list` TRE) | `8cdd866e` | `1024f074` (pure self-TRE + `hasEntryFuelSite`) | inh. `1,211/1,211` | `0 / 45` (track-b) | incl. below | — | — | `awfy-list 0.289 ms / 1.32x`; `richards 0.788 ms` preserved |
 | **Wave 7 FINAL (`ALL 22 <= 1.311x`)** | **`f7b6b03e`** | `fa1704e9` + `572461d7` + `73946b49` + `49b18196` + `f7b6b03e` | **`1,211/1,211`** | **`0 / 45`** | **`0.727`** (strict chk `0.731`) | **`0.886`** | **`0.820x`** | **`0/22 > 1.35x` (max `1.311x`), `avx2` alone `0.850x`**, `11/22` wins/ties, `22/22` 4-profile gates, `22/22` `--gc-stress`, `22/22` `Idio <= Orig`, `FMA=0`, `0` `CompactObj8` `0x98`, Redlines 1–5 PASS |
+| **Review & Fix (`dev`)** | **pending commit** | Runtime/GC/VM/AOT fixes + Win64 `v2` fast intrinsics + Tier-2 scratch + `fnMayReturnManagedPtrImpl` + `resolveConstOffsetBase` | **`1,217/1,217`** | **`0 / 45`** | **`0.741`** (strict chk; all-best `0.737`) | **`0.882`** | **`0.841x`** | **`0/22 > 1.35x` (max `1.309x`), `avx2` alone `0.867x`**, `10/22` wins/ties, `38/38` E2E files PASS, `22/22` 4-profile gates, `24/24` `--gc-stress`, `22/22` `Idio <= Orig` (`v2`+`avx2`), Redlines 1–5 PASS |
 
 ## Wave 7 FINAL Category GeoMeans (`f7b6b03e`, Win64 Tier-6, CPU-0 Pinned)
 
@@ -131,4 +133,4 @@
 
 ## Closeout
 
-All Round 16 goals achieved and archived at `f7b6b03eb7bd71d1c9c5ff1fd038520b1039663f` (`0.820x` Best / `0.825x` strict-chk / `0.850x` `avx2` alone, `0/22 > 1.35x`, max `1.311x`, `1,211/1,211` Zig tests, `22/22` 4-profile gates, `22/22` `--gc-stress`, `20/20` opt-goals `aotTotal: 0`, Redlines 1–5 PASS). Full matrix published in `docs/benchmarks.md`.
+All Round 16 goals achieved and verified after `review & fix` (`f864b3fd...HEAD` on `dev`): strict-checksum Best **`0.741 ms / 0.882 ms = 0.841x`** (`avx2` alone **`0.867x`**, opt-in `fm` incl. `mandelbrot` `chk=-1`: `0.836x`), **`0/22 > 1.35x`** (worst `1.309x`), `10/22` wins/ties, `1,217/1,217` Zig tests (`0` leaks), `38/38` E2E test files PASS (5 affected suites re-verified `19/19`), `22/22` 4-profile gates (`FMA=0`, `0` `CompactObj8` `0x98`), `24/24` `--gc-stress`, `22/22` `Idio <= Orig (+10%)` (`tsfg-aot-v2` + `tsfg-aot-avx2`), `20/20` opt-goals (`aotTotal: 0`, `vmTotal: 45`), Redlines 1–5 PASS. Full matrix published in `docs/benchmarks.md`.

@@ -549,9 +549,10 @@ BoxedVal FnLowerer::lowerMapOpExpr(const HirExpr *e) {
       mb.b.setInsertionPointToStart(doneB);
       return loadSlot(outSlot);
     }
+    const bool fastMapOps = mb.useLinuxX64FastIntrinsics();
     const std::string keyTy = (!e->args.empty() && e->args[0]) ? e->args[0]->type : "";
-    const bool isI32Key = (keyTy == "i32" || keyTy == "i16" || keyTy == "i8");
-    const bool isRefKey = !isI32Key && !keyTy.empty() && keyTy != "string" &&
+    const bool isI32Key = fastMapOps && (keyTy == "i32" || keyTy == "i16" || keyTy == "i8");
+    const bool isRefKey = fastMapOps && !isI32Key && !keyTy.empty() && keyTy != "string" &&
                           !isUnionType(keyTy) && !mayBeNullishAot(keyTy) &&
                           isManagedRefType(keyTy, mb.prog);
     const bool isReadOnlyLookup = (e->op == "get" || e->op == "has");
@@ -718,9 +719,10 @@ BoxedVal FnLowerer::lowerSetOpExpr(const HirExpr *e) {
       mb.b.setInsertionPointToStart(doneB);
       return loadSlot(outSlot);
     }
+    const bool fastSetOps = mb.useLinuxX64FastIntrinsics();
     const std::string valTy = (!e->args.empty() && e->args[0]) ? e->args[0]->type : "";
-    const bool isI32Val = (valTy == "i32" || valTy == "i16" || valTy == "i8");
-    const bool isRefVal = !isI32Val && !valTy.empty() && valTy != "string" &&
+    const bool isI32Val = fastSetOps && (valTy == "i32" || valTy == "i16" || valTy == "i8");
+    const bool isRefVal = fastSetOps && !isI32Val && !valTy.empty() && valTy != "string" &&
                           !isUnionType(valTy) && !mayBeNullishAot(valTy) &&
                           isManagedRefType(valTy, mb.prog);
     const bool argNoGc = exprCannotTriggerGc(e->args[0].get());

@@ -1016,7 +1016,7 @@ bool isSingleExprMethodBody(const HirProgram &prog, const HirFunction &fn) {
 
 bool stmtHasReturnOrUnsupported(const HirStmt &s, const std::string &selfFnId, uint32_t &stmtCnt, uint32_t &nodeCnt) {
   if (++stmtCnt > 14) return true;
-  if (s.captured || s.envSlot >= 0 || s.freshEnv) return true;
+  if (s.captured || (s.kind == "var" && s.envSlot >= 0) || s.freshEnv) return true;
   if (s.kind == "return" || s.kind == "try" || s.kind == "throw" ||
       s.kind == "for" || s.kind == "while" || s.kind == "do_while" ||
       s.kind == "for_of" || s.kind == "ecs_for_query" || s.kind == "switch" ||

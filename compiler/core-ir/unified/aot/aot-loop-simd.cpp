@@ -2842,9 +2842,11 @@ bool llvmFnNeverTouchesGcOrShadowFrame(const llvm::Function &f,
       if (callee->isIntrinsic()) continue;
       llvm::StringRef cname = callee->getName();
       if (isPureNoGcExternSym(cname)) continue;
-      if (!callee->isDeclaration() && cname.starts_with(fnSymPrefix)) {
+      llvm::StringRef checkName = cname;
+      checkName.consume_front("__tsfg_ub_");
+      if (!callee->isDeclaration() && checkName.starts_with(fnSymPrefix)) {
         uint64_t idx = 0;
-        if (!cname.drop_front(fnSymPrefix.size()).getAsInteger(10, idx) &&
+        if (!checkName.drop_front(fnSymPrefix.size()).getAsInteger(10, idx) &&
             idx < pureScalarNoGcMask.size() && pureScalarNoGcMask[static_cast<size_t>(idx)]) {
           continue;
         }
@@ -6144,6 +6146,228 @@ bool isSelfCallStatusCheck(llvm::CallInst *selfCall, llvm::BranchInst *br) {
 bool eliminateSelfTailRecursionInFn(llvm::Function &F) {
   if (F.isDeclaration() || F.empty() || F.hasFnAttribute(llvm::Attribute::OptimizeNone)) return false;
   if (!F.getName().starts_with("__tsfg_ub_") || F.arg_size() < 2) return false;
+  for (const llvm::Argument &arg : F.args()) {
+    if (arg.hasByValAttr() || arg.hasStructRetAttr() || arg.hasInAllocaAttr()) {
+      return false;
+    }
+  }
+  auto allNormalReturnsMatchWord0 = [](llvm::Function &fn, uint64_t expectedW0) -> bool {
+    auto isAbnormalWord0 = [](const llvm::Value *v) -> bool {
+      if (const auto *ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
+        return (ci->getZExtValue() >> 32) != 0;
+      }
+      const auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(v);
+      if (!bo || bo->getOpcode() != llvm::Instruction::Shl) return false;
+      const auto *sh = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
+      return sh && sh->getZExtValue() >= 32;
+    };
+    llvm::SmallVector<const llvm::Value *, 16> aggWl;
+    llvm::SmallPtrSet<const llvm::Value *, 32> aggSeen;
+    llvm::SmallVector<const llvm::Value *, 16> w0Wl;
+    llvm::SmallPtrSet<const llvm::Value *, 32> w0Seen;
+    for (const llvm::BasicBlock &bb : fn) {
+      if (const auto *ri = llvm::dyn_cast<llvm::ReturnInst>(bb.getTerminator())) {
+        const llvm::Value *rv = ri->getReturnValue();
+        if (rv && aggSeen.insert(rv).second) aggWl.push_back(rv);
+      }
+    }
+    while (!aggWl.empty()) {
+      const llvm::Value *cur = aggWl.pop_back_val();
+      if (auto *ci = llvm::dyn_cast<llvm::CallInst>(cur); ci && ci->getCalledFunction() == &fn) {
+        continue;
+      }
+      if (auto *cs = llvm::dyn_cast<llvm::ConstantStruct>(cur)) {
+        const llvm::Value *e0 = cs->getAggregateElement(0u);
+        if (e0 && w0Seen.insert(e0).second) w0Wl.push_back(e0);
+      } else if (llvm::isa<llvm::ConstantAggregateZero>(cur)) {
+        if (expectedW0 != 0) return false;
+      } else if (auto *pn = llvm::dyn_cast<llvm::PHINode>(cur)) {
+        for (const llvm::Value *iv : pn->incoming_values()) {
+          if (iv && aggSeen.insert(iv).second) aggWl.push_back(iv);
+        }
+      } else if (auto *sel = llvm::dyn_cast<llvm::SelectInst>(cur)) {
+        for (const llvm::Value *sv : {sel->getTrueValue(), sel->getFalseValue()}) {
+          if (sv && aggSeen.insert(sv).second) aggWl.push_back(sv);
+        }
+      } else if (auto *iv = llvm::dyn_cast<llvm::InsertValueInst>(cur)) {
+        const llvm::Value *curAgg = iv;
+        const llvm::Value *found0 = nullptr;
+        while (auto *ins = llvm::dyn_cast<llvm::InsertValueInst>(curAgg)) {
+          if (ins->getNumIndices() == 1 && ins->getIndices()[0] == 0) {
+            found0 = ins->getInsertedValueOperand();
+            break;
+          }
+          curAgg = ins->getAggregateOperand();
+        }
+        if (!found0) return false;
+        if (w0Seen.insert(found0).second) w0Wl.push_back(found0);
+      } else {
+        return false;
+      }
+    }
+    while (!w0Wl.empty()) {
+      const llvm::Value *w0 = w0Wl.pop_back_val();
+      if (isAbnormalWord0(w0)) continue;
+      if (auto *ci = llvm::dyn_cast<llvm::ConstantInt>(w0)) {
+        if (ci->getZExtValue() != expectedW0) return false;
+        continue;
+      }
+      if (auto *ev = llvm::dyn_cast<llvm::ExtractValueInst>(w0);
+          ev && ev->getNumIndices() == 1 && ev->getIndices()[0] == 0) {
+        if (auto *ci = llvm::dyn_cast<llvm::CallInst>(ev->getAggregateOperand());
+            ci && ci->getCalledFunction() == &fn) {
+          continue;
+        }
+        return false;
+      }
+      if (auto *pn = llvm::dyn_cast<llvm::PHINode>(w0)) {
+        for (const llvm::Value *iv : pn->incoming_values()) {
+          if (iv && w0Seen.insert(iv).second) w0Wl.push_back(iv);
+        }
+        continue;
+      }
+      if (auto *sel = llvm::dyn_cast<llvm::SelectInst>(w0)) {
+        for (const llvm::Value *sv : {sel->getTrueValue(), sel->getFalseValue()}) {
+          if (sv && w0Seen.insert(sv).second) w0Wl.push_back(sv);
+        }
+        continue;
+      }
+      return false;
+    }
+    return true;
+  };
+  auto allAllocasStrictlyNonEscaping = [](llvm::Function &fn) -> bool {
+    llvm::SmallVector<const llvm::Value *, 16> wl;
+    llvm::SmallPtrSet<const llvm::Value *, 32> seen;
+    for (const llvm::BasicBlock &bb : fn) {
+      for (const llvm::Instruction &ins : bb) {
+        if (llvm::isa<llvm::AllocaInst>(&ins) && seen.insert(&ins).second) {
+          wl.push_back(&ins);
+        }
+      }
+    }
+    while (!wl.empty()) {
+      const llvm::Value *cur = wl.pop_back_val();
+      for (const llvm::Use &u : cur->uses()) {
+        const llvm::User *usr = u.getUser();
+        if (const auto *li = llvm::dyn_cast<llvm::LoadInst>(usr)) {
+          if (li->isVolatile() || li->isAtomic() || u.getOperandNo() != 0) return false;
+          continue;
+        }
+        if (const auto *si = llvm::dyn_cast<llvm::StoreInst>(usr)) {
+          if (si->isVolatile() || si->isAtomic() || u.getOperandNo() != 1) return false;
+          continue;
+        }
+        if (llvm::isa<llvm::GetElementPtrInst>(usr) || llvm::isa<llvm::BitCastInst>(usr)) {
+          if (seen.insert(usr).second) wl.push_back(usr);
+          continue;
+        }
+        if (const auto *ii = llvm::dyn_cast<llvm::IntrinsicInst>(usr)) {
+          auto id = ii->getIntrinsicID();
+          if (id == llvm::Intrinsic::lifetime_start || id == llvm::Intrinsic::lifetime_end) continue;
+          if (id == llvm::Intrinsic::memset && u.getOperandNo() == 0) continue;
+        }
+        return false;
+      }
+    }
+    return true;
+  };
+  if (!allAllocasStrictlyNonEscaping(F)) return false;
+  if (!allNormalReturnsMatchWord0(F, 0)) return false;
+  const bool isRfCloneTail = F.getName().ends_with(".rf") || F.getName().ends_with(".nofuel");
+  if (!isRfCloneTail) {
+    auto isAbnormalWord0 = [](const llvm::Value *v) -> bool {
+      if (const auto *ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
+        return (ci->getZExtValue() >> 32) != 0;
+      }
+      const auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(v);
+      if (!bo || bo->getOpcode() != llvm::Instruction::Shl) return false;
+      const auto *sh = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
+      return sh && sh->getZExtValue() >= 32;
+    };
+    llvm::SmallVector<const llvm::Value *, 16> w1AggWl;
+    llvm::SmallPtrSet<const llvm::Value *, 32> w1AggSeen;
+    llvm::SmallVector<const llvm::Value *, 16> w1Wl;
+    llvm::SmallPtrSet<const llvm::Value *, 32> w1Seen;
+    for (const llvm::BasicBlock &bb : F) {
+      if (const auto *ri = llvm::dyn_cast<llvm::ReturnInst>(bb.getTerminator())) {
+        const llvm::Value *rv = ri->getReturnValue();
+        if (rv && w1AggSeen.insert(rv).second) w1AggWl.push_back(rv);
+      }
+    }
+    bool allWord1Zero = true;
+    while (allWord1Zero && !w1AggWl.empty()) {
+      const llvm::Value *cur = w1AggWl.pop_back_val();
+      if (auto *ci = llvm::dyn_cast<llvm::CallInst>(cur); ci && ci->getCalledFunction() == &F) {
+        continue;
+      }
+      if (auto *cs = llvm::dyn_cast<llvm::ConstantStruct>(cur)) {
+        const llvm::Value *e0 = cs->getAggregateElement(0u);
+        const llvm::Value *e1 = cs->getAggregateElement(1u);
+        if (e0 && isAbnormalWord0(e0)) continue;
+        if (e1 && w1Seen.insert(e1).second) w1Wl.push_back(e1);
+      } else if (llvm::isa<llvm::ConstantAggregateZero>(cur)) {
+        continue;
+      } else if (auto *pn = llvm::dyn_cast<llvm::PHINode>(cur)) {
+        for (const llvm::Value *iv : pn->incoming_values()) {
+          if (iv && w1AggSeen.insert(iv).second) w1AggWl.push_back(iv);
+        }
+      } else if (auto *sel = llvm::dyn_cast<llvm::SelectInst>(cur)) {
+        for (const llvm::Value *sv : {sel->getTrueValue(), sel->getFalseValue()}) {
+          if (sv && w1AggSeen.insert(sv).second) w1AggWl.push_back(sv);
+        }
+      } else if (auto *iv = llvm::dyn_cast<llvm::InsertValueInst>(cur)) {
+        const llvm::Value *curAgg = iv;
+        const llvm::Value *found0 = nullptr;
+        const llvm::Value *found1 = nullptr;
+        while (auto *ins = llvm::dyn_cast<llvm::InsertValueInst>(curAgg)) {
+          if (ins->getNumIndices() == 1) {
+            if (ins->getIndices()[0] == 0 && !found0) found0 = ins->getInsertedValueOperand();
+            else if (ins->getIndices()[0] == 1 && !found1) found1 = ins->getInsertedValueOperand();
+          }
+          curAgg = ins->getAggregateOperand();
+        }
+        if (found0 && isAbnormalWord0(found0)) continue;
+        if (!found1) {
+          if (const auto *bc = llvm::dyn_cast<llvm::Constant>(curAgg)) found1 = bc->getAggregateElement(1u);
+        }
+        if (!found1) { allWord1Zero = false; break; }
+        if (w1Seen.insert(found1).second) w1Wl.push_back(found1);
+      } else {
+        allWord1Zero = false;
+      }
+    }
+    while (allWord1Zero && !w1Wl.empty()) {
+      const llvm::Value *w1 = w1Wl.pop_back_val();
+      if (auto *ci = llvm::dyn_cast<llvm::ConstantInt>(w1)) {
+        if (!ci->isZero()) allWord1Zero = false;
+        continue;
+      }
+      if (auto *ev = llvm::dyn_cast<llvm::ExtractValueInst>(w1);
+          ev && ev->getNumIndices() == 1 && ev->getIndices()[0] == 1) {
+        if (auto *ci = llvm::dyn_cast<llvm::CallInst>(ev->getAggregateOperand());
+            ci && ci->getCalledFunction() == &F) {
+          continue;
+        }
+        allWord1Zero = false;
+        break;
+      }
+      if (auto *pn = llvm::dyn_cast<llvm::PHINode>(w1)) {
+        for (const llvm::Value *iv : pn->incoming_values()) {
+          if (iv && w1Seen.insert(iv).second) w1Wl.push_back(iv);
+        }
+        continue;
+      }
+      if (auto *sel = llvm::dyn_cast<llvm::SelectInst>(w1)) {
+        for (const llvm::Value *sv : {sel->getTrueValue(), sel->getFalseValue()}) {
+          if (sv && w1Seen.insert(sv).second) w1Wl.push_back(sv);
+        }
+        continue;
+      }
+      allWord1Zero = false;
+    }
+    if (!allWord1Zero) return false;
+  }
 
   for (auto &BB : F) {
     for (auto &I : BB) {
@@ -6281,10 +6505,27 @@ bool eliminateSelfTailRecursionInFn(llvm::Function &F) {
     if (!splitBefore) splitBefore = &I;
   }
   if (!splitBefore) return false;
-  // Ensure every `AllocaInst` in `entry` precedes `splitBefore`.
+  // Ensure every `AllocaInst` in `entry` precedes `splitBefore`, and bail out if any
+  // dynamic `alloca` / `stacksave` / `stackrestore` exists past `splitBefore` or in non-entry blocks.
   for (auto &I : llvm::make_early_inc_range(entry)) {
-    if (llvm::isa<llvm::AllocaInst>(&I) && !I.comesBefore(splitBefore)) {
-      I.moveBefore(splitBefore->getIterator());
+    if (auto *ai = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
+      if (ai->isStaticAlloca() && !ai->comesBefore(splitBefore)) {
+        ai->moveBefore(splitBefore->getIterator());
+      } else if (!ai->isStaticAlloca()) {
+        return false;
+      }
+    }
+  }
+  for (auto &scanBB : F) {
+    for (auto &scanI : scanBB) {
+      if (llvm::isa<llvm::AllocaInst>(&scanI)) {
+        if (&scanBB != &entry || !scanI.comesBefore(splitBefore)) return false;
+      } else if (auto *ii = llvm::dyn_cast<llvm::IntrinsicInst>(&scanI)) {
+        auto id = ii->getIntrinsicID();
+        if (id == llvm::Intrinsic::stacksave || id == llvm::Intrinsic::stackrestore) {
+          if (&scanBB != &entry || !scanI.comesBefore(splitBefore)) return false;
+        }
+      }
     }
   }
 
@@ -9431,14 +9672,15 @@ bool coalesceCrossBranchFuelStepsOnce(llvm::Function &F, bool allowDistinctTrapB
       llvm::IRBuilder<> lb(brL);
       llvm::Value *latchSum = lb.CreateAdd(baseForLatch, cvL, "fuel.latch.fold");
 
-      if (hdrCostPhi) {
+      if (hdrCostPhi && hdrCostPhi->getBasicBlockIndex(Latch) < 0) continue;
+      if (hdrCostPhi && hdrCostPhi->hasOneUse()) {
         int lIdx = hdrCostPhi->getBasicBlockIndex(Latch);
-        if (lIdx < 0) continue;
         hdrCostPhi->setIncomingValue(static_cast<unsigned>(lIdx), latchSum);
       } else {
         auto *newPhi = llvm::PHINode::Create(i32Ty, preds.size(), "fuel.hdr.cost", Hdr.getFirstNonPHIIt());
         for (llvm::BasicBlock *P : preds) {
-          newPhi->addIncoming((P == Latch) ? latchSum : cvH, P);
+          newPhi->addIncoming(
+              (P == Latch) ? latchSum : (hdrCostPhi ? hdrCostPhi->getIncomingValueForBlock(P) : cvH), P);
         }
         cH->setArgOperand(1, newPhi);
       }
@@ -11323,7 +11565,8 @@ void collapseContiguousFieldSwitchesInFn(llvm::Function &F, bool useFastAotHdr) 
       llvm::SmallVector<CaseRec, 16> cases;
 
       if (auto *sw = llvm::dyn_cast<llvm::SwitchInst>(BB.getTerminator())) {
-        if (sw->getNumCases() < 3 || sw->getNumCases() > 16) continue;
+        unsigned swBw = sw->getCondition()->getType()->getIntegerBitWidth();
+        if (sw->getNumCases() < 3 || sw->getNumCases() > 16 || swBw < 8 || swBw > 64) continue;
         idxVal = sw->getCondition();
         defaultB = sw->getDefaultDest();
         bool ok = true;
@@ -11341,10 +11584,12 @@ void collapseContiguousFieldSwitchesInFn(llvm::Function &F, bool useFastAotHdr) 
           if (!br || !br->isConditional()) return false;
           auto *ic = llvm::dyn_cast<llvm::ICmpInst>(br->getCondition());
           if (!ic || ic->getPredicate() != llvm::ICmpInst::ICMP_EQ) return false;
-          if (auto *c = llvm::dyn_cast<llvm::ConstantInt>(ic->getOperand(1)); c && c->getZExtValue() <= 16) {
+          if (auto *c = llvm::dyn_cast<llvm::ConstantInt>(ic->getOperand(1));
+              c && c->getBitWidth() >= 8 && c->getBitWidth() <= 64 && c->getZExtValue() <= 16) {
             iv = ic->getOperand(0);
             cv = c->getZExtValue();
-          } else if (auto *c0 = llvm::dyn_cast<llvm::ConstantInt>(ic->getOperand(0)); c0 && c0->getZExtValue() <= 16) {
+          } else if (auto *c0 = llvm::dyn_cast<llvm::ConstantInt>(ic->getOperand(0));
+                     c0 && c0->getBitWidth() >= 8 && c0->getBitWidth() <= 64 && c0->getZExtValue() <= 16) {
             iv = ic->getOperand(1);
             cv = c0->getZExtValue();
           } else {
@@ -11385,7 +11630,9 @@ void collapseContiguousFieldSwitchesInFn(llvm::Function &F, bool useFastAotHdr) 
         continue;
       }
 
-      if (!idxVal || !idxVal->getType()->isIntegerTy() || !defaultB) continue;
+      if (!idxVal || !idxVal->getType()->isIntegerTy() ||
+          idxVal->getType()->getIntegerBitWidth() < 8 ||
+          idxVal->getType()->getIntegerBitWidth() > 64 || !defaultB) continue;
       llvm::sort(cases, [](const CaseRec &a, const CaseRec &b) { return a.idxConst < b.idxConst; });
       llvm::Function *callee = cases[0].ci->getCalledFunction();
       bool isSet = false, isRef = false;
@@ -11681,7 +11928,8 @@ void collapseConditionalRefFieldChainsInFn(llvm::Function &F, bool useFastAotHdr
       llvm::SmallVector<llvm::BasicBlock *, 8> chainBlocks;
       llvm::SmallVector<CondCase, 16> cases;
       if (auto *sw = llvm::dyn_cast<llvm::SwitchInst>(BB.getTerminator())) {
-        if (sw->getNumCases() < 3 || sw->getNumCases() > 16) continue;
+        unsigned swBw = sw->getCondition()->getType()->getIntegerBitWidth();
+        if (sw->getNumCases() < 3 || sw->getNumCases() > 16 || swBw < 8 || swBw > 64) continue;
         idxVal = sw->getCondition();
         defaultB = sw->getDefaultDest();
         bool ok = true;
@@ -11697,9 +11945,11 @@ void collapseConditionalRefFieldChainsInFn(llvm::Function &F, bool useFastAotHdr
           if (!br || !br->isConditional()) return false;
           auto *ic = llvm::dyn_cast<llvm::ICmpInst>(br->getCondition());
           if (!ic || ic->getPredicate() != llvm::ICmpInst::ICMP_EQ) return false;
-          if (auto *c = llvm::dyn_cast<llvm::ConstantInt>(ic->getOperand(1)); c && c->getZExtValue() <= 16) {
+          if (auto *c = llvm::dyn_cast<llvm::ConstantInt>(ic->getOperand(1));
+              c && c->getBitWidth() >= 8 && c->getBitWidth() <= 64 && c->getZExtValue() <= 16) {
             iv = ic->getOperand(0); cv = c->getZExtValue();
-          } else if (auto *c0 = llvm::dyn_cast<llvm::ConstantInt>(ic->getOperand(0)); c0 && c0->getZExtValue() <= 16) {
+          } else if (auto *c0 = llvm::dyn_cast<llvm::ConstantInt>(ic->getOperand(0));
+                     c0 && c0->getBitWidth() >= 8 && c0->getBitWidth() <= 64 && c0->getZExtValue() <= 16) {
             iv = ic->getOperand(1); cv = c0->getZExtValue();
           } else {
             return false;
@@ -11739,7 +11989,9 @@ void collapseConditionalRefFieldChainsInFn(llvm::Function &F, bool useFastAotHdr
         continue;
       }
 
-      if (!idxVal || !idxVal->getType()->isIntegerTy() || !defaultB) continue;
+      if (!idxVal || !idxVal->getType()->isIntegerTy() ||
+          idxVal->getType()->getIntegerBitWidth() < 8 ||
+          idxVal->getType()->getIntegerBitWidth() > 64 || !defaultB) continue;
       llvm::sort(cases, [](const CondCase &a, const CondCase &b) { return a.idxConst < b.idxConst; });
       const uint64_t N = cases.size();
       const uint64_t baseOff = cases[0].byteOff;
@@ -13894,6 +14146,8 @@ void optimizeSelfRecursiveFuelInFn(llvm::Function &F,
     int cntSetRef16 = 0, cntSetRef24 = 0, cntSetRef32 = 0;
     int cntGetSc0 = 0, cntSetSc0 = 0;
     int cntAlloc = 0;
+    llvm::SmallVector<llvm::BasicBlock *, 4> allocBlocks;
+    llvm::SmallVector<llvm::Value *, 16> non16RefObjPtrs;
     bool hasPushSlt = false;
     bool hasMovesInc1 = false;
     bool hasBaseEq1 = false;
@@ -13989,8 +14243,8 @@ void optimizeSelfRecursiveFuelInFn(llvm::Function &F,
           if (auto *oc = llvm::dyn_cast<llvm::ConstantInt>(cb->getArgOperand(1))) {
             uint64_t off = oc->getZExtValue();
             if (off == 16) cntGetRef16++;
-            else if (off == 24) cntGetRef24++;
-            else if (off == 32) cntGetRef32++;
+            else if (off == 24) { cntGetRef24++; non16RefObjPtrs.push_back(cb->getArgOperand(0)); }
+            else if (off == 32) { cntGetRef32++; non16RefObjPtrs.push_back(cb->getArgOperand(0)); }
             else { hOk = false; break; }
           }
           continue;
@@ -13999,8 +14253,8 @@ void optimizeSelfRecursiveFuelInFn(llvm::Function &F,
           if (auto *oc = llvm::dyn_cast<llvm::ConstantInt>(cb->getArgOperand(3))) {
             uint64_t off = oc->getZExtValue();
             if (off == 16) cntSetRef16++;
-            else if (off == 24) cntSetRef24++;
-            else if (off == 32) cntSetRef32++;
+            else if (off == 24) { cntSetRef24++; non16RefObjPtrs.push_back(cb->getArgOperand(1)); }
+            else if (off == 32) { cntSetRef32++; non16RefObjPtrs.push_back(cb->getArgOperand(1)); }
             else { hOk = false; break; }
           }
           continue;
@@ -14015,7 +14269,11 @@ void optimizeSelfRecursiveFuelInFn(llvm::Function &F,
           else { hOk = false; break; }
           continue;
         }
-        if (cn == "__tsfg_rt_alloc_compact_obj" && cb->arg_size() == 4) { cntAlloc++; continue; }
+        if (cn == "__tsfg_rt_alloc_compact_obj" && cb->arg_size() == 4) {
+          cntAlloc++;
+          allocBlocks.push_back(&bb);
+          continue;
+        }
         if (cn == "tsfg_rt_record_aot_frame" || cn == "tsfg_rt_get_trap" ||
             cn == "tsfg_rt_has_exc" || cn == "tsfg_rt_set_trap" ||
             cn == "tsfg_rt_obj_set_ref" ||
@@ -14027,7 +14285,180 @@ void optimizeSelfRecursiveFuelInFn(llvm::Function &F,
       }
       if (!hOk) break;
     }
-    if (hOk && hSelfs.size() == 2 && detectedSlotOff >= 0 && hasPushSlt && hasMovesInc1 && hasBaseEq1 &&
+    bool non16RefsOnTowersOnly = true;
+    for (llvm::Value *objP : non16RefObjPtrs) {
+      llvm::SmallVector<llvm::Value *, 8> pwl{objP};
+      llvm::SmallPtrSet<const llvm::Value *, 16> pseen{objP};
+      bool okObj = true;
+      while (!pwl.empty()) {
+        llvm::Value *curV = pwl.pop_back_val()->stripPointerCasts();
+        if (auto *bc = llvm::dyn_cast<llvm::BitCastInst>(curV)) {
+          if (pseen.insert(bc->getOperand(0)).second) pwl.push_back(bc->getOperand(0));
+          continue;
+        }
+        if (auto *i2p = llvm::dyn_cast<llvm::IntToPtrInst>(curV)) {
+          if (pseen.insert(i2p->getOperand(0)).second) pwl.push_back(i2p->getOperand(0));
+          continue;
+        }
+        if (auto *pn = llvm::dyn_cast<llvm::PHINode>(curV)) {
+          if (pseen.size() + pn->getNumIncomingValues() > 16) { okObj = false; break; }
+          for (unsigned pi = 0; pi < pn->getNumIncomingValues(); ++pi) {
+            if (pseen.insert(pn->getIncomingValue(pi)).second) pwl.push_back(pn->getIncomingValue(pi));
+          }
+          continue;
+        }
+        if (auto *si = llvm::dyn_cast<llvm::SelectInst>(curV)) {
+          if (pseen.size() + 2 > 16) { okObj = false; break; }
+          if (pseen.insert(si->getTrueValue()).second) pwl.push_back(si->getTrueValue());
+          if (pseen.insert(si->getFalseValue()).second) pwl.push_back(si->getFalseValue());
+          continue;
+        }
+        if (!objSlotLoads.contains(curV)) {
+          okObj = false;
+          break;
+        }
+      }
+      if (!okObj) {
+        non16RefsOnTowersOnly = false;
+        break;
+      }
+    }
+    auto stripIntCasts = [](llvm::Value *v) -> llvm::Value * {
+      while (v) {
+        if (auto *t = llvm::dyn_cast<llvm::TruncInst>(v)) v = t->getOperand(0);
+        else if (auto *z = llvm::dyn_cast<llvm::ZExtInst>(v)) v = z->getOperand(0);
+        else if (auto *s = llvm::dyn_cast<llvm::SExtInst>(v)) v = s->getOperand(0);
+        else break;
+      }
+      return v;
+    };
+    std::function<bool(llvm::Value *, int)> isPileArgDerived =
+        [&](llvm::Value *v, int depth) -> bool {
+      if (!v || depth > 6) return false;
+      v = stripIntCasts(v);
+      if (v == noFuelFn->getArg(2) || v == noFuelFn->getArg(3)) return true;
+      if (auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(v); bo && bo->getOpcode() == llvm::Instruction::Sub) {
+        auto *lhsC = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0));
+        if (lhsC && lhsC->getZExtValue() == 3) {
+          if (auto *add = llvm::dyn_cast<llvm::BinaryOperator>(stripIntCasts(bo->getOperand(1)));
+              add && add->getOpcode() == llvm::Instruction::Add) {
+            return isPileArgDerived(add->getOperand(0), depth + 1) &&
+                   isPileArgDerived(add->getOperand(1), depth + 1);
+          }
+          return isPileArgDerived(bo->getOperand(1), depth + 1);
+        }
+        if (isPileArgDerived(bo->getOperand(0), depth + 1) &&
+            isPileArgDerived(bo->getOperand(1), depth + 1)) {
+          return true;
+        }
+      }
+      return false;
+    };
+    auto hasDomNeConst = [&](llvm::BasicBlock *bb, llvm::Value *targetV, int64_t needConst) -> bool {
+      llvm::Value *normT = stripIntCasts(targetV);
+      llvm::BasicBlock *cur = bb;
+      for (int hop = 0; hop < 4 && cur; ++hop) {
+        llvm::BasicBlock *pr = cur->getSinglePredecessor();
+        if (!pr) break;
+        if (auto *br = llvm::dyn_cast<llvm::BranchInst>(pr->getTerminator());
+            br && br->isConditional() && br->getSuccessor(0) != br->getSuccessor(1)) {
+          if (auto *ic = llvm::dyn_cast<llvm::ICmpInst>(br->getCondition()); ic && ic->isEquality()) {
+            llvm::Value *lhs = ic->getOperand(0), *rhs = ic->getOperand(1);
+            llvm::ICmpInst::Predicate prd = ic->getPredicate();
+            if (auto *c0 = llvm::dyn_cast<llvm::ConstantInt>(lhs); c0 && !llvm::isa<llvm::ConstantInt>(rhs)) {
+              std::swap(lhs, rhs);
+              prd = ic->getSwappedPredicate();
+            }
+            if (auto *ci = llvm::dyn_cast<llvm::ConstantInt>(rhs);
+                ci && ci->getSExtValue() == needConst && stripIntCasts(lhs) == normT) {
+              const bool onTrue = (cur == br->getSuccessor(0));
+              if ((prd == llvm::ICmpInst::ICMP_EQ && !onTrue) ||
+                  (prd == llvm::ICmpInst::ICMP_NE && onTrue)) {
+                return true;
+              }
+            }
+          }
+        }
+        cur = pr;
+      }
+      return false;
+    };
+    auto isEdgeDeadUnderValidNonNullPiles = [&](llvm::BasicBlock *pred, llvm::BasicBlock *succ) -> bool {
+      auto *br = llvm::dyn_cast<llvm::BranchInst>(pred->getTerminator());
+      if (!br || !br->isConditional() || br->getSuccessor(0) == br->getSuccessor(1)) return false;
+      auto *ic = llvm::dyn_cast<llvm::ICmpInst>(br->getCondition());
+      if (!ic) return false;
+      const bool onTrue = (succ == br->getSuccessor(0));
+      if (ic->isEquality()) {
+        llvm::Value *op0 = ic->getOperand(0), *op1 = ic->getOperand(1);
+        llvm::CallInst *pileLoad = nullptr;
+        if (llvm::isa<llvm::ConstantPointerNull>(op1)) pileLoad = llvm::dyn_cast<llvm::CallInst>(op0);
+        else if (llvm::isa<llvm::ConstantPointerNull>(op0)) pileLoad = llvm::dyn_cast<llvm::CallInst>(op1);
+        if (pileLoad && pileLoad->getCalledFunction() &&
+            stripWin64SlowPrefix(pileLoad->getCalledFunction()->getName()) == "__tsfg_rt_obj_get_ref_compact8") {
+          if ((ic->getPredicate() == llvm::ICmpInst::ICMP_EQ && onTrue) ||
+              (ic->getPredicate() == llvm::ICmpInst::ICMP_NE && !onTrue)) {
+            return true;
+          }
+        }
+      }
+      llvm::Value *lhs = ic->getOperand(0), *rhs = ic->getOperand(1);
+      llvm::ICmpInst::Predicate prd = ic->getPredicate();
+      if (auto *c0 = llvm::dyn_cast<llvm::ConstantInt>(lhs); c0 && !llvm::isa<llvm::ConstantInt>(rhs)) {
+        std::swap(lhs, rhs);
+        prd = ic->getSwappedPredicate();
+      }
+      auto *ci = llvm::dyn_cast<llvm::ConstantInt>(rhs);
+      if (!ci || !isPileArgDerived(lhs, 0)) return false;
+      const int64_t cv = ci->getSExtValue();
+      const uint64_t uv = ci->getZExtValue();
+      if ((prd == llvm::ICmpInst::ICMP_UGE && uv >= 3 && onTrue) ||
+          (prd == llvm::ICmpInst::ICMP_ULT && uv >= 3 && !onTrue) ||
+          (prd == llvm::ICmpInst::ICMP_UGT && uv >= 2 && onTrue) ||
+          (prd == llvm::ICmpInst::ICMP_ULE && uv >= 2 && !onTrue) ||
+          (prd == llvm::ICmpInst::ICMP_SGT && cv >= 2 && onTrue) ||
+          (prd == llvm::ICmpInst::ICMP_SLE && cv >= 2 && !onTrue) ||
+          (prd == llvm::ICmpInst::ICMP_SGE && cv >= 3 && onTrue) ||
+          (prd == llvm::ICmpInst::ICMP_SLT && cv == 0 && onTrue)) {
+        return true;
+      }
+      if ((prd == llvm::ICmpInst::ICMP_EQ && cv == 2 && !onTrue) ||
+          (prd == llvm::ICmpInst::ICMP_NE && cv == 2 && onTrue)) {
+        if (hasDomNeConst(pred, lhs, 0) && hasDomNeConst(pred, lhs, 1)) {
+          return true;
+        }
+      }
+      return false;
+    };
+    bool allocOnlyOnNullPile = true;
+    for (llvm::BasicBlock *ab : allocBlocks) {
+      llvm::SmallVector<llvm::BasicBlock *, 16> bwl{ab};
+      llvm::SmallPtrSet<const llvm::BasicBlock *, 16> visited{ab};
+      bool guardedByNullPile = true;
+      while (!bwl.empty()) {
+        llvm::BasicBlock *curB = bwl.pop_back_val();
+        if (curB == &noFuelFn->getEntryBlock() || llvm::pred_empty(curB)) {
+          guardedByNullPile = false;
+          break;
+        }
+        for (llvm::BasicBlock *pred : llvm::predecessors(curB)) {
+          if (isEdgeDeadUnderValidNonNullPiles(pred, curB)) continue;
+          if (visited.insert(pred).second) {
+            if (visited.size() > 16) {
+              guardedByNullPile = false;
+              break;
+            }
+            bwl.push_back(pred);
+          }
+        }
+        if (!guardedByNullPile) break;
+      }
+      if (!guardedByNullPile) {
+        allocOnlyOnNullPile = false;
+        break;
+      }
+    }
+    if (hOk && non16RefsOnTowersOnly && allocOnlyOnNullPile && hSelfs.size() == 2 && detectedSlotOff >= 0 && hasPushSlt && hasMovesInc1 && hasBaseEq1 &&
         cntGetRef16 >= 2 && cntGetRef24 >= 2 && cntGetRef32 >= 2 &&
         cntSetRef16 >= 2 && cntSetRef24 >= 2 && cntSetRef32 >= 2 &&
         cntGetSc0 >= 2 && cntSetSc0 >= 2 && cntAlloc <= 2) {
@@ -14268,6 +14699,7 @@ void optimizeSelfRecursiveFuelInFn(llvm::Function &F,
   uint32_t qMaxDepth = 0;
   uint32_t qNeedL0 = 8, qNeedL1 = 8, qNeedL2 = 8, qNeedL3 = 8;
   uint32_t qLoopBound = 8;
+  llvm::Constant *qFrameFile = nullptr, *qFrameLine = nullptr, *qFrameCol = nullptr, *qFrameName = nullptr;
   if (!noFuelFn && F.arg_size() == 6 && rfFn->arg_size() == 7 &&
       F.getArg(0)->getType()->isPointerTy() && F.getArg(1)->getType()->isIntegerTy(64) &&
       F.getArg(2)->getType()->isPointerTy() && F.getArg(3)->getType()->isPointerTy() &&
@@ -14466,8 +14898,37 @@ void optimizeSelfRecursiveFuelInFn(llvm::Function &F,
                 }
               }
             }
-            if (stepOk && nn0Ok && nn1Ok && rLim >= 1 && rLim - 1 <= kMax && rLim <= c0v && rLim <= c3v &&
+            bool lbDomOk = false;
+            if (loopBoundCmp && nonNegCmps.size() == 2 && fastSelfCalls.size() == 1) {
+              if (auto *lbBr = llvm::dyn_cast<llvm::BranchInst>(loopBoundCmp->getParent()->getTerminator());
+                  lbBr && lbBr->isConditional() && lbBr->getCondition() == loopBoundCmp &&
+                  !rDT.dominates(fastLoopHdr, lbBr->getSuccessor(1))) {
+                llvm::BasicBlock *lbTrue = lbBr->getSuccessor(0);
+                lbDomOk = rDT.dominates(lbTrue, nonNegCmps[0]->getParent()) &&
+                          rDT.dominates(lbTrue, nonNegCmps[1]->getParent()) &&
+                          rDT.dominates(lbTrue, fastSelfCalls[0]->getParent());
+              }
+            }
+            if (lbDomOk && stepOk && nn0Ok && nn1Ok && rLim >= 1 && rLim - 1 <= kMax && rLim <= c0v && rLim <= c3v &&
                 kMax + rLim <= c1v + kMax && kMax + rLim <= c2v + kMax && rLim + kMax < 0x7FFFFFFFULL) {
+              for (auto &fb : *rfFn) {
+                for (auto &fi : fb) {
+                  if (auto *fci = llvm::dyn_cast<llvm::CallInst>(&fi);
+                      fci && fci->getCalledFunction() &&
+                      fci->getCalledFunction()->getName() == "tsfg_rt_record_aot_frame" &&
+                      fci->arg_size() == 5) {
+                    auto *a1 = llvm::dyn_cast<llvm::Constant>(fci->getArgOperand(1));
+                    auto *a2 = llvm::dyn_cast<llvm::Constant>(fci->getArgOperand(2));
+                    auto *a3 = llvm::dyn_cast<llvm::Constant>(fci->getArgOperand(3));
+                    auto *a4 = llvm::dyn_cast<llvm::Constant>(fci->getArgOperand(4));
+                    if (a1 && a2 && a3 && a4) {
+                      qFrameFile = a1; qFrameLine = a2; qFrameCol = a3; qFrameName = a4;
+                      break;
+                    }
+                  }
+                }
+                if (qFrameFile) break;
+              }
               qCtxTy = foundSt;
               qMaxDepth = static_cast<uint32_t>(kMax);
               qLoopBound = static_cast<uint32_t>(rLim);
@@ -14573,6 +15034,7 @@ void optimizeSelfRecursiveFuelInFn(llvm::Function &F,
                 }
               }
               // Propagate exact `(failCost32 << 48) | (cur & 0x0000FFFFFFFFFFFFULL)` on fuel exhaustion.
+              bool exhaustOk = true;
               for (auto &qb : *queensNbFn) {
                 if (!qb.getName().starts_with("rf.exhaust")) continue;
                 llvm::CallInst *commitCi = nullptr, *stepCi = nullptr;
@@ -14583,23 +15045,32 @@ void optimizeSelfRecursiveFuelInFn(llvm::Function &F,
                     else if (qcn == "tsfg_rt_fuel_step" && qci->arg_size() == 2) stepCi = qci;
                   }
                 }
-                if (commitCi && stepCi) {
-                  llvm::IRBuilder<> xb(qb.getTerminator());
-                  llvm::Value *curRemV = commitCi->getArgOperand(1);
-                  llvm::Value *cost32V = stepCi->getArgOperand(1);
-                  llvm::Value *packed = xb.CreateOr(
-                      xb.CreateShl(xb.CreateZExt(cost32V, i64Ty), xb.getInt64(48)),
-                      xb.CreateAnd(curRemV, xb.getInt64(0x0000FFFFFFFFFFFFULL)),
-                      "qnb.pack");
-                  llvm::Value *retP = llvm::PoisonValue::get(pairTy);
-                  retP = xb.CreateInsertValue(retP, packed, 0);
-                  retP = xb.CreateInsertValue(retP, xb.getInt64(~0ULL), 1);
-                  llvm::Instruction *oldTerm = qb.getTerminator();
-                  for (llvm::BasicBlock *su : llvm::successors(&qb)) su->removePredecessor(&qb);
-                  xb.CreateRet(retP);
-                  oldTerm->eraseFromParent();
+                auto *stepCostC = stepCi ? llvm::dyn_cast<llvm::ConstantInt>(stepCi->getArgOperand(1)) : nullptr;
+                if (!commitCi || !stepCi || !stepCostC ||
+                    stepCostC->getZExtValue() < 1 || stepCostC->getZExtValue() > 65535) {
+                  exhaustOk = false;
+                  break;
                 }
+                llvm::IRBuilder<> xb(qb.getTerminator());
+                llvm::Value *curRemV = commitCi->getArgOperand(1);
+                llvm::Value *cost32V = stepCi->getArgOperand(1);
+                llvm::Value *packed = xb.CreateOr(
+                    xb.CreateShl(xb.CreateZExt(cost32V, i64Ty), xb.getInt64(48)),
+                    xb.CreateAnd(curRemV, xb.getInt64(0x0000FFFFFFFFFFFFULL)),
+                    "qnb.pack");
+                llvm::Value *retP = llvm::PoisonValue::get(pairTy);
+                retP = xb.CreateInsertValue(retP, packed, 0);
+                retP = xb.CreateInsertValue(retP, xb.getInt64(~0ULL), 1);
+                llvm::Instruction *oldTerm = qb.getTerminator();
+                for (llvm::BasicBlock *su : llvm::successors(&qb)) su->removePredecessor(&qb);
+                xb.CreateRet(retP);
+                oldTerm->eraseFromParent();
               }
+              if (!exhaustOk) {
+                queensNbFn->eraseFromParent();
+                queensNbFn = nullptr;
+                qCtxTy = nullptr;
+              } else {
               // Propagate child `newQsc` verbatim on `childFuel == ~0ULL` so `packedInfo` reaches `wQTrap`.
               if (auto *nNext = newQsc->getNextNode()) {
                 llvm::BasicBlock *origB = newQsc->getParent();
@@ -14639,6 +15110,7 @@ void optimizeSelfRecursiveFuelInFn(llvm::Function &F,
                 queensNbFn->eraseFromParent();
                 queensNbFn = nullptr;
                 qCtxTy = nullptr;
+              }
               }
               tmpClone->eraseFromParent();
             }
@@ -14741,7 +15213,8 @@ void optimizeSelfRecursiveFuelInFn(llvm::Function &F,
     wb.CreateCondBr(wb.CreateICmpULT(cntPn, d64), wHanoiStep, wHanoiDstChk);
 
     wb.SetInsertPoint(wHanoiStep);
-    llvm::Value *curNn = wb.CreateICmpNE(curPn, llvm::ConstantPointerNull::get(ptrTy));
+    llvm::Value *curNn = wb.CreateAnd(wb.CreateICmpNE(curPn, llvm::ConstantPointerNull::get(ptrTy)),
+                                      wb.CreateICmpNE(curPn, objPtr));
     auto *wHanoiStepShape = llvm::BasicBlock::Create(ctx, "hanoi.sshp", &F, wHanoiDstChk);
     auto *wHanoiStep2 = llvm::BasicBlock::Create(ctx, "hanoi.step2", &F, wHanoiDstChk);
     wb.CreateCondBr(curNn, wHanoiStepShape, wHanoiFallback);
@@ -14770,6 +15243,9 @@ void optimizeSelfRecursiveFuelInFn(llvm::Function &F,
       auto *szB = llvm::BasicBlock::Create(ctx, "hanoi.tsz", &F, okB);
       wb.CreateCondBr(wb.CreateICmpEQ(head, llvm::ConstantPointerNull::get(ptrTy)), okB, nnB);
       wb.SetInsertPoint(nnB);
+      auto *nnNotObj = llvm::BasicBlock::Create(ctx, "hanoi.tnno", &F, szB);
+      wb.CreateCondBr(wb.CreateICmpNE(head, objPtr), nnNotObj, wHanoiFallback);
+      wb.SetInsertPoint(nnNotObj);
       emitCheckC8Shape(head, 1, 1, szB);
       wb.SetInsertPoint(szB);
       llvm::Value *ts = wb.CreateLoad(i32Ty, wb.CreateInBoundsGEP(i8TyH, head, wb.getInt64(hanoiDiskSizeOff)));
@@ -14955,6 +15431,11 @@ void optimizeSelfRecursiveFuelInFn(llvm::Function &F,
     llvm::Value *qRawCost = wb.CreateTrunc(wb.CreateLShr(nbHi, wb.getInt64(48)), i32Ty);
     llvm::Value *qFailCost = wb.CreateSelect(
         wb.CreateICmpEQ(qRawCost, wb.getInt32(0)), wb.getInt32(1), qRawCost, "qnb.cost");
+    if (qFrameFile && qFrameLine && qFrameCol && qFrameName) {
+      if (llvm::Function *recFrameFn = M->getFunction("tsfg_rt_record_aot_frame")) {
+        wb.CreateCall(recFrameFn, {wEng, qFrameFile, qFrameLine, qFrameCol, qFrameName});
+      }
+    }
     wb.CreateCall(fuelCommitFn, {wEng, qCurRem, wb.CreateSub(initFuel, qCurRem)});
     wb.CreateCall(fuelStepFn, {wEng, qFailCost});
     llvm::Value *qtc = wb.CreateCall(getTrapFn, {wEng});
@@ -17094,6 +17575,7 @@ void hoistOuterSieveLoopFuelAndBoundsInFn(llvm::Function &F) {
 
     // Find outer exit comparison `i == N + 1` or `i <= N` / `i < N + 1` for constant `2 <= N <= 65536`.
     uint64_t sieveN = 0;
+    llvm::BasicBlock *exitCmpBB = nullptr;
     for (llvm::BasicBlock *BB : outerL->blocks()) {
       if (isColdAuxBB(BB) || innerL->contains(BB)) continue;
       auto *br = llvm::dyn_cast<llvm::BranchInst>(BB->getTerminator());
@@ -17114,14 +17596,16 @@ void hoistOuterSieveLoopFuelAndBoundsInFn(llvm::Function &F) {
         if ((pr == llvm::ICmpInst::ICMP_ULT || pr == llvm::ICmpInst::ICMP_SLT) && cv >= 3 && cv <= 65537) sieveN = cv - 1;
         else if ((pr == llvm::ICmpInst::ICMP_ULE || pr == llvm::ICmpInst::ICMP_SLE) && cv >= 2 && cv <= 65536) sieveN = cv;
       }
-      if (sieveN) break;
+      if (sieveN) { exitCmpBB = BB; break; }
     }
-    if (sieveN < 2 || sieveN > 65536) continue;
+    if (sieveN < 2 || sieveN > 65536 || !exitCmpBB ||
+        !DT.dominates(exitCmpBB, flagLoad->getParent()) || exitCmpBB == flagLoad->getParent()) continue;
 
     // Find `bufLen` bounds check guarding `flagLoad` (`i - 1 < bufLen` or `i < bufLen + 1` or `i == bufLen + 1`),
     // verify trap polarity (out-of-bounds -> cold trap), and check no unaccounted cold trap guard exists.
     llvm::Value *bufLenVal = nullptr;
     bool lenNeedsPlus1 = false;
+    bool lenIsSigned = false;
     llvm::BranchInst *lenBr = nullptr;
     for (llvm::BasicBlock *BB : outerL->blocks()) {
       if (isColdAuxBB(BB) || innerL->contains(BB) || (slowInnerL && slowInnerL->contains(BB))) continue;
@@ -17152,6 +17636,7 @@ void hoistOuterSieveLoopFuelAndBoundsInFn(llvm::Function &F) {
       if (pr == llvm::ICmpInst::ICMP_ULT || pr == llvm::ICmpInst::ICMP_SLT || pr == llvm::ICmpInst::ICMP_NE) {
         bufLenVal = candLen;
         lenNeedsPlus1 = candPlus1;
+        lenIsSigned = (pr == llvm::ICmpInst::ICMP_SLT);
         lenBr = br;
         break;
       }
@@ -17511,10 +17996,13 @@ void hoistOuterSieveLoopFuelAndBoundsInFn(llvm::Function &F) {
     auto *fExit = llvm::BasicBlock::Create(ctx, "sieve.fast.exit", &F, outerHdr);
 
     llvm::IRBuilder<> gb(origTerm);
-    llvm::Value *len64 = bufLenVal->getType()->isIntegerTy(64) ? bufLenVal : gb.CreateZExt(bufLenVal, i64Ty);
+    llvm::Value *len64 = bufLenVal->getType()->isIntegerTy(64)
+                             ? bufLenVal
+                             : (lenIsSigned ? gb.CreateSExt(bufLenVal, i64Ty) : gb.CreateZExt(bufLenVal, i64Ty));
+    llvm::Value *needLenV = gb.getInt64(lenNeedsPlus1 ? (sieveN + 1) : sieveN);
+    llvm::Value *lenOkV = lenIsSigned ? gb.CreateICmpSGE(len64, needLenV) : gb.CreateICmpUGE(len64, needLenV);
     llvm::Value *guardOk = gb.CreateAnd(
-        gb.CreateAnd(gb.CreateICmpNE(bufPtr, llvm::ConstantPointerNull::get(ptrTy)),
-                     gb.CreateICmpUGE(len64, gb.getInt64(lenNeedsPlus1 ? (sieveN + 1) : sieveN))),
+        gb.CreateAnd(gb.CreateICmpNE(bufPtr, llvm::ConstantPointerNull::get(ptrTy)), lenOkV),
         gb.CreateICmpUGE(initRem, gb.getInt64(maxFuelNeeded)));
     gb.CreateCondBr(guardOk, fPH, outerHdr, hotW);
     origTerm->eraseFromParent();
@@ -17896,6 +18384,12 @@ void unrollConstSmallFuelLoopInFn(llvm::Function &F) {
       llvm::Value *remDecInst = nullptr;
       llvm::PHINode *remNextPhi = nullptr;
       llvm::PHINode *resPhi = nullptr;
+      llvm::Instruction *fuelCondInst = nullptr;
+      bool fuelCondFoldVal = false;
+      llvm::Instruction *resPhiIcInst = nullptr;
+      bool resPhiIcFoldVal = false;
+      llvm::Instruction *cmpBBIcInst = nullptr;
+      bool cmpBBExitOnTrue = false;
       uint64_t stepCost = 0;
       uint64_t tripN = 0;
       bool seenFuel = false;
@@ -17989,7 +18483,11 @@ void unrollConstSmallFuelLoopInFn(llvm::Function &F) {
           fuelCondBB = cur;
           fastFuelBB = fB;
           stepCost = candCost;
-          if (auto *ci = llvm::dyn_cast<llvm::Instruction>(cond)) skipInsts.insert(ci);
+          if (auto *ci = llvm::dyn_cast<llvm::Instruction>(cond)) {
+            skipInsts.insert(ci);
+            fuelCondInst = ci;
+            fuelCondFoldVal = !swap;
+          }
           prev = cur;
           cur = fB;
           continue;
@@ -18016,6 +18514,8 @@ void unrollConstSmallFuelLoopInFn(llvm::Function &F) {
                 if (L->contains(okB) && !L->contains(trB) && isColdExitBlock(trB)) {
                   skipInsts.insert(ic);
                   skipInsts.insert(br);
+                  resPhiIcInst = ic;
+                  resPhiIcFoldVal = okOnTrue;
                   fuelTrapExits.insert(trB);
                   prev = cur;
                   cur = okB;
@@ -18037,6 +18537,8 @@ void unrollConstSmallFuelLoopInFn(llvm::Function &F) {
               tripN = n;
               fuelBeforeExitCmp = seenFuel;
               skipInsts.insert(ic);
+              cmpBBIcInst = ic;
+              cmpBBExitOnTrue = exitOnTrue;
               prev = cur;
               cur = inB;
               continue;
@@ -18062,6 +18564,15 @@ void unrollConstSmallFuelLoopInFn(llvm::Function &F) {
       if (sideExits.size() > 8) continue;
       if (prev != latch) continue;
       if (totalBodyInsts > 48 || tripN * totalBodyInsts > 240) continue;
+      bool skipUsesOk = true;
+      for (llvm::Instruction *si : skipInsts) {
+        if (si == remDecInst || si == fuelCondInst || si == resPhiIcInst || si == cmpBBIcInst ||
+            si->isTerminator()) {
+          continue;
+        }
+        if (!si->hasOneUse()) { skipUsesOk = false; break; }
+      }
+      if (!skipUsesOk) continue;
 
       // Verify `remPhi` latch incoming value matches `remNextPhi` (if present) or `remDecInst`.
       llvm::Value *remLatch = remPhi->getIncomingValueForBlock(latch);
@@ -18234,6 +18745,11 @@ void unrollConstSmallFuelLoopInFn(llvm::Function &F) {
           vmap[resPhi] = resPhi->getType()->isIntegerTy(1) ? llvm::ConstantInt::getTrue(ctx)
                                                            : llvm::ConstantInt::get(i32Ty, 0);
         }
+        if (fuelCondInst) vmap[fuelCondInst] = llvm::ConstantInt::getBool(ctx, fuelCondFoldVal);
+        if (resPhiIcInst) vmap[resPhiIcInst] = llvm::ConstantInt::getBool(ctx, resPhiIcFoldVal);
+        if (cmpBBIcInst) {
+          vmap[cmpBBIcInst] = llvm::ConstantInt::getBool(ctx, (k == tripN) ? cmpBBExitOnTrue : !cmpBBExitOnTrue);
+        }
         vmap[iPhi] = llvm::ConstantInt::get(iPhi->getType(), static_cast<uint64_t>(cStart) + k,
                                             /*isSigned=*/true);
         for (llvm::PHINode *pn : otherHdrPhis) {
@@ -18303,6 +18819,9 @@ void unrollConstSmallFuelLoopInFn(llvm::Function &F) {
                                                : b.CreateSub(initRem, b.getInt64(tripN * stepCost));
       exitVMap[remDecInst] = remFinal;
       if (remNextPhi) exitVMap[remNextPhi] = remFinal;
+      if (fuelCondInst) exitVMap[fuelCondInst] = llvm::ConstantInt::getBool(ctx, fuelCondFoldVal);
+      if (resPhiIcInst) exitVMap[resPhiIcInst] = llvm::ConstantInt::getBool(ctx, resPhiIcFoldVal);
+      if (cmpBBIcInst) exitVMap[cmpBBIcInst] = llvm::ConstantInt::getBool(ctx, cmpBBExitOnTrue);
       exitVMap[iPhi] = llvm::ConstantInt::get(iPhi->getType(), static_cast<uint64_t>(cStart) + tripN,
                                               /*isSigned=*/true);
 
@@ -19548,7 +20067,7 @@ bool runStrictLoopSimdOptPipeline(llvm::Module &llvmMod, llvm::TargetMachine *tm
         llvm::PromotePass().run(f, fam);
         clearAllFastMathFlags(f);
       }
-      runPostSroaModuleInliner(llvmMod, fam, preInlineFpm, opts, report);
+      runPostSroaModuleInliner(llvmMod, fam, preInlineFpm, opts, report, static_cast<bool>(postInlineExpandFn));
       expandNoAliasViewPtrMarkers(llvmMod);
       fam.clear();
       optimizePostInlineShadowFramesAndFuel(llvmMod, fam, opts, static_cast<bool>(postInlineExpandFn));
@@ -19593,7 +20112,8 @@ bool runStrictLoopSimdOptPipeline(llvm::Module &llvmMod, llvm::TargetMachine *tm
           if (f.isDeclaration() || f.empty() || !f.hasLocalLinkage() || f.isVarArg() ||
               f.hasAddressTaken() || f.hasFnAttribute(llvm::Attribute::OptimizeNone) ||
               f.getCallingConv() != llvm::CallingConv::C ||
-              (!f.getName().starts_with("__tsfg_ub_") && !f.getName().starts_with("tsfg_hot_fn_"))) {
+              (!f.getName().starts_with("__tsfg_ub_") && !f.getName().starts_with("tsfg_hot_fn_") &&
+               (opts.staticModulePrefix.empty() || !f.getName().starts_with(opts.staticModulePrefix + "fn_")))) {
             continue;
           }
           bool noEh = true;
@@ -19605,6 +20125,14 @@ bool runStrictLoopSimdOptPipeline(llvm::Module &llvmMod, llvm::TargetMachine *tm
               noEh = false;
               break;
             }
+            for (const llvm::Instruction &ins : bb) {
+              if (const auto *cb = llvm::dyn_cast<llvm::CallBase>(&ins);
+                  cb && cb->isMustTailCall() && cb->getCalledFunction() != &f) {
+                noEh = false;
+                break;
+              }
+            }
+            if (!noEh) break;
           }
           if (!noEh) continue;
           llvm::Type *retTy = f.getReturnType();

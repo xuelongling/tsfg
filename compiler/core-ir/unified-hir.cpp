@@ -146,6 +146,7 @@ HirStmt parseStmt(const llvm::json::Object *obj) {
   s.mutableVar = getBool(obj, "mutable");
   s.captured = getBool(obj, "captured");
   s.envSlot = getI32(obj, "envSlot", s.captured ? 0 : -1);
+  if (!s.captured && s.envSlot == 0) s.envSlot = -1;
   s.label = getStr(obj, "label");
   s.expr = parseExpr(obj->getObject("expr"));
   if (const auto *initObj = obj->getObject("init")) {
@@ -202,6 +203,7 @@ HirParam parseParam(const llvm::json::Object *obj) {
   p.optional = getBool(obj, "optional");
   p.captured = getBool(obj, "captured");
   p.envSlot = getI32(obj, "envSlot", p.captured ? 0 : -1);
+  if (!p.captured && p.envSlot == 0) p.envSlot = -1;
   p.defaultVal = parseExpr(obj->getObject("defaultVal"));
   p.span = parseSpan(obj->getObject("span"));
   return p;

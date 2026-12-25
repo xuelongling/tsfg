@@ -81,7 +81,7 @@ pub const StringView = extern struct {
     }
 
     /// 32B/16B SIMD parallel ASCII prefix consumer (returns index of first byte >= 0x80 or `bytes.len`).
-    pub inline fn consumeAsciiPrefixSimd16(bytes: []const u8) usize {
+    pub inline fn consumeAsciiPrefixSimd(bytes: []const u8) usize {
         var i: usize = 0;
         const Vec32 = @Vector(32, u8);
         const hi32: Vec32 = @splat(0x80);
@@ -109,7 +109,7 @@ pub const StringView = extern struct {
 
     /// 32B/16B SIMD + 8B SWAR JSON plain-string scanner: finds the first index `>= start`
     /// matching `"` (`0x22`), `\` (`0x5C`), or control byte `< 0x20`, or returns `self.len`.
-    pub inline fn scanJsonPlainEndSimd16(self: StringView, start: usize) usize {
+    pub inline fn scanJsonPlainEndSimd(self: StringView, start: usize) usize {
         const bytes = self.ptr[0..self.len];
         var i: usize = start;
         const Vec32 = @Vector(32, u8);
@@ -218,7 +218,7 @@ pub const StringView = extern struct {
     }
 
     pub fn fromStrictUtf8(bytes: []const u8) RuntimeError!StringView {
-        const ascii_end = consumeAsciiPrefixSimd16(bytes);
+        const ascii_end = consumeAsciiPrefixSimd(bytes);
         if (ascii_end < bytes.len) {
             if (!std.unicode.utf8ValidateSlice(bytes[ascii_end..])) return error.InvalidUtf8;
         }

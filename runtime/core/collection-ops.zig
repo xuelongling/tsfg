@@ -645,6 +645,7 @@ noinline fn mapRehashAndGrow(rt: *R06Runtime, map_slot: *?*GcObject, k_pin: *?*G
     const live = m0.aux_u32;
     var new_cap = @max(old_cap, 4);
     if (live * 2 >= new_cap) new_cap *= 2;
+    if (new_cap > BUCKET_SLOT_MASK) return error.OutOfMemory;
     var new_buckets: usize = 8;
     while (new_buckets < new_cap * 2) new_buckets *= 2;
 
@@ -1272,6 +1273,7 @@ noinline fn setRehashAndGrow(rt: *R06Runtime, set_slot: *?*GcObject, v_pin: *?*G
     const live = s0.aux_u32;
     var new_cap = @max(old_cap, 4);
     if (live * 2 >= new_cap) new_cap *= 2;
+    if (new_cap > BUCKET_SLOT_MASK) return error.OutOfMemory;
     var new_buckets: usize = 8;
     while (new_buckets < new_cap * 2) new_buckets *= 2;
 

@@ -847,12 +847,14 @@ export function loopControl(data: StorageBuffer<f32>): void {
 
 test('M3 Production Drivers Have Zero Legacy JS Scraping or Legacy Lowering Dependencies', async () => {
   const r05Driver = await readFile(path.join(REPO_ROOT, 'compiler', 'ts-driver.mjs'), 'utf8');
-  const aotDriver = await readFile(path.join(REPO_ROOT, 'compiler', 'tsfg-aot-driver.mjs'), 'utf8');
+  const aotDriverFacade = await readFile(path.join(REPO_ROOT, 'compiler', 'tsfg-aot-driver.mjs'), 'utf8');
+  const aotDriverImpl = await readFile(path.join(REPO_ROOT, 'compiler', 'aot', 'driver.mjs'), 'utf8');
+  const aotDriver = `${aotDriverFacade}\n${aotDriverImpl}`;
   assert.doesNotMatch(r05Driver, /import[^;]*ts-canonical-lower\.mjs/, 'r05-ts-driver must not import ts-canonical-lower.mjs');
   assert.doesNotMatch(aotDriver, /import[^;]*common-aot-llvm\.mjs/, 'tsfg-aot-driver must not import common-aot-llvm.mjs');
   assert.match(r05Driver, /--tsfg-hir-v1/);
   assert.match(r05Driver, /--tsfg-unified-v1/);
-  assert.match(aotDriver, /--emit=obj/);
+  assert.match(aotDriver, /--emit=obj|emit\('obj'/);
 });
 
 test('M3 R2 Regressions (H1-H7): tmeta Virtual Path & Globals, Compound elem_set, 18-Arg Calls, 3-Level Closures, Real Span Borrows & Block Release, arr.length Resize & Setters, Optional Chaining & s[i]', async () => {

@@ -4,7 +4,8 @@
 namespace tsfg::unified::aot {
 
 BoxedVal FnLowerer::emitBinary(llvm::StringRef op, llvm::StringRef resTy, llvm::StringRef lhsTy,
-                    llvm::StringRef rhsTy, BoxedVal l, BoxedVal r, bool elideShiftCheck) {
+                    llvm::StringRef rhsTy, BoxedVal l, BoxedVal r, bool elideShiftCheck,
+                    const HirExpr *lhsExpr, const HirExpr *rhsExpr) {
   // Equality (`===`, `!==`)
   if (op == "===" || op == "==" || op == "!==" || op == "!=") {
     mlir::Value eqBool;
@@ -24,7 +25,7 @@ BoxedVal FnLowerer::emitBinary(llvm::StringRef op, llvm::StringRef resTy, llvm::
         if (isDynamicTypeAot(p)) return false;
         if (isArrayType(p) || isSpanType(p)) continue;
         const auto *td = mb.prog.findType(p);
-        if (td && (td->kind == "class" || td->kind == "interface")) continue;
+        if (td && td->kind == "class") continue;
         return false;
       }
       return sawAny;
@@ -43,7 +44,7 @@ BoxedVal FnLowerer::emitBinary(llvm::StringRef op, llvm::StringRef resTy, llvm::
         if (isDynamicTypeAot(p)) return false;
         if (isArrayType(p) || isSpanType(p)) continue;
         const auto *td = mb.prog.findType(p);
-        if (td && (td->kind == "class" || td->kind == "interface")) continue;
+        if (td && td->kind == "class") continue;
         return false;
       }
       return sawAny;
@@ -51,6 +52,51 @@ BoxedVal FnLowerer::emitBinary(llvm::StringRef op, llvm::StringRef resTy, llvm::
     const bool strictEqOp = (op == "===" || op == "!==");
     const bool nullCmpL = (lhsTy.trim() == "null" && isPureRefOrNullType(rhsTy));
     const bool nullCmpR = (rhsTy.trim() == "null" && isPureRefOrNullType(lhsTy));
+    auto collectUninitRefVars = [&](auto &&self, const HirStmt &s, std::set<std::string> &out) -> void {
+      if (s.kind == "var" && !s.expr && !s.name.empty()) {
+        llvm::StringRef st = llvm::StringRef(s.type).trim();
+        const bool isPrim =
+            st == "i32" || st == "i16" || st == "i8" || st == "u32" || st == "u16" || st == "u8" ||
+            st == "i64" || st == "u64" || st == "isize" || st == "usize" ||
+            st == "f64" || st == "f32" || st == "f16" || st == "number" ||
+            st == "bool" || st == "boolean" || st == "void" || st == "never";
+        if (!isPrim) out.insert(s.name);
+      }
+      if (s.init) self(self, *s.init, out);
+      for (const HirStmt &x : s.thenStmts) self(self, x, out);
+      for (const HirStmt &x : s.elseStmts) self(self, x, out);
+      for (const HirStmt &x : s.body) self(self, x, out);
+      for (const HirStmt &x : s.catchBody) self(self, x, out);
+      for (const HirStmt &x : s.finallyBody) self(self, x, out);
+      for (const auto &cs : s.cases) {
+        for (const HirStmt &x : cs.body) self(self, x, out);
+      }
+    };
+    auto exprMayReadUninitVar = [&](auto &&self, const HirExpr *ex,
+                                    const std::set<std::string> &uninitVars) -> bool {
+      if (!ex) return true;
+      llvm::StringRef k = ex->kind;
+      if (k == "var_ref") return uninitVars.count(ex->name) != 0;
+      if (k == "cond") {
+        return self(self, ex->thenExpr.get(), uninitVars) ||
+               self(self, ex->elseExpr.get(), uninitVars);
+      }
+      if (k == "assign") return self(self, ex->right.get(), uninitVars);
+      if (k == "prop_get" || k == "elem_get" || k == "call" || k == "method_call" ||
+          k == "new" || k == "this" || k == "lit" || k == "null" ||
+          k == "array_lit" || k == "obj_lit") {
+        return false;
+      }
+      return true;
+    };
+    auto cmpOperandMayBeUninitRefVar = [&](const HirExpr *cmpExpr) -> bool {
+      std::set<std::string> uninitVars;
+      for (const HirStmt &s : fn.body) {
+        collectUninitRefVars(collectUninitRefVars, s, uninitVars);
+      }
+      if (uninitVars.empty()) return false;
+      return exprMayReadUninitVar(exprMayReadUninitVar, cmpExpr, uninitVars);
+    };
     if (pureL && pureR && (lhsTy == "f64" || lhsTy == "number") && (rhsTy == "f64" || rhsTy == "number")) {
       auto lf = mb.payToF64(l.pay, lhsTy);
       auto rf = mb.payToF64(r.pay, rhsTy);
@@ -60,8 +106,13 @@ BoxedVal FnLowerer::emitBinary(llvm::StringRef op, llvm::StringRef resTy, llvm::
       auto rf = mb.payToF32(r.pay, rhsTy);
       eqBool = mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::OEQ, lf, rf);
     } else if (strictEqOp && (nullCmpL || nullCmpR)) {
-      mlir::Value objPay = nullCmpL ? r.pay : l.pay;
-      eqBool = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, objPay, mb.cI64(0));
+      if (cmpOperandMayBeUninitRefVar(nullCmpL ? rhsExpr : lhsExpr)) {
+        mlir::Value objTag = nullCmpL ? r.tag : l.tag;
+        eqBool = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, objTag, mb.cI16(TAG_NULL));
+      } else {
+        mlir::Value objPay = nullCmpL ? r.pay : l.pay;
+        eqBool = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, objPay, mb.cI64(0));
+      }
     } else if ((pureL && pureR &&
                 (((lhsTy == "i32" || lhsTy == "i16" || lhsTy == "i8") &&
                   (rhsTy == "i32" || rhsTy == "i16" || rhsTy == "i8")) ||
@@ -370,7 +421,7 @@ BoxedVal FnLowerer::lowerCastConvertExpr(const HirExpr *e) {
 
   if (dstTy == "f32") {
     if (!dynSrc && srcTy == "f32") {
-      return {mb.cI16(TAG_F32), isChecked ? v.pay : mb.canonF32(mb.payToF32(v.pay, "f32"))};
+      return {mb.cI16(TAG_F32), mb.canonF32(mb.payToF32(v.pay, "f32"))};
     }
     if (!dynSrc && (srcTy == "i8" || srcTy == "i16" || srcTy == "i32")) {
       auto f = mlir::arith::SIToFPOp::create(mb.b, loc(), mb.f32Ty, mb.payToI32(v.pay)).getResult();

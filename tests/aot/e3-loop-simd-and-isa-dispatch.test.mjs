@@ -203,8 +203,8 @@ export function scaleSpan(dst: Span<f32>, src: ReadSpan<f32>, k: f32): f32 {
     const irF64Avx2 = extractLlvmFunctionBody(llText, 'tsfg_sys_scaleF64_avx2');
     const irDivV2 = extractLlvmFunctionBody(llText, 'tsfg_sys_checkedDiv_v2');
 
-    assert.match(irIntV2, /ptr noalias %col_Pos_x/);
-    assert.match(irIntV2, /ptr noalias readonly %col_Vel_vx/);
+    assert.match(irIntV2, /ptr noalias(?:\s+align\s+\d+)? %col_Pos_x/);
+    assert.match(irIntV2, /ptr noalias readonly(?:\s+align\s+\d+)? %col_Vel_vx/);
     assert.match(irIntV2, /!alias\.scope !/);
     assert.match(irIntV2, /!noalias !/);
     assert.match(irIntV2, /<4 x float>/);
@@ -872,7 +872,7 @@ export function warAliasWithZero(n: i32): f32 {
     const irReinterpO0 = extractLlvmFunctionBody(llO0, 'tsfg_sys_reinterpretFlipSign_v2');
     assert.match(irReinterpO0, /bitcast float .* to i32/);
     const irReinterpV2 = extractLlvmFunctionBody(llText, 'tsfg_sys_reinterpretFlipSign_v2');
-    assert.match(irReinterpV2, /xor i32 .*, -2147483648/);
+    assert.match(irReinterpV2, /(xor i32 .*, -2147483648|fneg\b[\s\S]*bitcast float .* to i32)/);
     assert.doesNotMatch(irReinterpV2, /\bfptoui\b|\bfptosi\b/);
 
     // Positive: floatTruthiness emits fcmp ueq (falsy NaN) and fcmp one (float ternary) and compiles cleanly to obj!

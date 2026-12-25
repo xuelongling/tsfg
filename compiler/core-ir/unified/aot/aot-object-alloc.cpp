@@ -7,6 +7,7 @@
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Transforms/Utils/Cloning.h"
@@ -618,28 +619,194 @@ bool isGetRefAccessor(llvm::StringRef name) {
          name == "tsfg_rt_obj_get_ref";
 }
 
+bool isWriteOnlySretHelperName(llvm::StringRef name) {
+  return name == "tsfg_rt_array_get" || name == "tsfg_rt_array_pop" ||
+         name == "tsfg_rt_span_get" || name == "tsfg_rt_span_get_unchecked" ||
+         name == "tsfg_rt_map_get" || name == "tsfg_rt_map_get_i32" ||
+         name == "tsfg_rt_map_get_ref" || name == "tsfg_rt_take_exc" ||
+         name == "tsfg_rt_global_get";
+}
+
+bool isReadOnlyTsfgValueBufArg(llvm::StringRef name, unsigned argSize, unsigned opNo) {
+  return (name == "tsfg_rt_array_push" && argSize == 3 && opNo == 2) ||
+         (name == "tsfg_rt_array_set" && argSize == 4 && opNo == 3) ||
+         (name == "tsfg_rt_global_set" && argSize == 3 && opNo == 2) ||
+         ((name == "tsfg_rt_map_set" || name == "tsfg_rt_map_has" ||
+           name == "tsfg_rt_set_add" || name == "tsfg_rt_set_has") &&
+          opNo >= 2);
+}
+
+const llvm::Value *resolveConstOffsetBase(const llvm::Value *p, const llvm::DataLayout &DL,
+                                          int64_t &offOut, unsigned depth = 0) {
+  llvm::APInt apOff(64, 0);
+  const llvm::Value *base = p->stripAndAccumulateConstantOffsets(DL, apOff, true);
+  int64_t curOff = apOff.getSExtValue();
+  if (depth < 6) {
+    if (const auto *pn = llvm::dyn_cast<llvm::PHINode>(base)) {
+      const unsigned n = pn->getNumIncomingValues();
+      if (n > 0) {
+        int64_t commonOff = 0;
+        const llvm::Value *commonBase =
+            resolveConstOffsetBase(pn->getIncomingValue(0), DL, commonOff, depth + 1);
+        if (commonBase && commonBase != pn) {
+          bool allSame = true;
+          for (unsigned i = 1; i < n; ++i) {
+            int64_t armOff = 0;
+            const llvm::Value *armBase =
+                resolveConstOffsetBase(pn->getIncomingValue(i), DL, armOff, depth + 1);
+            if (armBase != commonBase || armOff != commonOff) {
+              allSame = false;
+              break;
+            }
+          }
+          if (allSame) {
+            offOut = curOff + commonOff;
+            return commonBase;
+          }
+        }
+      }
+    } else if (const auto *si = llvm::dyn_cast<llvm::SelectInst>(base)) {
+      int64_t tOff = 0, fOff = 0;
+      const llvm::Value *tBase = resolveConstOffsetBase(si->getTrueValue(), DL, tOff, depth + 1);
+      const llvm::Value *fBase = resolveConstOffsetBase(si->getFalseValue(), DL, fOff, depth + 1);
+      if (tBase && tBase != si && tBase == fBase && tOff == fOff) {
+        offOut = curOff + tOff;
+        return tBase;
+      }
+    }
+  }
+  offOut = curOff;
+  return base;
+}
+
+llvm::Value *resolveConstOffsetBase(llvm::Value *p, const llvm::DataLayout &DL,
+                                    int64_t &offOut, unsigned depth = 0) {
+  return const_cast<llvm::Value *>(
+      resolveConstOffsetBase(static_cast<const llvm::Value *>(p), DL, offOut, depth));
+}
+
+// Returns true when `pcb` operand `opNo` referencing `ai` cannot modify or alias
+// `[slotOff, slotOff + slotSz)`.
+bool isDisjointCallUseOfAllocaSlot(const llvm::CallBase *pcb, unsigned opNo,
+                                  const llvm::AllocaInst *ai, int64_t slotOff, int64_t slotSz,
+                                  const llvm::DataLayout &DL, bool allowZeroMemset = true) {
+  if (!pcb || !pcb->getCalledFunction()) return false;
+  llvm::StringRef pcn = pcb->getCalledFunction()->getName();
+  if (isBenignShadowOrLifetime(pcn)) return true;
+  if (auto *msi = llvm::dyn_cast<llvm::MemSetInst>(pcb)) {
+    int64_t mOff = 0;
+    if (resolveConstOffsetBase(msi->getRawDest(), DL, mOff) != ai) return false;
+    auto *lenC = llvm::dyn_cast<llvm::ConstantInt>(msi->getLength());
+    if (!lenC) return false;
+    const int64_t mSz = static_cast<int64_t>(lenC->getZExtValue());
+    if (mOff + mSz <= slotOff || slotOff + slotSz <= mOff) return true;
+    if (allowZeroMemset) {
+      auto *valC = llvm::dyn_cast<llvm::ConstantInt>(msi->getValue());
+      return valC && valC->isZero();
+    }
+    return false;
+  }
+  if (auto *mti = llvm::dyn_cast<llvm::MemTransferInst>(pcb)) {
+    auto *lenC = llvm::dyn_cast<llvm::ConstantInt>(mti->getLength());
+    if (!lenC) return false;
+    const int64_t mSz = static_cast<int64_t>(lenC->getZExtValue());
+    if (opNo == 1) return true; // read-only source
+    if (opNo == 0) {
+      int64_t mOff = 0;
+      if (resolveConstOffsetBase(mti->getRawDest(), DL, mOff) != ai) return false;
+      return mOff + mSz <= slotOff || slotOff + slotSz <= mOff;
+    }
+    return false;
+  }
+  if (opNo == 0 && pcb->getType()->isVoidTy() && isWriteOnlySretHelperName(pcn)) {
+    int64_t pOff = 0;
+    if (resolveConstOffsetBase(pcb->getArgOperand(0), DL, pOff) != ai) return false;
+    return pOff + 16 <= slotOff || slotOff + slotSz <= pOff;
+  }
+  if (isReadOnlyTsfgValueBufArg(pcn, pcb->arg_size(), opNo)) {
+    int64_t pOff = 0;
+    if (resolveConstOffsetBase(pcb->getArgOperand(opNo), DL, pOff) != ai) {
+      return false;
+    }
+    return pOff + 16 <= slotOff || slotOff + slotSz <= pOff;
+  }
+  return false;
+}
+
+bool isPairPayloadAlwaysZero(llvm::Value *rv, llvm::SmallPtrSetImpl<const llvm::Value *> &vis,
+                             unsigned depth = 0) {
+  if (!rv || depth > 8) return false;
+  if (llvm::isa<llvm::ConstantAggregateZero>(rv) || llvm::isa<llvm::UndefValue>(rv)) return true;
+  if (!vis.insert(rv).second) return true;
+  if (auto *cs = llvm::dyn_cast<llvm::ConstantStruct>(rv)) {
+    if (cs->getType()->getNumElements() != 2) return false;
+    auto *e1 = llvm::dyn_cast<llvm::ConstantInt>(cs->getAggregateElement(1u));
+    return e1 && e1->isZero();
+  }
+  if (auto *iv = llvm::dyn_cast<llvm::InsertValueInst>(rv)) {
+    if (iv->getIndices().size() == 1 && iv->getIndices()[0] == 1u) {
+      auto *e1 = llvm::dyn_cast<llvm::ConstantInt>(iv->getInsertedValueOperand());
+      return e1 && e1->isZero();
+    }
+    if (iv->getIndices().size() == 1 && iv->getIndices()[0] == 0u) {
+      return isPairPayloadAlwaysZero(iv->getAggregateOperand(), vis, depth + 1);
+    }
+    return false;
+  }
+  if (auto *pn = llvm::dyn_cast<llvm::PHINode>(rv)) {
+    if (pn->getNumIncomingValues() == 0) return false;
+    for (unsigned i = 0; i < pn->getNumIncomingValues(); ++i) {
+      if (!isPairPayloadAlwaysZero(pn->getIncomingValue(i), vis, depth + 1)) return false;
+    }
+    return true;
+  }
+  if (auto *si = llvm::dyn_cast<llvm::SelectInst>(rv)) {
+    return isPairPayloadAlwaysZero(si->getTrueValue(), vis, depth + 1) &&
+           isPairPayloadAlwaysZero(si->getFalseValue(), vis, depth + 1);
+  }
+  return false;
+}
+
 // Bounded flow-sensitive reachability inside `F`: returns true if `defSt` storing to
-// `(ai, slotOff, slotSz)` can reach `useLd` without an intervening exact-covering overwrite.
-bool canStoreReachLoad(llvm::StoreInst *defSt, llvm::LoadInst *useLd,
+// `(ai, slotOff, slotSz)` can reach `useInst` without an intervening exact-covering overwrite.
+bool canStoreReachLoad(llvm::StoreInst *defSt, llvm::Instruction *useInst,
                        const llvm::AllocaInst *ai, int64_t slotOff, int64_t slotSz,
                        const llvm::DataLayout &DL) {
   auto isCoveringKill = [&](llvm::Instruction &I) -> bool {
     if (&I == defSt) return true;
     if (auto *ks = llvm::dyn_cast<llvm::StoreInst>(&I)) {
-      llvm::APInt koff(64, 0);
-      if (ks->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, koff, true) != ai) {
+      int64_t kOff = 0;
+      if (resolveConstOffsetBase(ks->getPointerOperand(), DL, kOff) != ai) {
         return false;
       }
-      const int64_t kOff = koff.getSExtValue();
       const int64_t kSz = static_cast<int64_t>(DL.getTypeStoreSize(ks->getValueOperand()->getType()));
       return kOff == slotOff && kSz == slotSz;
+    }
+    if (auto *msi = llvm::dyn_cast<llvm::MemSetInst>(&I); msi && !msi->isVolatile()) {
+      int64_t mOff = 0;
+      if (resolveConstOffsetBase(msi->getRawDest(), DL, mOff) != ai) {
+        return false;
+      }
+      auto *lenC = llvm::dyn_cast<llvm::ConstantInt>(msi->getLength());
+      if (!lenC) return false;
+      const int64_t mSz = static_cast<int64_t>(lenC->getZExtValue());
+      return mOff <= slotOff && slotOff + slotSz <= mOff + mSz;
+    }
+    if (auto *kci = llvm::dyn_cast<llvm::CallInst>(&I);
+        kci && kci->getType()->isVoidTy() && kci->arg_size() >= 2 && kci->getCalledFunction() &&
+        isWriteOnlySretHelperName(kci->getCalledFunction()->getName())) {
+      int64_t kOff = 0;
+      if (resolveConstOffsetBase(kci->getArgOperand(0), DL, kOff) != ai) {
+        return false;
+      }
+      return kOff <= slotOff && slotOff + slotSz <= kOff + 16;
     }
     return false;
   };
   llvm::BasicBlock *startBB = defSt->getParent();
-  llvm::BasicBlock *targetBB = useLd->getParent();
+  llvm::BasicBlock *targetBB = useInst->getParent();
   for (llvm::Instruction *cur = defSt->getNextNode(); cur; cur = cur->getNextNode()) {
-    if (cur == useLd) return true;
+    if (cur == useInst) return true;
     if (isCoveringKill(*cur)) return false;
   }
   llvm::SmallVector<llvm::BasicBlock *, 32> q;
@@ -653,7 +820,7 @@ bool canStoreReachLoad(llvm::StoreInst *defSt, llvm::LoadInst *useLd,
     llvm::BasicBlock *bb = q.pop_back_val();
     bool killed = false;
     for (llvm::Instruction &I : *bb) {
-      if (&I == useLd) return true;
+      if (&I == useInst) return true;
       if (isCoveringKill(I)) { killed = true; break; }
     }
     if (killed) continue;
@@ -675,6 +842,19 @@ llvm::Value *stripPtrAndIntCasts(llvm::Value *v) {
   return v;
 }
 
+bool isReadOnlyNonEscapingParam(llvm::Function *G, unsigned argIdx, bool &mayReturnArg,
+                                llvm::SmallPtrSetImpl<llvm::Function *> &visiting,
+                                bool traceGetRefLoads = false);
+void expandSafeParentsThroughLocalAllocas(
+    llvm::Function &F,
+    llvm::SmallPtrSetImpl<const llvm::Value *> &safeSet);
+void expandSafeParentsWithPureInternalRefs(
+    llvm::Function &F,
+    llvm::SmallPtrSetImpl<const llvm::Value *> &safeSet,
+    const std::function<void(llvm::Function *, llvm::SmallDenseSet<uint64_t, 8> &, bool &)>
+        &collectMutatorExtOffs = nullptr,
+    const llvm::Value *extraAllowedChild = nullptr);
+
 bool valueEscapesFn(
     llvm::Value *root,
     llvm::Function &F,
@@ -682,7 +862,8 @@ bool valueEscapesFn(
     const llvm::SmallPtrSetImpl<const llvm::Value *> *safeParents,
     const std::function<bool(llvm::Function *, unsigned, bool &)> &calleeArgSafe,
     llvm::SmallVectorImpl<llvm::Value *> *escapeOutValues = nullptr,
-    bool traceGetRefLoads = false) {
+    bool traceGetRefLoads = false,
+    unsigned ctxDepth = 0) {
   const llvm::DataLayout &DL = F.getParent()->getDataLayout();
   llvm::SmallVector<llvm::Value *, 32> wl{root};
   llvm::SmallPtrSet<const llvm::Value *, 32> seen{root};
@@ -690,6 +871,10 @@ bool valueEscapesFn(
   llvm::SmallPtrSet<const llvm::StoreInst *, 16> checkedStores;
   llvm::DenseMap<const llvm::AllocaInst *, llvm::SmallVector<llvm::LoadInst *, 8>> allocaLoads;
   llvm::DenseMap<const llvm::AllocaInst *, llvm::SmallVector<llvm::StoreInst *, 8>> allocaStores;
+  llvm::DenseMap<const llvm::AllocaInst *, llvm::SmallVector<llvm::CallInst *, 4>> allocaElemWriteCalls;
+  llvm::DenseMap<const llvm::AllocaInst *, llvm::SmallVector<llvm::MemTransferInst *, 4>> allocaMemTransfers;
+  llvm::DenseMap<const llvm::AllocaInst *, llvm::SmallVector<std::pair<llvm::CallBase *, unsigned>, 4>>
+      allocaOtherValBufCalls;
 
   auto isAggOnlyExtracted = [](const llvm::Value *agg, auto &self, unsigned depth) -> bool {
     if (depth > 4 || agg->use_empty()) return false;
@@ -744,7 +929,8 @@ bool valueEscapesFn(
         const bool isSafePeer =
             safeParents && safeParents->count(stripPtrAndIntCasts(other)) != 0;
         const bool isPtrEq =
-            ic->getOperand(0)->getType()->isPointerTy() &&
+            (ic->getOperand(0)->getType()->isPointerTy() ||
+             llvm::isa<llvm::PtrToIntInst>(v) || llvm::isa<llvm::PtrToIntInst>(other)) &&
             !llvm::isa<llvm::ConstantInt>(other);
         if (ic->isEquality() && (isNullOther || other == v || isSafePeer || isPtrEq)) continue;
         return true;
@@ -757,18 +943,40 @@ bool valueEscapesFn(
       if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(ui)) {
         llvm::APInt goff(64, 0);
         if (gep->accumulateConstantOffset(DL, goff) &&
-            goff.getSExtValue() >= 8 && goff.getSExtValue() < 256) {
+            goff.getSExtValue() >= 0 && goff.getSExtValue() < 256) {
+          const bool canWriteField = goff.getSExtValue() >= 8;
           bool gepSafe = true;
           for (llvm::Use &gu : gep->uses()) {
             auto *gui = llvm::dyn_cast<llvm::Instruction>(gu.getUser());
-            if (auto *gst = llvm::dyn_cast_or_null<llvm::StoreInst>(gui)) {
-              if (!gst->isVolatile() && !gst->isAtomic() && gu.getOperandNo() == 1) continue;
+            if (canWriteField) {
+              if (auto *gst = llvm::dyn_cast_or_null<llvm::StoreInst>(gui)) {
+                if (!gst->isVolatile() && !gst->isAtomic() && gu.getOperandNo() == 1) continue;
+              }
             }
             if (auto *gld = llvm::dyn_cast_or_null<llvm::LoadInst>(gui)) {
-              if (!gld->isVolatile() && !gld->isAtomic() && !traceGetRefLoads) continue;
-              if (!gld->isVolatile() && !gld->isAtomic() && seen.insert(gld).second) {
-                wl.push_back(gld);
-                continue;
+              if (!gld->isVolatile() && !gld->isAtomic()) {
+                const bool mayCarryPtr =
+                    gld->getType()->isPointerTy() ||
+                    (goff.getSExtValue() >= 112 && gld->getType()->isIntegerTy(64));
+                bool hasPtrLikeUser = false;
+                if (mayCarryPtr && !gld->getType()->isPointerTy()) {
+                  for (const llvm::User *lu : gld->users()) {
+                    if (llvm::isa<llvm::IntToPtrInst>(lu) || llvm::isa<llvm::StoreInst>(lu) ||
+                        llvm::isa<llvm::CallBase>(lu) || llvm::isa<llvm::ReturnInst>(lu) ||
+                        llvm::isa<llvm::InsertValueInst>(lu) || llvm::isa<llvm::PHINode>(lu) ||
+                        llvm::isa<llvm::SelectInst>(lu)) {
+                      hasPtrLikeUser = true;
+                      break;
+                    }
+                  }
+                } else {
+                  hasPtrLikeUser = mayCarryPtr;
+                }
+                if (!traceGetRefLoads || !canWriteField || !hasPtrLikeUser) continue;
+                if (seen.insert(gld).second) {
+                  wl.push_back(gld);
+                  continue;
+                }
               }
             }
             gepSafe = false;
@@ -780,19 +988,21 @@ bool valueEscapesFn(
       }
       if (auto *st = llvm::dyn_cast<llvm::StoreInst>(ui)) {
         if (st->isVolatile() || st->isAtomic() || u.getOperandNo() != 0) return true;
-        llvm::APInt off(64, 0);
-        llvm::Value *baseObj = st->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, off, true);
-        if (safeParents && off.getSExtValue() >= 8 && off.getSExtValue() < 256 &&
+        int64_t slotOff = 0;
+        llvm::Value *baseObj = resolveConstOffsetBase(st->getPointerOperand(), DL, slotOff);
+        if (safeParents && slotOff >= 8 && slotOff < 256 &&
             safeParents->count(stripPtrAndIntCasts(baseObj))) {
           continue;
         }
         auto *ai = llvm::dyn_cast<llvm::AllocaInst>(baseObj);
         if (!ai || ai->getParent() != &F.getEntryBlock() || !ai->isStaticAlloca()) return true;
-        const int64_t slotOff = off.getSExtValue();
         const int64_t slotSz = static_cast<int64_t>(DL.getTypeStoreSize(st->getValueOperand()->getType()));
         if (!safeAllocas.count(ai)) {
           llvm::SmallVector<llvm::LoadInst *, 8> loads;
           llvm::SmallVector<llvm::StoreInst *, 8> stores;
+          llvm::SmallVector<llvm::CallInst *, 4> elemWrites;
+          llvm::SmallVector<llvm::MemTransferInst *, 4> memTransfers;
+          llvm::SmallVector<std::pair<llvm::CallBase *, unsigned>, 4> otherValBufCalls;
           llvm::SmallVector<llvm::Value *, 16> pwl{ai};
           llvm::SmallPtrSet<const llvm::Value *, 32> pseen{ai};
           while (!pwl.empty()) {
@@ -804,9 +1014,16 @@ bool valueEscapesFn(
                 if (pseen.insert(pui).second) pwl.push_back(pui);
                 continue;
               }
+              if (llvm::isa<llvm::PHINode>(pui) || llvm::isa<llvm::SelectInst>(pui)) {
+                int64_t tmpOff = 0;
+                if (resolveConstOffsetBase(pui, DL, tmpOff) == ai) {
+                  if (pseen.insert(pui).second) pwl.push_back(pui);
+                  continue;
+                }
+              }
               if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(pui)) {
-                llvm::APInt loff(64, 0);
-                if (ld->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, loff, true) != ai) {
+                int64_t lOff = 0;
+                if (resolveConstOffsetBase(ld->getPointerOperand(), DL, lOff) != ai) {
                   return true;
                 }
                 loads.push_back(ld);
@@ -817,8 +1034,8 @@ bool valueEscapesFn(
                   if (isShadowFrameMemStore(pst, DL)) continue;
                   return true;
                 }
-                llvm::APInt poff(64, 0);
-                if (pst->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, poff, true) != ai) {
+                int64_t pOff = 0;
+                if (resolveConstOffsetBase(pst->getPointerOperand(), DL, pOff) != ai) {
                   return true;
                 }
                 stores.push_back(pst);
@@ -828,6 +1045,35 @@ bool valueEscapesFn(
                 llvm::StringRef pcn = pcb->getCalledFunction()->getName();
                 if (isBenignShadowOrLifetime(pcn)) continue;
                 if (pcn.starts_with("llvm.memset.")) continue;
+                if (auto *mti = llvm::dyn_cast<llvm::MemTransferInst>(pcb)) {
+                  auto *lenC = llvm::dyn_cast<llvm::ConstantInt>(mti->getLength());
+                  int64_t mOff = 0;
+                  if (!lenC ||
+                      resolveConstOffsetBase(mti->getOperand(pu.getOperandNo()), DL, mOff) != ai) {
+                    return true;
+                  }
+                  memTransfers.push_back(mti);
+                  continue;
+                }
+                if (auto *pci = llvm::dyn_cast<llvm::CallInst>(pcb)) {
+                  int64_t pOff = 0;
+                  if (pu.getOperandNo() == 0 && pci->getType()->isVoidTy() &&
+                      isWriteOnlySretHelperName(pcn) &&
+                      resolveConstOffsetBase(pci->getArgOperand(0), DL, pOff) == ai) {
+                    continue;
+                  }
+                  if (((pcn == "tsfg_rt_array_push" && pci->arg_size() == 3 && pu.getOperandNo() == 2) ||
+                       (pcn == "tsfg_rt_array_set" && pci->arg_size() == 4 && pu.getOperandNo() == 3)) &&
+                      resolveConstOffsetBase(pci->getArgOperand(pu.getOperandNo()), DL, pOff) == ai) {
+                    elemWrites.push_back(pci);
+                    continue;
+                  }
+                  if (isReadOnlyTsfgValueBufArg(pcn, pci->arg_size(), pu.getOperandNo()) &&
+                      resolveConstOffsetBase(pci->getArgOperand(pu.getOperandNo()), DL, pOff) == ai) {
+                    otherValBufCalls.push_back({pci, pu.getOperandNo()});
+                    continue;
+                  }
+                }
               }
               return true;
             }
@@ -835,12 +1081,14 @@ bool valueEscapesFn(
           safeAllocas.insert(ai);
           allocaLoads[ai] = std::move(loads);
           allocaStores[ai] = std::move(stores);
+          allocaElemWriteCalls[ai] = std::move(elemWrites);
+          allocaMemTransfers[ai] = std::move(memTransfers);
+          allocaOtherValBufCalls[ai] = std::move(otherValBufCalls);
         }
         if (checkedStores.insert(st).second) {
           for (llvm::StoreInst *pst : allocaStores[ai]) {
-            llvm::APInt poff(64, 0);
-            pst->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, poff, true);
-            const int64_t pOff = poff.getSExtValue();
+            int64_t pOff = 0;
+            resolveConstOffsetBase(pst->getPointerOperand(), DL, pOff);
             const int64_t pSz = static_cast<int64_t>(DL.getTypeStoreSize(pst->getValueOperand()->getType()));
             if (pOff + pSz <= slotOff || slotOff + slotSz <= pOff) continue;
             if (pOff == slotOff && pSz == slotSz) continue;
@@ -850,14 +1098,42 @@ bool valueEscapesFn(
             return true;
           }
           for (llvm::LoadInst *ld : allocaLoads[ai]) {
-            llvm::APInt loff(64, 0);
-            ld->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, loff, true);
-            const int64_t lOff = loff.getSExtValue();
+            int64_t lOff = 0;
+            resolveConstOffsetBase(ld->getPointerOperand(), DL, lOff);
             const int64_t lSz = static_cast<int64_t>(DL.getTypeStoreSize(ld->getType()));
             if (lOff + lSz <= slotOff || slotOff + slotSz <= lOff) continue;
             if (!canStoreReachLoad(st, ld, ai, slotOff, slotSz, DL)) continue;
             if (lOff != slotOff || lSz != slotSz) return true;
             if (seen.insert(ld).second) wl.push_back(ld);
+          }
+          for (llvm::CallInst *wci : allocaElemWriteCalls[ai]) {
+            const unsigned bufIdx = (wci->arg_size() == 3) ? 2u : 3u;
+            int64_t wOff = 0;
+            resolveConstOffsetBase(wci->getArgOperand(bufIdx), DL, wOff);
+            const int64_t payOff = wOff + 8;
+            if (payOff + 8 <= slotOff || slotOff + slotSz <= payOff) continue;
+            if (!canStoreReachLoad(st, wci, ai, slotOff, slotSz, DL)) continue;
+            llvm::Value *arrV = stripPtrAndIntCasts(wci->getArgOperand(1));
+            if (safeParents && safeParents->count(arrV)) continue;
+            if (escapeOutValues) escapeOutValues->push_back(arrV);
+            return true;
+          }
+          for (llvm::MemTransferInst *mti : allocaMemTransfers[ai]) {
+            auto *lenC = llvm::dyn_cast<llvm::ConstantInt>(mti->getLength());
+            if (!lenC) return true;
+            const int64_t mSz = static_cast<int64_t>(lenC->getZExtValue());
+            int64_t sOff = 0;
+            if (resolveConstOffsetBase(mti->getRawSource(), DL, sOff) == ai) {
+              if (!(sOff + mSz <= slotOff || slotOff + slotSz <= sOff)) {
+                if (canStoreReachLoad(st, mti, ai, slotOff, slotSz, DL)) return true;
+              }
+            }
+          }
+          for (const auto &[ovc, opNo] : allocaOtherValBufCalls[ai]) {
+            int64_t pOff = 0;
+            resolveConstOffsetBase(ovc->getArgOperand(opNo), DL, pOff);
+            if (pOff + 16 <= slotOff || slotOff + slotSz <= pOff) continue;
+            if (canStoreReachLoad(st, ovc, ai, slotOff, slotSz, DL)) return true;
           }
         }
         continue;
@@ -877,8 +1153,170 @@ bool valueEscapesFn(
         if (isObjScalarSetter(cn) && argIdx == 0) continue;
         bool isArrElemRead = false;
         if (isArrayReceiverCall(cn, argIdx, ci->arg_size(), isArrElemRead)) {
-          if (traceGetRefLoads && isArrElemRead && seen.insert(ci).second) {
-            wl.push_back(ci);
+          if (traceGetRefLoads && isArrElemRead) {
+            if (ci->getType()->isVoidTy() && ci->arg_size() >= 3) {
+              llvm::APInt ciOffAp(64, 0);
+              llvm::Value *sretRoot = ci->getArgOperand(0)->stripAndAccumulateConstantOffsets(DL, ciOffAp, true);
+              if (!sretRoot) return true;
+              const int64_t ciOff = ciOffAp.getSExtValue();
+              const int64_t payOff = ciOff + 8;
+              auto checkPayAlias = [&](llvm::Value *p, int64_t sz, bool &exactOut, int64_t &offOut) -> bool {
+                llvm::APInt offAp(64, 0);
+                llvm::Value *root = p->stripAndAccumulateConstantOffsets(DL, offAp, true);
+                if (root == sretRoot) {
+                  exactOut = true;
+                  offOut = offAp.getSExtValue();
+                  if (sz < 0) return true;
+                  return !(offOut + sz <= payOff || payOff + 8 <= offOut);
+                }
+                llvm::Value *u = root;
+                while (auto *g = llvm::dyn_cast<llvm::GetElementPtrInst>(u)) {
+                  u = g->getPointerOperand()->stripPointerCasts();
+                }
+                if (u == sretRoot) {
+                  exactOut = false;
+                  offOut = 0;
+                  return true;
+                }
+                return false;
+              };
+              auto inspectSretInst = [&](llvm::Instruction &inst, bool &killedOut) -> bool {
+                if (auto *sld = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+                  bool exact = false;
+                  int64_t lOff = 0;
+                  const int64_t lSz = static_cast<int64_t>(DL.getTypeStoreSize(sld->getType()));
+                  if (!checkPayAlias(sld->getPointerOperand(), lSz, exact, lOff)) return true;
+                  if (!exact || sld->isVolatile() || sld->isAtomic() ||
+                      lOff != payOff || lSz != 8) {
+                    return false;
+                  }
+                  if (seen.insert(sld).second) wl.push_back(sld);
+                  return true;
+                }
+                if (auto *sst = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+                  bool exact = false;
+                  int64_t vOff = 0;
+                  if (checkPayAlias(sst->getValueOperand(), -1, exact, vOff)) {
+                    if (!(llvm::isa<llvm::AllocaInst>(sretRoot) && isShadowFrameMemStore(sst, DL))) {
+                      return false;
+                    }
+                  }
+                  int64_t sOff = 0;
+                  const int64_t sSz =
+                      static_cast<int64_t>(DL.getTypeStoreSize(sst->getValueOperand()->getType()));
+                  if (!checkPayAlias(sst->getPointerOperand(), sSz, exact, sOff)) return true;
+                  if (!exact) return false;
+                  if (!sst->isVolatile() && !sst->isAtomic() &&
+                      sOff <= payOff && payOff + 8 <= sOff + sSz) {
+                    killedOut = true;
+                    return true;
+                  }
+                  return false;
+                }
+                if (auto *msi = llvm::dyn_cast<llvm::MemSetInst>(&inst)) {
+                  bool exact = false;
+                  int64_t mOff = 0;
+                  int64_t mSz = -1;
+                  if (auto *lenC = llvm::dyn_cast<llvm::ConstantInt>(msi->getLength())) {
+                    mSz = static_cast<int64_t>(lenC->getZExtValue());
+                  }
+                  if (!checkPayAlias(msi->getRawDest(), mSz, exact, mOff)) return true;
+                  if (!exact || mSz < 0) return false;
+                  if (!msi->isVolatile() && mOff <= payOff && payOff + 8 <= mOff + mSz) {
+                    killedOut = true;
+                    return true;
+                  }
+                  return false;
+                }
+                if (auto *mti = llvm::dyn_cast<llvm::MemTransferInst>(&inst)) {
+                  bool exact = false;
+                  int64_t off = 0;
+                  int64_t mSz = -1;
+                  if (auto *lenC = llvm::dyn_cast<llvm::ConstantInt>(mti->getLength())) {
+                    mSz = static_cast<int64_t>(lenC->getZExtValue());
+                  }
+                  if (checkPayAlias(mti->getRawSource(), mSz, exact, off)) return false;
+                  if (checkPayAlias(mti->getRawDest(), mSz, exact, off)) {
+                    if (!exact || mSz < 0) return false;
+                    if (!mti->isVolatile() && off <= payOff && payOff + 8 <= off + mSz) {
+                      killedOut = true;
+                      return true;
+                    }
+                    return false;
+                  }
+                  return true;
+                }
+                if (auto *scb = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+                  llvm::StringRef scn =
+                      scb->getCalledFunction() ? scb->getCalledFunction()->getName() : llvm::StringRef();
+                  if (!scn.empty() && isBenignShadowOrLifetime(scn)) return true;
+                  bool callKills = false;
+                  for (unsigned ai = 0; ai < scb->arg_size(); ++ai) {
+                    bool exact = false;
+                    int64_t aOff = 0;
+                    if (!checkPayAlias(scb->getArgOperand(ai), -1, exact, aOff)) continue;
+                    if (ai == 0 && exact && scb->getType()->isVoidTy() &&
+                        isWriteOnlySretHelperName(scn)) {
+                      if (aOff + 16 <= payOff || payOff + 8 <= aOff) continue;
+                      if (aOff <= payOff && payOff + 8 <= aOff + 16) {
+                        callKills = true;
+                        continue;
+                      }
+                      return false;
+                    }
+                    if (exact && isReadOnlyTsfgValueBufArg(scn, scb->arg_size(), ai)) {
+                      if (aOff + 16 <= payOff || payOff + 8 <= aOff) continue;
+                      if (aOff == ciOff &&
+                          ((scn == "tsfg_rt_array_push" && scb->arg_size() == 3 && ai == 2) ||
+                           (scn == "tsfg_rt_array_set" && scb->arg_size() == 4 && ai == 3))) {
+                        llvm::Value *arrV = stripPtrAndIntCasts(scb->getArgOperand(1));
+                        if (safeParents && safeParents->count(arrV)) continue;
+                        if (escapeOutValues) escapeOutValues->push_back(arrV);
+                      }
+                      return false;
+                    }
+                    return false;
+                  }
+                  if (callKills) killedOut = true;
+                  return true;
+                }
+                return true;
+              };
+              bool entryKilled = false;
+              for (llvm::Instruction *inst = ci->getNextNode(); inst; inst = inst->getNextNode()) {
+                if (!inspectSretInst(*inst, entryKilled)) return true;
+                if (entryKilled) break;
+              }
+              if (!entryKilled) {
+                llvm::SmallVector<llvm::BasicBlock *, 32> bbQueue;
+                llvm::SmallPtrSet<const llvm::BasicBlock *, 32> visitedBBs;
+                if (llvm::Instruction *term = ci->getParent()->getTerminator()) {
+                  for (unsigned si = 0; si < term->getNumSuccessors(); ++si) {
+                    llvm::BasicBlock *succ = term->getSuccessor(si);
+                    if (visitedBBs.insert(succ).second) bbQueue.push_back(succ);
+                  }
+                }
+                while (!bbQueue.empty()) {
+                  llvm::BasicBlock *bb = bbQueue.pop_back_val();
+                  bool killed = false;
+                  for (llvm::Instruction &inst : *bb) {
+                    if (&inst == ci) { killed = true; break; }
+                    if (!inspectSretInst(inst, killed)) return true;
+                    if (killed) break;
+                  }
+                  if (!killed) {
+                    if (llvm::Instruction *term = bb->getTerminator()) {
+                      for (unsigned si = 0; si < term->getNumSuccessors(); ++si) {
+                        llvm::BasicBlock *succ = term->getSuccessor(si);
+                        if (visitedBBs.insert(succ).second) bbQueue.push_back(succ);
+                      }
+                    }
+                  }
+                }
+              }
+            } else if (seen.insert(ci).second) {
+              wl.push_back(ci);
+            }
           }
           continue;
         }
@@ -905,6 +1343,141 @@ bool valueEscapesFn(
         if (calleeArgSafe(callee, argIdx, mayReturnArg)) {
           if (mayReturnArg && seen.insert(ci).second) wl.push_back(ci);
           continue;
+        }
+        // Bounded inter-argument `safeParents` + fresh-local-container propagation so helpers
+        // storing into a caller-owned/fresh local container (`collectMultiMotions(voxelMap, result)`,
+        // `reduceCollisionSet(motions)`) prove zero escape outside that container graph.
+        if (ctxDepth < 3 && !callee->isDeclaration() && !callee->empty() &&
+            callee->arg_size() == ci->arg_size() && argIdx >= 1 && argIdx < 32 &&
+            ci->arg_size() > 0 && ci->getArgOperand(0) == F.getArg(0)) {
+          uint32_t callSafeMask = 0;
+          if (safeParents) {
+            const unsigned maxA = std::min<unsigned>(ci->arg_size(), 32u);
+            for (unsigned m = 1; m < maxA; ++m) {
+              if (safeParents->count(stripPtrAndIntCasts(ci->getArgOperand(m)))) {
+                callSafeMask |= (1u << m);
+              }
+            }
+          }
+          struct InterArgKey {
+            const llvm::Function *callee;
+            unsigned argIdx;
+            uint32_t safeMask;
+          };
+          thread_local llvm::SmallVector<InterArgKey, 16> activeInterArg;
+          bool inCycle = false;
+          for (const auto &k : activeInterArg) {
+            if (k.callee == callee && k.argIdx == argIdx && k.safeMask == callSafeMask) {
+              inCycle = true;
+              break;
+            }
+          }
+          if (!inCycle && activeInterArg.size() < 12) {
+            activeInterArg.push_back({callee, argIdx, callSafeMask});
+            struct PopActive {
+              llvm::SmallVectorImpl<InterArgKey> &vec;
+              ~PopActive() { vec.pop_back(); }
+            } popAct{activeInterArg};
+
+            llvm::SmallVector<llvm::CallInst *, 8> calleeLocalAllocs;
+            for (auto &CBB : *callee) {
+              for (auto &CI : CBB) {
+                auto *lac = llvm::dyn_cast<llvm::CallInst>(&CI);
+                if (!lac || !lac->getCalledFunction() || lac->arg_size() == 0 ||
+                    lac->getArgOperand(0) != callee->getArg(0)) {
+                  continue;
+                }
+                llvm::StringRef lcn = lac->getCalledFunction()->getName();
+                if (lcn == "__tsfg_rt_alloc_compact_obj" ||
+                    lcn == "tsfg_rt_alloc_packed_array" ||
+                    lcn == "tsfg_rt_alloc_array") {
+                  calleeLocalAllocs.push_back(lac);
+                }
+              }
+            }
+            if (callSafeMask != 0 || !calleeLocalAllocs.empty()) {
+              llvm::SmallPtrSet<const llvm::Value *, 32> liveLocalAllocs;
+              for (llvm::CallInst *lac : calleeLocalAllocs) liveLocalAllocs.insert(lac);
+              llvm::SmallPtrSet<const llvm::Value *, 32> calleeSafeSet;
+              auto buildSafeSet = [&]() {
+                calleeSafeSet.clear();
+                for (unsigned m = 1; m < 32; ++m) {
+                  if ((callSafeMask & (1u << m)) != 0) calleeSafeSet.insert(callee->getArg(m));
+                }
+                for (const llvm::Value *lv : liveLocalAllocs) calleeSafeSet.insert(lv);
+                expandSafeParentsWithPureInternalRefs(*callee, calleeSafeSet, nullptr,
+                                                      callee->getArg(argIdx));
+              };
+              llvm::SmallPtrSet<llvm::Function *, 8> subVis;
+              auto subCalleeSafe = [&](llvm::Function *sc, unsigned sk, bool &sRet) -> bool {
+                if (sc == callee) {
+                  for (auto &CBB : *callee) {
+                    for (auto &CI : CBB) {
+                      auto *sci = llvm::dyn_cast<llvm::CallInst>(&CI);
+                      if (!sci || sci->getCalledFunction() != callee) continue;
+                      for (unsigned m = 1; m < 32; ++m) {
+                        if ((callSafeMask & (1u << m)) == 0) continue;
+                        if (sci->arg_size() <= m ||
+                            !calleeSafeSet.count(stripPtrAndIntCasts(sci->getArgOperand(m)))) {
+                          return false;
+                        }
+                      }
+                    }
+                  }
+                  if (sk == argIdx || (sk < 32 && (callSafeMask & (1u << sk)) != 0)) {
+                    sRet = !callee->getReturnType()->isVoidTy();
+                    return true;
+                  }
+                  return false;
+                }
+                return isReadOnlyNonEscapingParam(sc, sk, sRet, subVis, traceGetRefLoads);
+              };
+              bool lacPruned = true;
+              while (lacPruned) {
+                lacPruned = false;
+                buildSafeSet();
+                llvm::SmallVector<const llvm::Value *, 8> dropLac;
+                for (const llvm::Value *lv : liveLocalAllocs) {
+                  if (valueEscapesFn(const_cast<llvm::Value *>(lv), *callee, /*allowReturn=*/true,
+                                     &calleeSafeSet, subCalleeSafe, nullptr, traceGetRefLoads,
+                                     ctxDepth + 1)) {
+                    dropLac.push_back(lv);
+                  }
+                }
+                for (const llvm::Value *dv : dropLac) {
+                  liveLocalAllocs.erase(dv);
+                  lacPruned = true;
+                }
+              }
+              buildSafeSet();
+              if (!calleeSafeSet.empty() &&
+                  !valueEscapesFn(callee->getArg(argIdx), *callee, /*allowReturn=*/true,
+                                  &calleeSafeSet, subCalleeSafe, nullptr, traceGetRefLoads,
+                                  ctxDepth + 1)) {
+                bool hasNonVoidPayloadRet = !callee->getReturnType()->isVoidTy();
+                if (hasNonVoidPayloadRet) {
+                  auto *rst = llvm::dyn_cast<llvm::StructType>(callee->getReturnType());
+                  if (rst && rst->getNumElements() == 2 &&
+                      rst->getElementType(0)->isIntegerTy(64) &&
+                      rst->getElementType(1)->isIntegerTy(64)) {
+                    bool anyNonZero = false;
+                    for (auto &CBB : *callee) {
+                      auto *cri = llvm::dyn_cast<llvm::ReturnInst>(CBB.getTerminator());
+                      if (!cri || !cri->getReturnValue()) continue;
+                      llvm::SmallPtrSet<const llvm::Value *, 16> zvis;
+                      if (!isPairPayloadAlwaysZero(cri->getReturnValue(), zvis)) {
+                        anyNonZero = true;
+                        break;
+                      }
+                    }
+                    hasNonVoidPayloadRet = anyNonZero;
+                  }
+                }
+                if (hasNonVoidPayloadRet && seen.insert(ci).second) wl.push_back(ci);
+                continue;
+              }
+            }
+          }
         }
         return true;
       }
@@ -1130,14 +1703,266 @@ void emitRegionEnterAndRewinds(llvm::Module &M, llvm::Function &F, llvm::Value *
   }
 }
 
+bool isRfStylePairFn(const llvm::Function &f) {
+  llvm::StringRef n = f.getName();
+  return n.ends_with(".rf") || n.ends_with(".nofuel") ||
+         n.ends_with(".rf.reg") || n.ends_with(".nofuel.reg");
+}
+
+bool fnMayReturnManagedPtrImpl(const llvm::Function &fn,
+                               llvm::SmallPtrSetImpl<const llvm::Function *> &vis) {
+  llvm::Type *retTy = fn.getReturnType();
+  if (retTy->isVoidTy() || retTy->isFloatingPointTy()) return false;
+  if (auto *it = llvm::dyn_cast<llvm::IntegerType>(retTy)) {
+    return it->getBitWidth() > 32;
+  }
+  auto *st = llvm::dyn_cast<llvm::StructType>(retTy);
+  if (!st || st->getNumElements() != 2 ||
+      !st->getElementType(0)->isIntegerTy(64) ||
+      !st->getElementType(1)->isIntegerTy(64)) {
+    return true;
+  }
+  if (!vis.insert(&fn).second) return false;
+  const bool isRf = isRfStylePairFn(fn);
+  const unsigned payIdx = isRf ? 0u : 1u;
+  auto isAbnormalW0 = [](const llvm::Value *w0) -> bool {
+    if (!w0) return false;
+    if (auto *ci = llvm::dyn_cast<llvm::ConstantInt>(w0)) {
+      return (ci->getZExtValue() >> 32) != 0;
+    }
+    if (auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(w0);
+        bo && bo->getOpcode() == llvm::Instruction::Shl) {
+      if (auto *sh = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) {
+        return sh->getZExtValue() >= 32;
+      }
+    }
+    return false;
+  };
+  auto isRfTrapW1 = [](const llvm::Value *w1) -> bool {
+    auto *ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(w1);
+    return ci && ci->getZExtValue() == ~0ULL;
+  };
+  llvm::SmallVector<const llvm::Value *, 16> payWl;
+  llvm::SmallPtrSet<const llvm::Value *, 32> paySeen;
+  auto enqueuePay = [&](const llvm::Value *v) {
+    if (v && paySeen.insert(v).second) payWl.push_back(v);
+  };
+  llvm::SmallVector<const llvm::Value *, 16> aggWl;
+  llvm::SmallPtrSet<const llvm::Value *, 32> aggSeen;
+  for (const llvm::BasicBlock &bb : fn) {
+    if (const auto *ri = llvm::dyn_cast<llvm::ReturnInst>(bb.getTerminator())) {
+      const llvm::Value *rv = ri->getReturnValue();
+      if (!rv) return true;
+      if (aggSeen.insert(rv).second) aggWl.push_back(rv);
+    }
+  }
+  while (!aggWl.empty()) {
+    const llvm::Value *cur = aggWl.pop_back_val();
+    if (llvm::isa<llvm::ConstantAggregateZero>(cur) || llvm::isa<llvm::UndefValue>(cur)) continue;
+    if (auto *ci = llvm::dyn_cast<llvm::CallInst>(cur)) {
+      const llvm::Function *cal = ci->getCalledFunction();
+      if (cal && !cal->isDeclaration() && !cal->empty() &&
+          cal->getReturnType() == retTy && isRfStylePairFn(*cal) == isRf) {
+        if (fnMayReturnManagedPtrImpl(*cal, vis)) return true;
+        continue;
+      }
+      return true;
+    }
+    if (auto *cs = llvm::dyn_cast<llvm::ConstantStruct>(cur)) {
+      const llvm::Value *e0 = cs->getAggregateElement(0u);
+      const llvm::Value *e1 = cs->getAggregateElement(1u);
+      if (isRf ? isRfTrapW1(e1) : isAbnormalW0(e0)) continue;
+      enqueuePay(isRf ? e0 : e1);
+      continue;
+    }
+    if (auto *iv = llvm::dyn_cast<llvm::InsertValueInst>(cur)) {
+      const llvm::Value *curAgg = iv;
+      const llvm::Value *found0 = nullptr;
+      const llvm::Value *found1 = nullptr;
+      while (auto *ins = llvm::dyn_cast<llvm::InsertValueInst>(curAgg)) {
+        if (ins->getNumIndices() == 1) {
+          if (ins->getIndices()[0] == 0u && !found0) found0 = ins->getInsertedValueOperand();
+          else if (ins->getIndices()[0] == 1u && !found1) found1 = ins->getInsertedValueOperand();
+        }
+        curAgg = ins->getAggregateOperand();
+      }
+      if (isRf ? isRfTrapW1(found1) : isAbnormalW0(found0)) continue;
+      const llvm::Value *pay = isRf ? found0 : found1;
+      if (!pay) {
+        if (auto *c = llvm::dyn_cast<llvm::Constant>(curAgg)) {
+          pay = c->getAggregateElement(payIdx);
+        } else if (llvm::isa<llvm::UndefValue>(curAgg)) {
+          continue;
+        }
+      }
+      if (!pay) return true;
+      enqueuePay(pay);
+      continue;
+    }
+    if (auto *pn = llvm::dyn_cast<llvm::PHINode>(cur)) {
+      for (const llvm::Value *inc : pn->incoming_values()) {
+        if (inc && aggSeen.insert(inc).second) aggWl.push_back(inc);
+      }
+      continue;
+    }
+    if (auto *sel = llvm::dyn_cast<llvm::SelectInst>(cur)) {
+      if (aggSeen.insert(sel->getTrueValue()).second) aggWl.push_back(sel->getTrueValue());
+      if (aggSeen.insert(sel->getFalseValue()).second) aggWl.push_back(sel->getFalseValue());
+      continue;
+    }
+    return true;
+  }
+  while (!payWl.empty()) {
+    const llvm::Value *pv = payWl.pop_back_val();
+    if (llvm::isa<llvm::ConstantInt>(pv) || llvm::isa<llvm::UndefValue>(pv)) continue;
+    if (auto *ze = llvm::dyn_cast<llvm::ZExtInst>(pv)) {
+      if (!ze->getSrcTy()->isIntegerTy()) return true;
+      if (ze->getSrcTy()->getIntegerBitWidth() <= 32) continue;
+      enqueuePay(ze->getOperand(0));
+      continue;
+    }
+    if (auto *se = llvm::dyn_cast<llvm::SExtInst>(pv)) {
+      if (!se->getSrcTy()->isIntegerTy()) return true;
+      if (se->getSrcTy()->getIntegerBitWidth() <= 32) continue;
+      enqueuePay(se->getOperand(0));
+      continue;
+    }
+    if (auto *tr = llvm::dyn_cast<llvm::TruncInst>(pv)) {
+      if (!tr->getSrcTy()->isIntegerTy()) return true;
+      enqueuePay(tr->getOperand(0));
+      continue;
+    }
+    if (auto *bc = llvm::dyn_cast<llvm::BitCastInst>(pv)) {
+      if (bc->getSrcTy()->isFloatingPointTy()) continue;
+      return true;
+    }
+    if (llvm::isa<llvm::FPToSIInst>(pv) || llvm::isa<llvm::FPToUIInst>(pv)) continue;
+    if (auto *fi = llvm::dyn_cast<llvm::FreezeInst>(pv)) {
+      enqueuePay(fi->getOperand(0));
+      continue;
+    }
+    if (auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(pv)) {
+      enqueuePay(bo->getOperand(0));
+      enqueuePay(bo->getOperand(1));
+      continue;
+    }
+    if (auto *ii = llvm::dyn_cast<llvm::IntrinsicInst>(pv)) {
+      switch (ii->getIntrinsicID()) {
+        case llvm::Intrinsic::smax:
+        case llvm::Intrinsic::smin:
+        case llvm::Intrinsic::umax:
+        case llvm::Intrinsic::umin:
+        case llvm::Intrinsic::abs:
+        case llvm::Intrinsic::uadd_sat:
+        case llvm::Intrinsic::usub_sat:
+        case llvm::Intrinsic::sadd_sat:
+        case llvm::Intrinsic::ssub_sat:
+        case llvm::Intrinsic::fshl:
+        case llvm::Intrinsic::fshr:
+        case llvm::Intrinsic::bswap:
+        case llvm::Intrinsic::ctpop:
+        case llvm::Intrinsic::ctlz:
+        case llvm::Intrinsic::cttz:
+          for (const llvm::Value *arg : ii->args()) enqueuePay(arg);
+          continue;
+        default:
+          return true;
+      }
+    }
+    if (auto *ev = llvm::dyn_cast<llvm::ExtractValueInst>(pv);
+        ev && ev->getNumIndices() == 1) {
+      const unsigned wantIdx = ev->getIndices()[0];
+      if (wantIdx > 1u) return true;
+      llvm::SmallVector<const llvm::Value *, 8> evWl{ev->getAggregateOperand()};
+      llvm::SmallPtrSet<const llvm::Value *, 16> evSeen{ev->getAggregateOperand()};
+      while (!evWl.empty()) {
+        const llvm::Value *ag = evWl.pop_back_val();
+        auto *ast = ag ? llvm::dyn_cast<llvm::StructType>(ag->getType()) : nullptr;
+        if (!ast || ast->getNumElements() != 2 ||
+            !ast->getElementType(0)->isIntegerTy(64) ||
+            !ast->getElementType(1)->isIntegerTy(64)) {
+          return true;
+        }
+        if (llvm::isa<llvm::ConstantAggregateZero>(ag) || llvm::isa<llvm::UndefValue>(ag)) {
+          continue;
+        }
+        if (auto *cs = llvm::dyn_cast<llvm::ConstantStruct>(ag)) {
+          if (wantIdx == 1u && isAbnormalW0(cs->getAggregateElement(0u))) continue;
+          enqueuePay(cs->getAggregateElement(wantIdx));
+          continue;
+        }
+        if (auto *iv = llvm::dyn_cast<llvm::InsertValueInst>(ag)) {
+          const llvm::Value *curAgg = iv;
+          bool resolved = false;
+          bool bad = false;
+          while (auto *ins = llvm::dyn_cast<llvm::InsertValueInst>(curAgg)) {
+            if (ins->getNumIndices() != 1) { bad = true; break; }
+            if (ins->getIndices()[0] == wantIdx) {
+              enqueuePay(ins->getInsertedValueOperand());
+              resolved = true;
+              break;
+            }
+            if (wantIdx == 1u && ins->getIndices()[0] == 0u &&
+                isAbnormalW0(ins->getInsertedValueOperand())) {
+              resolved = true;
+              break;
+            }
+            curAgg = ins->getAggregateOperand();
+          }
+          if (bad) return true;
+          if (!resolved && curAgg && evSeen.insert(curAgg).second) evWl.push_back(curAgg);
+          continue;
+        }
+        if (auto *pn = llvm::dyn_cast<llvm::PHINode>(ag)) {
+          for (const llvm::Value *inc : pn->incoming_values()) {
+            if (inc && evSeen.insert(inc).second) evWl.push_back(inc);
+          }
+          continue;
+        }
+        if (auto *si = llvm::dyn_cast<llvm::SelectInst>(ag)) {
+          if (evSeen.insert(si->getTrueValue()).second) evWl.push_back(si->getTrueValue());
+          if (evSeen.insert(si->getFalseValue()).second) evWl.push_back(si->getFalseValue());
+          continue;
+        }
+        if (auto *ci = llvm::dyn_cast<llvm::CallInst>(ag)) {
+          const llvm::Function *cal = ci->getCalledFunction();
+          if (cal && !cal->isDeclaration() && !cal->empty() &&
+              cal->getReturnType() == ast) {
+            const unsigned calPayIdx = isRfStylePairFn(*cal) ? 0u : 1u;
+            if (wantIdx == calPayIdx && fnMayReturnManagedPtrImpl(*cal, vis)) return true;
+            continue;
+          }
+        }
+        return true;
+      }
+      continue;
+    }
+    if (auto *pn = llvm::dyn_cast<llvm::PHINode>(pv)) {
+      for (const llvm::Value *inc : pn->incoming_values()) enqueuePay(inc);
+      continue;
+    }
+    if (auto *sel = llvm::dyn_cast<llvm::SelectInst>(pv)) {
+      enqueuePay(sel->getTrueValue());
+      enqueuePay(sel->getFalseValue());
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+bool fnMayReturnManagedPtr(const llvm::Function &fn) {
+  llvm::SmallPtrSet<const llvm::Function *, 8> vis;
+  return fnMayReturnManagedPtrImpl(fn, vis);
+}
+
 bool isReadOnlyNonEscapingParam(llvm::Function *G, unsigned argIdx, bool &mayReturnArg,
                                 llvm::SmallPtrSetImpl<llvm::Function *> &visiting,
-                                bool traceGetRefLoads = false) {
+                                bool traceGetRefLoads) {
   mayReturnArg = false;
   if (!G || G->isDeclaration() || G->empty() || argIdx >= G->arg_size()) return false;
   if (!visiting.insert(G).second) {
-    // Allow simple recursion only conservatively: assume mayReturnArg if G returns any value.
-    mayReturnArg = !G->getReturnType()->isVoidTy();
+    mayReturnArg = fnMayReturnManagedPtr(*G);
     return true;
   }
   struct PopGuard {
@@ -1149,7 +1974,7 @@ bool isReadOnlyNonEscapingParam(llvm::Function *G, unsigned argIdx, bool &mayRet
   llvm::Argument *a = G->getArg(argIdx);
   auto rec = [&](llvm::Function *c, unsigned k, bool &retArg) -> bool {
     if (c == G) {
-      retArg = !c->getReturnType()->isVoidTy();
+      retArg = fnMayReturnManagedPtr(*G);
       return true;
     }
     return isReadOnlyNonEscapingParam(c, k, retArg, visiting, traceGetRefLoads);
@@ -1180,11 +2005,10 @@ bool isLoadFromAllocaSlotStrictlyInSet(
     const llvm::DataLayout &DL,
     const llvm::SmallPtrSetImpl<const llvm::Value *> &safeSet) {
   if (ld->isVolatile() || ld->isAtomic()) return false;
-  llvm::APInt loff(64, 0);
+  int64_t lOff = 0;
   auto *ai = llvm::dyn_cast<llvm::AllocaInst>(
-      ld->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, loff, true));
+      resolveConstOffsetBase(ld->getPointerOperand(), DL, lOff));
   if (!ai || ai->getParent() != &F.getEntryBlock() || !ai->isStaticAlloca()) return false;
-  const int64_t lOff = loff.getSExtValue();
   const int64_t lSz = static_cast<int64_t>(DL.getTypeStoreSize(ld->getType()));
   bool sawSafeStore = false;
   llvm::SmallVector<llvm::Value *, 16> pwl{ai};
@@ -1198,6 +2022,13 @@ bool isLoadFromAllocaSlotStrictlyInSet(
         if (pseen.insert(pui).second) pwl.push_back(pui);
         continue;
       }
+      if (llvm::isa<llvm::PHINode>(pui) || llvm::isa<llvm::SelectInst>(pui)) {
+        int64_t tmpOff = 0;
+        if (resolveConstOffsetBase(pui, DL, tmpOff) == ai) {
+          if (pseen.insert(pui).second) pwl.push_back(pui);
+          continue;
+        }
+      }
       if (llvm::isa<llvm::LoadInst>(pui)) continue;
       if (auto *pst = llvm::dyn_cast<llvm::StoreInst>(pui)) {
         if (pst->isVolatile() || pst->isAtomic()) return false;
@@ -1205,11 +2036,10 @@ bool isLoadFromAllocaSlotStrictlyInSet(
           if (isShadowFrameMemStore(pst, DL)) continue;
           return false;
         }
-        llvm::APInt poff(64, 0);
-        if (pst->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, poff, true) != ai) {
+        int64_t pOff = 0;
+        if (resolveConstOffsetBase(pst->getPointerOperand(), DL, pOff) != ai) {
           return false;
         }
-        const int64_t pOff = poff.getSExtValue();
         const int64_t pSz = static_cast<int64_t>(DL.getTypeStoreSize(pst->getValueOperand()->getType()));
         if (pOff + pSz <= lOff || lOff + lSz <= pOff) continue;
         if (auto *c = llvm::dyn_cast<llvm::Constant>(pst->getValueOperand()); c && c->isNullValue()) {
@@ -1221,9 +2051,8 @@ bool isLoadFromAllocaSlotStrictlyInSet(
         sawSafeStore = true;
         continue;
       }
-      if (auto *pcb = llvm::dyn_cast<llvm::CallBase>(pui); pcb && pcb->getCalledFunction()) {
-        llvm::StringRef pcn = pcb->getCalledFunction()->getName();
-        if (isBenignShadowOrLifetime(pcn) || pcn.starts_with("llvm.memset.")) continue;
+      if (auto *pcb = llvm::dyn_cast<llvm::CallBase>(pui)) {
+        if (isDisjointCallUseOfAllocaSlot(pcb, pu.getOperandNo(), ai, lOff, lSz, DL)) continue;
       }
       return false;
     }
@@ -1278,13 +2107,12 @@ void expandSafeParentsThroughLocalAllocas(
             }
             auto *incLd = llvm::dyn_cast<llvm::LoadInst>(inc);
             if (!incLd || incLd->isVolatile() || incLd->isAtomic()) { cycOk = false; break; }
-            llvm::APInt lo(64, 0);
+            int64_t loV = 0;
             auto *lai = llvm::dyn_cast<llvm::AllocaInst>(
-                incLd->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, lo, true));
+                resolveConstOffsetBase(incLd->getPointerOperand(), DL, loV));
             if (!lai || lai->getParent() != &F.getEntryBlock() || !lai->isStaticAlloca()) {
               cycOk = false; break;
             }
-            const int64_t loV = lo.getSExtValue();
             const int64_t lsV = static_cast<int64_t>(DL.getTypeStoreSize(incLd->getType()));
             if (!cycAi) { cycAi = lai; cycOff = loV; cycSz = lsV; }
             else if (cycAi != lai || cycOff != loV || cycSz != lsV) { cycOk = false; break; }
@@ -1302,6 +2130,13 @@ void expandSafeParentsThroughLocalAllocas(
                   if (pseen.insert(pui).second) pwl.push_back(pui);
                   continue;
                 }
+                if (llvm::isa<llvm::PHINode>(pui) || llvm::isa<llvm::SelectInst>(pui)) {
+                  int64_t tmpOff = 0;
+                  if (resolveConstOffsetBase(pui, DL, tmpOff) == cycAi) {
+                    if (pseen.insert(pui).second) pwl.push_back(pui);
+                    continue;
+                  }
+                }
                 if (llvm::isa<llvm::LoadInst>(pui)) continue;
                 if (auto *pst = llvm::dyn_cast<llvm::StoreInst>(pui)) {
                   if (pst->isVolatile() || pst->isAtomic()) { slotPure = false; break; }
@@ -1309,11 +2144,10 @@ void expandSafeParentsThroughLocalAllocas(
                     if (isShadowFrameMemStore(pst, DL)) continue;
                     slotPure = false; break;
                   }
-                  llvm::APInt po(64, 0);
-                  if (pst->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, po, true) != cycAi) {
+                  int64_t poV = 0;
+                  if (resolveConstOffsetBase(pst->getPointerOperand(), DL, poV) != cycAi) {
                     slotPure = false; break;
                   }
-                  const int64_t poV = po.getSExtValue();
                   const int64_t psV = static_cast<int64_t>(DL.getTypeStoreSize(pst->getValueOperand()->getType()));
                   if (poV + psV <= cycOff || cycOff + cycSz <= poV) continue;
                   if (auto *c = llvm::dyn_cast<llvm::Constant>(pst->getValueOperand()); c && c->isNullValue()) {
@@ -1325,9 +2159,11 @@ void expandSafeParentsThroughLocalAllocas(
                   }
                   continue;
                 }
-                if (auto *pcb = llvm::dyn_cast<llvm::CallBase>(pui); pcb && pcb->getCalledFunction()) {
-                  llvm::StringRef pcn = pcb->getCalledFunction()->getName();
-                  if (isBenignShadowOrLifetime(pcn) || pcn.starts_with("llvm.memset.")) continue;
+                if (auto *pcb = llvm::dyn_cast<llvm::CallBase>(pui)) {
+                  if (isDisjointCallUseOfAllocaSlot(pcb, pu.getOperandNo(), cycAi, cycOff, cycSz,
+                                                    DL)) {
+                    continue;
+                  }
                 }
                 slotPure = false; break;
               }
@@ -1356,11 +2192,204 @@ void expandSafeParentsThroughLocalAllocas(
   }
 }
 
+void expandSafeParentsWithPureInternalRefs(
+    llvm::Function &F,
+    llvm::SmallPtrSetImpl<const llvm::Value *> &safeSet,
+    const std::function<void(llvm::Function *, llvm::SmallDenseSet<uint64_t, 8> &, bool &)>
+        &collectMutatorExtOffs,
+    const llvm::Value *extraAllowedChild) {
+  const llvm::DataLayout &DL = F.getParent()->getDataLayout();
+  llvm::SmallPtrSet<const llvm::Value *, 32> baseSafe;
+  for (const llvm::Value *v : safeSet) baseSafe.insert(v);
+  auto getStaticAllocaSlot = [&](llvm::Value *ptr, const llvm::AllocaInst *&aiOut,
+                                 int64_t &offOut) -> bool {
+    int64_t off = 0;
+    auto *ai = llvm::dyn_cast<llvm::AllocaInst>(resolveConstOffsetBase(ptr, DL, off));
+    if (!ai || ai->getParent() != &F.getEntryBlock() || !ai->isStaticAlloca()) return false;
+    aiOut = ai;
+    offOut = off;
+    return true;
+  };
+  auto slotKey = [](int64_t off, int64_t sz) -> uint64_t {
+    return (static_cast<uint64_t>(off) << 16) ^ static_cast<uint64_t>(sz & 0xFFFF);
+  };
+
+  llvm::SmallDenseSet<uint64_t, 8> taintedOffs;
+  bool taintAll = false;
+  llvm::SmallPtrSet<const llvm::Value *, 32> bestCand;
+  for (unsigned outer = 0; outer < 12; ++outer) {
+    llvm::SmallPtrSet<const llvm::Value *, 32> cand = baseSafe;
+    llvm::SmallDenseSet<std::pair<const llvm::AllocaInst *, uint64_t>, 16> touchedSlots;
+    // Phase A: optimistic forward reachability (enters cyclic RBTree PHIs and alloca slots).
+    bool aGrew = true;
+    for (unsigned iter = 0; iter < 16 && aGrew; ++iter) {
+      aGrew = false;
+      for (auto &BB : F) {
+        for (auto &I : BB) {
+          if (auto *st = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+            if (st->isVolatile() || st->isAtomic()) continue;
+            if (!cand.count(st->getValueOperand()->stripPointerCasts())) continue;
+            const llvm::AllocaInst *ai = nullptr;
+            int64_t offV = 0;
+            if (getStaticAllocaSlot(st->getPointerOperand(), ai, offV)) {
+              const int64_t szV =
+                  static_cast<int64_t>(DL.getTypeStoreSize(st->getValueOperand()->getType()));
+              if (touchedSlots.insert({ai, slotKey(offV, szV)}).second) aGrew = true;
+            }
+            continue;
+          }
+          if (cand.count(&I)) continue;
+          if (llvm::isa<llvm::BitCastInst>(&I) || llvm::isa<llvm::PtrToIntInst>(&I) ||
+              llvm::isa<llvm::IntToPtrInst>(&I)) {
+            if (cand.count(I.getOperand(0)->stripPointerCasts())) {
+              cand.insert(&I);
+              aGrew = true;
+            }
+          } else if (auto *ev = llvm::dyn_cast<llvm::ExtractValueInst>(&I)) {
+            const unsigned ptrIdx = isRfFuelReturnPair(ev->getAggregateOperand()) ? 0u : 1u;
+            if (ev->getIndices().size() == 1 && ev->getIndices()[0] == ptrIdx &&
+                cand.count(ev->getAggregateOperand()->stripPointerCasts())) {
+              cand.insert(ev);
+              aGrew = true;
+            }
+          } else if (auto *gci = llvm::dyn_cast<llvm::CallInst>(&I);
+                     !taintAll && gci && gci->getCalledFunction() && gci->arg_size() == 2 &&
+                     isGetRefAccessor(gci->getCalledFunction()->getName())) {
+            auto *oc = llvm::dyn_cast<llvm::ConstantInt>(gci->getArgOperand(1));
+            if (oc && !taintedOffs.count(oc->getZExtValue()) &&
+                cand.count(stripPtrAndIntCasts(gci->getArgOperand(0)))) {
+              cand.insert(gci);
+              aGrew = true;
+            }
+          } else if (auto *si = llvm::dyn_cast<llvm::SelectInst>(&I)) {
+            if (cand.count(si->getTrueValue()->stripPointerCasts()) ||
+                cand.count(si->getFalseValue()->stripPointerCasts())) {
+              cand.insert(si);
+              aGrew = true;
+            }
+          } else if (auto *pn = llvm::dyn_cast<llvm::PHINode>(&I)) {
+            for (unsigned k = 0; k < pn->getNumIncomingValues(); ++k) {
+              if (cand.count(pn->getIncomingValue(k)->stripPointerCasts())) {
+                cand.insert(pn);
+                aGrew = true;
+                break;
+              }
+            }
+          } else if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+            if (ld->isVolatile() || ld->isAtomic()) continue;
+            const llvm::AllocaInst *ai = nullptr;
+            int64_t offV = 0;
+            if (getStaticAllocaSlot(ld->getPointerOperand(), ai, offV)) {
+              const int64_t szV = static_cast<int64_t>(DL.getTypeStoreSize(ld->getType()));
+              if (touchedSlots.count({ai, slotKey(offV, szV)})) {
+                cand.insert(ld);
+                aGrew = true;
+              }
+            }
+          }
+        }
+      }
+    }
+    // Phase B: strict coinductive pruning (every non-base member must remain closed inside `cand`).
+    auto stillValid = [&](const llvm::Value *v) -> bool {
+      if (baseSafe.count(v)) return true;
+      const auto *I = llvm::dyn_cast<llvm::Instruction>(v);
+      if (!I) return false;
+      if (llvm::isa<llvm::BitCastInst>(I) || llvm::isa<llvm::PtrToIntInst>(I) ||
+          llvm::isa<llvm::IntToPtrInst>(I)) {
+        return isValueNullOrInSet(I->getOperand(0), cand);
+      }
+      if (auto *ev = llvm::dyn_cast<llvm::ExtractValueInst>(I)) {
+        const unsigned ptrIdx = isRfFuelReturnPair(ev->getAggregateOperand()) ? 0u : 1u;
+        return ev->getIndices().size() == 1 && ev->getIndices()[0] == ptrIdx &&
+               cand.count(ev->getAggregateOperand()->stripPointerCasts()) != 0;
+      }
+      if (auto *gci = llvm::dyn_cast<llvm::CallInst>(I);
+          gci && gci->getCalledFunction() && gci->arg_size() == 2 &&
+          isGetRefAccessor(gci->getCalledFunction()->getName())) {
+        if (taintAll) return false;
+        auto *oc = llvm::dyn_cast<llvm::ConstantInt>(gci->getArgOperand(1));
+        return oc && !taintedOffs.count(oc->getZExtValue()) &&
+               cand.count(stripPtrAndIntCasts(gci->getArgOperand(0))) != 0;
+      }
+      if (auto *si = llvm::dyn_cast<llvm::SelectInst>(I)) {
+        return isValueNullOrInSet(si->getTrueValue(), cand) &&
+               isValueNullOrInSet(si->getFalseValue(), cand);
+      }
+      if (auto *pn = llvm::dyn_cast<llvm::PHINode>(I)) {
+        if (pn->getNumIncomingValues() == 0) return false;
+        for (unsigned k = 0; k < pn->getNumIncomingValues(); ++k) {
+          if (!isValueNullOrInSet(pn->getIncomingValue(k), cand)) return false;
+        }
+        return true;
+      }
+      if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(I)) {
+        return isLoadFromAllocaSlotStrictlyInSet(const_cast<llvm::LoadInst *>(ld), F, DL, cand);
+      }
+      return false;
+    };
+    bool pruned = true;
+    while (pruned) {
+      pruned = false;
+      llvm::SmallVector<const llvm::Value *, 16> toDrop;
+      for (const llvm::Value *v : cand) {
+        if (!stillValid(v)) toDrop.push_back(v);
+      }
+      for (const llvm::Value *v : toDrop) {
+        cand.erase(v);
+        pruned = true;
+      }
+    }
+    const size_t prevTainted = taintedOffs.size();
+    const bool prevTaintAll = taintAll;
+    for (auto &BB : F) {
+      for (auto &I : BB) {
+        auto *ci = llvm::dyn_cast<llvm::CallInst>(&I);
+        if (!ci || !ci->getCalledFunction()) continue;
+        llvm::Function *cal = ci->getCalledFunction();
+        llvm::StringRef cn = cal->getName();
+        unsigned pIdx = 0, cIdx = 0;
+        if (isObjRefSetter(cn, pIdx, cIdx) && ci->arg_size() > cIdx &&
+            cand.count(stripPtrAndIntCasts(ci->getArgOperand(pIdx)))) {
+          llvm::Value *cv = stripPtrAndIntCasts(ci->getArgOperand(cIdx));
+          const bool okChild =
+              llvm::isa<llvm::ConstantPointerNull>(cv) ||
+              (llvm::isa<llvm::Constant>(cv) && llvm::cast<llvm::Constant>(cv)->isNullValue()) ||
+              cand.count(cv) || (extraAllowedChild && cv == extraAllowedChild);
+          if (!okChild) {
+            if (ci->arg_size() == 5) {
+              if (auto *oc = llvm::dyn_cast<llvm::ConstantInt>(ci->getArgOperand(3))) {
+                taintedOffs.insert(oc->getZExtValue());
+              } else {
+                taintAll = true;
+              }
+            } else {
+              taintAll = true;
+            }
+          }
+        } else if (collectMutatorExtOffs && !cal->isDeclaration()) {
+          for (unsigned ai = 1; ai < ci->arg_size(); ++ai) {
+            if (cand.count(stripPtrAndIntCasts(ci->getArgOperand(ai)))) {
+              collectMutatorExtOffs(cal, taintedOffs, taintAll);
+              break;
+            }
+          }
+        }
+      }
+    }
+    bestCand = std::move(cand);
+    if (taintAll == prevTaintAll && taintedOffs.size() == prevTainted) break;
+  }
+  safeSet.clear();
+  for (const llvm::Value *v : bestCand) safeSet.insert(v);
+}
+
 bool isRegionSafeFactory(
     llvm::Function &F,
     const llvm::SmallPtrSetImpl<llvm::Function *> &knownFactories,
     const std::function<uint32_t(llvm::Function *)> &getMutatorMask,
     const std::function<bool(llvm::Function *, const llvm::SmallPtrSetImpl<const llvm::Value *> &)> &verifyMutOffs,
+    const std::function<void(llvm::Function *, llvm::SmallDenseSet<uint64_t, 8> &, bool &)> &collectMutatorExtOffs,
     llvm::SmallVectorImpl<RegionAllocSpec> &allocsOut,
     llvm::SmallVectorImpl<std::pair<llvm::CallInst *, uint32_t>> &packedAllocsOut,
     llvm::SmallVectorImpl<llvm::CallInst *> &factoryCallsOut) {
@@ -1426,6 +2455,7 @@ bool isRegionSafeFactory(
     factoryValues.insert(mci);
   }
   if (allocsOut.empty() && packedAllocsOut.empty() && !hasAllocatingCallee) return false;
+  expandSafeParentsWithPureInternalRefs(F, factoryValues, collectMutatorExtOffs);
   // Require every factory allocation and recursive/sub-factory call return to only link with
   // other factory values or return directly (never escape to globals, params, or unknown calls).
   llvm::SmallPtrSet<llvm::Function *, 8> visiting;
@@ -1435,19 +2465,19 @@ bool isRegionSafeFactory(
       retArg = !c->getReturnType()->isVoidTy();
       return true;
     }
-    return isReadOnlyNonEscapingParam(c, k, retArg, visiting);
+    return isReadOnlyNonEscapingParam(c, k, retArg, visiting, /*traceGetRefLoads=*/true);
   };
   for (const auto &sp : allocsOut) {
-    if (valueEscapesFn(sp.ci, F, /*allowReturn=*/true, &factoryValues, calleeSafe)) return false;
+    if (valueEscapesFn(sp.ci, F, /*allowReturn=*/true, &factoryValues, calleeSafe, nullptr, /*traceGetRefLoads=*/true)) return false;
   }
   for (const auto &[pac, _] : packedAllocsOut) {
-    if (valueEscapesFn(pac, F, /*allowReturn=*/true, &factoryValues, calleeSafe)) return false;
+    if (valueEscapesFn(pac, F, /*allowReturn=*/true, &factoryValues, calleeSafe, nullptr, /*traceGetRefLoads=*/true)) return false;
   }
   for (llvm::CallInst *sc : factoryCallsOut) {
-    if (valueEscapesFn(sc, F, /*allowReturn=*/true, &factoryValues, calleeSafe)) return false;
+    if (valueEscapesFn(sc, F, /*allowReturn=*/true, &factoryValues, calleeSafe, nullptr, /*traceGetRefLoads=*/true)) return false;
   }
   for (const auto &[mci, _] : activeMutCalls) {
-    if (valueEscapesFn(mci, F, /*allowReturn=*/true, &factoryValues, calleeSafe)) return false;
+    if (valueEscapesFn(mci, F, /*allowReturn=*/true, &factoryValues, calleeSafe, nullptr, /*traceGetRefLoads=*/true)) return false;
   }
   return true;
 }
@@ -1509,14 +2539,13 @@ bool canScopeInSameBasicBlock(
       }
       if (auto *st = llvm::dyn_cast<llvm::StoreInst>(ui)) {
         if (st->isVolatile() || st->isAtomic() || u.getOperandNo() != 0) return false;
-        llvm::APInt off(64, 0);
+        int64_t slotOff = 0;
         auto *ai = llvm::dyn_cast<llvm::AllocaInst>(
-            st->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, off, true));
+            resolveConstOffsetBase(st->getPointerOperand(), DL, slotOff));
         if (!ai || !ai->isStaticAlloca()) return false;
         if (seenStorePtrs.insert(st->getPointerOperand()).second) {
           shadowStoresOut.push_back({st->getPointerOperand(), st->getValueOperand()->getType()});
         }
-        const int64_t slotOff = off.getSExtValue();
         const int64_t slotSz = static_cast<int64_t>(DL.getTypeStoreSize(st->getValueOperand()->getType()));
         llvm::SmallVector<llvm::Value *, 16> pwl{ai};
         llvm::SmallPtrSet<const llvm::Value *, 32> pseen{ai};
@@ -1529,12 +2558,18 @@ bool canScopeInSameBasicBlock(
               if (pseen.insert(pui).second) pwl.push_back(pui);
               continue;
             }
+            if (llvm::isa<llvm::PHINode>(pui) || llvm::isa<llvm::SelectInst>(pui)) {
+              int64_t tmpOff = 0;
+              if (resolveConstOffsetBase(pui, DL, tmpOff) == ai) {
+                if (pseen.insert(pui).second) pwl.push_back(pui);
+                continue;
+              }
+            }
             if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(pui)) {
-              llvm::APInt loff(64, 0);
-              if (ld->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, loff, true) != ai) {
+              int64_t lOff = 0;
+              if (resolveConstOffsetBase(ld->getPointerOperand(), DL, lOff) != ai) {
                 return false;
               }
-              const int64_t lOff = loff.getSExtValue();
               const int64_t lSz = static_cast<int64_t>(DL.getTypeStoreSize(ld->getType()));
               if (lOff + lSz <= slotOff || slotOff + slotSz <= lOff) continue;
               if (lOff != slotOff || lSz != slotSz) return false;
@@ -1548,11 +2583,10 @@ bool canScopeInSameBasicBlock(
                 if (isShadowFrameMemStore(pst, DL)) continue;
                 return false;
               }
-              llvm::APInt poff(64, 0);
-              if (pst->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, poff, true) != ai) {
+              int64_t pOff = 0;
+              if (resolveConstOffsetBase(pst->getPointerOperand(), DL, pOff) != ai) {
                 return false;
               }
-              const int64_t pOff = poff.getSExtValue();
               const int64_t pSz = static_cast<int64_t>(DL.getTypeStoreSize(pst->getValueOperand()->getType()));
               if (pOff + pSz <= slotOff || slotOff + slotSz <= pOff) continue;
               if (pst == st) continue;
@@ -1569,9 +2603,10 @@ bool canScopeInSameBasicBlock(
               }
               return false;
             }
-            if (auto *pcb = llvm::dyn_cast<llvm::CallBase>(pui); pcb && pcb->getCalledFunction()) {
-              llvm::StringRef pcn = pcb->getCalledFunction()->getName();
-              if (isBenignShadowOrLifetime(pcn) || pcn.starts_with("llvm.memset.")) continue;
+            if (auto *pcb = llvm::dyn_cast<llvm::CallBase>(pui)) {
+              if (isDisjointCallUseOfAllocaSlot(pcb, pu.getOperandNo(), ai, slotOff, slotSz, DL)) {
+                continue;
+              }
             }
             return false;
           }
@@ -2065,6 +3100,11 @@ bool verifyOwnedInternalOffsetsPure(
     const llvm::SmallDenseSet<uint64_t, 8> &internalOffs,
     const llvm::DenseMap<llvm::Function *, MutatorInfo> &knownMutators) {
   if (internalOffs.empty()) return true;
+  auto isNullOrInOwned = [&](llvm::Value *v) -> bool {
+    return llvm::isa<llvm::ConstantPointerNull>(v) ||
+           (llvm::isa<llvm::Constant>(v) && llvm::cast<llvm::Constant>(v)->isNullValue()) ||
+           ownedSet.count(v) != 0;
+  };
   const llvm::DataLayout &DL = F.getParent()->getDataLayout();
   for (auto &BB : F) {
     for (auto &I : BB) {
@@ -2079,12 +3119,11 @@ bool verifyOwnedInternalOffsetsPure(
           if (!offC) return false;
           if (!internalOffs.count(offC->getZExtValue())) continue;
           llvm::Value *childV = stripPtrAndIntCasts(ci->getArgOperand(cIdx));
-          if (llvm::isa<llvm::ConstantPointerNull>(childV) || ownedSet.count(childV)) continue;
+          if (isNullOrInOwned(childV)) continue;
           if (auto *si = llvm::dyn_cast<llvm::SelectInst>(childV)) {
             llvm::Value *tv = stripPtrAndIntCasts(si->getTrueValue());
             llvm::Value *fv = stripPtrAndIntCasts(si->getFalseValue());
-            if ((llvm::isa<llvm::ConstantPointerNull>(tv) || ownedSet.count(tv)) &&
-                (llvm::isa<llvm::ConstantPointerNull>(fv) || ownedSet.count(fv))) {
+            if (isNullOrInOwned(tv) && isNullOrInOwned(fv)) {
               continue;
             }
           }
@@ -2094,7 +3133,7 @@ bool verifyOwnedInternalOffsetsPure(
           llvm::Value *parentV = stripPtrAndIntCasts(ci->getArgOperand(1));
           if (!ownedSet.count(parentV)) continue;
           llvm::Value *childV = stripPtrAndIntCasts(ci->getArgOperand(3));
-          if (llvm::isa<llvm::ConstantPointerNull>(childV) || ownedSet.count(childV)) continue;
+          if (isNullOrInOwned(childV)) continue;
           return false;
         }
         if (auto mit = knownMutators.find(callee); mit != knownMutators.end()) {
@@ -2121,13 +3160,11 @@ bool verifyOwnedInternalOffsetsPure(
         const int64_t offV = off.getSExtValue();
         if (offV < 8 || !internalOffs.count(static_cast<uint64_t>(offV))) continue;
         llvm::Value *valV = stripPtrAndIntCasts(st->getValueOperand());
-        if (llvm::isa<llvm::Constant>(valV) && llvm::cast<llvm::Constant>(valV)->isNullValue()) continue;
-        if (ownedSet.count(valV)) continue;
+        if (isNullOrInOwned(valV)) continue;
         if (auto *si = llvm::dyn_cast<llvm::SelectInst>(valV)) {
           llvm::Value *tv = stripPtrAndIntCasts(si->getTrueValue());
           llvm::Value *fv = stripPtrAndIntCasts(si->getFalseValue());
-          if ((llvm::isa<llvm::ConstantPointerNull>(tv) || ownedSet.count(tv)) &&
-              (llvm::isa<llvm::ConstantPointerNull>(fv) || ownedSet.count(fv))) {
+          if (isNullOrInOwned(tv) && isNullOrInOwned(fv)) {
             continue;
           }
         }
@@ -2308,9 +3345,7 @@ bool isReceiverOwnedRegionMutator(llvm::Function &F,
           } else if (auto *ci = llvm::dyn_cast<llvm::CallInst>(&I);
                      ci && ci->getCalledFunction() && ci->arg_size() == 2) {
             llvm::StringRef cn = ci->getCalledFunction()->getName();
-            if (cn == "__tsfg_rt_obj_get_ref_compact8" ||
-                cn == "__tsfg_rt_obj_get_ref_compact16" ||
-                cn == "__tsfg_rt_obj_get_ref_direct") {
+            if (isGetRefAccessor(cn)) {
               auto *offC = llvm::dyn_cast<llvm::ConstantInt>(ci->getArgOperand(1));
               if (offC && internalOffsOut.count(offC->getZExtValue()) &&
                   cand.count(stripPtrAndIntCasts(ci->getArgOperand(0)))) {
@@ -2364,9 +3399,7 @@ bool isReceiverOwnedRegionMutator(llvm::Function &F,
       if (auto *ci = llvm::dyn_cast<llvm::CallInst>(I);
           ci && ci->getCalledFunction() && ci->arg_size() == 2) {
         llvm::StringRef cn = ci->getCalledFunction()->getName();
-        if (cn == "__tsfg_rt_obj_get_ref_compact8" ||
-            cn == "__tsfg_rt_obj_get_ref_compact16" ||
-            cn == "__tsfg_rt_obj_get_ref_direct") {
+        if (isGetRefAccessor(cn)) {
           auto *offC = llvm::dyn_cast<llvm::ConstantInt>(ci->getArgOperand(1));
           return offC && internalOffsOut.count(offC->getZExtValue()) &&
                  cand.count(stripPtrAndIntCasts(ci->getArgOperand(0))) != 0;
@@ -2548,20 +3581,20 @@ bool isReceiverOwnedRegionMutator(llvm::Function &F,
       retArg = !c->getReturnType()->isVoidTy();
       return true;
     }
-    return isReadOnlyNonEscapingParam(c, k, retArg, visiting);
+    return isReadOnlyNonEscapingParam(c, k, retArg, visiting, /*traceGetRefLoads=*/true);
   };
   for (const auto &sp : allocsOut) {
-    if (valueEscapesFn(sp.ci, F, /*allowReturn=*/true, &ownedGraph, calleeSafe, escapeOut)) {
+    if (valueEscapesFn(sp.ci, F, /*allowReturn=*/true, &ownedGraph, calleeSafe, escapeOut, /*traceGetRefLoads=*/true)) {
       return false;
     }
   }
   for (const auto &[pac, _] : packedAllocsOut) {
-    if (valueEscapesFn(pac, F, /*allowReturn=*/true, &ownedGraph, calleeSafe, escapeOut)) {
+    if (valueEscapesFn(pac, F, /*allowReturn=*/true, &ownedGraph, calleeSafe, escapeOut, /*traceGetRefLoads=*/true)) {
       return false;
     }
   }
   for (const auto &[sc, _] : subMutCallsOut) {
-    if (valueEscapesFn(sc, F, /*allowReturn=*/true, &ownedGraph, calleeSafe, escapeOut)) {
+    if (valueEscapesFn(sc, F, /*allowReturn=*/true, &ownedGraph, calleeSafe, escapeOut, /*traceGetRefLoads=*/true)) {
       return false;
     }
   }
@@ -2682,6 +3715,123 @@ void rewriteLengthOnlyArrayCallsInModule(llvm::Module &llvmMod) {
           if (isSelfRec) break;
         }
         if (isSelfRec || !hasArrAlloc) continue;
+        // Verify every non-null return value of `callee` traces exclusively to unaliased fresh
+        // local array allocations inside `callee` so hoisting `array_len` cannot cross mutations.
+        {
+          llvm::SmallPtrSet<llvm::Function *, 8> cvis;
+          auto cSafe = [&](llvm::Function *cf, unsigned k, bool &retArg) -> bool {
+            return isReadOnlyNonEscapingParam(cf, k, retArg, cvis, /*traceGetRefLoads=*/true);
+          };
+          std::function<bool(llvm::Value *, llvm::SmallPtrSetImpl<const llvm::Value *> &)> isFreshArrRet =
+              [&](llvm::Value *rv, llvm::SmallPtrSetImpl<const llvm::Value *> &vset) -> bool {
+            if (!rv || !vset.insert(rv).second) return true;
+            if (llvm::isa<llvm::ConstantPointerNull>(rv) || llvm::isa<llvm::UndefValue>(rv) ||
+                llvm::isa<llvm::ConstantAggregateZero>(rv)) {
+              return true;
+            }
+            if (auto *ci0 = llvm::dyn_cast<llvm::ConstantInt>(rv)) return ci0->isZero();
+            if (auto *bc = llvm::dyn_cast<llvm::BitCastInst>(rv)) return isFreshArrRet(bc->getOperand(0), vset);
+            if (auto *p2i = llvm::dyn_cast<llvm::PtrToIntInst>(rv)) return isFreshArrRet(p2i->getOperand(0), vset);
+            if (auto *i2p = llvm::dyn_cast<llvm::IntToPtrInst>(rv)) return isFreshArrRet(i2p->getOperand(0), vset);
+            if (auto *cs = llvm::dyn_cast<llvm::ConstantStruct>(rv)) {
+              if (cs->getType()->getNumElements() == 2) {
+                return isFreshArrRet(cs->getAggregateElement(1u), vset);
+              }
+              return false;
+            }
+            if (auto *iv = llvm::dyn_cast<llvm::InsertValueInst>(rv)) {
+              if (iv->getIndices().size() == 1 && iv->getIndices()[0] == 1u) {
+                return isFreshArrRet(iv->getInsertedValueOperand(), vset);
+              }
+              if (iv->getIndices().size() == 1 && iv->getIndices()[0] == 0u) {
+                return isFreshArrRet(iv->getAggregateOperand(), vset);
+              }
+              return isFreshArrRet(iv->getAggregateOperand(), vset);
+            }
+            if (auto *ev = llvm::dyn_cast<llvm::ExtractValueInst>(rv)) {
+              if (ev->getIndices().size() == 1 && ev->getIndices()[0] == 1u) {
+                return isFreshArrRet(ev->getAggregateOperand(), vset);
+              }
+              return false;
+            }
+            if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(rv)) {
+              if (ld->isVolatile() || ld->isAtomic()) return false;
+              int64_t ldOff = 0;
+              auto *ai = llvm::dyn_cast<llvm::AllocaInst>(
+                  resolveConstOffsetBase(ld->getPointerOperand(), DL, ldOff));
+              if (!ai || ai->getFunction() != callee || !isBenignSlotHolder(ai)) return false;
+              const int64_t ldSz = static_cast<int64_t>(DL.getTypeStoreSize(ld->getType()));
+              llvm::SmallVector<const llvm::Value *, 16> pwl{ai};
+              llvm::SmallPtrSet<const llvm::Value *, 32> pseen{ai};
+              while (!pwl.empty()) {
+                const llvm::Value *pv = pwl.pop_back_val();
+                for (const llvm::Use &pu : pv->uses()) {
+                  auto *pui = llvm::dyn_cast<llvm::Instruction>(pu.getUser());
+                  if (!pui) return false;
+                  if (llvm::isa<llvm::GetElementPtrInst>(pui) || llvm::isa<llvm::BitCastInst>(pui)) {
+                    if (pseen.insert(pui).second) pwl.push_back(pui);
+                    continue;
+                  }
+                  if (llvm::isa<llvm::PHINode>(pui) || llvm::isa<llvm::SelectInst>(pui)) {
+                    int64_t tmpOff = 0;
+                    if (resolveConstOffsetBase(pui, DL, tmpOff) == ai) {
+                      if (pseen.insert(pui).second) pwl.push_back(pui);
+                      continue;
+                    }
+                  }
+                  if (auto *pst = llvm::dyn_cast<llvm::StoreInst>(pui)) {
+                    if (pu.getOperandNo() != 1) continue;
+                    int64_t stOff = 0;
+                    if (resolveConstOffsetBase(pst->getPointerOperand(), DL, stOff) != ai) {
+                      return false;
+                    }
+                    const int64_t stSz = static_cast<int64_t>(DL.getTypeStoreSize(pst->getValueOperand()->getType()));
+                    if (stOff + stSz <= ldOff || ldOff + ldSz <= stOff) continue;
+                    if (!canStoreReachLoad(pst, ld, ai, ldOff, ldSz, DL)) continue;
+                    if (stOff != ldOff || stSz != ldSz) return false;
+                    if (!isFreshArrRet(pst->getValueOperand(), vset)) return false;
+                    continue;
+                  }
+                  if (auto *pcb = llvm::dyn_cast<llvm::CallBase>(pui)) {
+                    if (isDisjointCallUseOfAllocaSlot(pcb, pu.getOperandNo(), ai, ldOff, ldSz,
+                                                      DL)) {
+                      continue;
+                    }
+                    return false;
+                  }
+                }
+              }
+              return true;
+            }
+            if (auto *si = llvm::dyn_cast<llvm::SelectInst>(rv)) {
+              return isFreshArrRet(si->getTrueValue(), vset) && isFreshArrRet(si->getFalseValue(), vset);
+            }
+            if (auto *pn = llvm::dyn_cast<llvm::PHINode>(rv)) {
+              for (unsigned pi = 0; pi < pn->getNumIncomingValues(); ++pi) {
+                if (!isFreshArrRet(pn->getIncomingValue(pi), vset)) return false;
+              }
+              return true;
+            }
+            if (auto *ac = llvm::dyn_cast<llvm::CallInst>(rv); ac && ac->getCalledFunction()) {
+              llvm::StringRef acn = ac->getCalledFunction()->getName();
+              if (acn == "tsfg_rt_alloc_packed_array" || acn == "tsfg_rt_alloc_array") {
+                return !valueEscapesFn(ac, *callee, /*allowReturn=*/true, nullptr, cSafe, nullptr,
+                                       /*traceGetRefLoads=*/true);
+              }
+            }
+            return false;
+          };
+          bool allFreshRet = true;
+          for (auto &CBB : *callee) {
+            if (auto *cri = llvm::dyn_cast<llvm::ReturnInst>(CBB.getTerminator())) {
+              llvm::Value *rv = cri->getReturnValue();
+              if (!rv) { allFreshRet = false; break; }
+              llvm::SmallPtrSet<const llvm::Value *, 16> vset;
+              if (!isFreshArrRet(rv, vset)) { allFreshRet = false; break; }
+            }
+          }
+          if (!allFreshRet) continue;
+        }
 
         LenOnlySite site;
         site.call = ci;
@@ -2724,15 +3874,14 @@ void rewriteLengthOnlyArrayCallsInModule(llvm::Module &llvmMod) {
             }
             if (auto *st = llvm::dyn_cast<llvm::StoreInst>(ui);
                 st && !st->isVolatile() && !st->isAtomic() && u.getOperandNo() == 0) {
-              llvm::APInt off(64, 0);
+              int64_t sOff = 0;
               auto *ai = llvm::dyn_cast<llvm::AllocaInst>(
-                  st->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, off, true));
+                  resolveConstOffsetBase(st->getPointerOperand(), DL, sOff));
               if (!ai || ai->getParent() != &F.getEntryBlock() || !ai->isStaticAlloca() ||
                   !isBenignSlotHolder(ai)) {
                 ok = false;
                 break;
               }
-              const int64_t sOff = off.getSExtValue();
               const int64_t sSz = static_cast<int64_t>(DL.getTypeStoreSize(st->getValueOperand()->getType()));
               site.deadStores.push_back(st);
               // Collect reaching loads of this exact slot and verify single-def dominance.
@@ -2748,6 +3897,13 @@ void rewriteLengthOnlyArrayCallsInModule(llvm::Module &llvmMod) {
                     if (pseen.insert(pui).second) pwl.push_back(pui);
                     continue;
                   }
+                  if (llvm::isa<llvm::PHINode>(pui) || llvm::isa<llvm::SelectInst>(pui)) {
+                    int64_t tmpOff = 0;
+                    if (resolveConstOffsetBase(pui, DL, tmpOff) == ai) {
+                      if (pseen.insert(pui).second) pwl.push_back(pui);
+                      continue;
+                    }
+                  }
                   if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(pui)) {
                     slotLoads.push_back(ld);
                   } else if (auto *ost = llvm::dyn_cast<llvm::StoreInst>(pui);
@@ -2758,18 +3914,16 @@ void rewriteLengthOnlyArrayCallsInModule(llvm::Module &llvmMod) {
               }
               llvm::DominatorTree &DT = getDT();
               for (llvm::LoadInst *ld : slotLoads) {
-                llvm::APInt lo(64, 0);
-                ld->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, lo, true);
-                const int64_t lOff = lo.getSExtValue();
+                int64_t lOff = 0;
+                resolveConstOffsetBase(ld->getPointerOperand(), DL, lOff);
                 const int64_t lSz = static_cast<int64_t>(DL.getTypeStoreSize(ld->getType()));
                 if (lOff + lSz <= sOff || sOff + sSz <= lOff) continue;
                 if (!canStoreReachLoad(st, ld, ai, sOff, sSz, DL)) continue;
                 if (lOff != sOff || lSz != sSz || !DT.dominates(st, ld)) { ok = false; break; }
                 for (llvm::StoreInst *ost : slotStores) {
                   if (ost == st) continue;
-                  llvm::APInt oo(64, 0);
-                  ost->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, oo, true);
-                  const int64_t oOff = oo.getSExtValue();
+                  int64_t oOff = 0;
+                  resolveConstOffsetBase(ost->getPointerOperand(), DL, oOff);
                   const int64_t oSz = static_cast<int64_t>(DL.getTypeStoreSize(ost->getValueOperand()->getType()));
                   if (oOff + oSz <= lOff || lOff + lSz <= oOff) continue;
                   if (canStoreReachLoad(ost, ld, ai, lOff, lSz, DL)) { ok = false; break; }
@@ -2809,6 +3963,7 @@ void rewriteLengthOnlyArrayCallsInModule(llvm::Module &llvmMod) {
       lenF = llvm::Function::Create(fTy, llvm::GlobalValue::InternalLinkage,
                                     origCallee->getName() + ".len", &llvmMod);
       lenF->copyAttributesFrom(origCallee);
+      lenF->setDLLStorageClass(llvm::GlobalValue::DefaultStorageClass);
       lenF->removeRetAttr(llvm::Attribute::NonNull);
       llvm::ValueToValueMapTy vmap;
       auto ai = lenF->arg_begin();
@@ -3079,10 +4234,17 @@ void runRegionArenaAndPerceusPass(llvm::Module &llvmMod, const char *targetCpu,
         return it != mutatorOwnedArg.end() &&
                verifyOwnedInternalOffsetsPure(F, fvals, it->second.internalOffs, mutatorOwnedArg);
       };
+      auto collectMutExtOffs = [&](llvm::Function *cal, llvm::SmallDenseSet<uint64_t, 8> &tainted,
+                                   bool &taintAll) {
+        auto it = mutatorOwnedArg.find(cal);
+        if (it == mutatorOwnedArg.end()) return;
+        for (uint64_t eo : it->second.externalWrittenOffs) tainted.insert(eo);
+        if (it->second.hasDynamicExternalWrite) taintAll = true;
+      };
       llvm::SmallVector<RegionAllocSpec, 8> allocs;
       llvm::SmallVector<std::pair<llvm::CallInst *, uint32_t>, 4> packedAllocs;
       llvm::SmallVector<llvm::CallInst *, 4> subCalls;
-      if (isRegionSafeFactory(F, factorySet, getMutatorMask, verifyMutOffs,
+      if (isRegionSafeFactory(F, factorySet, getMutatorMask, verifyMutOffs, collectMutExtOffs,
                               allocs, packedAllocs, subCalls)) {
         factorySet.insert(&F);
         facGrew = true;
@@ -3099,6 +4261,7 @@ void runRegionArenaAndPerceusPass(llvm::Module &llvmMod, const char *targetCpu,
     llvm::Function *cloneF = llvm::CloneFunction(origF, vmap);
     cloneF->setName(origF->getName() + ".reg");
     cloneF->setLinkage(llvm::GlobalValue::InternalLinkage);
+    cloneF->setDLLStorageClass(llvm::GlobalValue::DefaultStorageClass);
     factoryClones[origF] = cloneF; // register early for mutual/self recursion
     llvm::SmallVector<RegionAllocSpec, 8> cAllocs;
     llvm::SmallVector<std::pair<llvm::CallInst *, uint32_t>, 4> cPackedAllocs;
@@ -3192,6 +4355,7 @@ void runRegionArenaAndPerceusPass(llvm::Module &llvmMod, const char *targetCpu,
     llvm::Function *cloneF = llvm::CloneFunction(origF, vmap);
     cloneF->setName(origF->getName() + ".reg_m" + std::to_string(ownedMask));
     cloneF->setLinkage(llvm::GlobalValue::InternalLinkage);
+    cloneF->setDLLStorageClass(llvm::GlobalValue::DefaultStorageClass);
     mutatorClones[origF] = cloneF; // register early for self-recursion
 
     llvm::SmallPtrSet<const llvm::Value *, 32> cOwnedGraph;
@@ -3315,17 +4479,84 @@ void runRegionArenaAndPerceusPass(llvm::Module &llvmMod, const char *targetCpu,
     llvm::SmallVector<SameBBScope, 8> sameBBScopes;
 
     llvm::SmallPtrSet<llvm::Function *, 8> visiting;
-    auto readOnlyCalleeSafe = [&](llvm::Function *c, unsigned k, bool &retArg) -> bool {
-      return isReadOnlyNonEscapingParam(c, k, retArg, visiting);
-    };
+    std::function<bool(llvm::Function *, unsigned, bool &)> readOnlyTraceCalleeSafe =
+        [&](llvm::Function *c, unsigned k, bool &retArg) -> bool {
+          return isReadOnlyNonEscapingParam(c, k, retArg, visiting, /*traceGetRefLoads=*/true);
+        };
+    std::function<bool(llvm::Function *, unsigned, bool &)> readOnlyLeafCalleeSafe =
+        [&](llvm::Function *c, unsigned k, bool &retArg) -> bool {
+          return isReadOnlyNonEscapingParam(c, k, retArg, visiting, /*traceGetRefLoads=*/false);
+        };
     auto calleeSafe = [&](llvm::Function *c, unsigned k, bool &retArg) -> bool {
       if (auto mit = mutatorOwnedArg.find(c); mit != mutatorOwnedArg.end() && k < 32 &&
           (mit->second.ownedArgMask & (1u << k)) != 0) {
         retArg = !c->getReturnType()->isVoidTy();
         return true;
       }
-      return isReadOnlyNonEscapingParam(c, k, retArg, visiting);
+      return isReadOnlyNonEscapingParam(c, k, retArg, visiting, /*traceGetRefLoads=*/true);
     };
+
+    // Tier 1: Greatest fixed-point local non-escaping graph discovery so earlier allocations
+    // (`motions`, `allReduced` in `handleNewFrame.len`) see refs stored into later local allocations.
+    llvm::SmallVector<llvm::CallInst *, 8> directLocalCandidates;
+    for (auto &BB : F) {
+      for (auto &I : BB) {
+        auto *ci = llvm::dyn_cast<llvm::CallInst>(&I);
+        if (!ci || !ci->getCalledFunction() || ci->arg_size() == 0 ||
+            ci->getArgOperand(0) != F.getArg(0)) {
+          continue;
+        }
+        llvm::Function *callee = ci->getCalledFunction();
+        uint32_t tmpKind = 0;
+        RegionAllocSpec tmpSpec;
+        if (factorySet.count(callee) && callee != &F) {
+          nonEscapingLocal.insert(ci);
+        } else if (parseConstPackedArrayAlloc(ci, tmpKind) ||
+                   (callee->getName() == "__tsfg_rt_alloc_compact_obj" &&
+                    parseConstCompactAlloc(ci, tmpSpec))) {
+          nonEscapingLocal.insert(ci);
+          directLocalCandidates.push_back(ci);
+        }
+      }
+    }
+    auto collectLocalMutExtOffs = [&](llvm::Function *cal, llvm::SmallDenseSet<uint64_t, 8> &tainted,
+                                      bool &taintAll) {
+      auto it = mutatorOwnedArg.find(cal);
+      if (it == mutatorOwnedArg.end()) return;
+      for (uint64_t eo : it->second.externalWrittenOffs) tainted.insert(eo);
+      if (it->second.hasDynamicExternalWrite) taintAll = true;
+    };
+    bool localPruned = true;
+    while (localPruned && !nonEscapingLocal.empty()) {
+      localPruned = false;
+      llvm::SmallPtrSet<const llvm::Value *, 32> expandedLocal;
+      for (const llvm::Value *lv : nonEscapingLocal) expandedLocal.insert(lv);
+      expandSafeParentsWithPureInternalRefs(F, expandedLocal, collectLocalMutExtOffs);
+      llvm::SmallVector<const llvm::Value *, 16> toDrop;
+      for (const llvm::Value *cv : nonEscapingLocal) {
+        auto *candCi = llvm::cast<llvm::CallInst>(const_cast<llvm::Value *>(cv));
+        if (valueEscapesFn(candCi, F, /*allowReturn=*/false, &expandedLocal, calleeSafe,
+                           nullptr, /*traceGetRefLoads=*/true)) {
+          toDrop.push_back(cv);
+        }
+      }
+      for (const llvm::Value *dv : toDrop) {
+        nonEscapingLocal.erase(dv);
+        localPruned = true;
+      }
+    }
+
+    // Tier 2: Non-factory leaf scratch containers (e.g., `todo: Constraint[]` in `makePlan` /
+    // `addPropagate`) that never receive any region-allocated pointers (`safeParents = nullptr`,
+    // excluded from `nonEscapingLocal` / `ownedLocal` for `.reg_m*` mutators).
+    llvm::SmallPtrSet<const llvm::Value *, 16> leafScratchLocal;
+    for (llvm::CallInst *candCi : directLocalCandidates) {
+      if (nonEscapingLocal.count(candCi)) continue;
+      if (!valueEscapesFn(candCi, F, /*allowReturn=*/false, /*safeParents=*/nullptr,
+                          readOnlyLeafCalleeSafe, nullptr, /*traceGetRefLoads=*/false)) {
+        leafScratchLocal.insert(candCi);
+      }
+    }
 
     for (auto &BB : F) {
       llvm::SmallVector<SameBBScope, 4> bbRaw;
@@ -3334,12 +4565,10 @@ void runRegionArenaAndPerceusPass(llvm::Module &llvmMod, const char *targetCpu,
         if (!ci || !ci->getCalledFunction()) continue;
         llvm::Function *callee = ci->getCalledFunction();
         if (factorySet.count(callee) && callee != &F) {
-          if (ci->arg_size() > 0 && ci->getArgOperand(0) == F.getArg(0) &&
-              !valueEscapesFn(ci, F, /*allowReturn=*/false, &nonEscapingLocal, calleeSafe,
-                              nullptr, /*traceGetRefLoads=*/true)) {
+          if (nonEscapingLocal.count(ci)) {
             llvm::Instruction *lastU = nullptr;
             llvm::SmallVector<std::pair<llvm::Value *, llvm::Type *>, 4> shStores;
-            if (canScopeInSameBasicBlock(ci, &BB, DL, readOnlyCalleeSafe, lastU, shStores,
+            if (canScopeInSameBasicBlock(ci, &BB, DL, readOnlyTraceCalleeSafe, lastU, shStores,
                                          /*traceInternalRefs=*/true)) {
               SameBBScope sc;
               sc.bb = &BB;
@@ -3350,48 +4579,54 @@ void runRegionArenaAndPerceusPass(llvm::Module &llvmMod, const char *targetCpu,
               bbRaw.push_back(std::move(sc));
             } else {
               fnScopeFactoryCalls.push_back(ci);
-              nonEscapingLocal.insert(ci);
             }
           }
           continue;
         }
         uint32_t paKind = 0;
-        if (parseConstPackedArrayAlloc(ci, paKind) && ci->getArgOperand(0) == F.getArg(0) &&
-            !valueEscapesFn(ci, F, /*allowReturn=*/false, &nonEscapingLocal, calleeSafe)) {
-          llvm::Instruction *lastU = nullptr;
-          llvm::SmallVector<std::pair<llvm::Value *, llvm::Type *>, 4> shStores;
-          if (canScopeInSameBasicBlock(ci, &BB, DL, readOnlyCalleeSafe, lastU, shStores)) {
-            SameBBScope sc;
-            sc.bb = &BB;
-            sc.firstEnter = ci;
-            sc.lastUse = lastU;
-            sc.shadowStores = std::move(shStores);
-            sc.items.push_back({ci, 2, {}, paKind});
-            bbRaw.push_back(std::move(sc));
-          } else {
-            fnScopePackedArrays.push_back({ci, paKind});
-            nonEscapingLocal.insert(ci);
-          }
-          continue;
-        }
-        if (callee->getName() == "__tsfg_rt_alloc_compact_obj") {
-          RegionAllocSpec sp;
-          if (parseConstCompactAlloc(ci, sp) && ci->getArgOperand(0) == F.getArg(0) &&
-              !valueEscapesFn(ci, F, /*allowReturn=*/false, &nonEscapingLocal, calleeSafe)) {
+        if (parseConstPackedArrayAlloc(ci, paKind)) {
+          const bool inGraph = nonEscapingLocal.count(ci) != 0;
+          const bool inLeaf = !inGraph && leafScratchLocal.count(ci) != 0;
+          if (inGraph || inLeaf) {
             llvm::Instruction *lastU = nullptr;
             llvm::SmallVector<std::pair<llvm::Value *, llvm::Type *>, 4> shStores;
-            if (canScopeInSameBasicBlock(ci, &BB, DL, readOnlyCalleeSafe, lastU, shStores,
-                                         /*traceInternalRefs=*/true)) {
+            if (canScopeInSameBasicBlock(
+                    ci, &BB, DL, inGraph ? readOnlyTraceCalleeSafe : readOnlyLeafCalleeSafe,
+                    lastU, shStores, /*traceInternalRefs=*/inGraph)) {
               SameBBScope sc;
               sc.bb = &BB;
               sc.firstEnter = ci;
               sc.lastUse = lastU;
               sc.shadowStores = std::move(shStores);
-              sc.items.push_back({ci, 0, sp, 0});
+              sc.items.push_back({ci, 2, {}, paKind});
               bbRaw.push_back(std::move(sc));
             } else {
-              fnScopeLocalAllocs.push_back(sp);
-              nonEscapingLocal.insert(ci);
+              fnScopePackedArrays.push_back({ci, paKind});
+            }
+          }
+          continue;
+        }
+        if (callee->getName() == "__tsfg_rt_alloc_compact_obj") {
+          RegionAllocSpec sp;
+          if (parseConstCompactAlloc(ci, sp)) {
+            const bool inGraph = nonEscapingLocal.count(ci) != 0;
+            const bool inLeaf = !inGraph && leafScratchLocal.count(ci) != 0;
+            if (inGraph || inLeaf) {
+              llvm::Instruction *lastU = nullptr;
+              llvm::SmallVector<std::pair<llvm::Value *, llvm::Type *>, 4> shStores;
+              if (canScopeInSameBasicBlock(
+                      ci, &BB, DL, inGraph ? readOnlyTraceCalleeSafe : readOnlyLeafCalleeSafe,
+                      lastU, shStores, /*traceInternalRefs=*/inGraph)) {
+                SameBBScope sc;
+                sc.bb = &BB;
+                sc.firstEnter = ci;
+                sc.lastUse = lastU;
+                sc.shadowStores = std::move(shStores);
+                sc.items.push_back({ci, 0, sp, 0});
+                bbRaw.push_back(std::move(sc));
+              } else {
+                fnScopeLocalAllocs.push_back(sp);
+              }
             }
           }
         }

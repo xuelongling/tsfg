@@ -306,7 +306,7 @@ pub fn execCollectionOp(
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
                 return .{ .ret = TypedVal.undef() };
             }
-            const got = rt_mod.R06Runtime.mapGet(m_obj, frame.toTsfgVal(ins.b)) catch {
+            const got = rt_mod.collection_ops.mapGetGc(&self.rt.gc, m_obj, frame.toTsfgVal(ins.b)) catch {
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
                 return .{ .ret = TypedVal.undef() };
             };
@@ -341,7 +341,7 @@ pub fn execCollectionOp(
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
                 return .{ .ret = TypedVal.undef() };
             }
-            const found = rt_mod.R06Runtime.mapHas(m_obj, frame.toTsfgVal(ins.b)) catch false;
+            const found = rt_mod.collection_ops.mapHasGc(&self.rt.gc, m_obj, frame.toTsfgVal(ins.b)) catch false;
             frame.writeBool(ins.dst, found);
         },
         .map_delete => {
@@ -424,7 +424,7 @@ pub fn execCollectionOp(
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
                 return .{ .ret = TypedVal.undef() };
             }
-            const found = rt_mod.R06Runtime.setHas(s_obj, frame.toTsfgVal(ins.b)) catch false;
+            const found = rt_mod.collection_ops.setHasGc(&self.rt.gc, s_obj, frame.toTsfgVal(ins.b)) catch false;
             frame.writeBool(ins.dst, found);
         },
         .set_delete => {

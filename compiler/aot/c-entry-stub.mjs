@@ -241,16 +241,20 @@ int main(int argc, char **argv) {
   uint64_t fuel = 100000;
   uint32_t bench_iters = 0;
   uint32_t bench_warmup = 0;
+  int32_t gc_stress = 0;
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "--entry") == 0 && i + 1 < argc) entry_name = argv[++i];
     else if (strcmp(argv[i], "--args") == 0 && i + 1 < argc) args_csv = argv[++i];
     else if (strcmp(argv[i], "--fuel") == 0 && i + 1 < argc) fuel = strtoull(argv[++i], NULL, 10);
     else if (strcmp(argv[i], "--bench-iters") == 0 && i + 1 < argc) bench_iters = (uint32_t)strtoul(argv[++i], NULL, 10);
     else if (strcmp(argv[i], "--bench-warmup") == 0 && i + 1 < argc) bench_warmup = (uint32_t)strtoul(argv[++i], NULL, 10);
+    else if (strcmp(argv[i], "--gc-stress") == 0) gc_stress = 1;
   }
 
   void *e = tsfg_engine_create(16 * 1024 * 1024, 65536, 1);
   if (!e) { fprintf(stderr, "tsfg-aot: failed to create runtime engine\\n"); return 11; }
+  extern void tsfg_rt_set_gc_stress(void *eng, int32_t enabled);
+  if (gc_stress) tsfg_rt_set_gc_stress(e, 1);
   tsfg_rt_reset_call(e, fuel, 64);
 
   TsfgVal call_args[64];

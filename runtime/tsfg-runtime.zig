@@ -475,8 +475,13 @@ pub export fn tsfg_rt_alloc_obj(handle: ?*anyopaque, type_id: u64, scalar_fields
 
 pub export fn tsfg_rt_region_enter(handle: ?*anyopaque) callconv(.c) ?*anyopaque {
     const eng = unwrapEngine(handle) orelse return null;
-    if (eng.aot.trap_code != TRAP_NONE) return null;
     return eng.rt.gc.region.enter().cur_ptr;
+}
+
+pub export fn tsfg_rt_set_gc_stress(handle: ?*anyopaque, enabled: i32) callconv(.c) void {
+    const eng = unwrapEngine(handle) orelse return;
+    eng.rt.gc.gc_stress_mode = (enabled != 0);
+    eng.rt.gc.syncAndRefreshAotNurseryLimit();
 }
 
 pub export fn tsfg_rt_region_rewind(handle: ?*anyopaque, saved_cur: ?*anyopaque, saved_mark: ?*anyopaque) callconv(.c) void {

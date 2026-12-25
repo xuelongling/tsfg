@@ -1122,10 +1122,10 @@ fn execColdDispatchArm(
                 } else |_| {}
             }
         },
-        @intFromEnum(Op.map_get) => { if (helpers.execMapGetFast(vals, tags, s16)) { ip += 1; @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs }); return; } },
-        @intFromEnum(Op.map_has) => { if (helpers.execMapHasFast(vals, tags, s16)) { ip += 1; @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs }); return; } },
+        @intFromEnum(Op.map_get) => { if (helpers.execMapGetFast(&self.rt.gc, vals, tags, s16)) { ip += 1; @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs }); return; } },
+        @intFromEnum(Op.map_has) => { if (helpers.execMapHasFast(&self.rt.gc, vals, tags, s16)) { ip += 1; @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs }); return; } },
         @intFromEnum(Op.map_size) => {
-            if (tags[s16.a] == .map) if (ptrFromRaw(vals[s16.a])) |m| if (m.kind == .map_obj) {
+            if (s16.imm32 == 0 and tags[s16.a] == .map) if (ptrFromRaw(vals[s16.a])) |m| if (m.kind == .map_obj) {
                 writeDyn(vals, tags, s16.dst, .i32, m.aux_u32);
                 ip += 1;
                 @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
@@ -1148,9 +1148,9 @@ fn execColdDispatchArm(
                 }
             }
         },
-        @intFromEnum(Op.set_has) => { if (helpers.execSetHasFast(vals, tags, s16)) { ip += 1; @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs }); return; } },
+        @intFromEnum(Op.set_has) => { if (helpers.execSetHasFast(&self.rt.gc, vals, tags, s16)) { ip += 1; @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs }); return; } },
         @intFromEnum(Op.set_size) => {
-            if (tags[s16.a] == .set) if (ptrFromRaw(vals[s16.a])) |s| if (s.kind == .set_obj) {
+            if (s16.imm32 == 0 and tags[s16.a] == .set) if (ptrFromRaw(vals[s16.a])) |s| if (s.kind == .set_obj) {
                 writeDyn(vals, tags, s16.dst, .i32, s.aux_u32);
                 ip += 1;
                 @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
@@ -2535,7 +2535,7 @@ inline fn execHotLeafArm(
             return;
         },
         @intFromEnum(Op.map_get) => {
-            if (helpers.execMapGetFast(vals, tags, fs.side16_base[pcFromIp8(ip, fs.ops_base)])) {
+            if (helpers.execMapGetFast(&fs.vm.rt.gc, vals, tags, fs.side16_base[pcFromIp8(ip, fs.ops_base)])) {
                 ip += 1;
                 @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
                 return;

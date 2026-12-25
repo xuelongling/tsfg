@@ -601,6 +601,7 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
   aotOpts.targetIsa = targetIsa;
   aotOpts.optLevel = optLevel;
   aotOpts.useHotCalls = useHotCalls;
+  aotOpts.isHotHostModule = (entryKind == "hot");
   aotOpts.wasmPic = wasmPic;
   aotOpts.wasmAtomics = wasmAtomics;
   if (!staticModuleSlugRaw.empty()) {

@@ -233,9 +233,25 @@ bool FnLowerer::exprCannotTriggerGc(const HirExpr *e) const {
   if (k == "prop_get" && !e->optional && e->target.empty()) {
     return exprCannotTriggerGc(e->receiver.get());
   }
-  if (k == "elem_get" && !e->optional && e->receiver && e->receiver->type != "string") {
-    const HirExpr *idxE = !e->args.empty() ? e->args[0].get() : e->right.get();
-    return exprCannotTriggerGc(e->receiver.get()) && exprCannotTriggerGc(idxE);
+  if (k == "elem_get" && !e->optional && e->receiver) {
+    bool mayBeStr = e->receiver->type.empty() || isDynamicTypeAot(e->receiver->type);
+    if (!mayBeStr) {
+      llvm::StringRef rest = e->receiver->type;
+      while (!rest.empty()) {
+        auto [head, tail] = rest.split('|');
+        rest = tail;
+        std::string armStr = stripNullish(head.trim());
+        llvm::StringRef arm = armStr;
+        if (arm.empty() || arm == "string" || isDynamicTypeAot(arm)) {
+          mayBeStr = true;
+          break;
+        }
+      }
+    }
+    if (!mayBeStr) {
+      const HirExpr *idxE = !e->args.empty() ? e->args[0].get() : e->right.get();
+      return exprCannotTriggerGc(e->receiver.get()) && exprCannotTriggerGc(idxE);
+    }
   }
   if (k == "math_op") {
     for (const auto &a : e->args) if (!exprCannotTriggerGc(a.get())) return false;

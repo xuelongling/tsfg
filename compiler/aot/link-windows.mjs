@@ -156,6 +156,9 @@ export async function compileTsToWindowsAot(input, opts = {}) {
   if (opts.isa) {
     coreArgs.push(`--isa=${opts.isa}`);
   }
+  if (isHotDll) {
+    coreArgs.push('--entry-kind=hot');
+  }
   if (emitOnlyFnIds.length > 0) {
     coreArgs.push(`--emit-only-fn-ids=${emitOnlyFnIds.join(',')}`);
   }

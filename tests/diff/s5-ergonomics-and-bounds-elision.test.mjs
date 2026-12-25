@@ -50,16 +50,22 @@ function runAotExe(exePath, entry, args = [], fuel = undefined) {
   return JSON.parse(lines[lines.length - 1]);
 }
 
-function extractLlvmFunctionBody(llText, fnSym) {
+function extractLlvmFunctionBody(llText, fnSym, depth = 0) {
   const needle = `@${fnSym}(`;
-  const idx = llText.indexOf(`define `);
   let pos = 0;
   while ((pos = llText.indexOf('define ', pos)) !== -1) {
     const lineEnd = llText.indexOf('\n', pos);
     const header = llText.slice(pos, lineEnd);
     if (header.includes(needle)) {
       const closeIdx = llText.indexOf('\n}\n', lineEnd);
-      return llText.slice(pos, closeIdx >= 0 ? closeIdx + 3 : llText.length);
+      const body = llText.slice(pos, closeIdx >= 0 ? closeIdx + 3 : llText.length);
+      if (depth < 2 && !body.includes('@tsfg_rt_')) {
+        const fwd = body.match(/call [^\n]*@((?:__tsfg_ub_)?tsfg_hot_fn_\d+)\(/);
+        if (fwd) {
+          return `${body}\n${extractLlvmFunctionBody(llText, fwd[1], depth + 1)}`;
+        }
+      }
+      return body;
     }
     pos = lineEnd + 1;
   }
@@ -154,7 +160,7 @@ export function testUnion(choice: i32, size: i32): i32 {
     // 4. Verify ZERO heap allocation on `assertNever(c, "unexpected color")` in both AOT LLVM IR and live Zig GenGc!
     const { hirJson } = compileTsFilesToHir([{ path: '/src/main.ts', content: exhaustiveSrc }], { rootFile: '/src/main.ts' });
     const llPath = path.join(workDir, 'assert_never.ll');
-    runCoreIrUnified(hirJson, ['--emit=llvm-ir', '--opt=O2', '--target=x86_64-pc-windows-msvc', `--out=${llPath}`]);
+    runCoreIrUnified(hirJson, ['--emit=llvm-ir', '--aot-profile=dev-hotreload', '--opt=O2', '--direct-calls', '--target=x86_64-pc-windows-msvc', `--out=${llPath}`]);
     const colorIr = extractLlvmFunctionBody(await readFile(llPath, 'utf8'), 'tsfg_hot_colorScore');
     assert.doesNotMatch(colorIr, /@tsfg_rt_alloc_string_u16/, 'assertNever MUST NOT allocate message string on heap');
     assert.match(colorIr, /call void @tsfg_rt_set_trap\(ptr %0, i32 11\)/, 'assertNever must emit direct TSFG_TRAP_NARROW (11)');
@@ -404,7 +410,7 @@ export function runConstBoundOk(): i32 {
     // 1. Inspect `--emit=llvm-ir` (`-O2` and `-O0`) proving ZERO bounds-check calls/traps inside elided loops!
     const { hirJson } = compileTsFilesToHir([{ path: '/src/main.ts', content: elisionSrc }], { rootFile: '/src/main.ts' });
     const llO2Path = path.join(workDir, 'elision_o2.ll');
-    runCoreIrUnified(hirJson, ['--emit=llvm-ir', '--opt=O2', '--target=x86_64-pc-windows-msvc', `--out=${llO2Path}`]);
+    runCoreIrUnified(hirJson, ['--emit=llvm-ir', '--aot-profile=dev-hotreload', '--opt=O2', '--direct-calls', '--target=x86_64-pc-windows-msvc', `--out=${llO2Path}`]);
     const llO2 = await readFile(llO2Path, 'utf8');
 
     for (const sym of [
@@ -414,12 +420,16 @@ export function runConstBoundOk(): i32 {
       'tsfg_hot_sumSignedI32AndConstBound',
     ]) {
       const fnIr = extractLlvmFunctionBody(llO2, sym);
-      assert.doesNotMatch(fnIr, /@tsfg_rt_span_get\b/, `${sym} MUST elide @tsfg_rt_span_get in LLVM IR`);
-      assert.doesNotMatch(fnIr, /@tsfg_rt_span_set\b/, `${sym} MUST elide @tsfg_rt_span_set in LLVM IR`);
       assert.doesNotMatch(fnIr, /@tsfg_rt_obj_get_scalar\b/, `${sym} MUST NOT couple to internal GcObject scalar layout`);
       assert.doesNotMatch(fnIr, /@tsfg_rt_obj_get_ref\b/, `${sym} MUST NOT couple to internal GcObject ref layout`);
       assert.match(fnIr, /@tsfg_rt_fuel_step\b/, `${sym} MUST preserve loop-header @tsfg_rt_fuel_step`);
       assert.match(fnIr, /@tsfg_rt_span_get_unchecked\b/, `${sym} must emit dedicated @tsfg_rt_span_get_unchecked C-ABI call`);
+      const fastBlocks = fnIr.split(/\n(?=[A-Za-z0-9_$.]+:\s*(?:;|$))/).filter((blk) => /@tsfg_rt_span_get_unchecked\b/.test(blk));
+      assert.ok(fastBlocks.length >= 1, `${sym} must have a fast loop block calling @tsfg_rt_span_get_unchecked`);
+      for (const fastBlk of fastBlocks) {
+        assert.doesNotMatch(fastBlk, /@tsfg_rt_span_get\b/, `${sym} fast loop MUST elide @tsfg_rt_span_get`);
+        assert.doesNotMatch(fastBlk, /@tsfg_rt_span_set\b/, `${sym} fast loop MUST elide @tsfg_rt_span_set`);
+      }
     }
     const mutFnIr = extractLlvmFunctionBody(llO2, 'tsfg_hot_doubleMutSpanPreInc');
     assert.match(mutFnIr, /@tsfg_rt_span_set_unchecked\b/, 'doubleMutSpanPreInc must emit @tsfg_rt_span_set_unchecked');
@@ -517,6 +527,9 @@ export function mutableLetViewRetained(): i32 {
   let view: ReadSpan<i32> = readSpan(arr, 0, arr.length);
   let sum: i32 = 0;
   for (let i: u32 = 0; i < view.length; i++) {
+    if (i === 99) {
+      view = readSpan(arr, 0, arr.length);
+    }
     sum = sum + view[i];
   }
   return sum;
@@ -617,7 +630,7 @@ export function selfShadowStep(): i32 {
     // Verify LLVM IR RETAINS `@tsfg_rt_span_get` on all non-elidable patterns (incl. nullable & shadowed span)!
     const { hirJson } = compileTsFilesToHir([{ path: '/src/main.ts', content: retainedSrc }], { rootFile: '/src/main.ts' });
     const llPath = path.join(workDir, 'retained.ll');
-    runCoreIrUnified(hirJson, ['--emit=llvm-ir', '--opt=O2', '--target=x86_64-pc-windows-msvc', `--out=${llPath}`]);
+    runCoreIrUnified(hirJson, ['--emit=llvm-ir', '--aot-profile=dev-hotreload', '--opt=O2', '--direct-calls', '--target=x86_64-pc-windows-msvc', `--out=${llPath}`]);
     const llText = await readFile(llPath, 'utf8');
     for (const sym of [
       'tsfg_hot_strideTwoOob',

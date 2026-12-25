@@ -357,11 +357,13 @@ inline fn slicePayloadZeroed(
     return .{ .scalars = scalars, .edges = edges, .bytes = bytes };
 }
 
+const CopiedPayload = struct { scalars: []u64, edges: []?*GcObject, bytes: []u8 };
+
 inline fn slicePayloadCopied(
     base: [*]align(8) u8,
     layout: BlockLayout,
     src: *const GcObject,
-) struct { scalars: []u64, edges: []?*GcObject, bytes: []u8 } {
+) CopiedPayload {
     const scalars: []u64 = if (src.scalars.len > 0) blk: {
         const s = @as([*]u64, @ptrCast(@alignCast(base + layout.scalars_off)))[0..src.scalars.len];
         @memcpy(s, src.scalars);
@@ -892,13 +894,14 @@ pub fn resizePayload(
     }
 
     const actual_old = obj.approx_bytes;
-    obj.approx_bytes = new_approx;
-    if (new_approx >= actual_old) {
-        const diff = new_approx - actual_old;
+    const effective_approx = if (obj.generation == .old and self.region.contains(obj)) @max(new_approx, obj.block_bytes) else new_approx;
+    obj.approx_bytes = effective_approx;
+    if (effective_approx >= actual_old) {
+        const diff = effective_approx - actual_old;
         self.stats.live_bytes += diff;
         if (obj.generation == .young) self.young_bytes += diff;
     } else {
-        const diff = actual_old - new_approx;
+        const diff = actual_old - effective_approx;
         self.stats.live_bytes -|= diff;
         if (obj.generation == .young) self.young_bytes -|= diff;
     }
@@ -1018,7 +1021,8 @@ noinline fn evacuateYoungPtrSlow(self: *GenGc, slot: *?*GcObject, cur: *GcObject
         return;
     }
 
-    const layout = try computeBlockLayout(cur.scalars.len, cur.edges.len, cur.bytes.len);
+    const is_str_view = (cur.kind == .string_obj and cur.edges.len == 1 and cur.edges[0] != null and cur.detached_mask == 0);
+    const layout = try computeBlockLayout(cur.scalars.len, cur.edges.len, if (is_str_view) 0 else cur.bytes.len);
     const next_age = cur.age +| 1;
     const promote = next_age >= self.promotion_age;
     const use_nursery = !promote and layout.total_bytes <= self.nursery.maxObjBytes(self.max_heap_bytes);
@@ -1036,7 +1040,19 @@ noinline fn evacuateYoungPtrSlow(self: *GenGc, slot: *?*GcObject, cur: *GcObject
     };
 
     const dst: *GcObject = @ptrCast(base);
-    const slices = slicePayloadCopied(base, layout, cur);
+    const slices: CopiedPayload = if (is_str_view) blk: {
+        const s_out: []u64 = if (cur.scalars.len > 0) sblk: {
+            const s = @as([*]u64, @ptrCast(@alignCast(base + layout.scalars_off)))[0..cur.scalars.len];
+            @memcpy(s, cur.scalars);
+            break :sblk s;
+        } else &.{};
+        const e_out: []?*GcObject = if (cur.edges.len > 0) eblk: {
+            const e = @as([*]?*GcObject, @ptrCast(@alignCast(base + layout.edges_off)))[0..cur.edges.len];
+            @memcpy(e, cur.edges);
+            break :eblk e;
+        } else &.{};
+        break :blk .{ .scalars = s_out, .edges = e_out, .bytes = cur.bytes };
+    } else slicePayloadCopied(base, layout, cur);
     dst.* = .{
         .id = cur.id,
         .type_id = cur.type_id,
@@ -1311,12 +1327,22 @@ pub const RegionArena = struct {
         self.synced_bytes = 0;
     }
 
+    pub fn contains(self: *const RegionArena, obj: *const GcObject) bool {
+        const addr = @intFromPtr(obj);
+        for (self.active_chunks.items) |ch| {
+            const base = @intFromPtr(ch.buf.ptr);
+            if (addr >= base and addr < base + ch.buf.len) return true;
+        }
+        return false;
+    }
+
     pub fn markDetachedIfContains(self: *RegionArena, obj: *const GcObject) void {
         const addr = @intFromPtr(obj);
         const count = self.active_chunks.items.len;
         for (self.active_chunks.items, 0..) |*ch, ci| {
             const base = @intFromPtr(ch.buf.ptr);
             if (addr >= base and addr < base + ch.buf.len) {
+                const usable_end = if (ch.buf.len > 8) base + ch.buf.len - 8 else base;
                 ch.has_detached = true;
                 // Strictly step `detached_limit` down by 8B and encode the sentinel at `cand - 1`
                 // (`% 8 == 7`, preventing inline bumps from consuming the reserved slot) or
@@ -1326,15 +1352,18 @@ pub const RegionArena = struct {
                     if (self.cur_ptr) |cur| {
                         const cur_addr = @intFromPtr(cur);
                         const cur_raw = if (self.end_ptr) |ep|
-                            (if ((@intFromPtr(ep) & 7) == 7) (@intFromPtr(ep) + 1) else (@intFromPtr(ep) & ~@as(usize, 7)))
+                            @min(
+                                if ((@intFromPtr(ep) & 7) == 7) (@intFromPtr(ep) + 1) else (@intFromPtr(ep) & ~@as(usize, 7)),
+                                usable_end,
+                            )
                         else
-                            (base + ch.buf.len);
+                            usable_end;
                         ch.detached_limit = @min(ch.detached_limit, cur_raw) -| 8;
                         const cand = ch.detached_limit & ~@as(usize, 7);
                         self.end_ptr = @ptrFromInt(if (cand >= cur_addr + 8) (cand - 1) else (cur_addr + 1));
                     }
                 } else {
-                    ch.detached_limit = @min(ch.detached_limit, base + ch.buf.len) -| 8;
+                    ch.detached_limit = @min(ch.detached_limit, usable_end) -| 8;
                 }
                 return;
             }
@@ -1407,10 +1436,10 @@ pub const RegionArena = struct {
         };
         const last = self.active_chunks.items[self.active_chunks.items.len - 1];
         const cur_addr = @intFromPtr(cur);
-        const raw_aligned: usize = if (gc.gc_stress_mode or gc.stats.live_bytes >= gc.max_heap_bytes)
+        const raw_aligned: usize = if (gc.gc_stress_mode or gc.stats.live_bytes >= gc.max_heap_bytes or last.buf.len <= 8)
             cur_addr
         else blk: {
-            const chunk_end = @intFromPtr(last.buf.ptr) + last.buf.len;
+            const chunk_end = @intFromPtr(last.buf.ptr) + last.buf.len - 8;
             const rem_heap = gc.max_heap_bytes - gc.stats.live_bytes;
             const budget_end = cur_addr +| rem_heap;
             break :blk @min(chunk_end, budget_end) & ~@as(usize, 7);
@@ -1469,12 +1498,14 @@ pub const RegionArena = struct {
         try ensureBudget(gc, aligned_size);
 
         // After GC freed memory, re-check if current chunk now has both space and budget.
+        // Reserve the trailing 8 bytes so `cur_ptr` and `end_ptr` stay inside `[base, base + len)`.
         if (self.active_chunks.items.len > 0) {
             const last = self.active_chunks.items[self.active_chunks.items.len - 1];
             const cur = self.cur_ptr.?;
             const cur_addr = @intFromPtr(cur);
-            const chunk_end = @intFromPtr(last.buf.ptr) + last.buf.len;
-            if (cur_addr + aligned_size <= chunk_end and gc.stats.live_bytes + aligned_size <= gc.max_heap_bytes) {
+            const usable_end = if (last.buf.len > 8) @intFromPtr(last.buf.ptr) + last.buf.len - 8 else @intFromPtr(last.buf.ptr);
+            const eff_end = @min(usable_end, last.detached_limit);
+            if (cur_addr + aligned_size <= eff_end and gc.stats.live_bytes + aligned_size <= gc.max_heap_bytes) {
                 self.cur_ptr = @ptrFromInt(cur_addr + aligned_size);
                 self.flushAccounting(gc);
                 self.refreshLimit(gc);
@@ -1485,18 +1516,19 @@ pub const RegionArena = struct {
         // Reserve active_chunks slot before updating prev_chunks_used so OOM stays lossless.
         self.active_chunks.ensureUnusedCapacity(gc.allocator, 1) catch return error.OutOfMemory;
 
+        const min_chunk_need = aligned_size + 8;
         var chosen: ?RegionChunk = null;
         var idx = self.spare_chunks.items.len;
         while (idx > 0) {
             idx -= 1;
-            if (self.spare_chunks.items[idx].buf.len >= aligned_size) {
+            if (self.spare_chunks.items[idx].buf.len >= min_chunk_need) {
                 chosen = self.spare_chunks.swapRemove(idx);
                 break;
             }
         }
         const ch = chosen orelse blk: {
             const heap_cap = @min(REGION_MAX_CHUNK_BYTES, @max(REGION_MIN_CHUNK_BYTES, gc.max_heap_bytes));
-            const target_sz = @max(aligned_size, @min(self.next_chunk_size, heap_cap));
+            const target_sz = @max(min_chunk_need, @min(self.next_chunk_size, heap_cap));
             const chunk_sz = std.mem.alignForward(usize, target_sz, 16);
             const buf = gc.allocator.alignedAlloc(u8, .@"16", chunk_sz) catch return error.OutOfMemory;
             if (self.next_chunk_size < REGION_MAX_CHUNK_BYTES) {
@@ -1578,7 +1610,7 @@ pub const RegionArena = struct {
             const ch = self.active_chunks.items[i];
             const base = @intFromPtr(ch.buf.ptr);
             const end = base + ch.buf.len;
-            if (target_addr >= base and target_addr <= end) {
+            if (target_addr >= base and target_addr < end) {
                 found_idx = i;
                 break;
             }
@@ -1596,6 +1628,7 @@ pub const RegionArena = struct {
                 } else popped.used_bytes;
                 _ = freeDetachedInRange(gc.allocator, &gc.stats.live_bytes, popped.buf, 0, end_off);
                 popped.has_detached = false;
+                popped.detached_limit = ~@as(usize, 0);
             }
             pruneExtIdsInRange(gc, base, base + popped.buf.len);
             self.recycleChunk(gc.allocator, popped);

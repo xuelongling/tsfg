@@ -709,6 +709,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addFnAttr(llvm::Attribute::WillReturn);
     fn->addFnAttr(llvm::Attribute::NoFree);
+    if (isWin64) fn->addFnAttr(llvm::Attribute::NoRedZone);
     fn->setMemoryEffects(llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref));
     fn->setCallingConv(llvm::CallingConv::PreserveMost);
     llvm::Value *c = fn->getArg(0);
@@ -4306,7 +4307,11 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
 
           // Match an immediate trap check at the top of contBB so fastBB jumps straight to noTrapBB.
           auto matchLeadingTrapCheck = [&](llvm::BasicBlock *contBB, llvm::CallBase *cb,
-                                           llvm::BasicBlock *&noTrapBB, llvm::BasicBlock *&trapBB) -> bool {
+                                           llvm::BasicBlock *&noTrapBB, llvm::BasicBlock *&trapBB,
+                                           llvm::GetElementPtrInst *&gep16Out,
+                                           llvm::LoadInst *&ptrLdOut) -> bool {
+            gep16Out = nullptr;
+            ptrLdOut = nullptr;
             auto it = contBB->begin();
             while (it != contBB->end() && llvm::isa<llvm::PHINode>(&*it)) ++it;
             if (it != contBB->end() && &*it == cb) ++it;
@@ -4344,10 +4349,13 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
               }
             }
             if (!isTrapLoad) return false;
+            if (!li->hasOneUse()) return false;
+            gep16Out = gep16;
+            ptrLdOut = ptrLd;
             ++it;
             if (it == contBB->end()) return false;
             auto *ic = llvm::dyn_cast<llvm::ICmpInst>(&*it);
-            if (!ic || !ic->isEquality()) return false;
+            if (!ic || !ic->isEquality() || !ic->hasOneUse()) return false;
             llvm::Value *op0 = ic->getOperand(0), *op1 = ic->getOperand(1);
             auto *c0 = llvm::dyn_cast<llvm::ConstantInt>(op1);
             if (op0 != li || !c0 || !c0->isZero()) return false;
@@ -4437,7 +4445,9 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
 
               llvm::BasicBlock *noTrapBB = nullptr;
               llvm::BasicBlock *trapBB = nullptr;
-              bool canBypass = matchLeadingTrapCheck(gContBB, cb, noTrapBB, trapBB) &&
+              llvm::GetElementPtrInst *gep16 = nullptr;
+              llvm::LoadInst *ptrLd = nullptr;
+              bool canBypass = matchLeadingTrapCheck(gContBB, cb, noTrapBB, trapBB, gep16, ptrLd) &&
                                trapPathCannotReachUsers(trapBB, gContBB, cb);
               if (canBypass) {
                 for (const llvm::User *u : cb->users()) {
@@ -4450,6 +4460,12 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
               }
 
               if (canBypass) {
+                if (gep16 && gep16->getParent() == gContBB) {
+                  gep16->moveBefore(bb->getTerminator()->getIterator());
+                }
+                if (ptrLd && ptrLd->getParent() == gContBB) {
+                  ptrLd->moveBefore(bb->getTerminator()->getIterator());
+                }
                 gb.SetInsertPoint(fastBB);
                 gb.CreateBr(noTrapBB);
                 llvm::IRBuilder<> npb(noTrapBB, noTrapBB->begin());
@@ -4493,7 +4509,17 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
 
               llvm::BasicBlock *noTrapBB = nullptr;
               llvm::BasicBlock *trapBB = nullptr;
-              bool canBypass = matchLeadingTrapCheck(sContBB, cb, noTrapBB, trapBB);
+              llvm::GetElementPtrInst *gep16 = nullptr;
+              llvm::LoadInst *ptrLd = nullptr;
+              bool canBypass = matchLeadingTrapCheck(sContBB, cb, noTrapBB, trapBB, gep16, ptrLd);
+              if (canBypass) {
+                if (gep16 && gep16->getParent() == sContBB) {
+                  gep16->moveBefore(bb->getTerminator()->getIterator());
+                }
+                if (ptrLd && ptrLd->getParent() == sContBB) {
+                  ptrLd->moveBefore(bb->getTerminator()->getIterator());
+                }
+              }
 
               sb.SetInsertPoint(fastBB);
               llvm::Value *curPtr = sb.CreateLoad(ptrTy, gp->ptrSlot);
@@ -6421,11 +6447,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     auto *probeHashB = llvm::BasicBlock::Create(ctx, "probe.h", w);
     b.SetInsertPoint(probeB);
     auto *targetId = emitReadExistingStableId(b, vObj);
-    if (useC8) {
-      b.CreateCondBr(b.CreateICmpNE(targetId, b.getInt64(0)), probeHashB, slowB, hotWeights);
-    } else {
-      b.CreateBr(probeHashB);
-    }
+    b.CreateCondBr(b.CreateICmpNE(targetId, b.getInt64(0)), probeHashB, slowB, hotWeights);
     b.SetInsertPoint(probeHashB);
     auto *rawKey = b.CreateXor(targetId, b.CreateShl(b.CreateZExt(vTag16, i64Ty), b.getInt64(56)));
     auto *fullHash = emitHashU64(b, rawKey);
@@ -6642,20 +6664,16 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     auto *probeHashB = llvm::BasicBlock::Create(ctx, "probe.h", w);
     b.SetInsertPoint(probeB);
     auto *targetId = emitReadExistingStableId(b, kObj);
-    if (useC8) {
-      auto *probeValChkB = llvm::BasicBlock::Create(ctx, "probe.vchk", w);
-      b.CreateCondBr(b.CreateICmpNE(targetId, b.getInt64(0)), probeValChkB, slowB, hotWeights);
-      b.SetInsertPoint(probeValChkB);
-      auto *vIsMng = emitIsManagedTag16(b, b.CreateTrunc(vlo, i16Ty));
-      auto *vNonNullMng = b.CreateAnd(vIsMng, b.CreateICmpNE(vhi, b.getInt64(0)));
-      auto *vLoadIdB = llvm::BasicBlock::Create(ctx, "probe.vid", w);
-      b.CreateCondBr(vNonNullMng, vLoadIdB, probeHashB);
-      b.SetInsertPoint(vLoadIdB);
-      auto *vChildId = emitReadExistingStableId(b, b.CreateIntToPtr(vhi, ptrTy));
-      b.CreateCondBr(b.CreateICmpNE(vChildId, b.getInt64(0)), probeHashB, slowB, hotWeights);
-    } else {
-      b.CreateBr(probeHashB);
-    }
+    auto *probeValChkB = llvm::BasicBlock::Create(ctx, "probe.vchk", w);
+    b.CreateCondBr(b.CreateICmpNE(targetId, b.getInt64(0)), probeValChkB, slowB, hotWeights);
+    b.SetInsertPoint(probeValChkB);
+    auto *vIsMng = emitIsManagedTag16(b, b.CreateTrunc(vlo, i16Ty));
+    auto *vNonNullMng = b.CreateAnd(vIsMng, b.CreateICmpNE(vhi, b.getInt64(0)));
+    auto *vLoadIdB = llvm::BasicBlock::Create(ctx, "probe.vid", w);
+    b.CreateCondBr(vNonNullMng, vLoadIdB, probeHashB);
+    b.SetInsertPoint(vLoadIdB);
+    auto *vChildId = emitReadExistingStableId(b, b.CreateIntToPtr(vhi, ptrTy));
+    b.CreateCondBr(b.CreateICmpNE(vChildId, b.getInt64(0)), probeHashB, slowB, hotWeights);
     b.SetInsertPoint(probeHashB);
     auto *rawKey = b.CreateXor(targetId, b.CreateShl(b.CreateZExt(kTag16, i64Ty), b.getInt64(56)));
     auto *fullHash = emitHashU64(b, rawKey);
@@ -7067,6 +7085,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
       llvm::ValueToValueMapTy vmap;
       llvm::Function *slowFn = llvm::CloneFunction(fp, vmap);
       slowFn->setLinkage(llvm::GlobalValue::InternalLinkage);
+      slowFn->setDLLStorageClass(llvm::GlobalValue::DefaultStorageClass);
       slowFn->setName(fp->getName() + ".mark_slow");
       slowFn->removeFnAttr(llvm::Attribute::AlwaysInline);
       slowFn->removeFnAttr(llvm::Attribute::InlineHint);
@@ -8072,11 +8091,13 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
       opts.staticModulePrefix.empty()) {
     llvmMod->addModuleFlag(llvm::Module::Warning, "tsfg.fast_blk0_globals", 1);
   }
-  if (opts.optLevel >= 2 && opts.aotProfile != AotProfile::DevHotreload) {
+  const bool allowFastFuelIntrinsics =
+      !isWin64 || (!isPartialEmit && !opts.isHotHostModule);
+  if (allowFastFuelIntrinsics && opts.optLevel >= 2 && opts.aotProfile != AotProfile::DevHotreload) {
     optimizePreInlineRuntimeCalls(*llvmMod, opts.aotProfile == AotProfile::ReleaseLto);
   }
   std::function<void(llvm::Module &)> postInlineExpandFn;
-  if (!isWasm32 && !isAArch64 && !isMachO &&
+  if (!isWasm32 && !isAArch64 && !isMachO && allowFastFuelIntrinsics &&
       opts.optLevel >= 2 && opts.aotProfile != AotProfile::DevHotreload) {
     bool win64Flag = isWin64;
     bool enableRegionPass = (opts.aotProfile == AotProfile::ReleaseLto) &&
@@ -8104,6 +8125,11 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
     }
     for (llvm::Function &f : *llvmMod) {
       if (f.isDeclaration() || f.hasLocalLinkage()) continue;
+      if (f.getName().starts_with("__tsfg_ub_")) {
+        f.setLinkage(llvm::GlobalValue::InternalLinkage);
+        f.setDLLStorageClass(llvm::GlobalValue::DefaultStorageClass);
+        continue;
+      }
       if (!f.getName().starts_with(P)) {
         error = "[static-module-isolation] unprefixed external function symbol leaked: '" +
                 f.getName().str() + "' (expected prefix '" + P + "')";

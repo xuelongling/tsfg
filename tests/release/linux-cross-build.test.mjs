@@ -114,7 +114,7 @@ test('Linux x86_64 GNU cross-build: complete portable Linux SDK assembly, ELF64 
   const sdkDir = path.join(resolveTempDir('r13-linux-sdk-test'), 'tsfg-linux-x64-sdk');
   try {
     const res = await buildLinuxX64ProductSdk(sdkDir);
-    assert.equal(res.manifest.sdkName, 'tsfg-linux-x64-sdk');
+    assert.equal(res.manifest.sdkName, 'tsfg-sdk-linux-x64');
     assert.equal(res.manifest.target.target, 'linux-x86_64-gnu');
     assert.equal(res.manifest.target.triple, 'x86_64-unknown-linux-gnu');
     assert.equal(res.manifest.glibcBaseline, `GLIBC_${R13_LINUX_GLIBC_BASELINE}`);

@@ -121,6 +121,7 @@ pub const VmInstance = struct {
     hot_slots: []HotPatchSlot = &.{},
     owned_patch_mods: std.ArrayListUnmanaged(OwnedPatchMod) = .empty,
     owned_native_patches: std.ArrayListUnmanaged(OwnedNativePatch) = .empty,
+    migrated_prev_mods: std.ArrayListUnmanaged(*const bc.VerifiedModule) = .empty,
     total_hot_patches: u64 = 0,
     total_hot_rejections: u64 = 0,
     total_hot_rollbacks: u64 = 0,
@@ -263,6 +264,7 @@ pub const VmInstance = struct {
             self.rt.allocator.destroy(pm.mod_ptr);
         }
         self.owned_patch_mods.deinit(self.rt.allocator);
+        self.migrated_prev_mods.deinit(self.rt.allocator);
         self.active_borrows.deinit(self.rt.allocator);
         self.active_byte_views.deinit(self.rt.allocator);
         self.ecs_chunks.deinit(self.rt.allocator);
@@ -284,6 +286,9 @@ pub const VmInstance = struct {
         if (addr == @intFromPtr(self.mod) or addr == @intFromPtr(active_mod)) return true;
         for (self.owned_patch_mods.items) |opm| {
             if (@intFromPtr(opm.mod_ptr) == addr) return true;
+        }
+        for (self.migrated_prev_mods.items) |mm| {
+            if (@intFromPtr(mm) == addr) return true;
         }
         return false;
     }

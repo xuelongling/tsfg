@@ -778,7 +778,15 @@ pub const GenGc = struct {
 
     pub inline fn getOrAssignStableId(self: *GenGc, obj: *GcObject) u64 {
         @setRuntimeSafety(false);
-        if (!obj.isCompact8()) return obj.id;
+        if (!obj.isCompact8()) {
+            if (!obj.isCompact16() and obj.id == 0) {
+                const assigned = self.next_id;
+                self.next_id += 1;
+                obj.id = assigned;
+                return assigned;
+            }
+            return obj.id;
+        }
         const c8 = obj.asCompact8();
         const id29 = c8.getInlineId29();
         if (id29 != 0) {

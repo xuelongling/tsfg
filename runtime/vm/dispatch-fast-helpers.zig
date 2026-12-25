@@ -1769,7 +1769,7 @@ pub fn execMacroArraySpanFast(self: *VmInstance, vals: [*]u64, tags: [*]ValTag, 
     return true;
 }
 
-pub fn execMapGetFast(vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) bool {
+pub fn execMapGetFast(gc: *const gc_mod.GenGc, vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) bool {
     if (tags[ins.a] != .map) return false;
     const m = ptrFromRaw(vals[ins.a]) orelse return false;
     if (m.kind != .map_obj) return false;
@@ -1777,9 +1777,9 @@ pub fn execMapGetFast(vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) bool {
     const tv: rt_mod.TsfgVal = if (ktag == .i32)
         (rt_mod.R06Runtime.mapGetI32(m, rI32(vals, ins.b)) catch return false)
     else if (ktag != .string and ktag.isManagedRef())
-        (rt_mod.R06Runtime.mapGetRef(m, @intFromEnum(ktag), ptrFromRaw(vals[ins.b])) catch return false)
+        (rt_mod.collection_ops.mapGetRefGc(gc, m, @intFromEnum(ktag), ptrFromRaw(vals[ins.b])) catch return false)
     else
-        (rt_mod.R06Runtime.mapGet(m, toTypedInline(vals, tags, ins.b).toTsfgVal()) catch return false);
+        (rt_mod.collection_ops.mapGetGc(gc, m, toTypedInline(vals, tags, ins.b).toTsfgVal()) catch return false);
     const rtv = TypedVal.fromTsfgVal(tv);
     if (rtv.tag.isManagedRef()) {
         writeRefKeepTag(vals, tags, ins.dst, rtv.tag, rtv.obj_ptr);
@@ -1789,7 +1789,7 @@ pub fn execMapGetFast(vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) bool {
     return true;
 }
 
-pub fn execMapHasFast(vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) bool {
+pub fn execMapHasFast(gc: *const gc_mod.GenGc, vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) bool {
     if (tags[ins.a] != .map) return false;
     const m = ptrFromRaw(vals[ins.a]) orelse return false;
     if (m.kind != .map_obj) return false;
@@ -1797,14 +1797,14 @@ pub fn execMapHasFast(vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) bool {
     const found: bool = if (ktag == .i32)
         (rt_mod.R06Runtime.mapHasI32(m, rI32(vals, ins.b)) catch return false)
     else if (ktag != .string and ktag.isManagedRef())
-        (rt_mod.R06Runtime.mapHasRef(m, @intFromEnum(ktag), ptrFromRaw(vals[ins.b])) catch return false)
+        (rt_mod.collection_ops.mapHasRefGc(gc, m, @intFromEnum(ktag), ptrFromRaw(vals[ins.b])) catch return false)
     else
-        (rt_mod.R06Runtime.mapHas(m, toTypedInline(vals, tags, ins.b).toTsfgVal()) catch return false);
+        (rt_mod.collection_ops.mapHasGc(gc, m, toTypedInline(vals, tags, ins.b).toTsfgVal()) catch return false);
     writeDyn(vals, tags, ins.dst, .bool, if (found) 1 else 0);
     return true;
 }
 
-pub fn execSetHasFast(vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) bool {
+pub fn execSetHasFast(gc: *const gc_mod.GenGc, vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) bool {
     if (tags[ins.a] != .set) return false;
     const s = ptrFromRaw(vals[ins.a]) orelse return false;
     if (s.kind != .set_obj) return false;
@@ -1812,9 +1812,9 @@ pub fn execSetHasFast(vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) bool {
     const found: bool = if (ktag == .i32)
         (rt_mod.R06Runtime.setHasI32(s, rI32(vals, ins.b)) catch return false)
     else if (ktag != .string and ktag.isManagedRef())
-        (rt_mod.R06Runtime.setHasRef(s, @intFromEnum(ktag), ptrFromRaw(vals[ins.b])) catch return false)
+        (rt_mod.collection_ops.setHasRefGc(gc, s, @intFromEnum(ktag), ptrFromRaw(vals[ins.b])) catch return false)
     else
-        (rt_mod.R06Runtime.setHas(s, toTypedInline(vals, tags, ins.b).toTsfgVal()) catch return false);
+        (rt_mod.collection_ops.setHasGc(gc, s, toTypedInline(vals, tags, ins.b).toTsfgVal()) catch return false);
     writeDyn(vals, tags, ins.dst, .bool, if (found) 1 else 0);
     return true;
 }

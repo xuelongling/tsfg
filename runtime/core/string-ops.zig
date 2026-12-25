@@ -246,7 +246,7 @@ pub fn stringSkipJsonWhitespace(str_obj: *const GcObject, start: u32) RuntimeErr
 pub fn stringScanJsonPlainEnd(str_obj: *const GcObject, start: u32) RuntimeError!u32 {
     if (str_obj.kind != .string_obj) return error.InvalidObject;
     const sv = StringView{ .ptr = str_obj.bytes.ptr, .len = str_obj.bytes.len };
-    return @intCast(sv.scanJsonPlainEndSimd16(@min(@as(usize, start), str_obj.bytes.len)));
+    return @intCast(sv.scanJsonPlainEndSimd(@min(@as(usize, start), str_obj.bytes.len)));
 }
 
 /// Zero-copy `StringView` slice over a `string_obj` by UTF-16 code-unit bounds (no GC allocation).

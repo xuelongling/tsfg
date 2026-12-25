@@ -737,6 +737,8 @@ struct ExeEntryBuilder {
     llvm::Value *outValPtr = b.CreateAlloca(tsfgValTy, nullptr, "out_val");
     llvm::Value *benchOutPtr = b.CreateAlloca(tsfgValTy, nullptr, "bench_out");
     llvm::Value *benchNsPtr = b.CreateAlloca(i64Ty, nullptr, "bench_ns");
+    llvm::Function *fnSetGcStress = declFn("tsfg_rt_set_gc_stress", voidTy, {ptrTy, i32Ty});
+    llvm::Value *gcStressPtr = b.CreateAlloca(i32Ty, nullptr, "gc_stress");
     llvm::Value *exitCodePtr = b.CreateAlloca(i32Ty, nullptr, "exit_code");
 
     b.CreateStore(strPtr(b, defaultEntry.empty() ? "main" : defaultEntry, "def_entry"), entryNamePtr);
@@ -748,6 +750,7 @@ struct ExeEntryBuilder {
     b.CreateStore(cI32(0), argCountPtr);
     b.CreateStore(cNull(), entryFnPtr);
     b.CreateStore(cI64(0), benchNsPtr);
+    b.CreateStore(cI32(0), gcStressPtr);
     b.CreateStore(cI32(0), exitCodePtr);
     b.CreateMemSet(callArgsArr, llvm::ConstantInt::get(i8Ty, 0), 64 * 16, llvm::MaybeAlign(8));
     b.CreateMemSet(outValPtr, llvm::ConstantInt::get(i8Ty, 0), 16, llvm::MaybeAlign(8));
@@ -792,6 +795,16 @@ struct ExeEntryBuilder {
     matchFlag("--bench-warmup", [&](llvm::Value *v) {
       b.CreateStore(b.CreateTrunc(b.CreateCall(fnStrtoull, {v, cNull(), cI32(10)}), i32Ty), benchWarmupPtr);
     });
+    {
+      llvm::Value *isStress = b.CreateICmpEQ(b.CreateCall(fnStrcmp, {argI, strPtr(b, "--gc-stress")}), cI32(0));
+      auto *sHitB = llvm::BasicBlock::Create(ctx, "stress_hit", mainFn);
+      auto *sMissB = llvm::BasicBlock::Create(ctx, "stress_miss", mainFn);
+      b.CreateCondBr(isStress, sHitB, sMissB);
+      b.SetInsertPoint(sHitB);
+      b.CreateStore(cI32(1), gcStressPtr);
+      b.CreateBr(cliNext);
+      b.SetInsertPoint(sMissB);
+    }
     b.CreateBr(cliNext);
 
     b.SetInsertPoint(cliNext);
@@ -810,6 +823,7 @@ struct ExeEntryBuilder {
     b.CreateRet(cI32(11));
 
     b.SetInsertPoint(engOkB);
+    b.CreateCall(fnSetGcStress, {eng, b.CreateLoad(i32Ty, gcStressPtr)});
     llvm::Value *fuel = b.CreateLoad(i64Ty, fuelPtr);
     b.CreateCall(fnResetCall, {eng, fuel, cI32(64)});
 

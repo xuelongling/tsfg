@@ -156,6 +156,7 @@ struct MlirModuleBuilder {
   }
   bool useLinuxX64FastIntrinsics() const {
     return !isWasm32 && !isAArch64 && !isMachO &&
+           (!isWin64 || (!isPartialEmit && !opts.isHotHostModule)) &&
            opts.optLevel >= 2 && opts.aotProfile != AotProfile::DevHotreload;
   }
   bool canUseUnboxedAbi(uint32_t idx) const;
@@ -452,7 +453,8 @@ struct FnLowerer {
 
   // Binary arithmetic & cast/convert lowering (`aot-cast-arith.cpp`).
   BoxedVal emitBinary(llvm::StringRef op, llvm::StringRef resTy, llvm::StringRef lhsTy,
-                      llvm::StringRef rhsTy, BoxedVal l, BoxedVal r, bool elideShiftCheck = false);
+                      llvm::StringRef rhsTy, BoxedVal l, BoxedVal r, bool elideShiftCheck = false,
+                      const HirExpr *lhsExpr = nullptr, const HirExpr *rhsExpr = nullptr);
   bool canStaticallyElideShiftCheck(const HirExpr *rhsExpr, int32_t shiftWidth) const;
   BoxedVal lowerCastConvertExpr(const HirExpr *e);
 

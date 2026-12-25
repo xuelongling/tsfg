@@ -3218,9 +3218,9 @@ test "Track C Wave 2: 32B/16B SIMD + SWAR string scans, zero-copy slice views, l
 
     const plain_buf = "abcdefghijklmnopqrstuvwxyz0123456789_ABCDEFGHIJKLMNO\"escaped\\end";
     const sv_p = try TsfgStringView.fromStrictUtf8(plain_buf);
-    try std.testing.expectEqual(@as(usize, 52), sv_p.scanJsonPlainEndSimd16(0));
-    try std.testing.expectEqual(@as(usize, 52), sv_p.scanJsonPlainEndSimd16(37)); // 15-byte 8B SWAR + scalar path
-    try std.testing.expectEqual(@as(usize, 60), sv_p.scanJsonPlainEndSimd16(53)); // 7-byte tail to backslash
+    try std.testing.expectEqual(@as(usize, 52), sv_p.scanJsonPlainEndSimd(0));
+    try std.testing.expectEqual(@as(usize, 52), sv_p.scanJsonPlainEndSimd(37)); // 15-byte 8B SWAR + scalar path
+    try std.testing.expectEqual(@as(usize, 60), sv_p.scanJsonPlainEndSimd(53)); // 7-byte tail to backslash
     try std.testing.expectEqual(@as(usize, 52), TsfgStringView.findByteSimd(plain_buf, 0, '"'));
     try std.testing.expectEqual(@as(usize, 41), TsfgStringView.findSubstrSimd(plain_buf, "EFGH", 0).?);
     try std.testing.expect(TsfgStringView.findSubstrSimd(plain_buf, "MISSING", 0) == null);
@@ -3380,4 +3380,118 @@ test "Track C Wave 4a: immutable ASCII string singletons under GC and mapRehashA
     try std.testing.expectEqual(core_rt.TAG_UNDEFINED, (try col.mapGetI32(m_slot.?, 20)).tag);
     try std.testing.expectEqual(@as(i32, 300), (try col.mapGetI32(m_slot.?, 30)).asI32());
     try std.testing.expectEqual(@as(i32, 600), (try col.mapGetI32(m_slot.?, 60)).asI32());
+}
+
+test "R16 Review Regressions: 500-round Moving-GC + gc_stress, RegionArena half-open rewind, trap enter, stringSlice view, lazy id, resize shrink" {
+    const alloc = std.testing.allocator;
+    const h = rt.tsfg_engine_create(4 * 1024 * 1024, 100000, 0) orelse return error.OutOfMemory;
+    defer rt.tsfg_engine_destroy(h);
+    const eng = @as(*TsfgEngine, @ptrCast(@alignCast(h)));
+    const col = core_rt.collection_ops;
+    const sops = core_rt.string_ops;
+
+    // 1. tsfg_rt_region_enter must NOT return null when trap_code != 0 (otherwise rewind wipes outer live scope).
+    const m0 = rt.tsfg_rt_region_enter(h);
+    const outer_arr = rt.tsfg_rt_region_alloc_array(h, 0) orelse return error.OutOfMemory;
+    const m_live = rt.tsfg_rt_region_enter(h);
+    try std.testing.expect(m_live != null);
+    eng.aot.trap_code = 1;
+    const m_under_trap = rt.tsfg_rt_region_enter(h);
+    try std.testing.expect(m_under_trap != null);
+    try std.testing.expectEqual(m_live, m_under_trap);
+    rt.tsfg_rt_region_rewind(h, m_under_trap, null);
+    eng.aot.trap_code = 0;
+    try std.testing.expect(eng.rt.gc.region.contains(@ptrCast(@alignCast(outer_arr))));
+    rt.tsfg_rt_region_rewind(h, m0, null);
+
+    // 2. Inline-style GcObject with id == 0 gets lazy stable ID in getOrAssignStableId (Map/Set ref keys).
+    const r_obj: *gc.GcObject = @ptrCast(@alignCast(rt.tsfg_rt_region_alloc_array(h, 0) orelse return error.OutOfMemory));
+    r_obj.id = 0;
+    var key_map: ?*gc.GcObject = try col.allocMap(eng.rt);
+    var key_set: ?*gc.GcObject = try col.allocSet(eng.rt);
+    try col.mapSetRef(eng.rt, &key_map, core_rt.TAG_ARRAY, r_obj, TsfgVal.fromI32(77));
+    try col.setAddRef(eng.rt, &key_set, core_rt.TAG_ARRAY, r_obj);
+    try std.testing.expect(r_obj.id != 0);
+    try std.testing.expectEqual(@as(i32, 77), (try col.mapGetRefGc(&eng.rt.gc, key_map.?, core_rt.TAG_ARRAY, r_obj)).asI32());
+    try std.testing.expect(try col.setHasRefGc(&eng.rt.gc, key_set.?, core_rt.TAG_ARRAY, r_obj));
+    rt.tsfg_rt_region_rewind(h, m0, null);
+
+    // 3. Adjacent chunk boundary: rewind to chunk 0 end must match chunk 0, never a top-down adjacent chunk 1.
+    const raw_buf = try alloc.alignedAlloc(u8, .@"16", 8192);
+    defer alloc.free(raw_buf);
+    var adj_arena: gc.nursery_mod.RegionArena = .{};
+    try adj_arena.active_chunks.append(alloc, .{ .buf = raw_buf[4096..8192], .used_bytes = 4096, .has_edges = false });
+    try adj_arena.active_chunks.append(alloc, .{ .buf = raw_buf[0..4096], .used_bytes = 0, .has_edges = false });
+    adj_arena.prev_chunks_used = 4096;
+    adj_arena.cur_ptr = @alignCast(raw_buf[0..4096].ptr + 128);
+    // Target is start of chunk 0 == exact upper end of adjacent chunk 1.
+    const saved_ch0_start: [*]align(8) u8 = @alignCast(raw_buf[4096..8192].ptr);
+    var dummy_gc = gc.GenGc.init(alloc, 1024 * 1024);
+    defer dummy_gc.deinit();
+    try adj_arena.rewind(&dummy_gc, saved_ch0_start, null);
+    try std.testing.expectEqual(@as(usize, 1), adj_arena.active_chunks.items.len);
+    try std.testing.expectEqual(saved_ch0_start, adj_arena.cur_ptr.?);
+    adj_arena.active_chunks.clearRetainingCapacity();
+    adj_arena.spare_chunks.clearRetainingCapacity();
+    adj_arena.deinit(alloc);
+
+    // 4. Region detached shrink does not underflow gc.stats.live_bytes.
+    const live_before_shrink = eng.rt.gc.stats.live_bytes;
+    const mk_sh = rt.tsfg_rt_region_enter(h);
+    var sh_slot: ?*gc.GcObject = try eng.rt.gc.allocRegionArray(0);
+    _ = try eng.rt.gc.resizePayload(&sh_slot, 40, 20, 0);
+    _ = try eng.rt.gc.resizePayload(&sh_slot, 4, 2, 0);
+    try std.testing.expect(sh_slot.?.approx_bytes >= sh_slot.?.block_bytes);
+    rt.tsfg_rt_region_rewind(h, mk_sh, null);
+    try std.testing.expectEqual(live_before_shrink, eng.rt.gc.stats.live_bytes);
+
+    // 5. Zero-copy stringSlice view stays <= 160B across Minor GC & promotion (no full byte copy explosion).
+    var big_src_buf: [2048]u8 = undefined;
+    @memset(&big_src_buf, 'x');
+    const big_parent = try sops.allocStringUtf8(eng.rt, &big_src_buf);
+    var view_roots = [_]gc.RootSlot{
+        .{ .kind = .live_ref, .ptr = big_parent },
+        .{ .kind = .nullable_ref, .ptr = null },
+    };
+    var view_frame = gc.RootFrame{ .slots = &view_roots };
+    eng.rt.gc.pushRootFrame(&view_frame);
+    defer eng.rt.gc.popRootFrame(&view_frame);
+    try eng.rt.gc.collectMinor();
+    try eng.rt.gc.collectMinor();
+    const view_obj = try sops.stringSlice(eng.rt, &view_roots[0].ptr, 10, 1510);
+    view_roots[1].ptr = view_obj;
+    const parent_bytes_ptr = view_roots[0].ptr.?.bytes.ptr;
+    try eng.rt.gc.collectMinor();
+    try eng.rt.gc.collectMinor();
+    try std.testing.expectEqual(parent_bytes_ptr + 10, view_roots[1].ptr.?.bytes.ptr);
+    try std.testing.expect(view_roots[1].ptr.?.block_bytes <= 256);
+
+    // 6. 500-round Moving-GC + tsfg_rt_set_gc_stress(h, 1) stress loop.
+    rt.tsfg_rt_set_gc_stress(h, 1);
+    defer rt.tsfg_rt_set_gc_stress(h, 0);
+    try std.testing.expect(eng.rt.gc.gc_stress_mode);
+    const keep_map: ?*gc.GcObject = try col.allocMap(eng.rt);
+    const keep_set: ?*gc.GcObject = try col.allocSet(eng.rt);
+    var keep_roots = [_]gc.RootSlot{
+        .{ .kind = .nullable_ref, .ptr = keep_map },
+        .{ .kind = .nullable_ref, .ptr = keep_set },
+    };
+    var keep_frame = gc.RootFrame{ .slots = &keep_roots };
+    eng.rt.gc.pushRootFrame(&keep_frame);
+    defer eng.rt.gc.popRootFrame(&keep_frame);
+    for (0..500) |round| {
+        const rm = rt.tsfg_rt_region_enter(h);
+        const r_arr = try eng.rt.gc.allocRegionArray(0);
+        const young_c8 = try eng.rt.gc.allocCompact8(7, false, 1, 1);
+        young_c8.getScalars()[0] = @intCast(round);
+        try eng.rt.gc.writeEdge(r_arr, 0, young_c8);
+        try col.mapSetI32(eng.rt, &keep_roots[0].ptr, @intCast(round % 64), TsfgVal.fromI32(@intCast(round)));
+        try col.setAddI32(eng.rt, &keep_roots[1].ptr, @intCast(round % 64));
+        if (round % 5 == 0) try eng.rt.gc.collectMinor();
+        try std.testing.expectEqual(@as(u64, round), r_arr.edges[0].?.getScalars()[0]);
+        rt.tsfg_rt_region_rewind(h, rm, null);
+    }
+    try std.testing.expectEqual(@as(u32, 64), col.mapSize(keep_roots[0].ptr.?));
+    try std.testing.expectEqual(@as(u32, 64), col.setSize(keep_roots[1].ptr.?));
+    try std.testing.expect(eng.rt.gc.stats.minor_collections >= 500);
 }

@@ -335,6 +335,16 @@ pub fn commitVmModuleMigration(self: *HotReloadRuntime) HotReloadError!ReclaimSt
         };
     }
 
+    // Reserve capacity to retain outgoing `vm_inst.mod` before entering `publish_lock`.
+    vm_inst.migrated_prev_mods.ensureUnusedCapacity(vm_inst.rt.allocator, 1) catch {
+        vm_inst.rt.allocator.free(new_slots);
+        vm_inst.rt.allocator.free(new_global_init);
+        vm_inst.rt.allocator.free(new_globals);
+        new_mod_owned.release(self.allocator);
+        self.allocator.free(staged_i64);
+        return error.OutOfMemory;
+    };
+
     // Retain new_mod_owned inside owned_migrated_mods so it outlives attached_vm until destroy!
     self.owned_migrated_mods.append(self.allocator, new_mod_owned) catch {
         vm_inst.rt.allocator.free(new_slots);
@@ -355,6 +365,7 @@ pub fn commitVmModuleMigration(self: *HotReloadRuntime) HotReloadError!ReclaimSt
         vm_inst.rt.allocator.free(vm_inst.globals);
         vm_inst.rt.allocator.free(vm_inst.global_init);
 
+        vm_inst.migrated_prev_mods.appendAssumeCapacity(vm_inst.mod);
         vm_inst.mod = &new_mod_owned.mod;
         vm_inst.globals = new_globals;
         vm_inst.global_init = new_global_init;

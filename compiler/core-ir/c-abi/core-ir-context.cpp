@@ -197,6 +197,7 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
       aotOpts.targetIsa = targetIsa;
       aotOpts.optLevel = optLevel;
       aotOpts.useHotCalls = useHotCalls;
+      aotOpts.isHotHostModule = ((flags & TSFG_EMIT_AOT_ENTRY_HOT) != 0);
       aotOpts.wasmPic = wasmPic;
       aotOpts.wasmAtomics = wasmAtomics;
       if (isStaticModule) {

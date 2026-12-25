@@ -140,7 +140,8 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
       if (isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
       lv = loadSlot(lvSlot);
       setCurrentDebugLoc(e->span);
-      return emitBinary(e->op, e->type, lhsTy, e->right ? e->right->type : "", lv, rv);
+      return emitBinary(e->op, e->type, lhsTy, e->right ? e->right->type : "", lv, rv, false,
+                        e->left.get(), e->right.get());
     }
     BoxedVal rv = lowerExpr(e->right.get());
     if (isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
@@ -152,7 +153,8 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
                  : ((opTy == "i8" || opTy == "u8") ? 8 : ((opTy == "i16" || opTy == "u16") ? 16 : 32));
       elideShift = canStaticallyElideShiftCheck(e->right.get(), sw);
     }
-    return emitBinary(e->op, e->type, lhsTy, e->right ? e->right->type : "", lv, rv, elideShift);
+    return emitBinary(e->op, e->type, lhsTy, e->right ? e->right->type : "", lv, rv, elideShift,
+                      e->left.get(), e->right.get());
   }
 
   if (e->kind == "nullish") {

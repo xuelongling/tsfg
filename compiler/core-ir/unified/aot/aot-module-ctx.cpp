@@ -635,16 +635,18 @@ void MlirModuleBuilder::declareRuntimeSymbols() {
       MlirModuleBuilder::declareExtern("tsfg_rt_set_add", voidTy, {ptrTy, ptrTy, ptrTy}, false, {2u});
       MlirModuleBuilder::declareExtern("tsfg_rt_set_has", i32Ty, {ptrTy, ptrTy, ptrTy}, false, {2u});
       MlirModuleBuilder::declareExtern("tsfg_rt_set_delete", i32Ty, {ptrTy, ptrTy, ptrTy}, false, {2u});
-      MlirModuleBuilder::declareExtern("tsfg_rt_map_get_i32", voidTy, {ptrTy, ptrTy, ptrTy, i32Ty}, true);
-      MlirModuleBuilder::declareExtern("tsfg_rt_map_set_i32", voidTy, {ptrTy, ptrTy, i32Ty, ptrTy}, false, {3u});
-      MlirModuleBuilder::declareExtern("tsfg_rt_map_has_i32", i32Ty, {ptrTy, ptrTy, i32Ty});
-      MlirModuleBuilder::declareExtern("tsfg_rt_set_add_i32", voidTy, {ptrTy, ptrTy, i32Ty});
-      MlirModuleBuilder::declareExtern("tsfg_rt_set_has_i32", i32Ty, {ptrTy, ptrTy, i32Ty});
-      MlirModuleBuilder::declareExtern("tsfg_rt_map_get_ref", voidTy, {ptrTy, ptrTy, ptrTy, i32Ty, ptrTy}, true);
-      MlirModuleBuilder::declareExtern("tsfg_rt_map_set_ref", voidTy, {ptrTy, ptrTy, i32Ty, ptrTy, ptrTy}, false, {4u});
-      MlirModuleBuilder::declareExtern("tsfg_rt_map_has_ref", i32Ty, {ptrTy, ptrTy, i32Ty, ptrTy});
-      MlirModuleBuilder::declareExtern("tsfg_rt_set_add_ref", voidTy, {ptrTy, ptrTy, i32Ty, ptrTy});
-      MlirModuleBuilder::declareExtern("tsfg_rt_set_has_ref", i32Ty, {ptrTy, ptrTy, i32Ty, ptrTy});
+      if (useLinuxX64FastIntrinsics()) {
+        MlirModuleBuilder::declareExtern("tsfg_rt_map_get_i32", voidTy, {ptrTy, ptrTy, ptrTy, i32Ty}, true);
+        MlirModuleBuilder::declareExtern("tsfg_rt_map_set_i32", voidTy, {ptrTy, ptrTy, i32Ty, ptrTy}, false, {3u});
+        MlirModuleBuilder::declareExtern("tsfg_rt_map_has_i32", i32Ty, {ptrTy, ptrTy, i32Ty});
+        MlirModuleBuilder::declareExtern("tsfg_rt_set_add_i32", voidTy, {ptrTy, ptrTy, i32Ty});
+        MlirModuleBuilder::declareExtern("tsfg_rt_set_has_i32", i32Ty, {ptrTy, ptrTy, i32Ty});
+        MlirModuleBuilder::declareExtern("tsfg_rt_map_get_ref", voidTy, {ptrTy, ptrTy, ptrTy, i32Ty, ptrTy}, true);
+        MlirModuleBuilder::declareExtern("tsfg_rt_map_set_ref", voidTy, {ptrTy, ptrTy, i32Ty, ptrTy, ptrTy}, false, {4u});
+        MlirModuleBuilder::declareExtern("tsfg_rt_map_has_ref", i32Ty, {ptrTy, ptrTy, i32Ty, ptrTy});
+        MlirModuleBuilder::declareExtern("tsfg_rt_set_add_ref", voidTy, {ptrTy, ptrTy, i32Ty, ptrTy});
+        MlirModuleBuilder::declareExtern("tsfg_rt_set_has_ref", i32Ty, {ptrTy, ptrTy, i32Ty, ptrTy});
+      }
     } else {
       MlirModuleBuilder::declareExtern("tsfg_rt_throw", voidTy, {ptrTy, i64Ty, i64Ty});
       MlirModuleBuilder::declareExtern("tsfg_rt_take_exc", sysvPairTy, {ptrTy});
@@ -665,16 +667,18 @@ void MlirModuleBuilder::declareRuntimeSymbols() {
       MlirModuleBuilder::declareExtern("tsfg_rt_set_add", voidTy, {ptrTy, ptrTy, i64Ty, i64Ty});
       MlirModuleBuilder::declareExtern("tsfg_rt_set_has", i32Ty, {ptrTy, ptrTy, i64Ty, i64Ty});
       MlirModuleBuilder::declareExtern("tsfg_rt_set_delete", i32Ty, {ptrTy, ptrTy, i64Ty, i64Ty});
-      MlirModuleBuilder::declareExtern("tsfg_rt_map_get_i32", sysvPairTy, {ptrTy, ptrTy, i32Ty});
-      MlirModuleBuilder::declareExtern("tsfg_rt_map_set_i32", voidTy, {ptrTy, ptrTy, i32Ty, i64Ty, i64Ty});
-      MlirModuleBuilder::declareExtern("tsfg_rt_map_has_i32", i32Ty, {ptrTy, ptrTy, i32Ty});
-      MlirModuleBuilder::declareExtern("tsfg_rt_set_add_i32", voidTy, {ptrTy, ptrTy, i32Ty});
-      MlirModuleBuilder::declareExtern("tsfg_rt_set_has_i32", i32Ty, {ptrTy, ptrTy, i32Ty});
-      MlirModuleBuilder::declareExtern("tsfg_rt_map_get_ref", sysvPairTy, {ptrTy, ptrTy, i32Ty, ptrTy});
-      MlirModuleBuilder::declareExtern("tsfg_rt_map_set_ref", voidTy, {ptrTy, ptrTy, i32Ty, ptrTy, i64Ty, i64Ty});
-      MlirModuleBuilder::declareExtern("tsfg_rt_map_has_ref", i32Ty, {ptrTy, ptrTy, i32Ty, ptrTy});
-      MlirModuleBuilder::declareExtern("tsfg_rt_set_add_ref", voidTy, {ptrTy, ptrTy, i32Ty, ptrTy});
-      MlirModuleBuilder::declareExtern("tsfg_rt_set_has_ref", i32Ty, {ptrTy, ptrTy, i32Ty, ptrTy});
+      if (useLinuxX64FastIntrinsics()) {
+        MlirModuleBuilder::declareExtern("tsfg_rt_map_get_i32", sysvPairTy, {ptrTy, ptrTy, i32Ty});
+        MlirModuleBuilder::declareExtern("tsfg_rt_map_set_i32", voidTy, {ptrTy, ptrTy, i32Ty, i64Ty, i64Ty});
+        MlirModuleBuilder::declareExtern("tsfg_rt_map_has_i32", i32Ty, {ptrTy, ptrTy, i32Ty});
+        MlirModuleBuilder::declareExtern("tsfg_rt_set_add_i32", voidTy, {ptrTy, ptrTy, i32Ty});
+        MlirModuleBuilder::declareExtern("tsfg_rt_set_has_i32", i32Ty, {ptrTy, ptrTy, i32Ty});
+        MlirModuleBuilder::declareExtern("tsfg_rt_map_get_ref", sysvPairTy, {ptrTy, ptrTy, i32Ty, ptrTy});
+        MlirModuleBuilder::declareExtern("tsfg_rt_map_set_ref", voidTy, {ptrTy, ptrTy, i32Ty, ptrTy, i64Ty, i64Ty});
+        MlirModuleBuilder::declareExtern("tsfg_rt_map_has_ref", i32Ty, {ptrTy, ptrTy, i32Ty, ptrTy});
+        MlirModuleBuilder::declareExtern("tsfg_rt_set_add_ref", voidTy, {ptrTy, ptrTy, i32Ty, ptrTy});
+        MlirModuleBuilder::declareExtern("tsfg_rt_set_has_ref", i32Ty, {ptrTy, ptrTy, i32Ty, ptrTy});
+      }
     }
     MlirModuleBuilder::declareExtern("tsfg_rt_vec4_pack", i64Ty, {ptrTy, f32Ty, f32Ty, f32Ty, f32Ty});
     MlirModuleBuilder::declareExtern("tsfg_rt_vec4_unpack", i32Ty, {ptrTy, i32Ty, i32Ty, i64Ty, ptrTy});
@@ -720,8 +724,8 @@ void MlirModuleBuilder::declareRuntimeSymbols() {
                                        {ptrTy, i64Ty, i32Ty, i32Ty, i16Ty, i64Ty});
       MlirModuleBuilder::declareExtern("__tsfg_rt_byte_op_fast", sysvPairTy,
                                        {ptrTy, i32Ty, i16Ty, i64Ty, i16Ty, i64Ty});
+      MlirModuleBuilder::declareExtern("tsfg_rt_string_eq", i32Ty, {ptrTy, ptrTy});
     }
-    MlirModuleBuilder::declareExtern("tsfg_rt_string_eq", i32Ty, {ptrTy, ptrTy});
     MlirModuleBuilder::declareExtern("memset", ptrTy, {ptrTy, i32Ty, usizeTy});
     declareScratchVecRuntimeSymbols(*this);
   }
@@ -860,11 +864,65 @@ void MlirModuleBuilder::emitTsfgRtStrEqHelper() {
   eqFn.setPrivate();
   auto *entry = eqFn.addEntryBlock();
   b.setInsertionPointToStart(entry);
+  mlir::Value eng = entry->getArgument(0);
   mlir::Value a = entry->getArgument(1);
   mlir::Value bStr = entry->getArgument(2);
-  auto eq32 = callRet("tsfg_rt_string_eq", i32Ty, {a, bStr});
-  auto isEq = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::ne, eq32, cI32(0));
-  mlir::func::ReturnOp::create(b, loc, mlir::ValueRange{isEq});
+  if (useLinuxX64FastIntrinsics()) {
+    auto eq32 = callRet("tsfg_rt_string_eq", i32Ty, {a, bStr});
+    auto isEq = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::ne, eq32, cI32(0));
+    mlir::func::ReturnOp::create(b, loc, mlir::ValueRange{isEq});
+    return;
+  }
+  auto *nonIdBlk = new mlir::Block();
+  auto *lenBlk = new mlir::Block();
+  auto *loopHdrBlk = new mlir::Block();
+  loopHdrBlk->addArgument(i32Ty, loc);
+  auto *loopBodyBlk = new mlir::Block();
+  auto *retTrueBlk = new mlir::Block();
+  auto *retFalseBlk = new mlir::Block();
+  eqFn.getBody().push_back(nonIdBlk);
+  eqFn.getBody().push_back(lenBlk);
+  eqFn.getBody().push_back(loopHdrBlk);
+  eqFn.getBody().push_back(loopBodyBlk);
+  eqFn.getBody().push_back(retTrueBlk);
+  eqFn.getBody().push_back(retFalseBlk);
+
+  auto aPay = ptrToPay(a);
+  auto bPay = ptrToPay(bStr);
+  auto samePtr = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::eq, aPay, bPay);
+  mlir::cf::CondBranchOp::create(b, loc, samePtr, retTrueBlk, nonIdBlk);
+
+  b.setInsertionPointToStart(nonIdBlk);
+  auto aNull = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::eq, aPay, cI64(0));
+  auto bNull = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::eq, bPay, cI64(0));
+  auto eitherNull = mlir::arith::OrIOp::create(b, loc, aNull, bNull);
+  mlir::cf::CondBranchOp::create(b, loc, eitherNull, retFalseBlk, lenBlk);
+
+  b.setInsertionPointToStart(lenBlk);
+  auto la = callRet("tsfg_rt_string_len", i32Ty, {a});
+  auto lb = callRet("tsfg_rt_string_len", i32Ty, {bStr});
+  auto lenEq = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::eq, la, lb);
+  mlir::cf::CondBranchOp::create(b, loc, lenEq, loopHdrBlk, mlir::ValueRange{cI32(0)},
+                                 retFalseBlk, mlir::ValueRange{});
+
+  b.setInsertionPointToStart(loopHdrBlk);
+  mlir::Value idx = loopHdrBlk->getArgument(0);
+  auto inRange = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::slt, idx, la);
+  mlir::cf::CondBranchOp::create(b, loc, inRange, loopBodyBlk, retTrueBlk);
+
+  b.setInsertionPointToStart(loopBodyBlk);
+  auto ca = callRet("tsfg_rt_string_char_code_at", i32Ty, {eng, a, idx});
+  auto cb = callRet("tsfg_rt_string_char_code_at", i32Ty, {eng, bStr, idx});
+  auto chEq = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::eq, ca, cb);
+  auto nextIdx = mlir::arith::AddIOp::create(b, loc, idx, cI32(1));
+  mlir::cf::CondBranchOp::create(b, loc, chEq, loopHdrBlk, mlir::ValueRange{nextIdx},
+                                 retFalseBlk, mlir::ValueRange{});
+
+  b.setInsertionPointToStart(retTrueBlk);
+  mlir::func::ReturnOp::create(b, loc, mlir::ValueRange{cI1(true)});
+
+  b.setInsertionPointToStart(retFalseBlk);
+  mlir::func::ReturnOp::create(b, loc, mlir::ValueRange{cI1(false)});
 }
 
 void MlirModuleBuilder::emitStrictEqHelper() {
@@ -2187,7 +2245,7 @@ void FnLowerer::emitOptimizedObjFieldSet(mlir::Value objPtr, int32_t fieldIndex,
         if (isDynamicTypeAot(p)) { pureRefOrNull = false; break; }
         if (isArrayType(p) || isSpanType(p)) continue;
         const auto *td = mb.prog.findType(p);
-        if (td && (td->kind == "class" || td->kind == "interface")) continue;
+        if (td && td->kind == "class") continue;
         pureRefOrNull = false;
         break;
       }

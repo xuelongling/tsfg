@@ -1385,7 +1385,8 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
                               llvm::FunctionAnalysisManager &fam,
                               llvm::FunctionPassManager &preInlineFpm,
                               const AotEmitOptions &opts,
-                              LoopSimdPipelineReport &report) {
+                              LoopSimdPipelineReport &report,
+                              bool allowFastFuelIntrinsics) {
   if (opts.aotProfile == AotProfile::DevHotreload || opts.optLevel < 2) return;
 
   llvm::InlineParams params = llvm::getInlineParams(/*OptLevel=*/3, /*SizeOptLevel=*/0);
@@ -2977,7 +2978,7 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
     // state-bit loads across fuel sites, and removal of all acyclic fuel branches while keeping
     // exact `fuel_consumed`, `TRAP_FUEL`, and `record_aot_frame` via `bailBB` -> `L_slow` and
     // `trapExit` blocks.
-    {
+    if (allowFastFuelIntrinsics) {
       llvm::PointerType *pTy = llvm::PointerType::getUnqual(llvmMod.getContext());
       llvm::IntegerType *i32Ty = llvm::Type::getInt32Ty(llvmMod.getContext());
       llvm::IntegerType *i64TyF = llvm::Type::getInt64Ty(llvmMod.getContext());
@@ -3878,8 +3879,22 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
       }
       if (tailCalls.empty()) continue;
 
-      // Split entry block right after leading static `alloca`s, verifying none use args `1..N-1`.
+      // Hoist static constant-size `alloca`s from anywhere in `f` to entry top before picking `splitPt`.
       llvm::BasicBlock &entry = f.getEntryBlock();
+      llvm::SmallVector<llvm::AllocaInst *, 8> hoistedAllocas;
+      for (llvm::BasicBlock &bb : f) {
+        for (llvm::Instruction &ins : bb) {
+          if (auto *ai = llvm::dyn_cast<llvm::AllocaInst>(&ins); ai && ai->isStaticAlloca()) {
+            if (&bb != &entry || ins.getParent() == &entry) hoistedAllocas.push_back(ai);
+          }
+        }
+      }
+      llvm::Instruction *moveBefore = &*entry.begin();
+      for (llvm::AllocaInst *ai : hoistedAllocas) {
+        if (ai != moveBefore) ai->moveBefore(moveBefore->getIterator());
+      }
+      // Split entry block right after leading static `alloca`s, verifying none use args `1..N-1`
+      // and zero `alloca` / `stacksave` instructions remain past `splitPt`.
       llvm::Instruction *splitPt = &*entry.begin();
       bool entryOk = true;
       for (llvm::Instruction &ins : entry) {
@@ -3896,6 +3911,19 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
       for (auto it = entry.begin(); &*it != splitPt; ++it) {
         for (llvm::Value *op : it->operands()) {
           if (auto *arg = llvm::dyn_cast<llvm::Argument>(op); arg && arg->getArgNo() >= 1) {
+            entryOk = false;
+            break;
+          }
+        }
+        if (!entryOk) break;
+      }
+      for (llvm::BasicBlock &bb : f) {
+        auto startIt = (&bb == &entry) ? splitPt->getIterator() : bb.begin();
+        for (auto it = startIt; it != bb.end(); ++it) {
+          if (llvm::isa<llvm::AllocaInst>(&*it)) { entryOk = false; break; }
+          if (auto *ii = llvm::dyn_cast<llvm::IntrinsicInst>(&*it);
+              ii && (ii->getIntrinsicID() == llvm::Intrinsic::stacksave ||
+                     ii->getIntrinsicID() == llvm::Intrinsic::stackrestore)) {
             entryOk = false;
             break;
           }

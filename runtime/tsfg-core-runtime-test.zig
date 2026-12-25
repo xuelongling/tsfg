@@ -641,7 +641,7 @@ test "TypeLayoutWitness SwissTable h2 and StringView SIMD JSON scan" {
 
     const sample = "hello_world_simd_json_scanner_1234567890\"tail";
     const sv = try rt_mod.values.StringView.fromStrictUtf8(sample);
-    try std.testing.expectEqual(@as(usize, 40), sv.scanJsonPlainEndSimd16(0));
+    try std.testing.expectEqual(@as(usize, 40), sv.scanJsonPlainEndSimd(0));
 }
 
 test "R15 CompactObj8: 8B header, 16B 0-field evacuation, promotion, major GC & lazy id29 Map/Set" {

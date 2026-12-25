@@ -95,7 +95,8 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
                               llvm::FunctionAnalysisManager &fam,
                               llvm::FunctionPassManager &preInlineFpm,
                               const AotEmitOptions &opts,
-                              LoopSimdPipelineReport &report);
+                              LoopSimdPipelineReport &report,
+                              bool allowFastFuelIntrinsics = false);
 
 // Delete dead `InternalLinkage` functions whose callers were completely inlined under `release-lto`.
 void eliminateDeadInternalFns(llvm::Module &llvmMod, LoopSimdPipelineReport &report);

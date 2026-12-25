@@ -654,7 +654,7 @@ export async function ensureLinuxRuntimeArtifacts(opts = {}) {
           },
         },
       );
-      if (r.status !== 0) throw new Error(`linux-sdk (${profile.arch}): Go tsfg-frontend cross-build failed:\n${r.stderr.toString('utf8')}`);
+      if (r.status !== 0) throw new Error(`linux-sdk (${profile.arch}): Go tsfg-frontend cross-build failed:\n${r.stderr ? r.stderr.toString('utf8') : (r.error?.message ?? 'spawn failed')}`);
     } else if (!existsSync(frontendExe)) {
       throw new Error(`linux-sdk (${profile.arch}): tsfg-frontend Linux binary not found and sibling typescript/tsc source absent`);
     }
