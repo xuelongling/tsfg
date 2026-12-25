@@ -644,6 +644,53 @@ pub const VmRegFile = struct {
         return res;
     }
 
+    /// Fast packed `u64` tag-template initialization for pure-scalar frames (1-4 `u64` stores
+    /// when `reg_count <= 32` and `overwrite_prefix` is true; preserves `0..copied` otherwise).
+    pub inline fn initEntryTagsPacked(
+        dst_tags: [*]ValTag,
+        copied: usize,
+        reg_count: usize,
+        pre: *const predecode.PredecodedFunction,
+        overwrite_prefix: bool,
+    ) void {
+        @setRuntimeSafety(false);
+        const dst_u8: [*]u8 = @ptrCast(dst_tags);
+        const u64_src = pre.entry_tags_u64;
+        if (overwrite_prefix and reg_count <= 32 and u64_src.len * 8 >= reg_count) {
+            const full_w = reg_count / 8;
+            var wi: usize = 0;
+            while (wi < full_w) : (wi += 1) {
+                std.mem.writeInt(u64, (dst_u8 + wi * 8)[0..8], u64_src[wi], .little);
+            }
+            const base = full_w * 8;
+            const rem = reg_count - base;
+            if (rem > 0) {
+                var w = u64_src[full_w];
+                var bi: usize = 0;
+                while (bi < rem) : (bi += 1) {
+                    dst_u8[base + bi] = @truncate(w);
+                    w >>= 8;
+                }
+            }
+            return;
+        }
+        const et = pre.entry_tags;
+        const copy_end = @min(reg_count, et.len);
+        if (copied < copy_end) {
+            const src_u8: [*]const u8 = @ptrCast(et.ptr);
+            var ti: usize = copied;
+            while (ti + 8 <= copy_end) : (ti += 8) {
+                const w64 = std.mem.readInt(u64, @as(*const [8]u8, @ptrCast(src_u8 + ti)), .little);
+                std.mem.writeInt(u64, @as(*[8]u8, @ptrCast(dst_u8 + ti)), w64, .little);
+            }
+            while (ti < copy_end) : (ti += 1) {
+                dst_u8[ti] = src_u8[ti];
+            }
+        }
+        var zi = copy_end;
+        while (zi < reg_count) : (zi += 1) dst_u8[zi] = 0;
+    }
+
     /// Initialize non-param register tags on fused frame entry using predecoded `entry_tags`,
     /// and clean any dead-on-entry static-scalar param slots (`i < copied` with `is_static_scalar`).
     pub inline fn initFusedEntryTags(
@@ -676,46 +723,7 @@ pub const VmRegFile = struct {
                     }
                 }
             }
-            const et = pre.entry_tags;
-            const copy_end = @min(reg_count, et.len);
-            const dst_u8: [*]u8 = @ptrCast(dst_tags);
-            if (copied < copy_end) {
-                const src_u8: [*]const u8 = @ptrCast(et.ptr);
-                var ti: usize = copied;
-                const Vec16 = @Vector(16, u8);
-                while (ti + 16 <= copy_end) : (ti += 16) {
-                    const v16: Vec16 = @as(*align(1) const Vec16, @ptrCast(src_u8 + ti)).*;
-                    @as(*align(1) Vec16, @ptrCast(dst_u8 + ti)).* = v16;
-                }
-                if (ti + 8 <= copy_end) {
-                    const w64 = std.mem.readInt(u64, @as(*const [8]u8, @ptrCast(src_u8 + ti)), .little);
-                    std.mem.writeInt(u64, @as(*[8]u8, @ptrCast(dst_u8 + ti)), w64, .little);
-                    ti += 8;
-                }
-                if (ti + 4 <= copy_end) {
-                    const w32 = std.mem.readInt(u32, @as(*const [4]u8, @ptrCast(src_u8 + ti)), .little);
-                    std.mem.writeInt(u32, @as(*[4]u8, @ptrCast(dst_u8 + ti)), w32, .little);
-                    ti += 4;
-                }
-                while (ti < copy_end) : (ti += 1) {
-                    dst_u8[ti] = src_u8[ti];
-                }
-            }
-            if (copy_end < reg_count) {
-                var zi: usize = copy_end;
-                const Vec16 = @Vector(16, u8);
-                const z16: Vec16 = @splat(0);
-                while (zi + 16 <= reg_count) : (zi += 16) {
-                    @as(*align(1) Vec16, @ptrCast(dst_u8 + zi)).* = z16;
-                }
-                if (zi + 8 <= reg_count) {
-                    std.mem.writeInt(u64, @as(*[8]u8, @ptrCast(dst_u8 + zi)), 0, .little);
-                    zi += 8;
-                }
-                while (zi < reg_count) : (zi += 1) {
-                    dst_u8[zi] = 0;
-                }
-            }
+            initEntryTagsPacked(dst_tags, copied, reg_count, pre, false);
         }
         if (copied > pre.param_count and pre.static_scalar_count > 0) {
             const limit = @min(copied, pre.entry_tags.len);

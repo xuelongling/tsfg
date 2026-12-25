@@ -135,6 +135,8 @@ pub const LoopFrameState = struct {
     dst: u16 = 0,
     overlap: bool = false,
     prepend_env: bool = false,
+    ret_raw: u64 = 0,
+    ret_tag: ValTag = .@"undefined",
 };
 
 pub const TailDispatchFn = *const fn (
@@ -593,6 +595,8 @@ fn execStateCallPush(ip_in: [*]const Inst8, vals_in: [*]u64, tags_in: [*]ValTag,
     const c_vals: [*]u64 = self.reg_file.scalars.ptr + callee_base_sp;
     const c_tags: [*]ValTag = self.reg_file.tags.ptr + callee_base_sp;
 
+    const use_call_ready_mask = !callee_func.predecoded.is_pure_scalar_frame;
+    const base_callee_mask: *const RefBitSet = if (use_call_ready_mask) &callee_func.predecoded.call_ready_ref_mask else &callee_func.predecoded.may_hold_ref;
     var entry_ref_mask: u64 = 0;
     var has_high_ref = false;
     var copied: usize = 0;
@@ -611,16 +615,13 @@ fn execStateCallPush(ip_in: [*]const Inst8, vals_in: [*]u64, tags_in: [*]ValTag,
             }
             const argc_mask: u64 = if (fs.argc == 0) 0 else if (fs.argc >= 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(fs.argc)) - 1;
             const pot_refs: u64 = (fs.cur_mask.masks[0] >> @intCast(fs.arg_base)) & argc_mask;
-            if (pot_refs != 0) {
-                const callee_m0 = callee_func.predecoded.may_hold_ref.masks[0];
-                if ((pot_refs & ~callee_m0) != 0) {
-                    var mw = pot_refs;
-                    while (mw != 0) {
-                        const k: usize = @ctz(mw);
-                        mw &= mw - 1;
-                        if (c_tags[k].isManagedRef() and c_vals[k] != 0) {
-                            entry_ref_mask |= (@as(u64, 1) << @intCast(k));
-                        }
+            if (pot_refs != 0 and (pot_refs & ~base_callee_mask.masks[0]) != 0) {
+                var mw = pot_refs;
+                while (mw != 0) {
+                    const k: usize = @ctz(mw);
+                    mw &= mw - 1;
+                    if (c_tags[k].isManagedRef() and c_vals[k] != 0) {
+                        entry_ref_mask |= (@as(u64, 1) << @intCast(k));
                     }
                 }
             }
@@ -669,7 +670,7 @@ fn execStateCallPush(ip_in: [*]const Inst8, vals_in: [*]u64, tags_in: [*]ValTag,
     var c_mask_idx: u16 = 0xFFFF;
     if (entry_ref_mask != 0 or has_high_ref) {
         c_pure = false;
-        if (has_high_ref or (entry_ref_mask & ~callee_func.predecoded.may_hold_ref.masks[0]) != 0) {
+        if (has_high_ref or (entry_ref_mask & ~callee_func.predecoded.call_ready_ref_mask.masks[0]) != 0) {
             c_mask_idx = helpers.buildCalleeInlineMask(self, callee_func, c_vals, c_tags, copied, entry_ref_mask, has_high_ref) catch {
                 helpers.flushVmNurseryCursor(self, fs);
                 const rv = helpers.handleCallOomCold(self, fs, fuel_rem, call_pc, sp_before, c_tags, copied, 0xFFFF);
@@ -679,6 +680,12 @@ fn execStateCallPush(ip_in: [*]const Inst8, vals_in: [*]u64, tags_in: [*]ValTag,
             };
         }
     }
+    const c_mask_ptr: *const RefBitSet = if (c_mask_idx != 0xFFFF)
+        &self.reg_file.inline_masks.items[c_mask_idx]
+    else if (!c_pure)
+        &callee_func.predecoded.call_ready_ref_mask
+    else
+        &callee_func.predecoded.may_hold_ref;
 
     const skip_active_frame = c_pure and
         callee_func.predecoded.can_elide_active_frame and
@@ -691,7 +698,7 @@ fn execStateCallPush(ip_in: [*]const Inst8, vals_in: [*]u64, tags_in: [*]ValTag,
         new_frame_idx = self.reg_file.frames.items.len;
         const new_af = reg_file_mod.ActiveRegFrame{
             .base = callee_base_sp,
-            .may_hold_ref = &callee_func.predecoded.may_hold_ref,
+            .may_hold_ref = if (!c_pure) &callee_func.predecoded.call_ready_ref_mask else &callee_func.predecoded.may_hold_ref,
             .overflow = null,
             .reg_count = callee_func.reg_count,
             .inline_mask_idx = c_mask_idx,
@@ -755,7 +762,7 @@ fn execStateCallPush(ip_in: [*]const Inst8, vals_in: [*]u64, tags_in: [*]ValTag,
     fs.cur_frame_idx = new_frame_idx;
     fs.scalars = c_vals;
     fs.tags = c_tags;
-    fs.cur_mask = if (c_mask_idx != 0xFFFF) &self.reg_file.inline_masks.items[c_mask_idx] else &callee_func.predecoded.may_hold_ref;
+    fs.cur_mask = c_mask_ptr;
     fs.cur_pure = c_pure;
 
     const entry_blk = fs.blocks[0];
@@ -773,13 +780,19 @@ fn execStateCallPush(ip_in: [*]const Inst8, vals_in: [*]u64, tags_in: [*]ValTag,
 fn execStateReturn(ip_in: [*]const Inst8, vals_in: [*]u64, tags_in: [*]ValTag, fuel_rem: u64, fs: *LoopFrameState) callconv(TAIL_CC) void {
     @setRuntimeSafety(false);
     const self = fs.vm;
+    const rtag = fs.ret_tag;
+    const rraw = fs.ret_raw;
     if (self.call_frames.sp == fs.entry_cf_sp) {
         helpers.flushVmNurseryCursor(self, fs);
         syncFuel(self, &fs.fuel_snap, fuel_rem);
         self.phys_ops = fs.phys_ops;
         fs.entry_fctx.frame.may_hold_ref = fs.cur_mask;
         fs.entry_fctx.frame.is_pure_scalar = fs.cur_pure;
-        const rv = fs.ret_val;
+        const rv: TypedVal = if (rtag.isManagedRef()) blk: {
+            const p = ptrFromRaw(rraw);
+            break :blk .{ .tag = rtag, .payload = if (p) |o| o.getExistingStableId() else 0, .obj_ptr = p };
+        } else .{ .tag = rtag, .payload = rraw, .obj_ptr = null };
+        fs.ret_val = rv;
         fs.ret_nb64 = NanBox64.fromTypedVal(rv);
         return;
     }
@@ -792,10 +805,12 @@ fn execStateReturn(ip_in: [*]const Inst8, vals_in: [*]u64, tags_in: [*]ValTag, f
     const vals = fs.scalars;
     const tags = fs.tags;
 
-    const rv = fs.ret_val;
-    if (cf.caller_func.predecoded.is_static_scalar.isSet(cf.dst_reg) and !rv.tag.isManagedRef()) {
-        vals[cf.dst_reg] = rv.payload;
-    } else if (rv.tag.isManagedRef() and rv.obj_ptr != null) {
+    if (!rtag.isManagedRef()) {
+        vals[cf.dst_reg] = rraw;
+        if (!cf.caller_func.predecoded.is_static_scalar.isSet(cf.dst_reg)) {
+            tags[cf.dst_reg] = rtag;
+        }
+    } else if (rraw != 0) {
         if (cf.caller_frame_idx == call_frames_mod.NO_ACTIVE_FRAME) {
             @call(TAIL_MOD, &execUnexpectedRefInPureFrameCold, .{ ip_in, vals, tags, fuel_rem, fs });
             return;
@@ -804,10 +819,10 @@ fn execStateReturn(ip_in: [*]const Inst8, vals_in: [*]u64, tags_in: [*]ValTag, f
             fs.cur_mask = self.reg_file.promoteSlotToRefInline(self.rt.allocator, cf.caller_frame_idx, cf.caller_func, cf.dst_reg);
             fs.cur_pure = false;
         }
-        vals[cf.dst_reg] = @intFromPtr(rv.obj_ptr.?);
-        tags[cf.dst_reg] = rv.tag;
+        vals[cf.dst_reg] = rraw;
+        tags[cf.dst_reg] = rtag;
     } else {
-        writeDyn(vals, tags, cf.dst_reg, rv.tag, if (rv.tag.isManagedRef()) 0 else rv.payload);
+        writeDyn(vals, tags, cf.dst_reg, rtag, 0);
     }
 
     const next_pc: usize = @as(usize, cf.call_pc) + 1;
@@ -2090,6 +2105,38 @@ fn execColdDispatchArm(
                 return;
             }
         },
+        @intFromEnum(Op.call_host) => {
+            helpers.flushVmNurseryCursor(self, fs);
+            fs.scalars = vals;
+            fs.tags = tags;
+            var phys_ops = fs.phys_ops;
+            const act = helpers.execCallHostInLoopCold(self, fs, &fuel_rem, &phys_ops, fs.phys_limit, fs.blk_cost, cur_pc, s16);
+            fs.phys_ops = phys_ops;
+            switch (act) {
+                .exit => |rv| {
+                    fs.ret_val = rv;
+                    fs.ret_nb64 = NanBox64.fromTypedVal(rv);
+                    return;
+                },
+                .jump_tgt => |tgt| {
+                    fs.blk_start = tgt;
+                    fs.blk_cost = fs.blocks[tgt].phys_cost;
+                    helpers.refreshVmNurseryCursor(self, fs);
+                    const next_ip = fs.ops_base + tgt;
+                    @call(TAIL_MOD, DISPATCH_TABLE[next_ip[0].op], .{ next_ip, fs.scalars, fs.tags, fuel_rem, fs });
+                    return;
+                },
+                .goto_deopt => {
+                    @call(TAIL_MOD, &execStateDeoptCore, .{ ip, fs.scalars, fs.tags, fuel_rem, fs });
+                    return;
+                },
+                .goto_unwind => |upc| {
+                    @call(TAIL_MOD, &execStateUnwind, .{ fs.ops_base + upc, fs.scalars, fs.tags, fuel_rem, fs });
+                    return;
+                },
+                else => unreachable,
+            }
+        },
         else => {},
     }
     @call(TAIL_MOD, &execStateSlowOp, .{ ip, vals, tags, fuel_rem, fs });
@@ -2487,10 +2534,75 @@ inline fn execHotLeafArm(
             @call(TAIL_MOD, &execStateDeoptMidBlock, .{ ip, vals, tags, fuel_rem, fs });
             return;
         },
+        regtypes.OP_ARRAY_SET_F64_IC_SS => {
+            const ins = ip[0];
+            if (tags[ins.a] == .array) {
+                if (ptrFromRaw(vals[ins.a])) |arr| {
+                    const idx_u: u32 = @bitCast(rI32(vals, ins.b));
+                    if (!arr.isCompact() and arr.kind == .array_backing and arr.aux_u64 == 11 and idx_u < arr.aux_u32) {
+                        const raw = vals[ins.dst];
+                        const d: f64 = @bitCast(raw);
+                        std.mem.writeInt(u64, (arr.bytes.ptr + @as(usize, idx_u) * 8)[0..8], if (d != d) types.CANON_NAN_F64 else raw, .little);
+                        ip += 1;
+                        @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+                        return;
+                    }
+                }
+            }
+            @call(TAIL_MOD, &execColdPureArm, .{ ip, vals, tags, fuel_rem, fs });
+            return;
+        },
+        regtypes.OP_ARRAY_GET_BOOL_IC_SS => {
+            const ins = ip[0];
+            if (tags[ins.a] == .array) {
+                if (ptrFromRaw(vals[ins.a])) |arr| {
+                    const idx_u: u32 = @bitCast(rI32(vals, ins.b));
+                    if (!arr.isCompact() and arr.kind == .array_backing and arr.aux_u64 == 3 and idx_u < arr.aux_u32) {
+                        writeDyn(vals, tags, ins.dst, .bool, if (arr.bytes.ptr[idx_u] != 0) 1 else 0);
+                        ip += 1;
+                        @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+                        return;
+                    }
+                }
+            }
+            @call(TAIL_MOD, &execColdPureArm, .{ ip, vals, tags, fuel_rem, fs });
+            return;
+        },
+        regtypes.OP_ARRAY_SET_BOOL_IC_SS => {
+            const ins = ip[0];
+            if (tags[ins.a] == .array) {
+                if (ptrFromRaw(vals[ins.a])) |arr| {
+                    const idx_u: u32 = @bitCast(rI32(vals, ins.b));
+                    if (!arr.isCompact() and arr.kind == .array_backing and arr.aux_u64 == 3 and idx_u < arr.aux_u32) {
+                        arr.bytes.ptr[idx_u] = if (vals[ins.dst] != 0) 1 else 0;
+                        ip += 1;
+                        @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+                        return;
+                    }
+                }
+            }
+            @call(TAIL_MOD, &execColdPureArm, .{ ip, vals, tags, fuel_rem, fs });
+            return;
+        },
+        regtypes.OP_BR_IF_NULL_FAST, regtypes.OP_BR_IF_NOT_NULL_FAST => {
+            const ins = ip[0];
+            const is_null = tags[ins.a] == .@"null";
+            const take = if (opc == regtypes.OP_BR_IF_NOT_NULL_FAST) !is_null else is_null;
+            const next_phys = fs.phys_ops + fs.blk_cost;
+            fs.phys_ops = next_phys;
+            const tgt: usize = if (take) @intCast(ins.imm32) else pcFromIp8(ip, fs.ops_base) + 1;
+            const next_blk = fs.blocks[tgt];
+            if (next_phys + next_blk.phys_cost > fs.phys_limit) { fs.deopt_tgt_pc = tgt; @call(TAIL_MOD, &execStateDeoptTgt, .{ ip, vals, tags, fuel_rem, fs }); return; }
+            fs.blk_start = tgt;
+            fs.blk_cost = next_blk.phys_cost;
+            ip = fs.ops_base + tgt;
+            @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+            return;
+        },
         regtypes.OP_SCRATCH_GET_SS => {
             const ins = ip[0];
             if (tags[ins.a] == .scratch_span) {
-                if (helpers.resolveScratchLeafHit(fs.vm, fs.sc_epoch, vals[ins.a])) |view| {
+                if (helpers.resolveScratchMruOrCache(fs, vals[ins.a])) |view| {
                     const idx_ok = (ins.imm32 != 0) or (tags[ins.b] == .i32 or tags[ins.b] == .u32);
                     const idx_u: u32 = @bitCast(rI32(vals, ins.b));
                     if (idx_ok and idx_u < view.len) {
@@ -2739,8 +2851,7 @@ inline fn execHotLeafArm(
             const self = fs.vm;
             const imm_u: u32 = @bitCast(ins.imm32);
             const target_idx: u32 = imm_u & regtypes.CALL_IMM_TARGET_MASK;
-            if (fs.cur_pure and
-                self.hot_dispatch_hook == null and
+            if (self.hot_dispatch_hook == null and
                 fs.cur_mod == self.mod and
                 self.code_version_epoch == 1 and
                 self.total_hot_patches == 0 and
@@ -2752,32 +2863,34 @@ inline fn execHotLeafArm(
                 const callee_reg_count: usize = callee_func.reg_count;
                 const aligned_count: usize = (callee_reg_count + 1) & ~@as(usize, 1);
                 const sp_before = self.reg_file.sp;
-                const can_overlap = ((imm_u & regtypes.CALL_IMM_OVERLAP_BIT) != 0) and
+                const can_overlap = fs.cur_pure and
+                    ((imm_u & regtypes.CALL_IMM_OVERLAP_BIT) != 0) and
                     fs.cur_base_sp != OVERFLOW_SP and
                     (fs.cur_base_sp + ins.a + aligned_count <= self.reg_file.scalars.len);
                 const callee_base_sp: usize = if (can_overlap) fs.cur_base_sp + ins.a else sp_before;
-                const et = callee_func.predecoded.entry_tags;
+                const u64_src = callee_func.predecoded.entry_tags_u64;
                 if (callee_func.predecoded.has_inst8 and
                     callee_func.predecoded.can_elide_active_frame and
-                    !callee_func.predecoded.has_uninit_scalars and
-                    callee_reg_count <= et.len and
+                    !callee_func.predecoded.has_uninit_nonparam_scalars and
+                    u64_src.len * 8 >= callee_reg_count and
                     callee_base_sp + aligned_count <= self.reg_file.scalars.len)
                 {
                     fs.phys_ops += fs.blk_cost;
                     self.reg_file.sp = if (can_overlap) @max(sp_before, (callee_base_sp + callee_reg_count + 1) & ~@as(usize, 1)) else callee_base_sp + aligned_count;
                     const c_vals: [*]u64 = self.reg_file.scalars.ptr + callee_base_sp;
                     const c_tags: [*]ValTag = self.reg_file.tags.ptr + callee_base_sp;
+                    const ac_u: usize = ins.b;
                     if (!can_overlap) {
                         const ab: usize = ins.a;
-                        const ac: usize = ins.b;
                         var k: usize = 0;
-                        while (k < ac) : (k += 1) {
+                        while (k < ac_u) : (k += 1) {
                             c_vals[k] = vals[ab + k];
                             c_tags[k] = tags[ab + k];
                         }
                     }
-                    var ti: usize = ins.b;
-                    while (ti < callee_reg_count) : (ti += 1) c_tags[ti] = et[ti];
+                    const et_ptr: [*]const ValTag = @ptrCast(u64_src.ptr);
+                    var ti: usize = ac_u;
+                    while (ti < callee_reg_count) : (ti += 1) c_tags[ti] = et_ptr[ti];
                     const call_pc = pcFromIp8(ip, fs.ops_base);
                     self.call_frames.frames[self.call_frames.sp] = .{
                         .caller_mod = fs.cur_mod,
@@ -2791,7 +2904,7 @@ inline fn execHotLeafArm(
                         .caller_tags = tags,
                         .caller_reg_count = fs.cur_reg_count,
                         .caller_frame_idx = fs.cur_frame_idx,
-                        .caller_is_pure_scalar = true,
+                        .caller_is_pure_scalar = fs.cur_pure,
                         .callee_sp_restore = sp_before,
                         .callee_borrow_mark = self.active_borrows.items.len,
                         .callee_byte_view_mark = self.active_byte_views.items.len,
@@ -2926,7 +3039,13 @@ inline fn execHotLeafArm(
         @intFromEnum(Op.ret) => {
             const ins = ip[0];
             fs.phys_ops += fs.blk_cost;
-            fs.ret_val = if (ins.a == NO_REG8) TypedVal.undef() else toTypedInline(vals, tags, ins.a);
+            if (ins.a == NO_REG8) {
+                fs.ret_raw = 0;
+                fs.ret_tag = .@"undefined";
+            } else {
+                fs.ret_raw = vals[ins.a];
+                fs.ret_tag = tags[ins.a];
+            }
             @call(TAIL_MOD, &execStateReturn, .{ ip, vals, tags, fuel_rem, fs });
             return;
         },
@@ -3270,7 +3389,17 @@ inline fn execHotLeafArm(
             const self = fs.vm;
             if (self.shared_globals == null) {
                 const slot: usize = @intCast(ins.imm32);
-                self.globals[slot] = toTypedInline(vals, tags, ins.a);
+                const tg = tags[ins.a];
+                if (tg.isManagedRef()) {
+                    const p = ptrFromRaw(vals[ins.a]);
+                    self.globals[slot].tag = tg;
+                    self.globals[slot].payload = if (p) |o| o.getExistingStableId() else 0;
+                    self.globals[slot].obj_ptr = p;
+                } else {
+                    self.globals[slot].tag = tg;
+                    self.globals[slot].payload = vals[ins.a];
+                    self.globals[slot].obj_ptr = null;
+                }
                 self.global_init[slot] = true;
                 ip += 1;
                 @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });

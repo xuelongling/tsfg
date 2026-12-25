@@ -230,6 +230,8 @@ pub const PredecodedFunction = struct {
     cold: ColdSideTable = .{},
     /// Static bitset of registers that may hold a managed GC reference (computed at predecode time).
     may_hold_ref: RefBitSet = RefBitSet.empty,
+    /// Superset of `may_hold_ref` covering non-static-scalar params and call dsts so OOP/ref calls skip `buildCalleeInlineMask` and `promoteSlotToRefInline`.
+    call_ready_ref_mask: RefBitSet = RefBitSet.empty,
     /// Highest register index set in `may_hold_ref` (0 when pure scalar).
     max_ref_reg: u16 = 0,
     /// True iff `may_hold_ref.count() == 0` (enables O(1) GC frame skip).
@@ -240,6 +242,8 @@ pub const PredecodedFunction = struct {
     can_elide_active_frame: bool = false,
     /// Entry-time tag template: static-scalar slots hold their deterministic `ValTag`, dynamic slots hold `.@"undefined"`.
     entry_tags: []const bc.ValTag = &.{},
+    /// Packed little-endian `u64` view of `entry_tags` (`ceil(len / 8)` words, zero-padded) for 1-4 store frame init.
+    entry_tags_u64: []const u64 = &.{},
     /// Bitset of registers statically proven single-tag scalar and never read before write.
     is_static_scalar: RefBitSet = RefBitSet.empty,
     call_window_overlap_regs: RefBitSet = RefBitSet.empty,
@@ -301,6 +305,7 @@ pub const PredecodedFunction = struct {
         if (self.fused_handlers.len > 0) allocator.free(self.fused_handlers);
         if (self.cold.fused_meta.len > 0) allocator.free(self.cold.fused_meta);
         if (self.entry_tags.len > 0) allocator.free(self.entry_tags);
+        if (self.entry_tags_u64.len > 0) allocator.free(self.entry_tags_u64);
         self.* = .{};
     }
 };
@@ -588,7 +593,7 @@ pub fn buildPredecodedFunctionFull(
 }
 
 fn inferLocalArrayKinds(unfused: []const bc.DecodedOp, param_count: u16) [bc.MAX_REGS]u8 {
-    // 0xFF = unknown/conflict; otherwise packed array kind (6=i32, 11=f64, 12=packed_ref)
+    // 0xFF = unknown/conflict; otherwise packed array kind (3=bool, 6=i32, 11=f64, 12=packed_ref)
     var kind: [bc.MAX_REGS]u8 = [_]u8{0} ** bc.MAX_REGS;
     const p_lim = @min(@as(usize, param_count), bc.MAX_REGS);
     for (0..p_lim) |p| kind[p] = 0xFF;
@@ -598,7 +603,7 @@ fn inferLocalArrayKinds(unfused: []const bc.DecodedOp, param_count: u16) [bc.MAX
         switch (op_e) {
             .array_new => {
                 if (ins.dst >= bc.MAX_REGS) continue;
-                const k: u8 = if (ins.imm32 == 6 or ins.imm32 == 11 or ins.imm32 == 12) @intCast(ins.imm32) else 0xFF;
+                const k: u8 = if (ins.imm32 == 3 or ins.imm32 == 6 or ins.imm32 == 11 or ins.imm32 == 12) @intCast(ins.imm32) else 0xFF;
                 if (kind[ins.dst] == 0) kind[ins.dst] = k else if (kind[ins.dst] != k) kind[ins.dst] = 0xFF;
             },
             .mov, .assert_non_null => {},
@@ -700,6 +705,36 @@ pub fn buildPredecodedFunctionWithCompact(
         type_table,
         &reg_types,
     );
+
+    var call_ready_ref_mask = ref_info.mask;
+    const p_lim_cr = @min(@as(usize, param_count), reg_types.entry_tags.len);
+    for (0..p_lim_cr) |pr| {
+        if (pr < bc.MAX_REGS and !reg_types.is_static_scalar.isSet(pr)) {
+            call_ready_ref_mask.set(pr);
+        }
+    }
+    for (unfused_decoded) |u_ins| {
+        const u_op: bc.Op = @enumFromInt(u_ins.op);
+        if (u_op == .call_direct or u_op == .call_hot or u_op == .call_host or u_op == .host_call) {
+            if (u_ins.dst < bc.MAX_REGS and !reg_types.is_static_scalar.isSet(u_ins.dst)) {
+                call_ready_ref_mask.set(u_ins.dst);
+            }
+        }
+    }
+    propagateRefClosure(unfused_decoded, &call_ready_ref_mask);
+
+    const et_u64_words = (reg_types.entry_tags.len + 7) / 8;
+    const entry_tags_u64: []u64 = if (et_u64_words > 0)
+        (allocator.alloc(u64, et_u64_words) catch return error.OutOfMemory)
+    else
+        &.{};
+    errdefer if (entry_tags_u64.len > 0) allocator.free(entry_tags_u64);
+    if (et_u64_words > 0) {
+        @memset(entry_tags_u64, 0);
+        const dst_b = std.mem.sliceAsBytes(entry_tags_u64);
+        const src_b = std.mem.sliceAsBytes(reg_types.entry_tags);
+        @memcpy(dst_b[0..src_b.len], src_b);
+    }
 
     const array_ics: []u8 = if (reg_types.array_ic_count > 0)
         (allocator.alloc(u8, reg_types.array_ic_count) catch return error.OutOfMemory)
@@ -969,6 +1004,13 @@ pub fn buildPredecodedFunctionWithCompact(
                         }
                     }
                 },
+                @intFromEnum(bc.Op.super_br_if_eq_imm) => {
+                    if ((ins.extra & 1) != 0) {
+                        out_op = if ((ins.extra & 2) != 0) regtypes.OP_BR_IF_NOT_NULL_FAST else regtypes.OP_BR_IF_NULL_FAST;
+                        out_a = a8;
+                        out_imm32 = ins.imm32;
+                    }
+                },
                 regtypes.OP_ARRAY_GET_IC => {
                     if (ins.b < reg_types.entry_tags.len and reg_types.is_static_scalar.isSet(ins.b) and
                         (reg_types.entry_tags[ins.b] == .i32 or reg_types.entry_tags[ins.b] == .u32) and
@@ -979,6 +1021,8 @@ pub fn buildPredecodedFunctionWithCompact(
                             out_op = regtypes.OP_ARRAY_GET_I32_IC_SS;
                         } else if (ak == 11) {
                             out_op = regtypes.OP_ARRAY_GET_F64_IC_SS;
+                        } else if (ak == 3) {
+                            out_op = regtypes.OP_ARRAY_GET_BOOL_IC_SS;
                         } else if (ak == 12 and ins.dst < bc.MAX_REGS and ref_info.mask.isSet(ins.dst)) {
                             out_op = regtypes.OP_ARRAY_GET_PACKED_REF_IC;
                         }
@@ -987,11 +1031,18 @@ pub fn buildPredecodedFunctionWithCompact(
                 regtypes.OP_ARRAY_SET_IC => {
                     if (ins.b < reg_types.entry_tags.len and reg_types.is_static_scalar.isSet(ins.b) and
                         (reg_types.entry_tags[ins.b] == .i32 or reg_types.entry_tags[ins.b] == .u32) and
-                        ins.a < bc.MAX_REGS and local_arr_kinds[ins.a] == 6 and
-                        ins.dst < reg_types.entry_tags.len and reg_types.is_static_scalar.isSet(ins.dst) and
-                        reg_types.entry_tags[ins.dst] == .i32)
+                        ins.a < bc.MAX_REGS and
+                        ins.dst < reg_types.entry_tags.len and reg_types.is_static_scalar.isSet(ins.dst))
                     {
-                        out_op = regtypes.OP_ARRAY_SET_I32_IC_SS;
+                        const ak = local_arr_kinds[ins.a];
+                        const vt = reg_types.entry_tags[ins.dst];
+                        if (ak == 6 and vt == .i32) {
+                            out_op = regtypes.OP_ARRAY_SET_I32_IC_SS;
+                        } else if (ak == 11 and vt == .f64) {
+                            out_op = regtypes.OP_ARRAY_SET_F64_IC_SS;
+                        } else if (ak == 3 and vt == .bool) {
+                            out_op = regtypes.OP_ARRAY_SET_BOOL_IC_SS;
+                        }
                     }
                 },
                 @intFromEnum(bc.Op.scratch_span_get) => {
@@ -1126,9 +1177,11 @@ pub fn buildPredecodedFunctionWithCompact(
             .fused_meta = fused_res.fused_meta,
         },
         .may_hold_ref = ref_info.mask,
+        .call_ready_ref_mask = call_ready_ref_mask,
         .max_ref_reg = ref_info.max_ref_reg,
         .is_pure_scalar_frame = ref_info.is_pure_scalar_frame,
         .entry_tags = reg_types.entry_tags,
+        .entry_tags_u64 = entry_tags_u64,
         .is_static_scalar = reg_types.is_static_scalar,
         .call_window_overlap_regs = reg_types.call_window_overlap_regs,
         .uninit_scalar_mask = reg_types.uninit_scalar_mask,
@@ -1765,6 +1818,7 @@ fn classifyVmOptGoalOpcode(op_byte: u8) enum { fast_inline, untyped_dyn, cold_fa
         @intFromEnum(Op.call_hot),
         @intFromEnum(Op.call_vtable),
         @intFromEnum(Op.call_indirect),
+        @intFromEnum(Op.call_host),
         @intFromEnum(Op.throw_exc),
         @intFromEnum(Op.catch_take),
         @intFromEnum(Op.super_add_i32_imm),
@@ -3173,8 +3227,9 @@ pub fn finalizeInst8CrossFnHints(functions: []bc.VerifiedFunction) void {
                 => {
                     if (s16.imm32 >= 0 and @as(usize, @intCast(s16.imm32)) < functions.len) {
                         const callee = &functions[@intCast(s16.imm32)];
-                        if (callee.predecoded.is_pure_scalar_frame and
+                        if (callee.predecoded.can_elide_active_frame and
                             callee.predecoded.has_inst8 and
+                            !callee.predecoded.has_uninit_nonparam_scalars and
                             s16.b == callee.param_count and
                             !fnHasByteViewNew(callee.unfused_ops))
                         {

@@ -132,6 +132,14 @@ pub const OP_ARRAY_SWAP_I32_IC: u8 = 17;
 pub const OP_SCRATCH_GET_SS: u8 = 18;
 pub const OP_WARM_PURE_SIDECAR: u8 = 19;
 
+// Wave V3.5A sidecar-free `f64[]` set, `bool[]` get/set, and null-branch leaf opcodes
+// (colliding canonical `bc.Op` values `88..92` redirect to `OP_COLD_SIDECAR = 212`).
+pub const OP_ARRAY_SET_F64_IC_SS: u8 = 88;
+pub const OP_ARRAY_GET_BOOL_IC_SS: u8 = 89;
+pub const OP_ARRAY_SET_BOOL_IC_SS: u8 = 90;
+pub const OP_BR_IF_NULL_FAST: u8 = 91;
+pub const OP_BR_IF_NOT_NULL_FAST: u8 = 92;
+
 /// Flags in `PredecodedInst.extra` for fused swap inside `fused_stream` (`op == Op.array_set`).
 pub const ARRAY_SET_EXTRA_SWAP: u32 = super_mod.ARRAY_SET_EXTRA_SWAP;
 pub const ARRAY_SET_EXTRA_SWAP_SCRATCH: u32 = super_mod.ARRAY_SET_EXTRA_SWAP_SCRATCH;
@@ -143,6 +151,7 @@ pub const SCRATCH_GET_SS_STATIC_U32_IDX: i32 = 2;
 /// `bc.Op` must be redirected to `OP_COLD_SIDECAR` before internal `inst8` rewrites run.
 pub inline fn isInternalInst8Alias(opc: u8) bool {
     return (opc >= 13 and opc <= 19) or
+        (opc >= 88 and opc <= 92) or
         (opc >= 126 and opc <= 134) or
         (opc >= 139 and opc <= 144) or
         (opc >= 148 and opc <= 156) or
@@ -251,6 +260,11 @@ pub fn isHotInst8Opcode(comptime opc: u8) bool {
         OP_ARRAY_GET_PACKED_REF_IC,
         OP_ARRAY_SWAP_I32_IC,
         OP_SCRATCH_GET_SS,
+        OP_ARRAY_SET_F64_IC_SS,
+        OP_ARRAY_GET_BOOL_IC_SS,
+        OP_ARRAY_SET_BOOL_IC_SS,
+        OP_BR_IF_NULL_FAST,
+        OP_BR_IF_NOT_NULL_FAST,
         @intFromEnum(Op.nop),
         @intFromEnum(Op.fuel),
         @intFromEnum(Op.const_i32),
@@ -635,11 +649,124 @@ fn renameReadOperandsOnUnpinned(ins: *bc.DecodedOp, old_r: u16, new_r: u16) void
                 if (ins.b == old_r) ins.b = new_r;
             }
         },
+        .macro_arith_i32 => {
+            if (ins.a == old_r) ins.a = new_r;
+            if (ins.b == old_r) ins.b = new_r;
+            const sub: bc.MacroArithI32 = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            switch (sub) {
+                .madd_i32, .msub_i32, .shl_add_i32, .clamp_i32 => {
+                    var c = bc.unpackMacroRegC(ins.imm32);
+                    if (c == old_r) {
+                        c = new_r;
+                        ins.imm32 = bc.packMacroRegs(@intFromEnum(sub), c, bc.unpackMacroRegD(ins.imm32), bc.unpackMacroAux9(ins.imm32));
+                    }
+                },
+                else => {},
+            }
+        },
+        .macro_arith_f32 => {
+            if (ins.a == old_r) ins.a = new_r;
+            if (ins.b == old_r) ins.b = new_r;
+            const sub: bc.MacroArithF32 = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            var c = bc.unpackMacroRegC(ins.imm32);
+            var d = bc.unpackMacroRegD(ins.imm32);
+            var changed = false;
+            switch (sub) {
+                .madd_f32, .msub_f32, .nmadd_f32, .lerp_f32, .clamp_f32, .clamp_lerp_f32 => {
+                    if (c == old_r) { c = new_r; changed = true; }
+                },
+                .step_damp_f32 => {
+                    if (c == old_r) { c = new_r; changed = true; }
+                    if (d == old_r) { d = new_r; changed = true; }
+                },
+                .square_add_f32 => {},
+            }
+            if (changed) ins.imm32 = bc.packMacroRegs(@intFromEnum(sub), c, d, bc.unpackMacroAux9(ins.imm32));
+        },
         .macro_arith_f64 => {
             if (ins.a == old_r) ins.a = new_r;
-            if (@as(bc.MacroArithF64, @enumFromInt(bc.unpackMacroSub(ins.imm32))) != .add_imm_i64) {
-                if (ins.b == old_r) ins.b = new_r;
+            const sub: bc.MacroArithF64 = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            if (sub != .add_imm_i64 and ins.b == old_r) ins.b = new_r;
+            switch (sub) {
+                .madd_f64, .msub_f64, .nmadd_f64, .lerp_f64, .clamp_f64, .madd_i64 => {
+                    var c = bc.unpackMacroRegC(ins.imm32);
+                    if (c == old_r) {
+                        c = new_r;
+                        ins.imm32 = bc.packMacroRegs(@intFromEnum(sub), c, bc.unpackMacroRegD(ins.imm32), bc.unpackMacroAux9(ins.imm32));
+                    }
+                },
+                else => {},
             }
+        },
+        .macro_vec_math => {
+            const sub: bc.MacroVecMath = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            switch (sub) {
+                .vec2_val_dot => {
+                    if (ins.a == old_r) ins.a = new_r;
+                    if (ins.b == old_r) ins.b = new_r;
+                },
+                .vec2_val_madd => {
+                    if (ins.a == old_r) ins.a = new_r;
+                    if (ins.b == old_r) ins.b = new_r;
+                    var c = bc.unpackMacroRegC(ins.imm32);
+                    if (c == old_r) {
+                        c = new_r;
+                        ins.imm32 = bc.packMacroRegs(@intFromEnum(sub), c, bc.unpackMacroRegD(ins.imm32), bc.unpackMacroAux9(ins.imm32));
+                    }
+                },
+                .vec2_madd_regs, .vec3_madd_regs => {
+                    var c = bc.unpackMacroRegC(ins.imm32);
+                    if (c == old_r) {
+                        c = new_r;
+                        ins.imm32 = bc.packMacroRegs(@intFromEnum(sub), c, bc.unpackMacroRegD(ins.imm32), bc.unpackMacroAux9(ins.imm32));
+                    }
+                },
+                else => {},
+            }
+        },
+        .macro_field_ic => {
+            if (ins.a == old_r) ins.a = new_r;
+            const sub: bc.MacroFieldIc = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            switch (sub) {
+                .field_get_i32_add, .field_get_f32_add, .field_get_f64_add, .field_add_i32_store, .field_add_f32_store, .field_get_mul_add_i32 => {
+                    if (ins.b == old_r) ins.b = new_r;
+                },
+                .field_get2_add_i32 => {},
+                .field_get2_madd_f32 => {
+                    var d = bc.unpackMacroRegD(ins.imm32);
+                    if (d == old_r) {
+                        d = new_r;
+                        ins.imm32 = bc.packMacroRegs(@intFromEnum(sub), bc.unpackMacroRegC(ins.imm32), d, bc.unpackMacroAux9(ins.imm32));
+                    }
+                },
+            }
+        },
+        .macro_array_span => {
+            if (ins.a == old_r) ins.a = new_r;
+            if (ins.b == old_r) ins.b = new_r;
+            const sub: bc.MacroArraySpan = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            var c = bc.unpackMacroRegC(ins.imm32);
+            var d = bc.unpackMacroRegD(ins.imm32);
+            var changed = false;
+            switch (sub) {
+                .arr_get_add_i32, .arr_get_add_f32, .arr_get_add_f64, .arr_add_store_i32 => {
+                    if (c == old_r) { c = new_r; changed = true; }
+                },
+                .arr_get_madd_f32, .arr_get_madd_i32 => {
+                    if (c == old_r) { c = new_r; changed = true; }
+                    if (d == old_r) { d = new_r; changed = true; }
+                },
+                .arr_get_const_add_i32, .arr_get_const_add_f32 => {},
+            }
+            if (changed) ins.imm32 = bc.packMacroRegs(@intFromEnum(sub), c, d, bc.unpackMacroAux9(ins.imm32));
+        },
+        .span_new, .span_mut_new, .str_slice => {
+            if (ins.a == old_r) ins.a = new_r;
+            if (ins.b == old_r) ins.b = new_r;
+            if (ins.imm32 >= 0 and @as(u32, @intCast(ins.imm32)) == old_r) ins.imm32 = @intCast(new_r);
+        },
+        .new_obj_dyn => {
+            if (ins.imm32 >= 0 and @as(u32, @intCast(ins.imm32)) == old_r) ins.imm32 = @intCast(new_r);
         },
         else => {
             if (ins.a == old_r) ins.a = new_r;
@@ -1301,20 +1428,39 @@ pub fn splitPolymorphicScalarWebs(
             defer allocator.free(comp_new_reg);
             @memset(comp_new_reg, 0xFFFF);
 
-            if (pinned_non_entry_roots == 1 and unique_pinned_static_root != 0xFFFF and unpinned_other_roots > 0 and
+            var did_pinned_split = false;
+            if (pinned_non_entry_roots >= 1 and unpinned_other_roots > 0 and
                 @as(usize, reg_count.*) + unpinned_other_roots <= split_reg_cap)
             {
-                // Keep the unique pinned static-scalar web on `r` and evacuate every unpinned web to a fresh register!
-                comp_new_reg[unique_pinned_static_root] = r;
-                for (0..d_len) |di| {
-                    const root = ufFind(parent.items, @intCast(di));
-                    if (root == entry_root or comp_new_reg[root] != 0xFFFF) continue;
-                    const fresh = reg_count.*;
-                    reg_count.* += 1;
-                    comp_new_reg[root] = fresh;
-                    split_any_in_round = true;
+                var split_worthy = (pinned_non_entry_roots == 1 and unique_pinned_static_root != 0xFFFF);
+                if (!split_worthy) {
+                    for (0..d_len) |di| {
+                        const root = ufFind(parent.items, @intCast(di));
+                        if (root == entry_root or comp_pinned[root]) continue;
+                        if (comp_state[root] == .static_scalar and isStaticScalarTag(comp_state[root].static_scalar)) {
+                            split_worthy = true;
+                            break;
+                        }
+                    }
                 }
-            } else {
+                if (split_worthy) {
+                    // Keep all pinned webs on `r` and evacuate every unpinned web to a fresh register!
+                    for (0..d_len) |di| {
+                        const root = ufFind(parent.items, @intCast(di));
+                        if (root == entry_root or comp_new_reg[root] != 0xFFFF) continue;
+                        if (comp_pinned[root]) {
+                            comp_new_reg[root] = r;
+                        } else {
+                            const fresh = reg_count.*;
+                            reg_count.* += 1;
+                            comp_new_reg[root] = fresh;
+                            split_any_in_round = true;
+                        }
+                    }
+                    did_pinned_split = true;
+                }
+            }
+            if (!did_pinned_split) {
                 // Unobservable `const_undef rX` typed-zero specialization on single-scalar-tag webs (`rX >= param_count`).
                 for (0..d_len) |di| {
                     const d_pc_u = def_pcs.items[di];
