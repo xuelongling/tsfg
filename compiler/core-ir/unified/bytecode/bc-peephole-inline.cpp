@@ -1195,6 +1195,11 @@ static bool isScalarizableVec2Op(const RawOp &ins) {
           ins.imm32 == 10 || ins.imm32 == 11);
 }
 
+static bool opMayWriteMacroDst(const RawOp &ins) {
+  return (ins.op == OP_MACRO_FIELD_IC || ins.op == OP_MACRO_ARRAY_SPAN ||
+          ins.op == OP_MACRO_SOA_ECS) && ins.dst != 0xFFFF;
+}
+
 static bool runPassScalarizeVec2f(RawFn &fn, const HirFunction &hirFn, bool isV3) {
   if (!isV3 || !fn.handlers.empty() || fn.ops.size() < 3 || fn.regCount >= 230) return false;
   bool anyVec2 = false;
@@ -1230,40 +1235,70 @@ static bool runPassScalarizeVec2f(RawFn &fn, const HirFunction &hirFn, bool isV3
     }
   }
 
-  // Identify immutable Vec2f parameters eligible for component hoisting at entry.
+  // Identify immutable Vec2f / f32 / ReadScratchSpan<f32> / ScratchSpan<f32> params
+  // (only for non-exported, non-ABI functions with entry OP_FUEL to preserve traps).
   std::vector<int32_t> paramVecSrc(R, -1);
-  uint16_t envOff = (fn.paramCount > hirFn.params.size())
-                        ? static_cast<uint16_t>(fn.paramCount - hirFn.params.size()) : 0;
-  for (size_t i = 0; i < hirFn.params.size() && envOff + i < R; ++i) {
-    if (hirFn.params[i].type != "Vec2f") continue;
-    uint16_t pReg = static_cast<uint16_t>(envOff + i);
-    bool mutated = false;
-    for (const auto &ins : fn.ops) {
-      if (opKillsRegOnNormalFlow(ins, pReg) ||
-          (ins.op == OP_MACRO_VEC_MATH && pReg >= ins.dst && pReg < ins.dst + 3) ||
-          (ins.op == OP_MACRO_BRANCH_LOOP && unpackMacroSub(ins.imm32) == MACRO_FUEL_INC_LT_BR_I32 && ins.a == pReg)) {
-        mutated = true;
-        break;
+  std::vector<uint8_t> paramIsF32(R, 0);
+  std::vector<uint8_t> isF32ScratchSpan(R, 0);
+  if (!hirFn.exported && !hirFn.isAbi && fn.ops[0].op == OP_FUEL) {
+    uint16_t envOff = (fn.paramCount > hirFn.params.size())
+                          ? static_cast<uint16_t>(fn.paramCount - hirFn.params.size()) : 0;
+    for (size_t i = 0; i < hirFn.params.size() && envOff + i < R; ++i) {
+      llvm::StringRef ty = hirFn.params[i].type;
+      uint16_t pReg = static_cast<uint16_t>(envOff + i);
+      bool mutated = false;
+      if (ty == "Vec2f" || ty == "f32" ||
+          ty == "ReadScratchSpan<f32>" || ty == "ScratchSpan<f32>") {
+        for (const auto &ins : fn.ops) {
+          if (opKillsRegOnNormalFlow(ins, pReg) ||
+              (opMayWriteMacroDst(ins) && ins.dst == pReg) ||
+              (ins.op == OP_MACRO_VEC_MATH && pReg >= ins.dst && pReg < ins.dst + 3) ||
+              (ins.op == OP_MACRO_BRANCH_LOOP && unpackMacroSub(ins.imm32) == MACRO_FUEL_INC_LT_BR_I32 && ins.a == pReg)) {
+            mutated = true;
+            break;
+          }
+        }
+        if (!mutated) {
+          if (ty == "Vec2f") paramVecSrc[pReg] = -static_cast<int32_t>(pReg) - 2;
+          else if (ty == "f32") paramIsF32[pReg] = 1;
+          else isF32ScratchSpan[pReg] = 1;
+        }
       }
     }
-    if (!mutated) paramVecSrc[pReg] = -static_cast<int32_t>(pReg) - 2;
   }
+  auto opProducesF32 = [&](const RawOp &ins) -> bool {
+    switch (ins.op) {
+      case OP_CONST_F32: case OP_F32_ROUND: case OP_ADD_F32: case OP_SUB_F32:
+      case OP_MUL_F32: case OP_DIV_F32: case OP_REM_F32: case OP_NEG_F32:
+      case OP_MACRO_ARITH_F32:
+        return true;
+      case OP_VEC_FIELD_GET: return ins.imm32 >= 0 && ins.imm32 <= 3;
+      case OP_F16_ROUND: return ins.imm32 == 0;
+      case OP_CONV_SCALAR: return ins.imm32 == 8 || ins.imm32 == 19 || ins.imm32 == 23;
+      case OP_SCRATCH_SPAN_GET: return ins.a < R && isF32ScratchSpan[ins.a];
+      default: return false;
+    }
+  };
 
   struct State {
     std::vector<int32_t> vec;   // -1 none; >=0 defPc; <=-2 immutable param pReg=(-v-2)
     std::vector<uint16_t> copy; // 0xFFFF none; else scalar source reg
+    std::vector<uint8_t> isF32; // 1 iff flow-sensitive proven tagged .f32
   };
   auto seedEntryState = [&](State &s) {
     s.vec.assign(R, -1);
     s.copy.assign(R, 0xFFFF);
+    s.isF32.assign(R, 0);
     for (uint16_t r = 0; r < R; ++r) {
       if (paramVecSrc[r] <= -2) s.vec[r] = paramVecSrc[r];
+      if (paramIsF32[r]) s.isF32[r] = 1;
     }
   };
   auto invalidateStateReg = [&](State &s, uint16_t r) {
     if (r >= R) return;
     s.vec[r] = -1;
     s.copy[r] = 0xFFFF;
+    s.isF32[r] = 0;
     for (uint16_t k = 0; k < R; ++k) {
       if (s.copy[k] == r) s.copy[k] = 0xFFFF;
     }
@@ -1333,6 +1368,7 @@ static bool runPassScalarizeVec2f(RawFn &fn, const HirFunction &hirFn, bool isV3
             st.vec[r] = -1;
           }
           if (st.copy[r] != outStates[p].copy[r]) st.copy[r] = 0xFFFF;
+          st.isF32[r] &= outStates[p].isF32[r];
         }
       }
       if (first) seedEntryState(st);
@@ -1356,9 +1392,11 @@ static bool runPassScalarizeVec2f(RawFn &fn, const HirFunction &hirFn, bool isV3
     if (ins.op == OP_MOV && ins.dst < R && ins.a < R) {
       int32_t srcV = st.vec[ins.a];
       uint16_t srcC = resolveCopy(st, ins.a);
+      uint8_t srcF32 = st.isF32[ins.a];
       invalidateStateReg(st, ins.dst);
       st.vec[ins.dst] = srcV;
       if (srcC != ins.dst) st.copy[ins.dst] = srcC;
+      st.isF32[ins.dst] = srcF32;
       // Record candidate mov skip when srcV is a scalarizable OP_VEC_OP def.
       if (srcV >= 0) fieldReadSrc[pc] = srcV;
     } else if (ins.op == OP_VEC_FIELD_GET && ins.imm32 == 0 &&
@@ -1368,9 +1406,11 @@ static bool runPassScalarizeVec2f(RawFn &fn, const HirFunction &hirFn, bool isV3
       fieldReadSrc[pc] = srcV;
       if (srcV >= 0) vecInfo[static_cast<size_t>(srcV)].directFieldRead = true;
       invalidateStateReg(st, ins.dst);
+      st.isF32[ins.dst] = 1;
     } else if (isScalarizableVec2Op(ins) && ins.dst < R && ins.a + 1 < R) {
       VecInfo vi;
-      if (ins.imm32 == 0 && st.vec[ins.a] < 0 && st.vec[ins.a + 1] < 0) {
+      if (ins.imm32 == 0 && st.vec[ins.a] < 0 && st.vec[ins.a + 1] < 0 &&
+          st.isF32[ins.a] && st.isF32[ins.a + 1]) {
         vi.eligible = true;
         vi.kind = 0;
         vi.sx = resolveCopy(st, ins.a);
@@ -1381,7 +1421,8 @@ static bool runPassScalarizeVec2f(RawFn &fn, const HirFunction &hirFn, bool isV3
         vi.kind = ins.imm32;
         vi.lp = st.vec[ins.a];
         vi.rp = st.vec[ins.a + 1];
-      } else if (ins.imm32 == 11 && st.vec[ins.a] != -1 && st.vec[ins.a + 1] < 0) {
+      } else if (ins.imm32 == 11 && st.vec[ins.a] != -1 && st.vec[ins.a + 1] < 0 &&
+                 st.isF32[ins.a + 1]) {
         vi.eligible = true;
         vi.kind = 11;
         vi.lp = st.vec[ins.a];
@@ -1402,8 +1443,9 @@ static bool runPassScalarizeVec2f(RawFn &fn, const HirFunction &hirFn, bool isV3
       } else if (ins.op == OP_MACRO_BRANCH_LOOP &&
                  unpackMacroSub(ins.imm32) == MACRO_FUEL_INC_LT_BR_I32) {
         invalidateStateReg(st, ins.a);
-      } else if (opKillsRegOnNormalFlow(ins, ins.dst)) {
+      } else if (opKillsRegOnNormalFlow(ins, ins.dst) || opMayWriteMacroDst(ins)) {
         invalidateStateReg(st, ins.dst);
+        if (ins.dst < R && opProducesF32(ins)) st.isF32[ins.dst] = 1;
       }
     }
 
@@ -1688,7 +1730,7 @@ static bool runPassBasicBlockCopyProp(RawFn &fn) {
     } else if (ins.op == OP_MACRO_BRANCH_LOOP &&
                unpackMacroSub(ins.imm32) == MACRO_FUEL_INC_LT_BR_I32) {
       invalidateReg(ins.a);
-    } else if (opKillsRegOnNormalFlow(ins, ins.dst)) {
+    } else if (opKillsRegOnNormalFlow(ins, ins.dst) || opMayWriteMacroDst(ins)) {
       invalidateReg(ins.dst);
     }
     if (isBlockTerminator(ins.op)) copySrc.fill(0xFFFF);
