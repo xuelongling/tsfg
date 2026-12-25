@@ -112,12 +112,97 @@ pub inline fn writeRefKeepTag(vals: [*]u64, tags: [*]ValTag, dst: usize, tag: Va
     tags[dst] = tag;
 }
 
+pub inline fn readObjTypeIdFast(obj: *const gc_mod.GcObject) u64 {
+    @setRuntimeSafety(false);
+    const w0 = obj.id;
+    if ((w0 & gc_mod.COMPACT_OBJ_BIT) == 0) return obj.type_id;
+    if ((w0 & gc_mod.COMPACT8_OBJ_BIT) != 0) return obj.asCompact8Const().type_id;
+    return obj.asCompactConst().type_id;
+}
+
+/// Flushes VM inline bump-pointer nursery cursor, `young.items.len`, and fast allocation count
+/// back into `GenGc` and `VmInstance` before any GC, slow path, host call, or frame exit.
+pub inline fn flushVmNurseryCursor(self: *VmInstance, fs: *dispatch_fast.LoopFrameState) void {
+    @setRuntimeSafety(false);
+    if (fs.nursery_active) {
+        const gc = &self.rt.gc;
+        const base_addr = @intFromPtr(gc.nursery.cur_base.?);
+        const cur_off = fs.nursery_cur - base_addr;
+        gc.nursery.cursor = cur_off;
+        if (cur_off > gc.nursery_synced_cursor) {
+            const delta = cur_off - gc.nursery_synced_cursor;
+            gc.young_bytes +|= delta;
+            gc.stats.live_bytes +|= delta;
+        }
+        gc.nursery_synced_cursor = cur_off;
+        gc.young.items.len = fs.young_len;
+        gc.stats.young_count = fs.young_len;
+        fs.nursery_active = false;
+        fs.eff_nursery_limit = 0;
+    }
+    if (fs.fast_alloc_count != 0) {
+        self.alloc_counter += fs.fast_alloc_count;
+        fs.fast_alloc_count = 0;
+    }
+}
+
+/// Refreshes VM inline bump-pointer nursery cursor and clamped upper limit so a single
+/// `fs.nursery_cur + alloc_bytes <= fs.eff_nursery_limit` check guarantees chunk fit,
+/// `max_heap_bytes`, `young_gc_threshold`, `young.capacity`, and `young_gc_object_threshold`.
+pub inline fn refreshVmNurseryCursor(self: *VmInstance, fs: *dispatch_fast.LoopFrameState) void {
+    @setRuntimeSafety(false);
+    const gc = &self.rt.gc;
+    fs.major_marking_active = gc.major_marking_active;
+    if (self.hot_dispatch_hook != null or
+        self.code_version_epoch != 1 or
+        self.total_hot_patches != 0 or
+        fs.cur_mod != self.mod or
+        gc.gc_stress_mode or
+        self.limits.gc_stress_interval != 0 or
+        gc.major_marking_active or
+        gc.nursery.cur_base == null or
+        gc.max_heap_bytes < gc_mod.nursery_mod.NURSERY_MIN_CHUNK_BYTES or
+        gc.stats.live_bytes >= gc.max_heap_bytes or
+        gc.young_bytes >= gc.young_gc_threshold or
+        gc.young.items.len >= gc.young.capacity or
+        gc.young.items.len >= gc.young_gc_object_threshold)
+    {
+        fs.nursery_active = false;
+        fs.nursery_cur = 0;
+        fs.eff_nursery_limit = 0;
+        fs.young_len = gc.young.items.len;
+        return;
+    }
+    const base_addr = @intFromPtr(gc.nursery.cur_base.?);
+    const cur_addr = base_addr + gc.nursery.cursor;
+    const max_obj = gc.nursery.maxObjBytes(gc.max_heap_bytes);
+    if (max_obj < 16) {
+        fs.nursery_active = false;
+        fs.nursery_cur = 0;
+        fs.eff_nursery_limit = 0;
+        fs.young_len = gc.young.items.len;
+        return;
+    }
+    const rem_chunk = gc.nursery.cap -| gc.nursery.cursor;
+    const rem_heap = gc.max_heap_bytes - gc.stats.live_bytes;
+    const rem_ybytes = gc.young_gc_threshold - gc.young_bytes;
+    const rem_ycap = gc.young.capacity - gc.young.items.len;
+    const rem_yobj = gc.young_gc_object_threshold - gc.young.items.len;
+    const rem_slots_bytes = @min(rem_ycap, rem_yobj) *| 16;
+    const rem_bytes = @min(rem_chunk, @min(rem_heap, @min(rem_ybytes, rem_slots_bytes)));
+    fs.nursery_cur = cur_addr;
+    fs.eff_nursery_limit = cur_addr +| rem_bytes;
+    fs.young_ptr = gc.young.items.ptr;
+    fs.young_len = gc.young.items.len;
+    fs.nursery_active = true;
+}
+
 pub inline fn toTypedInline(vals: [*]u64, tags: [*]ValTag, slot: usize) TypedVal {
     @setRuntimeSafety(false);
     const tag = tags[slot];
     if (tag.isManagedRef()) {
         const p = ptrFromRaw(vals[slot]);
-        return .{ .tag = tag, .payload = if (p) |o| o.id else 0, .obj_ptr = p };
+        return .{ .tag = tag, .payload = if (p) |o| o.getExistingStableId() else 0, .obj_ptr = p };
     }
     return .{ .tag = tag, .payload = vals[slot], .obj_ptr = null };
 }
@@ -176,14 +261,10 @@ pub inline fn evalStrictEqRegs(vals: [*]u64, tags: [*]ValTag, a: usize, b: usize
         .string => blk: {
             const sl = ptrFromRaw(vals[a]) orelse break :blk false;
             const sr = ptrFromRaw(vals[b]) orelse break :blk false;
-            if (sl == sr) break :blk sl.kind == .string_obj;
-            break :blk sl.kind == .string_obj and sr.kind == .string_obj and rt_mod.stringEquals(sl, sr);
+            if (sl == sr) break :blk !sl.isCompact() and sl.kind == .string_obj;
+            break :blk !sl.isCompact() and !sr.isCompact() and sl.kind == .string_obj and sr.kind == .string_obj and rt_mod.stringEquals(sl, sr);
         },
-        .ref, .closure, .array, .span, .map, .set => blk: {
-            const lo = ptrFromRaw(vals[a]);
-            const ro = ptrFromRaw(vals[b]);
-            break :blk if (lo != null and ro != null) lo.?.id == ro.?.id else lo == ro;
-        },
+        .ref, .closure, .array, .span, .map, .set => vals[a] == vals[b],
         else => vals[a] == vals[b],
     };
     return if (is_ne) !eq else eq;
@@ -205,17 +286,11 @@ pub inline fn evalStrictEqLeaf(vals: [*]u64, tags: [*]ValTag, a: usize, b: usize
             if (raw_l == 0 or raw_r == 0) break :blk false;
             if (raw_l == raw_r) {
                 const sl = ptrFromRaw(raw_l).?;
-                break :blk sl.kind == .string_obj;
+                break :blk !sl.isCompact() and sl.kind == .string_obj;
             }
             return null;
         },
-        .ref, .closure, .array, .span, .map, .set => blk: {
-            const raw_l = vals[a];
-            const raw_r = vals[b];
-            if (raw_l == raw_r) break :blk true;
-            if (raw_l == 0 or raw_r == 0) break :blk false;
-            break :blk ptrFromRaw(raw_l).?.id == ptrFromRaw(raw_r).?.id;
-        },
+        .ref, .closure, .array, .span, .map, .set => vals[a] == vals[b],
         else => vals[a] == vals[b],
     };
     return if (is_ne) !eq else eq;
@@ -290,6 +365,7 @@ pub inline fn execFieldGetLeafFast(vals: [*]u64, tags: [*]ValTag, ins: Inst8) bo
     @setRuntimeSafety(false);
     if (!tags[ins.a].isManagedRef()) return false;
     const obj = ptrFromRaw(vals[ins.a]) orelse return false;
+    if (obj.isCompact()) return false;
     const fidx: usize = ins.b;
     if (obj.kind == .class_instance) {
         if (1 + 2 * fidx + 1 >= obj.scalars.len) {
@@ -327,6 +403,7 @@ pub inline fn execFieldSetLeafFast(gc: *gc_mod.GenGc, vals: [*]u64, tags: [*]Val
     @setRuntimeSafety(false);
     if (!tags[ins.a].isManagedRef()) return false;
     const obj = ptrFromRaw(vals[ins.a]) orelse return false;
+    if (obj.isCompact()) return false;
     const fidx: usize = ins.b;
     if (1 + 2 * fidx + 1 >= obj.scalars.len) return false;
     const val_tag = tags[ins.dst];
@@ -335,7 +412,7 @@ pub inline fn execFieldSetLeafFast(gc: *gc_mod.GenGc, vals: [*]u64, tags: [*]Val
         const child = ptrFromRaw(vals[ins.dst]);
         if (!canWriteEdgeLeaf(gc, obj, fidx, child)) return false;
         sp[1 + 2 * fidx] = @intFromEnum(val_tag);
-        sp[1 + 2 * fidx + 1] = if (child) |c| c.id else 0;
+        sp[1 + 2 * fidx + 1] = if (child) |c| c.getExistingStableId() else 0;
         obj.edges.ptr[fidx] = child;
         return true;
     }
@@ -352,12 +429,12 @@ pub inline fn execFieldSetLeafFast(gc: *gc_mod.GenGc, vals: [*]u64, tags: [*]Val
 fn resolveSpanBacking(raw_val: u64, req_mask: u64, idx_i: i32, out_arr: **gc_mod.GcObject, out_idx: *usize) bool {
     @setRuntimeSafety(false);
     const sp = ptrFromRaw(raw_val) orelse return false;
-    if (sp.kind != .span_obj or sp.scalars.len < 2 or (sp.scalars[1] & req_mask) != req_mask) return false;
+    if (sp.isCompact() or sp.kind != .span_obj or sp.scalars.len < 2 or (sp.scalars[1] & req_mask) != req_mask) return false;
     const sp_len: u32 = @truncate(sp.scalars[0] >> 32);
     if (idx_i < 0 or @as(u32, @intCast(idx_i)) >= sp_len) return false;
     const backing = sp.edges[0] orelse return false;
     const abs_idx: u32 = @as(u32, @truncate(sp.scalars[0])) + @as(u32, @intCast(idx_i));
-    if (backing.kind != .array_backing or abs_idx >= backing.aux_u32) return false;
+    if (backing.isCompact() or backing.kind != .array_backing or abs_idx >= backing.aux_u32) return false;
     out_arr.* = backing;
     out_idx.* = abs_idx;
     return true;
@@ -367,7 +444,7 @@ inline fn resolveArrayOrSpanLeaf(comptime require_mutable_span: bool, rtag: ValT
     @setRuntimeSafety(false);
     if (rtag == .array) {
         const obj = ptrFromRaw(raw_val) orelse return false;
-        if (obj.kind != .array_backing or idx_i < 0 or @as(u32, @intCast(idx_i)) >= obj.aux_u32) return false;
+        if (obj.isCompact() or obj.kind != .array_backing or idx_i < 0 or @as(u32, @intCast(idx_i)) >= obj.aux_u32) return false;
         out_arr.* = obj;
         out_idx.* = @intCast(idx_i);
         return true;
@@ -444,8 +521,8 @@ pub inline fn execArraySetIcLeaf(gc: *gc_mod.GenGc, array_ics: [*]const u8, ic_i
             if (vt.isManagedRef()) {
                 const vr = ptrFromRaw(vals[val_reg]);
                 if (!canWriteEdgeLeaf(gc, arr, idx, vr)) return false;
-                sp[2 * idx] = @as(u64, @intFromEnum(vt)) | ((if (vr) |c| @as(u64, c.aux_u32) else 0) << 32);
-                sp[2 * idx + 1] = if (vr) |c| c.id else 0;
+                sp[2 * idx] = @as(u64, @intFromEnum(vt)) | ((if (vr) |c| (if (c.isCompact()) @as(u64, 0) else @as(u64, c.aux_u32)) else 0) << 32);
+                sp[2 * idx + 1] = if (vr) |c| c.getExistingStableId() else 0;
                 arr.edges.ptr[idx] = vr;
                 return true;
             }
@@ -555,6 +632,7 @@ pub inline fn execSuperFieldGetIcArithLeaf(vals: [*]u64, tags: [*]ValTag, s16: P
     @setRuntimeSafety(false);
     if (!tags[s16.a].isManagedRef()) return false;
     const obj = ptrFromRaw(vals[s16.a]) orelse return false;
+    if (obj.isCompact()) return false;
     const fidx: usize = @intCast(s16.imm32);
     if (obj.kind != .class_instance or 1 + 2 * fidx + 1 >= obj.scalars.len) return false;
     const sp = objFixedScalarsConst(obj);
@@ -612,6 +690,7 @@ pub inline fn execSuperFieldIncIcLeaf(vals: [*]u64, tags: [*]ValTag, s16: Predec
     @setRuntimeSafety(false);
     if (!tags[s16.a].isManagedRef()) return false;
     const obj = ptrFromRaw(vals[s16.a]) orelse return false;
+    if (obj.isCompact()) return false;
     const fidx: usize = @intCast(s16.imm32);
     if (obj.kind != .class_instance or 1 + 2 * fidx + 1 >= obj.scalars.len) return false;
     const sp = objFixedScalarsMut(obj);
@@ -820,7 +899,7 @@ pub inline fn execArrayPushLeaf(gc: *gc_mod.GenGc, vals: [*]u64, tags: [*]ValTag
     @setRuntimeSafety(false);
     if (tags[ins.a] != .array) return false;
     const arr = ptrFromRaw(vals[ins.a]) orelse return false;
-    if (arr.kind != .array_backing or arr.aux_u32_2 != 0) return false;
+    if (arr.isCompact() or arr.kind != .array_backing or arr.aux_u32_2 != 0) return false;
     const len: usize = arr.aux_u32;
     const vt = tags[ins.b];
     const raw = vals[ins.b];
@@ -831,7 +910,7 @@ pub inline fn execArrayPushLeaf(gc: *gc_mod.GenGc, vals: [*]u64, tags: [*]ValTag
                 const child = ptrFromRaw(raw);
                 if (!canWriteEdgeLeaf(gc, arr, len, child)) return false;
                 arr.scalars.ptr[2 * len] = @intFromEnum(vt);
-                arr.scalars.ptr[2 * len + 1] = if (child) |c| c.id else 0;
+                arr.scalars.ptr[2 * len + 1] = if (child) |c| c.getExistingStableId() else 0;
                 arr.edges.ptr[len] = child;
             } else {
                 if (arr.edges.ptr[len] != null) {
@@ -1070,7 +1149,7 @@ pub fn execArrayGetFull(self: *VmInstance, array_ics_opt: ?[*]u8, ic_idx: u32, v
     var idx: usize = undefined;
     if (rtag == .array) {
         const obj = ptrFromRaw(vals[recv_reg]) orelse return false;
-        if (obj.kind != .array_backing or idx_i < 0 or @as(u32, @intCast(idx_i)) >= obj.aux_u32) return false;
+        if (obj.isCompact() or obj.kind != .array_backing or idx_i < 0 or @as(u32, @intCast(idx_i)) >= obj.aux_u32) return false;
         arr = obj;
         idx = @intCast(idx_i);
         if (array_ics_opt) |ics| {
@@ -1078,12 +1157,12 @@ pub fn execArrayGetFull(self: *VmInstance, array_ics_opt: ?[*]u8, ic_idx: u32, v
         }
     } else if (rtag == .span) {
         const obj = ptrFromRaw(vals[recv_reg]) orelse return false;
-        if (obj.kind != .span_obj or obj.scalars.len < 2 or (obj.scalars[1] & 1) == 0) return false;
+        if (obj.isCompact() or obj.kind != .span_obj or obj.scalars.len < 2 or (obj.scalars[1] & 1) == 0) return false;
         const sp_len: u32 = @truncate(obj.scalars[0] >> 32);
         if (idx_i < 0 or @as(u32, @intCast(idx_i)) >= sp_len) return false;
         arr = obj.edges[0] orelse return false;
         const abs_idx: u32 = @as(u32, @truncate(obj.scalars[0])) + @as(u32, @intCast(idx_i));
-        if (arr.kind != .array_backing or abs_idx >= arr.aux_u32) return false;
+        if (arr.isCompact() or arr.kind != .array_backing or abs_idx >= arr.aux_u32) return false;
         idx = abs_idx;
         if (array_ics_opt) |ics| {
             if (arr.aux_u64 <= 12) ics[ic_idx] = @truncate(arr.aux_u64);
@@ -1172,8 +1251,8 @@ inline fn writeArrayBackingElem(self: *VmInstance, arr: *gc_mod.GcObject, idx: u
     }
     if (val_tag.isManagedRef()) {
         const val_ref = ptrFromRaw(val_raw);
-        arr.scalars[2 * idx] = @as(u64, @intFromEnum(val_tag)) | ((if (val_ref) |c| @as(u64, c.aux_u32) else 0) << 32);
-        arr.scalars[2 * idx + 1] = if (val_ref) |c| c.id else 0;
+        arr.scalars[2 * idx] = @as(u64, @intFromEnum(val_tag)) | ((if (val_ref) |c| (if (c.isCompact()) @as(u64, 0) else @as(u64, c.aux_u32)) else 0) << 32);
+        arr.scalars[2 * idx + 1] = if (val_ref) |c| c.getExistingStableId() else 0;
         if (!self.rt.gc.writeEdgeFast(arr, idx, val_ref)) return false;
     } else {
         arr.scalars[2 * idx] = @intFromEnum(val_tag);
@@ -1186,13 +1265,13 @@ inline fn writeArrayBackingElem(self: *VmInstance, arr: *gc_mod.GcObject, idx: u
 pub fn execSpanSetFast(self: *VmInstance, vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) bool {
     if (tags[ins.a] != .span) return false;
     const sp = ptrFromRaw(vals[ins.a]) orelse return false;
-    if (sp.kind != .span_obj or sp.scalars.len < 2 or (sp.scalars[1] & 3) != 3) return false;
+    if (sp.isCompact() or sp.kind != .span_obj or sp.scalars.len < 2 or (sp.scalars[1] & 3) != 3) return false;
     const idx_i = rI32(vals, ins.b);
     const sp_len: u32 = @truncate(sp.scalars[0] >> 32);
     if (idx_i < 0 or @as(u32, @intCast(idx_i)) >= sp_len) return false;
     const arr = sp.edges[0] orelse return false;
     const abs_idx: u32 = @as(u32, @truncate(sp.scalars[0])) + @as(u32, @intCast(idx_i));
-    if (arr.kind != .array_backing or abs_idx >= arr.aux_u32) return false;
+    if (arr.isCompact() or arr.kind != .array_backing or abs_idx >= arr.aux_u32) return false;
     return writeArrayBackingElem(self, arr, abs_idx, tags[ins.dst], vals[ins.dst]);
 }
 
@@ -1209,10 +1288,10 @@ pub fn execArraySetFull(self: *VmInstance, array_ics_opt: ?[*]u8, ic_idx: u32, v
     }
     if (rtag == .span) {
         if (ptrFromRaw(vals[ins.a])) |sp| {
-            if (sp.kind == .span_obj and sp.edges.len > 0) {
+            if (!sp.isCompact() and sp.kind == .span_obj and sp.edges.len > 0) {
                 if (sp.edges[0]) |backing| {
                     if (array_ics_opt) |ics| {
-                        if (backing.kind == .array_backing and backing.aux_u64 <= 12) ics[ic_idx] = @truncate(backing.aux_u64);
+                        if (!backing.isCompact() and backing.kind == .array_backing and backing.aux_u64 <= 12) ics[ic_idx] = @truncate(backing.aux_u64);
                     }
                 }
             }
@@ -1222,7 +1301,7 @@ pub fn execArraySetFull(self: *VmInstance, array_ics_opt: ?[*]u8, ic_idx: u32, v
     if (rtag != .array) return false;
     const arr = ptrFromRaw(vals[ins.a]) orelse return false;
     const idx_i = rI32(vals, ins.b);
-    if (arr.kind != .array_backing or idx_i < 0 or @as(u32, @intCast(idx_i)) >= arr.aux_u32) return false;
+    if (arr.isCompact() or arr.kind != .array_backing or idx_i < 0 or @as(u32, @intCast(idx_i)) >= arr.aux_u32) return false;
     if (array_ics_opt) |ics| {
         if (arr.aux_u64 <= 12) ics[ic_idx] = @truncate(arr.aux_u64);
     }
@@ -1541,6 +1620,7 @@ pub inline fn execMacroVecMathFast(vals: [*]u64, tags: [*]ValTag, ins: Predecode
 }
 
 inline fn readObjScalarFast(obj: *gc_mod.GcObject, fidx: usize) ?TypedVal {
+    if (obj.isCompact()) return null;
     if (1 + 2 * fidx + 1 >= obj.scalars.len) return TypedVal.undef();
     const sp: [*]const u64 = if (obj.kind == .class_instance) objFixedScalarsConst(obj) else obj.scalars.ptr;
     const raw_tag: u8 = @truncate(sp[1 + 2 * fidx]);
@@ -1553,6 +1633,7 @@ pub inline fn execMacroFieldIcFast(self: *VmInstance, vals: [*]u64, tags: [*]Val
     @setRuntimeSafety(false);
     if (!tags[ins.a].isManagedRef()) return false;
     const obj = ptrFromRaw(vals[ins.a]) orelse return false;
+    if (obj.isCompact()) return false;
     const sub: bc.MacroFieldIc = @enumFromInt(bc.unpackMacroSub(ins.imm32));
     switch (sub) {
         .field_get_i32_add => {
@@ -1621,7 +1702,7 @@ inline fn readMacroContainerScalarFast(self: *VmInstance, vals: [*]u64, tags: [*
     const rtag = tags[recv_reg];
     if (rtag == .array) {
         const arr = ptrFromRaw(vals[recv_reg]) orelse return null;
-        if (arr.kind != .array_backing or idx_u32 >= arr.aux_u32) return null;
+        if (arr.isCompact() or arr.kind != .array_backing or idx_u32 >= arr.aux_u32) return null;
         const idx: usize = idx_u32;
         const kind = arr.aux_u64;
         if (kind != 0) {
@@ -1647,12 +1728,12 @@ inline fn readMacroContainerScalarFast(self: *VmInstance, vals: [*]u64, tags: [*
     }
     if (rtag == .span) {
         const sp = ptrFromRaw(vals[recv_reg]) orelse return null;
-        if (sp.kind != .span_obj or sp.scalars.len < 2 or (sp.scalars[1] & 1) == 0) return null;
+        if (sp.isCompact() or sp.kind != .span_obj or sp.scalars.len < 2 or (sp.scalars[1] & 1) == 0) return null;
         const sp_len: u32 = @truncate(sp.scalars[0] >> 32);
         if (idx_u32 >= sp_len) return null;
         const arr = sp.edges[0] orelse return null;
         const abs_idx: usize = @as(u32, @truncate(sp.scalars[0])) + idx_u32;
-        if (arr.kind != .array_backing or abs_idx >= arr.aux_u32) return null;
+        if (arr.isCompact() or arr.kind != .array_backing or abs_idx >= arr.aux_u32) return null;
         const kind = arr.aux_u64;
         if (kind != 0) {
             return switch (kind) {
@@ -1741,16 +1822,16 @@ pub fn execMacroArraySpanFast(self: *VmInstance, vals: [*]u64, tags: [*]ValTag, 
             const rtag = tags[ins.a];
             if (rtag == .array) {
                 const arr = ptrFromRaw(vals[ins.a]) orelse return false;
-                if (arr.kind != .array_backing or arr.aux_u32_2 > 0 or idx_u32 >= arr.aux_u32) return false;
+                if (arr.isCompact() or arr.kind != .array_backing or arr.aux_u32_2 > 0 or idx_u32 >= arr.aux_u32) return false;
                 if (!writeArrayBackingElem(self, arr, idx_u32, .i32, next_bits)) return false;
             } else if (rtag == .span) {
                 const sp = ptrFromRaw(vals[ins.a]) orelse return false;
-                if (sp.kind != .span_obj or sp.scalars.len < 2 or (sp.scalars[1] & 3) != 3) return false;
+                if (sp.isCompact() or sp.kind != .span_obj or sp.scalars.len < 2 or (sp.scalars[1] & 3) != 3) return false;
                 const sp_len: u32 = @truncate(sp.scalars[0] >> 32);
                 if (idx_u32 >= sp_len) return false;
                 const arr = sp.edges[0] orelse return false;
                 const abs_idx: usize = @as(u32, @truncate(sp.scalars[0])) + idx_u32;
-                if (arr.kind != .array_backing or abs_idx >= arr.aux_u32) return false;
+                if (arr.isCompact() or arr.kind != .array_backing or abs_idx >= arr.aux_u32) return false;
                 if (!writeArrayBackingElem(self, arr, abs_idx, .i32, next_bits)) return false;
             } else if (rtag == .scratch_span) {
                 self.rt.activeArena().scratchHandleSet(vals[ins.a], idx_u32, rt_mod.TsfgVal.fromI32(next_v)) catch return false;
@@ -1772,7 +1853,7 @@ pub fn execMacroArraySpanFast(self: *VmInstance, vals: [*]u64, tags: [*]ValTag, 
 pub fn execMapGetFast(gc: *const gc_mod.GenGc, vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) bool {
     if (tags[ins.a] != .map) return false;
     const m = ptrFromRaw(vals[ins.a]) orelse return false;
-    if (m.kind != .map_obj) return false;
+    if (m.isCompact() or m.kind != .map_obj) return false;
     const ktag = tags[ins.b];
     const tv: rt_mod.TsfgVal = if (ktag == .i32)
         (rt_mod.R06Runtime.mapGetI32(m, rI32(vals, ins.b)) catch return false)
@@ -1792,7 +1873,7 @@ pub fn execMapGetFast(gc: *const gc_mod.GenGc, vals: [*]u64, tags: [*]ValTag, in
 pub fn execMapHasFast(gc: *const gc_mod.GenGc, vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) bool {
     if (tags[ins.a] != .map) return false;
     const m = ptrFromRaw(vals[ins.a]) orelse return false;
-    if (m.kind != .map_obj) return false;
+    if (m.isCompact() or m.kind != .map_obj) return false;
     const ktag = tags[ins.b];
     const found: bool = if (ktag == .i32)
         (rt_mod.R06Runtime.mapHasI32(m, rI32(vals, ins.b)) catch return false)
@@ -1807,7 +1888,7 @@ pub fn execMapHasFast(gc: *const gc_mod.GenGc, vals: [*]u64, tags: [*]ValTag, in
 pub fn execSetHasFast(gc: *const gc_mod.GenGc, vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) bool {
     if (tags[ins.a] != .set) return false;
     const s = ptrFromRaw(vals[ins.a]) orelse return false;
-    if (s.kind != .set_obj) return false;
+    if (s.isCompact() or s.kind != .set_obj) return false;
     const ktag = tags[ins.b];
     const found: bool = if (ktag == .i32)
         (rt_mod.R06Runtime.setHasI32(s, rI32(vals, ins.b)) catch return false)
@@ -1825,7 +1906,7 @@ pub fn execStrConcatFast(self: *VmInstance, vals: [*]u64, tags: [*]ValTag, cur_p
     if (tags[ins.a] != .string or tags[ins.b] != .string) return false;
     const sa = ptrFromRaw(vals[ins.a]) orelse return false;
     const sb = ptrFromRaw(vals[ins.b]) orelse return false;
-    if (sa.kind != .string_obj or sb.kind != .string_obj) return false;
+    if (sa.isCompact() or sb.isCompact() or sa.kind != .string_obj or sb.kind != .string_obj) return false;
     if ((sa.bytes.len == sa.aux_u32 or sa.aux_u32_2 == 1) and (sb.bytes.len == sb.aux_u32 or sb.aux_u32_2 == 1)) {
         const out_len = sa.bytes.len + sb.bytes.len;
         if (self.rt.gc.allocNurseryFullFast(0, .string_obj, 0, 0, out_len)) |out_obj| {
@@ -1854,7 +1935,7 @@ pub fn execStrSliceFast(self: *VmInstance, vals: [*]u64, tags: [*]ValTag, cur_pu
     if (cur_pure or !cur_mask.isSet(ins.dst) or self.limits.gc_stress_interval != 0 or self.rt.gc.gc_stress_mode or ins.imm32 < 0) return false;
     if (tags[ins.a] != .string) return false;
     const s0 = ptrFromRaw(vals[ins.a]) orelse return false;
-    if (s0.kind != .string_obj) return false;
+    if (s0.isCompact() or s0.kind != .string_obj) return false;
     const st_i = rI32(vals, ins.b);
     const en_i = rI32(vals, @intCast(ins.imm32));
     if (s0.bytes.len == s0.aux_u32) {
@@ -2084,19 +2165,19 @@ pub fn execSuperSpanGetAddFull(array_ics_opt: ?[*]u8, vals: [*]u64, tags: [*]Val
     var arr: *const gc_mod.GcObject = undefined;
     var idx: usize = undefined;
     if (rtag == .array) {
-        if (obj.kind != .array_backing or idx_i < 0 or @as(u32, @intCast(idx_i)) >= obj.aux_u32) return false;
+        if (obj.isCompact() or obj.kind != .array_backing or idx_i < 0 or @as(u32, @intCast(idx_i)) >= obj.aux_u32) return false;
         arr = obj;
         idx = @intCast(idx_i);
         if (array_ics_opt) |ics| {
             if (arr.aux_u64 <= 11) ics[ins.extra >> 16] = @truncate(arr.aux_u64);
         }
     } else if (rtag == .span) {
-        if (obj.kind != .span_obj or obj.scalars.len < 2 or (obj.scalars[1] & 1) == 0) return false;
+        if (obj.isCompact() or obj.kind != .span_obj or obj.scalars.len < 2 or (obj.scalars[1] & 1) == 0) return false;
         const sp_len: u32 = @truncate(obj.scalars[0] >> 32);
         if (idx_i < 0 or @as(u32, @intCast(idx_i)) >= sp_len) return false;
         arr = obj.edges[0] orelse return false;
         const abs_idx: u32 = @as(u32, @truncate(obj.scalars[0])) + @as(u32, @intCast(idx_i));
-        if (arr.kind != .array_backing or abs_idx >= arr.aux_u32) return false;
+        if (arr.isCompact() or arr.kind != .array_backing or abs_idx >= arr.aux_u32) return false;
         idx = abs_idx;
         if (array_ics_opt) |ics| {
             if (arr.aux_u64 <= 11) ics[ins.extra >> 16] = @truncate(arr.aux_u64);
@@ -2228,6 +2309,7 @@ pub fn execEcsColSetFast(self: *VmInstance, vals: [*]u64, ins: PredecodedInst) b
 pub fn execSuperFieldGetIcArithFull(vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) bool {
     if (!tags[ins.a].isManagedRef()) return false;
     const obj = ptrFromRaw(vals[ins.a]) orelse return false;
+    if (obj.isCompact()) return false;
     const fidx: usize = @intCast(ins.imm32);
     var ftag: ValTag = .@"undefined";
     var fraw: u64 = 0;
@@ -2251,6 +2333,7 @@ pub fn execSuperFieldGetIcArithFull(vals: [*]u64, tags: [*]ValTag, ins: Predecod
 pub fn execSuperFieldIncIcFull(self: *VmInstance, vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) bool {
     if (!tags[ins.a].isManagedRef()) return false;
     const obj = ptrFromRaw(vals[ins.a]) orelse return false;
+    if (obj.isCompact()) return false;
     const fidx: usize = @intCast(ins.imm32);
     if (1 + 2 * fidx + 1 >= obj.scalars.len) return false;
     const rt: u8 = @truncate(obj.scalars[1 + 2 * fidx]);
@@ -2561,7 +2644,7 @@ pub fn execArrayNewFast(self: *VmInstance, vals: [*]u64, tags: [*]ValTag, cur_pu
 pub fn execArrayPushFast(self: *VmInstance, vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) bool {
     if (tags[ins.a] != .array) return false;
     const arr = ptrFromRaw(vals[ins.a]) orelse return false;
-    if (arr.kind != .array_backing or arr.aux_u32_2 != 0) return false;
+    if (arr.isCompact() or arr.kind != .array_backing or arr.aux_u32_2 != 0) return false;
     const len: usize = arr.aux_u32;
     const kind = arr.aux_u64;
     if (kind == 12) {
@@ -2582,7 +2665,7 @@ pub fn execArrayPushFast(self: *VmInstance, vals: [*]u64, tags: [*]ValTag, ins: 
 pub fn execArrayPopFast(self: *VmInstance, vals: [*]u64, tags: [*]ValTag, cur_pure: bool, cur_mask: *const RefBitSet, ins: PredecodedInst) bool {
     if (tags[ins.a] != .array) return false;
     const arr = ptrFromRaw(vals[ins.a]) orelse return false;
-    if (arr.kind != .array_backing or arr.aux_u32_2 != 0 or arr.aux_u32 == 0) return false;
+    if (arr.isCompact() or arr.kind != .array_backing or arr.aux_u32_2 != 0 or arr.aux_u32 == 0) return false;
     const last: usize = arr.aux_u32 - 1;
     const kind = arr.aux_u64;
     if (kind == 12) {
@@ -2708,10 +2791,10 @@ pub fn execEnvGetFast(vals: [*]u64, tags: [*]ValTag, cur_pure: bool, cur_mask: *
     var cur = ptrFromRaw(vals[ins.a]) orelse return false;
     var d: u16 = 0;
     while (d < ins.b) : (d += 1) {
-        if (cur.kind != .closure_env or cur.edges.len == 0) return false;
+        if (cur.isCompact() or cur.kind != .closure_env or cur.edges.len == 0) return false;
         cur = cur.edges[0] orelse return false;
     }
-    if (cur.kind != .closure_env) return false;
+    if (cur.isCompact() or cur.kind != .closure_env) return false;
     if (ins.imm32 == -1) {
         if (cur_pure or !cur_mask.isSet(ins.dst)) return false;
         vals[ins.dst] = @intFromPtr(cur);
@@ -2737,17 +2820,17 @@ pub fn execEnvSetFast(self: *VmInstance, vals: [*]u64, tags: [*]ValTag, ins: Pre
     var cur = ptrFromRaw(vals[ins.a]) orelse return false;
     var d: u16 = 0;
     while (d < ins.b) : (d += 1) {
-        if (cur.kind != .closure_env or cur.edges.len == 0) return false;
+        if (cur.isCompact() or cur.kind != .closure_env or cur.edges.len == 0) return false;
         cur = cur.edges[0] orelse return false;
     }
-    if (cur.kind != .closure_env) return false;
+    if (cur.isCompact() or cur.kind != .closure_env) return false;
     const slot: usize = @intCast(ins.imm32);
     if (slot >= cur.aux_u32 or 1 + slot >= cur.edges.len or 2 * slot + 1 >= cur.scalars.len) return false;
     const vt = tags[ins.dst];
     if (vt.isManagedRef()) {
         const child = ptrFromRaw(vals[ins.dst]);
         cur.scalars[2 * slot] = @intFromEnum(vt);
-        cur.scalars[2 * slot + 1] = if (child) |c| c.id else 0;
+        cur.scalars[2 * slot + 1] = if (child) |c| c.getExistingStableId() else 0;
         self.rt.gc.writeEdge(cur, 1 + slot, child) catch return false;
     } else {
         cur.scalars[2 * slot] = @intFromEnum(vt);
@@ -2769,13 +2852,13 @@ pub inline fn popCalleeFrame(
     mask: *const RefBitSet,
     is_pure: bool,
 ) VmCallFrame {
-    if (!is_pure) {
-        VmRegFile.clearFrameRefsOnExit(.{ .scalars = vals, .tags = tags, .len = reg_count, .may_hold_ref = mask, .is_pure_scalar = false });
-    }
     const popped_af = self.reg_file.frames.pop().?;
     if (popped_af.inline_mask_idx != 0xFFFF) self.reg_file.popInlineMask(popped_af.inline_mask_idx);
     self.call_frames.sp -= 1;
     const cf = self.call_frames.frames[self.call_frames.sp];
+    if (cf.was_overlapped and !is_pure) {
+        VmRegFile.clearFrameRefsOnExit(.{ .scalars = vals, .tags = tags, .len = reg_count, .may_hold_ref = mask, .is_pure_scalar = false });
+    }
     self.reg_file.sp = cf.callee_sp_restore;
     if (self.active_byte_views.items.len > cf.callee_byte_view_mark) self.releaseFrameByteViews(cf.callee_byte_view_mark);
     if (self.active_borrows.items.len > cf.callee_borrow_mark) self.releaseFrameBorrows(cf.callee_borrow_mark);

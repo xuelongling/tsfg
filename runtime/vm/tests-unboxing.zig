@@ -915,3 +915,442 @@ test "R11 Pillar 3: VM OP_ARRAY_NEW imm32=12 fast path + moving GC & small-heap 
         try std.testing.expectEqual(@as(i32, 100), out.value.asI32());
     }
 }
+
+test "Wave V1 CompactObj8: alloc, @value flags 0x20, fields, clone, strict_eq, promotion, Moving-GC, gc-stress & alloc_counter" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 4 * 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    // Type 1: class Node { val: i32, next: Node? } -> CompactObj8 (1 scalar, 1 edge, 24 B)
+    // Type 2: value Pair { a: i32, b: f64 } -> CompactObj8 with is_value_box (0x20)
+    // Fn 0 (testAll(iters)): exercises new_obj, field_set/get, strict_eq (false for distinct id29==0),
+    //   promotion across gc_safepoints, old->young write barrier, clone of old CompactObj8, and @value box.
+    const ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, // 0
+        .{ .op = .new_obj, .dst = 1, .a = 1, .b = 1, .imm32 = 1 }, // 1: head (CompactObj8 class)
+        .{ .op = .const_i32, .dst = 2, .imm32 = 11 }, // 2
+        .{ .op = .field_set, .a = 1, .b = 0, .dst = 2, .imm32 = 0 }, // 3: head.val = 11
+        .{ .op = .const_null, .dst = 3 }, // 4
+        .{ .op = .field_set, .a = 1, .b = 1, .dst = 3, .imm32 = 1 }, // 5: head.next = null
+        .{ .op = .new_obj, .dst = 4, .a = 1, .b = 1, .imm32 = 1 }, // 6: other (same type, id29==0)
+        .{ .op = .const_i32, .dst = 2, .imm32 = 11 }, // 7
+        .{ .op = .field_set, .a = 4, .b = 0, .dst = 2, .imm32 = 0 }, // 8: other.val = 11
+        .{ .op = .field_set, .a = 4, .b = 1, .dst = 3, .imm32 = 10 }, // 9: other.next = null
+        .{ .op = .strict_eq, .dst = 5, .a = 1, .b = 4, .imm32 = 0 }, // 10: head === other MUST be false!
+        .{ .op = .cond_br, .a = 5, .imm32 = 43 }, // 11 -> return -1 if equal
+        .{ .op = .strict_eq, .dst = 5, .a = 1, .b = 1, .imm32 = 0 }, // 12: head === head MUST be true
+        .{ .op = .bool_not, .dst = 5, .a = 5 }, // 13
+        .{ .op = .cond_br, .a = 5, .imm32 = 43 }, // 14 -> return -1
+        // Allocate @value Pair (flags bit 0x20)
+        .{ .op = .new_obj, .dst = 6, .a = 2, .b = 0, .imm32 = 2 }, // 15: pair
+        .{ .op = .const_i32, .dst = 2, .imm32 = 7 }, // 16
+        .{ .op = .field_set, .a = 6, .b = 0, .dst = 2, .imm32 = 2 }, // 17: pair.a = 7
+        .{ .op = .const_f64, .dst = 7, .imm32 = 0 }, // 18: 3.5
+        .{ .op = .field_set, .a = 6, .b = 1, .dst = 7, .imm32 = 3 }, // 19: pair.b = 3.5
+        // Promote head & pair via `iters` minor GCs (promotion_age = 2)
+        .{ .op = .const_i32, .dst = 8, .imm32 = 0 }, // 20: i = 0
+        .{ .op = .fuel, .a = 2 }, // 21: loop header
+        .{ .op = .lt_i32, .dst = 5, .a = 8, .b = 0 }, // 22
+        .{ .op = .bool_not, .dst = 5, .a = 5 }, // 23
+        .{ .op = .cond_br, .a = 5, .imm32 = 29 }, // 24 -> exit
+        .{ .op = .gc_safepoint }, // 25
+        .{ .op = .const_i32, .dst = 9, .imm32 = 1 }, // 26
+        .{ .op = .add_i32, .dst = 8, .a = 8, .b = 9 }, // 27
+        .{ .op = .br, .imm32 = 21 }, // 28
+        .{ .op = .new_obj, .dst = 10, .a = 1, .b = 1, .imm32 = 1 }, // 29: young child
+        .{ .op = .const_i32, .dst = 2, .imm32 = 30 }, // 30
+        .{ .op = .field_set, .a = 10, .b = 0, .dst = 2, .imm32 = 4 }, // 31: child.val = 30
+        .{ .op = .field_set, .a = 10, .b = 1, .dst = 3, .imm32 = 11 }, // 32: child.next = null
+        .{ .op = .field_set, .a = 1, .b = 1, .dst = 10, .imm32 = 5 }, // 33: old head.next = young child (write barrier!)
+        .{ .op = .gc_safepoint }, // 34: must retain young child via remembered set!
+        .{ .op = .clone_obj, .dst = 11, .a = 1 }, // 35: clone old head -> fresh young CompactObj8
+        .{ .op = .field_get, .dst = 12, .a = 11, .b = 0, .imm32 = 6 }, // 36: cloned.val (11)
+        .{ .op = .field_get, .dst = 13, .a = 11, .b = 1, .imm32 = 7 }, // 37: cloned.next (child)
+        .{ .op = .field_get, .dst = 14, .a = 13, .b = 0, .imm32 = 8 }, // 38: child.val (30)
+        .{ .op = .field_get, .dst = 15, .a = 6, .b = 0, .imm32 = 9 }, // 39: pair.a (7)
+        .{ .op = .add_i32, .dst = 12, .a = 12, .b = 14 }, // 40: 41
+        .{ .op = .add_i32, .dst = 12, .a = 12, .b = 15 }, // 41: 48
+        .{ .op = .ret, .a = 12 }, // 42
+        .{ .op = .const_i32, .dst = 12, .imm32 = -1 }, // 43
+        .{ .op = .ret, .a = 12 }, // 44
+    };
+    const fixed_ops = ops;
+
+    // Fn 1 (makeOldClone): returns a fresh clone of a promoted CompactObj8 so Zig inspects headers
+    const fn1_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .new_obj, .dst = 0, .a = 1, .b = 1, .imm32 = 1 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 99 },
+        .{ .op = .field_set, .a = 0, .b = 0, .dst = 1, .imm32 = 0 },
+        .{ .op = .const_null, .dst = 3 },
+        .{ .op = .field_set, .a = 0, .b = 1, .dst = 3, .imm32 = 12 },
+        .{ .op = .gc_safepoint },
+        .{ .op = .gc_safepoint },
+        .{ .op = .gc_safepoint },
+        .{ .op = .clone_obj, .dst = 2, .a = 0 },
+        .{ .op = .ret, .a = 2 },
+    };
+    // Fn 2 (makeValueBox): returns a @value Pair (CompactObj8 with flags bit 0x20)
+    const fn2_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .new_obj, .dst = 0, .a = 2, .b = 0, .imm32 = 2 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 7 },
+        .{ .op = .field_set, .a = 0, .b = 0, .dst = 1, .imm32 = 0 },
+        .{ .op = .const_f64, .dst = 2, .imm32 = 0 },
+        .{ .op = .field_set, .a = 0, .b = 1, .dst = 2, .imm32 = 1 },
+        .{ .op = .ret, .a = 0 },
+    };
+
+    const mod_bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = [_]u8{0x71} ** 32,
+        .abi_hash = [_]u8{0x01} ** 32,
+        .static_schema_hash = [_]u8{0x02} ** 32,
+        .const_pool_f64 = &.{@bitCast(@as(f64, 3.5))},
+        .type_table = &.{
+            .{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 1, .ref_fields = 1, .vtable_fn_indices = &.{} },
+            .{ .numeric_type_id = 2, .kind = .value, .scalar_fields = 2, .ref_fields = 0, .vtable_fn_indices = &.{} },
+        },
+        .functions = &.{
+            .{ .function_id = makeFnId(110), .param_count = 1, .reg_count = 16, .ops = &fixed_ops },
+            .{ .function_id = makeFnId(111), .param_count = 0, .reg_count = 4, .ops = &fn1_ops },
+            .{ .function_id = makeFnId(112), .param_count = 0, .reg_count = 4, .ops = &fn2_ops },
+        },
+    });
+    defer alloc.free(mod_bytes);
+
+    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, [_]u8{0x01} ** 32);
+    defer mod.deinit();
+
+    const d1 = mod.findCompactClassDesc(1) orelse return error.TestUnexpectedResult;
+    const d2 = mod.findCompactClassDesc(2) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(d1.eligible and !d1.is_value_box and d1.alloc_bytes == 24);
+    try std.testing.expect(d2.eligible and d2.is_value_box and (d2.header_word & 0x20_0000) != 0);
+
+    // Run normal fast path, gc_stress_interval=1, gc_stress_mode=true, and unfused baseline
+    for ([_]struct { super: bool, stress_int: u32, stress_mode: bool }{
+        .{ .super = true, .stress_int = 0, .stress_mode = false },
+        .{ .super = true, .stress_int = 1, .stress_mode = false },
+        .{ .super = true, .stress_int = 0, .stress_mode = true },
+        .{ .super = false, .stress_int = 0, .stress_mode = false },
+    }) |cfg| {
+        rt.gc.gc_stress_mode = cfg.stress_mode;
+        defer rt.gc.gc_stress_mode = false;
+        const promoted_before = rt.gc.stats.objects_promoted;
+        const inst = try VmInstance.create(rt, &mod, &rt.capabilities, .{
+            .semantic_fuel = 10000,
+            .use_superinstructions = cfg.super,
+            .gc_stress_interval = cfg.stress_int,
+        });
+        defer inst.destroy();
+        const rv = inst.execFunction(0, &.{TypedVal.fromI32(4)});
+        try std.testing.expect(!inst.failed);
+        try std.testing.expectEqual(@as(i32, 48), rv.asI32());
+        const expected_cnt: u64 = if (cfg.super) 10 else 9; // non-compact clone_obj skips maybeGcSafepointAt
+        try std.testing.expectEqual(expected_cnt, inst.alloc_counter);
+        if (cfg.super) {
+            try std.testing.expect(rt.gc.stats.objects_promoted > promoted_before);
+        }
+    }
+
+    // Verify clone of old CompactObj8 has fresh young header (no id29, no fwd bit, no old bit)
+    const inst_c = try VmInstance.create(rt, &mod, &rt.capabilities, .{ .semantic_fuel = 10000 });
+    defer inst_c.destroy();
+    const cloned = inst_c.execFunction(1, &.{});
+    try std.testing.expect(!inst_c.failed);
+    const c_obj = cloned.obj_ptr.?;
+    try std.testing.expect(c_obj.isCompact8());
+    const c8 = c_obj.asCompact8Const();
+    try std.testing.expectEqual(gc_mod.Generation.young, c8.getGeneration());
+    try std.testing.expectEqual(@as(u32, 0), c8.getInlineId29());
+    try std.testing.expect(!c8.isForwarded());
+    try std.testing.expectEqual(@as(u64, 99), c8.getScalarsConst()[0]);
+
+    // Verify @value box CompactObj8 preserves flags bit 0x20
+    const vbox = inst_c.execFunction(2, &.{});
+    try std.testing.expect(!inst_c.failed);
+    try std.testing.expect(vbox.obj_ptr.?.isCompact8());
+    try std.testing.expect(vbox.obj_ptr.?.asCompact8Const().isValueBox());
+}
+
+test "Wave V1 Pitfall B/C: mark_init, mark_uninit disqualifies CompactObj8, hot_dispatch_hook forces GcObject" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 2 * 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    // Type 1: clean -> CompactObj8, targeted by mark_init (must be no-op!)
+    // Type 2: targeted by mark_uninit -> disqualified -> GcObject, mark_uninit/mark_init/check_init run cleanly
+    const fn0_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .new_obj, .dst = 0, .a = 1, .b = 0, .imm32 = 1 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 55 },
+        .{ .op = .field_set, .a = 0, .b = 0, .dst = 1, .imm32 = 0 },
+        .{ .op = .mark_init, .a = 0 },
+        .{ .op = .ret, .a = 0 },
+    };
+    const fn1_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .new_obj, .dst = 0, .a = 1, .b = 0, .imm32 = 2 },
+        .{ .op = .mark_uninit, .a = 0 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 66 },
+        .{ .op = .field_set, .a = 0, .b = 0, .dst = 1, .imm32 = 1 },
+        .{ .op = .mark_init, .a = 0 },
+        .{ .op = .check_init, .a = 0 },
+        .{ .op = .ret, .a = 0 },
+    };
+
+    const mod_bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = [_]u8{0x72} ** 32,
+        .abi_hash = [_]u8{0x01} ** 32,
+        .static_schema_hash = [_]u8{0x02} ** 32,
+        .type_table = &.{
+            .{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 1, .ref_fields = 0, .vtable_fn_indices = &.{} },
+            .{ .numeric_type_id = 2, .kind = .class, .scalar_fields = 1, .ref_fields = 0, .vtable_fn_indices = &.{} },
+        },
+        .functions = &.{
+            .{ .function_id = makeFnId(120), .param_count = 0, .reg_count = 3, .ops = &fn0_ops },
+            .{ .function_id = makeFnId(121), .param_count = 0, .reg_count = 3, .ops = &fn1_ops },
+        },
+    });
+    defer alloc.free(mod_bytes);
+
+    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, [_]u8{0x01} ** 32);
+    defer mod.deinit();
+
+    try std.testing.expect(mod.findCompactClassDesc(1) != null);
+    try std.testing.expect(mod.findCompactClassDesc(2) == null);
+
+    // Without hot_dispatch_hook: Type 1 is CompactObj8 (even though hot_slots.len > 0!), Type 2 is GcObject
+    const inst = try VmInstance.create(rt, &mod, &rt.capabilities, .{ .semantic_fuel = 10000 });
+    defer inst.destroy();
+    try std.testing.expect(inst.hot_slots.len > 0);
+    const rv1 = inst.execFunction(0, &.{});
+    try std.testing.expect(!inst.failed);
+    try std.testing.expect(rv1.obj_ptr.?.isCompact8());
+    const rv2 = inst.execFunction(1, &.{});
+    try std.testing.expect(!inst.failed);
+    try std.testing.expect(!rv2.obj_ptr.?.isCompact());
+    try std.testing.expectEqual(@as(u64, 0), rv2.obj_ptr.?.scalars[0] & 1);
+
+    // With hot_dispatch_hook != null: Pitfall B forces Type 1 to allocate full GcObject!
+    const NoopHook = struct {
+        fn dispatch(_: *anyopaque, _: *VmInstance, _: u32, _: ?*gc_mod.GcObject, _: []const TypedVal, _: bool) types.HotDispatchResult {
+            return .{ .handled = false };
+        }
+        fn isNative(_: *anyopaque, _: u32, _: bool) bool {
+            return false;
+        }
+    };
+    var dummy_ctx: u8 = 0;
+    const inst_h = try VmInstance.create(rt, &mod, &rt.capabilities, .{ .semantic_fuel = 10000 });
+    defer inst_h.destroy();
+    inst_h.hot_dispatch_hook = .{
+        .ctx = &dummy_ctx,
+        .dispatch_fn = &NoopHook.dispatch,
+        .is_native_cell_fn = &NoopHook.isNative,
+    };
+    const rv1h = inst_h.execFunction(0, &.{});
+    try std.testing.expect(!inst_h.failed);
+    try std.testing.expect(!rv1h.obj_ptr.?.isCompact());
+}
+
+test "Wave V1 Polymorphic Subclass Field Miss & Mixed CompactObj8/GcObject call_vtable" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 2 * 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    // Base (tid=1, CompactObj8): f0=x(i32)
+    // Sub  (tid=2, CompactObj8, reversed layout!): f0=tag(ref), f1=x(i32) -> f0 has different word_offset/type!
+    //   Wait: to trigger OP_FIELD_GET_COMPACT_SCALAR miss on Sub/DynSub, fn `readBaseF0(obj)` is called
+    //   intra-module ONLY with Base (so predecode infers exactOne(Base)), then invoked directly with Sub & DynSub!
+    // DynSub (tid=3, GcObject via mark_uninit)
+    const fn_get_x_base = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .field_get, .dst = 1, .a = 0, .b = 0, .imm32 = 0 },
+        .{ .op = .ret, .a = 1 },
+    };
+    const fn_vt_base = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .field_get, .dst = 1, .a = 0, .b = 0, .imm32 = 1 },
+        .{ .op = .ret, .a = 1 },
+    };
+    const fn_vt_sub = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .field_get, .dst = 1, .a = 0, .b = 1, .imm32 = 2 },
+        .{ .op = .ret, .a = 1 },
+    };
+    const fn_vt_dyn = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .field_get, .dst = 1, .a = 0, .b = 0, .imm32 = 3 },
+        .{ .op = .ret, .a = 1 },
+    };
+    const fn_main = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .new_obj, .dst = 0, .a = 1, .b = 0, .imm32 = 1 }, // Base
+        .{ .op = .const_i32, .dst = 1, .imm32 = 10 },
+        .{ .op = .field_set, .a = 0, .b = 0, .dst = 1, .imm32 = 4 },
+        .{ .op = .call_direct, .dst = 2, .a = 0, .b = 1, .imm32 = 0 }, // teaches readBaseF0: param 0 = Base!
+        .{ .op = .new_obj, .dst = 3, .a = 1, .b = 1, .imm32 = 2 }, // Sub
+        .{ .op = .const_null, .dst = 4 },
+        .{ .op = .field_set, .a = 3, .b = 0, .dst = 4, .imm32 = 5 }, // Sub.tag = null
+        .{ .op = .const_i32, .dst = 5, .imm32 = 20 },
+        .{ .op = .field_set, .a = 3, .b = 1, .dst = 5, .imm32 = 6 }, // Sub.x = 20
+        .{ .op = .new_obj, .dst = 6, .a = 1, .b = 0, .imm32 = 3 }, // DynSub (GcObject)
+        .{ .op = .mark_uninit, .a = 6 },
+        .{ .op = .const_i32, .dst = 7, .imm32 = 30 },
+        .{ .op = .field_set, .a = 6, .b = 0, .dst = 7, .imm32 = 7 },
+        .{ .op = .mark_init, .a = 6 },
+        // Mixed call_vtable(slot 0) on Base (CompactObj8), Sub (CompactObj8), DynSub (GcObject)
+        .{ .op = .call_vtable, .dst = 8, .a = 0, .b = 1, .imm32 = 0 },
+        .{ .op = .call_vtable, .dst = 9, .a = 3, .b = 1, .imm32 = 0 },
+        .{ .op = .call_vtable, .dst = 10, .a = 6, .b = 1, .imm32 = 0 },
+        .{ .op = .add_i32, .dst = 11, .a = 8, .b = 9 },
+        .{ .op = .add_i32, .dst = 11, .a = 11, .b = 10 },
+        .{ .op = .add_i32, .dst = 11, .a = 11, .b = 2 },
+        .{ .op = .ret, .a = 11 }, // 10 + 20 + 30 + 10 = 70
+    };
+    const fn_make_dyn = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .new_obj, .dst = 0, .a = 1, .b = 0, .imm32 = 3 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 44 },
+        .{ .op = .field_set, .a = 0, .b = 0, .dst = 1, .imm32 = 8 },
+        .{ .op = .ret, .a = 0 },
+    };
+    const mod_bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = [_]u8{0x73} ** 32,
+        .abi_hash = [_]u8{0x01} ** 32,
+        .static_schema_hash = [_]u8{0x02} ** 32,
+        .type_table = &.{
+            .{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 1, .ref_fields = 0, .vtable_fn_indices = &.{1} },
+            .{ .numeric_type_id = 2, .kind = .class, .scalar_fields = 1, .ref_fields = 1, .vtable_fn_indices = &.{2} },
+            .{ .numeric_type_id = 3, .kind = .class, .scalar_fields = 1, .ref_fields = 0, .vtable_fn_indices = &.{3} },
+        },
+        .functions = &.{
+            .{ .function_id = makeFnId(130), .param_count = 1, .reg_count = 3, .ops = &fn_get_x_base },
+            .{ .function_id = makeFnId(131), .param_count = 1, .reg_count = 3, .ops = &fn_vt_base },
+            .{ .function_id = makeFnId(132), .param_count = 1, .reg_count = 3, .ops = &fn_vt_sub },
+            .{ .function_id = makeFnId(133), .param_count = 1, .reg_count = 3, .ops = &fn_vt_dyn },
+            .{ .function_id = makeFnId(134), .param_count = 0, .reg_count = 12, .ops = &fn_main },
+            .{ .function_id = makeFnId(135), .param_count = 0, .reg_count = 3, .ops = &fn_make_dyn },
+        },
+    });
+    defer alloc.free(mod_bytes);
+
+    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, [_]u8{0x01} ** 32);
+    defer mod.deinit();
+
+    const regtypes = @import("predecode-regtypes.zig");
+    try std.testing.expectEqual(regtypes.OP_FIELD_GET_COMPACT_SCALAR, mod.functions[0].predecoded.inst8_stream[1].op);
+    try std.testing.expect(mod.findCompactClassDesc(1) != null);
+    try std.testing.expect(mod.findCompactClassDesc(2) != null);
+    try std.testing.expect(mod.findCompactClassDesc(3) == null);
+
+    const inst = try VmInstance.create(rt, &mod, &rt.capabilities, .{ .semantic_fuel = 10000 });
+    defer inst.destroy();
+    const rv_main = inst.execFunction(4, &.{});
+    try std.testing.expect(!inst.failed);
+    try std.testing.expectEqual(@as(i32, 70), rv_main.asI32());
+
+    // Invoke fn_get_x_base (specialized for CompactObj8 Base) with GcObject DynSub -> triggers miss handler!
+    const dyn_obj = inst.execFunction(5, &.{});
+    try std.testing.expect(!inst.failed);
+    try std.testing.expect(!dyn_obj.obj_ptr.?.isCompact());
+    const miss_rv = inst.execFunction(0, &.{dyn_obj});
+    try std.testing.expect(!inst.failed);
+    try std.testing.expectEqual(@as(i32, 44), miss_rv.asI32());
+}
+
+test "Wave V1 Call-Frame Diet: OP_CALL_INTRA_SCALAR_FAST, was_overlapped GC safety, depth & fuel parity" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 2 * 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    // Fn 0: sumDown(n): pure scalar recursion -> OP_CALL_INTRA_SCALAR_FAST
+    const fn_sum = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1, .start = 0, .end = 4 }, // 0
+        .{ .op = .const_i32, .dst = 1, .imm32 = 0, .start = 4, .end = 8 }, // 1
+        .{ .op = .le_i32, .dst = 2, .a = 0, .b = 1, .start = 8, .end = 12 }, // 2
+        .{ .op = .cond_br, .a = 2, .imm32 = 8, .start = 12, .end = 16 }, // 3 -> base
+        .{ .op = .const_i32, .dst = 3, .imm32 = 1, .start = 16, .end = 20 }, // 4
+        .{ .op = .sub_i32, .dst = 4, .a = 0, .b = 3, .start = 20, .end = 24 }, // 5: top tail r4 -> overlap OK
+        .{ .op = .call_direct, .dst = 5, .a = 4, .b = 1, .imm32 = 0, .start = 24, .end = 28 }, // 6
+        .{ .op = .add_i32, .dst = 6, .a = 0, .b = 5, .start = 28, .end = 32 }, // 7
+        .{ .op = .ret, .a = 6, .start = 32, .end = 36 }, // 8 -> wait fix target to 9!
+        .{ .op = .ret, .a = 1, .start = 36, .end = 40 }, // 9
+    };
+    var fn_sum_fixed = fn_sum;
+    fn_sum_fixed[3].imm32 = 9;
+
+    // Fn 1: nonOverlappedWithRef(n): creates ref in r1, calls non-overlapping helper (r0 -> args), triggers GC after return
+    const fn_helper_ref = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .new_obj, .dst = 1, .a = 1, .b = 0, .imm32 = 1 },
+        .{ .op = .field_set, .a = 1, .b = 0, .dst = 0, .imm32 = 0 },
+        .{ .op = .gc_safepoint },
+        .{ .op = .field_get, .dst = 2, .a = 1, .b = 0, .imm32 = 1 },
+        .{ .op = .ret, .a = 2 },
+    };
+    const fn_caller_ref = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .new_obj, .dst = 1, .a = 1, .b = 0, .imm32 = 1 }, // live ref across non-overlapped call!
+        .{ .op = .const_i32, .dst = 2, .imm32 = 100 },
+        .{ .op = .field_set, .a = 1, .b = 0, .dst = 2, .imm32 = 2 },
+        .{ .op = .call_direct, .dst = 3, .a = 0, .b = 1, .imm32 = 1 }, // non-overlapped (r1 live!)
+        .{ .op = .gc_safepoint },
+        .{ .op = .field_get, .dst = 4, .a = 1, .b = 0, .imm32 = 3 },
+        .{ .op = .add_i32, .dst = 5, .a = 3, .b = 4 },
+        .{ .op = .ret, .a = 5 },
+    };
+
+    const mod_bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = [_]u8{0x74} ** 32,
+        .abi_hash = [_]u8{0x01} ** 32,
+        .static_schema_hash = [_]u8{0x02} ** 32,
+        .type_table = &.{
+            .{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 1, .ref_fields = 0, .vtable_fn_indices = &.{} },
+        },
+        .functions = &.{
+            .{ .function_id = makeFnId(140), .param_count = 1, .reg_count = 8, .ops = &fn_sum_fixed },
+            .{ .function_id = makeFnId(141), .param_count = 1, .reg_count = 4, .ops = &fn_helper_ref },
+            .{ .function_id = makeFnId(142), .param_count = 1, .reg_count = 7, .ops = &fn_caller_ref },
+        },
+    });
+    defer alloc.free(mod_bytes);
+
+    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, [_]u8{0x01} ** 32);
+    defer mod.deinit();
+
+    const regtypes = @import("predecode-regtypes.zig");
+    var saw_intra_scalar = false;
+    for (mod.functions[0].predecoded.inst8_stream) |i8_ins| {
+        if (i8_ins.op == regtypes.OP_CALL_INTRA_SCALAR_FAST) saw_intra_scalar = true;
+    }
+    try std.testing.expect(saw_intra_scalar);
+
+    // Exact result & r01-t-fuel parity (fused vs unfused)
+    const ok_fused = vm_eval.eval_bytecode(rt, &mod, makeFnId(140), &.{TypedVal.fromI32(10)}, &rt.capabilities, .{ .semantic_fuel = 1000, .use_superinstructions = true });
+    const ok_unfused = vm_eval.eval_bytecode(rt, &mod, makeFnId(140), &.{TypedVal.fromI32(10)}, &rt.capabilities, .{ .semantic_fuel = 1000, .use_superinstructions = false });
+    try std.testing.expectEqual(OutcomeStatus.ok, ok_fused.status);
+    try std.testing.expectEqual(@as(i32, 55), ok_fused.value.asI32());
+    try std.testing.expectEqual(ok_unfused.fuel_consumed, ok_fused.fuel_consumed);
+
+    const exact_fuel = ok_fused.fuel_consumed;
+    const trap_f = vm_eval.eval_bytecode(rt, &mod, makeFnId(140), &.{TypedVal.fromI32(10)}, &rt.capabilities, .{ .semantic_fuel = exact_fuel - 1, .use_superinstructions = true });
+    const trap_u = vm_eval.eval_bytecode(rt, &mod, makeFnId(140), &.{TypedVal.fromI32(10)}, &rt.capabilities, .{ .semantic_fuel = exact_fuel - 1, .use_superinstructions = false });
+    try std.testing.expectEqual(OutcomeStatus.trap, trap_f.status);
+    try std.testing.expectEqualStrings("r01-t-fuel", trap_f.code);
+    try std.testing.expectEqual(trap_u.source_start, trap_f.source_start);
+
+    // Depth trap through OP_CALL_INTRA_SCALAR_FAST
+    const depth_trap = vm_eval.eval_bytecode(rt, &mod, makeFnId(140), &.{TypedVal.fromI32(50)}, &rt.capabilities, .{ .semantic_fuel = 10000, .call_depth = 8, .use_superinstructions = true });
+    try std.testing.expectEqual(OutcomeStatus.trap, depth_trap.status);
+    try std.testing.expectEqualStrings("r01-t-depth", depth_trap.code);
+
+    // Non-overlapped call skipping clearFrameRefsOnExit preserves caller refs across moving GC
+    const ref_out = vm_eval.eval_bytecode(rt, &mod, makeFnId(142), &.{TypedVal.fromI32(23)}, &rt.capabilities, .{ .semantic_fuel = 10000, .use_superinstructions = true });
+    try std.testing.expectEqual(OutcomeStatus.ok, ref_out.status);
+    try std.testing.expectEqual(@as(i32, 123), ref_out.value.asI32());
+}

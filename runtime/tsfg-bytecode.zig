@@ -692,6 +692,8 @@ pub const VerifiedModule = struct {
     const_pool_f64: []u64,
     const_pool_str: [][]u16,
     type_table: []TypeEntry = &.{},
+    compact_descs: []predecode.VmCompactClassDesc = &.{},
+    compact_desc_idx_by_tid: []u32 = &.{},
     debug_files: [][]u8 = &.{},
     functions: []VerifiedFunction,
     raw_bytes: []u8,
@@ -715,6 +717,11 @@ pub const VerifiedModule = struct {
             if (t.vtable_fn_indices.len > 0) self.allocator.free(t.vtable_fn_indices);
         }
         if (self.type_table.len > 0) self.allocator.free(self.type_table);
+        for (self.compact_descs) |d| {
+            if (d.fields.len > 0) self.allocator.free(d.fields);
+        }
+        if (self.compact_descs.len > 0) self.allocator.free(self.compact_descs);
+        if (self.compact_desc_idx_by_tid.len > 0) self.allocator.free(self.compact_desc_idx_by_tid);
         self.allocator.free(self.required_capabilities);
         self.allocator.free(self.const_pool_f64);
         for (self.const_pool_str) |s| self.allocator.free(s);
@@ -779,6 +786,16 @@ pub const VerifiedModule = struct {
             if (cand.numeric_type_id == numeric_type_id) return cand;
         }
         return self.findTypeEntrySlow(numeric_type_id);
+    }
+
+    pub inline fn findCompactClassDesc(self: *const VerifiedModule, numeric_type_id: u64) ?*const predecode.VmCompactClassDesc {
+        if (numeric_type_id < self.compact_desc_idx_by_tid.len) {
+            const idx = self.compact_desc_idx_by_tid[@intCast(numeric_type_id)];
+            if (idx != predecode.NO_COMPACT_DESC and idx < self.compact_descs.len) {
+                return &self.compact_descs[idx];
+            }
+        }
+        return null;
     }
 
     fn findTypeEntrySlow(self: *const VerifiedModule, numeric_type_id: u32) ?*const TypeEntry {

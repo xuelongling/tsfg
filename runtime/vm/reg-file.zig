@@ -134,7 +134,7 @@ pub const NanBox64 = extern struct {
                 .array_backing => .array,
                 else => .ref,
             };
-            return .{ .tag = tag, .payload = obj.id, .obj_ptr = obj };
+            return .{ .tag = tag, .payload = obj.getExistingStableId(), .obj_ptr = obj };
         }
         return TypedVal.undef();
     }
@@ -293,7 +293,7 @@ pub const RegFrame = struct {
     pub inline fn getStringObj(self: RegFrame, slot: u16) ?*gc_mod.GcObject {
         if (self.tags[slot] != .string) return null;
         const obj = ptrFromRaw(self.scalars[slot]) orelse return null;
-        if (obj.kind != .string_obj) return null;
+        if (obj.isCompact() or obj.kind != .string_obj) return null;
         return obj;
     }
 
@@ -370,7 +370,7 @@ pub const RegFrame = struct {
             const p = ptrFromRaw(self.scalars[slot]);
             return .{
                 .tag = tag,
-                .payload = if (p) |o| o.id else 0,
+                .payload = if (p) |o| o.getExistingStableId() else 0,
                 .obj_ptr = p,
             };
         }
@@ -404,7 +404,7 @@ pub const RegFrame = struct {
             return .{
                 .tag = @intFromEnum(tag),
                 .flags = 0,
-                .aux = if (p) |o| o.aux_u32 else 0,
+                .aux = if (p) |o| (if (o.isCompact()) 0 else o.aux_u32) else 0,
                 .payload = raw_ptr,
             };
         }

@@ -12,6 +12,7 @@ const predecode = @import("predecode.zig");
 const super_mod = @import("superinstructions.zig");
 const reg_file_mod = @import("reg-file.zig");
 const dispatch_fast = @import("dispatch-fast.zig");
+const dispatch_objects = @import("dispatch-objects.zig");
 const types = @import("types.zig");
 const interp = @import("interpreter.zig");
 
@@ -97,14 +98,14 @@ inline fn loadArrayOrSpanElem(
         return null;
     }
     const idx: u32 = @intCast(idx_i);
-    if (tag == .array and obj.kind == .array_backing) {
+    if (!obj.isCompact() and tag == .array and obj.kind == .array_backing) {
         const elem = rt_mod.R06Runtime.arrayGet(obj, idx) catch {
             self.trapAt(tctx, sub_offset, trap_phys, "r01-t-bounds", "r01-vector");
             return null;
         };
         return TypedVal.fromTsfgVal(elem);
     }
-    if (tag == .span and obj.kind == .span_obj) {
+    if (!obj.isCompact() and tag == .span and obj.kind == .span_obj) {
         const elem = rt_mod.R06Runtime.spanGet(obj, idx) catch |err| {
             if (err == error.SpanExpired) {
                 self.trapAt(tctx, sub_offset, trap_phys, "r01-t-span-expired", "r01-span");
@@ -119,7 +120,9 @@ inline fn loadArrayOrSpanElem(
     return null;
 }
 
-inline fn loadFieldVal(obj: *gc_mod.GcObject, fidx: usize) TypedVal {
+inline fn loadFieldVal(mod: *const bc.VerifiedModule, obj: *gc_mod.GcObject, fidx: usize) TypedVal {
+    if (obj.isCompact8()) return dispatch_objects.readCompact8Field(mod, obj, fidx);
+    if (obj.isCompact()) return TypedVal.undef();
     if (1 + 2 * fidx + 1 >= obj.scalars.len) {
         return TypedVal.undef();
     }
@@ -347,7 +350,7 @@ pub fn execSuperOp(
                 return .{ .ret = TypedVal.undef() };
             };
             const fidx_u16: u16 = @intCast(ins.imm32);
-            const fval = loadFieldVal(obj, fidx_u16);
+            const fval = loadFieldVal(self.mod, obj, fidx_u16);
             const ak: ArithKind = @enumFromInt(@as(u8, @truncate((ins.extra >> 8) & 0xFF)));
             const lhs_is_field = ((ins.extra >> 16) & 1) != 0;
             const has_imm = ((ins.extra >> 24) & 1) != 0;
@@ -363,7 +366,7 @@ pub fn execSuperOp(
             };
             const fidx_u16: u16 = @intCast(ins.imm32);
             const fidx: usize = fidx_u16;
-            const old_val = loadFieldVal(obj, fidx);
+            const old_val = loadFieldVal(self.mod, obj, fidx);
             const ak: ArithKind = @enumFromInt(@as(u8, @truncate((ins.extra >> 16) & 0xFF)));
             const has_imm = ((ins.extra >> 24) & 1) != 0;
             const rhs_val = if (has_imm) TypedVal.fromI32(@as(i16, @bitCast(ins.b))) else frame.toTypedVal(ins.b);
@@ -371,7 +374,18 @@ pub fn execSuperOp(
             if (ins.dst != 0xFFFF) frame.fromTypedVal(ins.dst, new_val);
             const fs_sub: usize = if (has_imm) 3 else 2;
             const fs_cost: u64 = if (has_imm) 4 else 3;
-            if (1 + 2 * fidx + 1 >= obj.scalars.len) {
+            if (obj.isCompact8()) {
+                const ok = dispatch_objects.writeCompact8Field(&self.rt.gc, self.mod, obj, fidx, new_val.tag, new_val.payload) catch {
+                    self.abortAt(tctx, fs_sub, fs_cost, "r05-execution-abort-oom");
+                    return .{ .ret = TypedVal.undef() };
+                };
+                if (!ok) {
+                    self.trapAt(tctx, fs_sub, fs_cost, "r01-t-bounds", "r01-references");
+                    return .{ .ret = TypedVal.undef() };
+                }
+                return .next;
+            }
+            if (obj.isCompact() or 1 + 2 * fidx + 1 >= obj.scalars.len) {
                 self.trapAt(tctx, fs_sub, fs_cost, "r01-t-bounds", "r01-references");
                 return .{ .ret = TypedVal.undef() };
             }
