@@ -1417,7 +1417,11 @@ pub fn splitPolymorphicScalarWebs(
                         scan -= 1;
                         const s_ins = unfused[scan];
                         const s_op: Op = @enumFromInt(s_ins.op);
-                        if (s_op == .br or s_op == .cond_br or s_op == .ret or s_op == .throw_exc or s_op == .call_direct or s_op == .call_method or s_op == .call_hot or s_op == .call_vtable or s_op == .call_host or s_op == .call_indirect) break;
+                        if (s_op == .br or s_op == .cond_br or s_op == .ret or s_op == .throw_exc or
+                            s_op == .call_direct or s_op == .call_method or s_op == .call_hot or s_op == .call_vtable or
+                            s_op == .call_host or s_op == .call_indirect or s_op == .guard_fn_id or s_op == .guard_shape or
+                            s_op == .macro_branch_loop or s_op == .host_call or s_op == .unreachable_trap) break;
+                        if (predecode.opCanThrow(s_op) and predecode.findHandlerForPc(handlers, scan) != null) break;
                         if (predecode.opReadsReg(s_ins, slot_r)) {
                             can_reloc = false;
                             break;
@@ -1426,14 +1430,24 @@ pub fn splitPolymorphicScalarWebs(
                             if (isOpDefPinnedForReg(s_ins, slot_r)) {
                                 can_reloc = false;
                             } else {
-                                // Confirm `slot_r` is dead immediately after `call_pc` so renaming `def` doesn't break later reads.
-                                const dead_after = try predecode.isRegDeadAfter(allocator, unfused, handlers, call_pc + 1, slot_r);
-                                // Also ensure `scan` is not jumped over by any handler/branch? Check only straight-line targets.
+                                // Confirm `slot_r` is dead immediately after `call_pc` AND on any exception handler
+                                // reachable if `call_pc` throws (note `c_ins.dst` is not written when `call_pc` throws).
+                                var dead_after = try predecode.isRegDeadAfter(allocator, unfused, handlers, call_pc + 1, slot_r);
+                                if (dead_after) {
+                                    if (predecode.findHandlerForPc(handlers, call_pc)) |hpc| {
+                                        dead_after = try predecode.isRegDeadAfter(allocator, unfused, handlers, hpc, slot_r);
+                                    }
+                                }
+                                // Ensure `scan` is not jumped over by any branch/guard/macro_branch_loop/handler target in `(scan .. call_pc]`.
                                 var any_tgt = false;
                                 if (dead_after) {
                                     for (unfused) |tj| {
                                         const top: Op = @enumFromInt(tj.op);
                                         if ((top == .br or top == .cond_br) and tj.imm32 > @as(i32, @intCast(scan)) and tj.imm32 <= @as(i32, @intCast(call_pc))) {
+                                            any_tgt = true;
+                                            break;
+                                        }
+                                        if ((top == .guard_fn_id or top == .guard_shape or top == .macro_branch_loop) and tj.dst > scan and tj.dst <= call_pc) {
                                             any_tgt = true;
                                             break;
                                         }

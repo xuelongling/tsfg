@@ -1695,4 +1695,56 @@ test "Wave V2A splitPolymorphicScalarWebs: unobservable const_undef typed-zero a
     var rc2: u16 = 3;
     try regtypes.splitPolymorphicScalarWebs(alloc, big_ops, &.{}, 1, &rc2, 0);
     try std.testing.expectEqual(@intFromEnum(bc.Op.const_i32), big_ops[1].op);
+
+    // 3. `try/catch` handler reading `slot_r` MUST block arg-span relocation of `call_direct` (even when `call_direct.dst == slot_r`).
+    var ops_try_poly = [_]bc.DecodedOp{
+        .{ .op = @intFromEnum(bc.Op.fuel), .a = 1 }, // 0
+        .{ .op = @intFromEnum(bc.Op.cond_br), .a = 0, .imm32 = 4 }, // 1
+        .{ .op = @intFromEnum(bc.Op.const_null), .dst = 1 }, // 2: makes r1 dynamic
+        .{ .op = @intFromEnum(bc.Op.ret), .a = 1 }, // 3
+        .{ .op = @intFromEnum(bc.Op.const_i32), .dst = 1, .imm32 = 7 }, // 4: arg0
+        .{ .op = @intFromEnum(bc.Op.call_direct), .dst = 1, .a = 1, .b = 1, .imm32 = 0 }, // 5: inside try
+        .{ .op = @intFromEnum(bc.Op.ret), .a = 1 }, // 6
+        .{ .op = @intFromEnum(bc.Op.ret), .a = 1 }, // 7: handler reads r1 from pc 4
+    };
+    const handlers_try_poly = [_]bc.ExceptionHandler{
+        .{ .try_start = 4, .try_end = 6, .handler_pc = 7, .is_finally = false },
+    };
+    var rc3: u16 = 2;
+    try regtypes.splitPolymorphicScalarWebs(alloc, &ops_try_poly, &handlers_try_poly, 1, &rc3, 0);
+    // Call site at pc 5 MUST NOT relocate `r1` away from handler read at pc 7.
+    try std.testing.expectEqual(@as(u16, 1), ops_try_poly[4].dst);
+    try std.testing.expectEqual(@as(u16, 1), ops_try_poly[5].a);
+
+    // 4. `guard_shape` whose fallback target `tj.dst` falls in `(scan .. call_pc]` MUST block arg-span relocation.
+    var ops_guard = [_]bc.DecodedOp{
+        .{ .op = @intFromEnum(bc.Op.fuel), .a = 1 }, // 0
+        .{ .op = @intFromEnum(bc.Op.guard_shape), .dst = 5, .a = 0, .b = 0, .imm32 = 1 }, // 1: fallback -> pc 5
+        .{ .op = @intFromEnum(bc.Op.cond_br), .a = 0, .imm32 = 4 }, // 2
+        .{ .op = @intFromEnum(bc.Op.const_null), .dst = 1 }, // 3: makes r1 dynamic
+        .{ .op = @intFromEnum(bc.Op.const_i32), .dst = 1, .imm32 = 9 }, // 4: def before target pc 5
+        .{ .op = @intFromEnum(bc.Op.call_direct), .dst = 2, .a = 1, .b = 1, .imm32 = 0 }, // 5: guard_shape jumps here!
+        .{ .op = @intFromEnum(bc.Op.ret), .a = 2 }, // 6
+    };
+    var rc4: u16 = 3;
+    try regtypes.splitPolymorphicScalarWebs(alloc, &ops_guard, &.{}, 1, &rc4, 0);
+    try std.testing.expectEqual(@as(u16, 1), ops_guard[4].dst);
+    try std.testing.expectEqual(@as(u16, 1), ops_guard[5].a);
+
+    // 5. `guard_shape` inside `(scan .. call_pc)` MUST terminate backward scan and block relocation.
+    var ops_guard_mid = [_]bc.DecodedOp{
+        .{ .op = @intFromEnum(bc.Op.fuel), .a = 1 }, // 0
+        .{ .op = @intFromEnum(bc.Op.cond_br), .a = 0, .imm32 = 4 }, // 1
+        .{ .op = @intFromEnum(bc.Op.const_null), .dst = 1 }, // 2
+        .{ .op = @intFromEnum(bc.Op.ret), .a = 1 }, // 3
+        .{ .op = @intFromEnum(bc.Op.const_i32), .dst = 1, .imm32 = 9 }, // 4: def before guard_shape
+        .{ .op = @intFromEnum(bc.Op.guard_shape), .dst = 8, .a = 0, .b = 0, .imm32 = 1 }, // 5: fallback -> pc 8 reads r1!
+        .{ .op = @intFromEnum(bc.Op.call_direct), .dst = 2, .a = 1, .b = 1, .imm32 = 0 }, // 6
+        .{ .op = @intFromEnum(bc.Op.ret), .a = 2 }, // 7
+        .{ .op = @intFromEnum(bc.Op.ret), .a = 1 }, // 8: reads r1 from pc 4
+    };
+    var rc5: u16 = 3;
+    try regtypes.splitPolymorphicScalarWebs(alloc, &ops_guard_mid, &.{}, 1, &rc5, 0);
+    try std.testing.expectEqual(@as(u16, 1), ops_guard_mid[4].dst);
+    try std.testing.expectEqual(@as(u16, 1), ops_guard_mid[6].a);
 }

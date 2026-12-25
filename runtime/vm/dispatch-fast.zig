@@ -1299,7 +1299,7 @@ fn execColdDispatchArm(
                         tags[s16.dst] = .string;
                         helpers.refreshVmNurseryCursor(self, fs);
                         ip += 1;
-                        helpers.refreshVmNurseryCursor(self, fs); @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+                        @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
                         return;
                     }
                 }
@@ -1372,7 +1372,7 @@ fn execColdDispatchArm(
             };
         },
         @intFromEnum(Op.map_set) => {
-            if (!fs.cur_pure and tags[s16.a] == .map) {
+            if (self.limits.gc_stress_interval == 0 and !self.rt.gc.gc_stress_mode and !fs.cur_pure and tags[s16.a] == .map) {
                 if (ptrFromRaw(vals[s16.a])) |m_obj| {
                     if (!m_obj.isCompact() and m_obj.kind == .map_obj) {
                         const rf = RegFrame{ .scalars = vals, .tags = tags, .len = fs.cur_reg_count, .may_hold_ref = fs.cur_mask, .is_pure_scalar = fs.cur_pure };
@@ -1381,7 +1381,7 @@ fn execColdDispatchArm(
                             rf.updateRefPtr(s16.a, m_slot);
                             helpers.refreshVmNurseryCursor(self, fs);
                             ip += 1;
-                            helpers.refreshVmNurseryCursor(self, fs); @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+                            @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
                             return;
                         } else |_| {}
                     }
@@ -1399,7 +1399,7 @@ fn execColdDispatchArm(
             };
         },
         @intFromEnum(Op.set_add) => {
-            if (!fs.cur_pure and tags[s16.a] == .set) {
+            if (self.limits.gc_stress_interval == 0 and !self.rt.gc.gc_stress_mode and !fs.cur_pure and tags[s16.a] == .set) {
                 if (ptrFromRaw(vals[s16.a])) |s_obj| {
                     if (!s_obj.isCompact() and s_obj.kind == .set_obj) {
                         const rf = RegFrame{ .scalars = vals, .tags = tags, .len = fs.cur_reg_count, .may_hold_ref = fs.cur_mask, .is_pure_scalar = fs.cur_pure };
@@ -1408,7 +1408,7 @@ fn execColdDispatchArm(
                             rf.updateRefPtr(s16.a, s_slot);
                             helpers.refreshVmNurseryCursor(self, fs);
                             ip += 1;
-                            helpers.refreshVmNurseryCursor(self, fs); @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+                            @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
                             return;
                         } else |_| {}
                     }
@@ -1416,7 +1416,7 @@ fn execColdDispatchArm(
             }
         },
         @intFromEnum(Op.collection_entries) => {
-            if (!fs.cur_pure and fs.cur_mask.isSet(s16.dst)) {
+            if (self.limits.gc_stress_interval == 0 and !self.rt.gc.gc_stress_mode and !fs.cur_pure and fs.cur_mask.isSet(s16.dst)) {
                 const c_tag = tags[s16.a];
                 if (ptrFromRaw(vals[s16.a])) |c_obj| {
                     if (!c_obj.isCompact()) {
@@ -1429,6 +1429,7 @@ fn execColdDispatchArm(
                         else
                             null;
                         if (arr_opt) |arr_obj| {
+                            self.alloc_counter += 1;
                             rf.updateRefPtr(s16.a, c_slot);
                             rf.writeRef(s16.dst, .array, arr_obj);
                             helpers.refreshVmNurseryCursor(self, fs);
@@ -1441,7 +1442,7 @@ fn execColdDispatchArm(
             }
         },
         @intFromEnum(Op.span_new), @intFromEnum(Op.span_mut_new) => {
-            if (!fs.cur_pure and fs.cur_mask.isSet(s16.dst) and tags[s16.a] == .array and s16.imm32 >= 0) {
+            if (self.limits.gc_stress_interval == 0 and !self.rt.gc.gc_stress_mode and !fs.cur_pure and fs.cur_mask.isSet(s16.dst) and tags[s16.a] == .array and s16.imm32 >= 0) {
                 if (ptrFromRaw(vals[s16.a])) |arr_obj| {
                     if (!arr_obj.isCompact() and arr_obj.kind == .array_backing) {
                         const st_i = rI32(vals, s16.b);
@@ -1450,8 +1451,9 @@ fn execColdDispatchArm(
                             const rf = RegFrame{ .scalars = vals, .tags = tags, .len = fs.cur_reg_count, .may_hold_ref = fs.cur_mask, .is_pure_scalar = fs.cur_pure };
                             var arr_slot: ?*gc_mod.GcObject = arr_obj;
                             if (self.rt.allocSpan(&arr_slot, @intCast(st_i), @intCast(ln_i), s16.op == @intFromEnum(Op.span_mut_new))) |sp_obj| {
+                                rf.updateRefPtr(s16.a, arr_slot);
                                 if (self.active_borrows.append(self.rt.allocator, sp_obj)) |_| {
-                                    rf.updateRefPtr(s16.a, arr_slot);
+                                    self.alloc_counter += 1;
                                     rf.writeRef(s16.dst, .span, sp_obj);
                                     helpers.refreshVmNurseryCursor(self, fs);
                                     ip += 1;
