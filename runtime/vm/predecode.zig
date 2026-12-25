@@ -583,6 +583,49 @@ pub fn buildPredecodedFunctionFull(
     return buildPredecodedFunctionWithCompact(allocator, unfused_decoded, cold_spans, handlers, is_target, ref_reg_mask, param_count, type_table, &.{}, &.{}, &.{});
 }
 
+fn inferLocalArrayKinds(unfused: []const bc.DecodedOp, param_count: u16) [bc.MAX_REGS]u8 {
+    // 0xFF = unknown/conflict; otherwise packed array kind (6=i32, 11=f64, 12=packed_ref)
+    var kind: [bc.MAX_REGS]u8 = [_]u8{0} ** bc.MAX_REGS;
+    const p_lim = @min(@as(usize, param_count), bc.MAX_REGS);
+    for (0..p_lim) |p| kind[p] = 0xFF;
+
+    for (unfused) |ins| {
+        const op_e: bc.Op = @enumFromInt(ins.op);
+        switch (op_e) {
+            .array_new => {
+                if (ins.dst >= bc.MAX_REGS) continue;
+                const k: u8 = if (ins.imm32 == 6 or ins.imm32 == 11 or ins.imm32 == 12) @intCast(ins.imm32) else 0xFF;
+                if (kind[ins.dst] == 0) kind[ins.dst] = k else if (kind[ins.dst] != k) kind[ins.dst] = 0xFF;
+            },
+            .mov, .assert_non_null => {},
+            .nop, .fuel, .br, .cond_br, .ret, .global_set, .field_set, .array_set, .span_release, .throw_exc, .gc_safepoint, .array_resize, .mark_uninit, .mark_init, .check_init, .unreachable_trap, .env_set, .map_set, .set_add, .span_set, .ecs_col_set, .console_log, .scratch_rewind, .scratch_span_set, .byte_view_release, .guard_fn_id, .guard_shape => {},
+            else => if (ins.dst < bc.MAX_REGS) {
+                kind[ins.dst] = 0xFF;
+            },
+        }
+    }
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (unfused) |ins| {
+            const op_e: bc.Op = @enumFromInt(ins.op);
+            if (op_e == .mov or op_e == .assert_non_null) {
+                if (ins.dst >= bc.MAX_REGS or ins.a >= bc.MAX_REGS) continue;
+                const src = kind[ins.a];
+                if (src == 0) continue;
+                if (kind[ins.dst] == 0) {
+                    kind[ins.dst] = src;
+                    changed = true;
+                } else if (kind[ins.dst] != src and kind[ins.dst] != 0xFF) {
+                    kind[ins.dst] = 0xFF;
+                    changed = true;
+                }
+            }
+        }
+    }
+    return kind;
+}
+
 pub fn buildPredecodedFunctionWithCompact(
     allocator: std.mem.Allocator,
     unfused_decoded: []const bc.DecodedOp,
@@ -663,6 +706,7 @@ pub fn buildPredecodedFunctionWithCompact(
 
     const f_len = fused_res.fused_stream.len;
     const use_inst8 = f_len > 0 and canBuildInst8Stream(unfused_decoded, fused_res.fused_stream, param_count, reg_types.entry_tags.len);
+    const local_arr_kinds: [bc.MAX_REGS]u8 = if (use_inst8) inferLocalArrayKinds(unfused_decoded, param_count) else [_]u8{0} ** bc.MAX_REGS;
     var inst8_slice: []align(16) const Inst8 = &.{};
     if (use_inst8) {
         const alloc_len = if (fused_res.has_sentinel) f_len + 1 else f_len;
@@ -672,7 +716,9 @@ pub fn buildPredecodedFunctionWithCompact(
             const dst8: u8 = if (ins.dst == 0xFFFF) NO_REG8 else @truncate(ins.dst);
             const a8: u8 = if (ins.a == 0xFFFF) NO_REG8 else @truncate(ins.a);
             const b8: u8 = if (ins.b == 0xFFFF) NO_REG8 else @truncate(ins.b);
-            var out_op: u8 = if (regtypes.isInternalInst8Alias(ins.op))
+            var out_op: u8 = if (regtypes.isWarmPureSidecarOp(ins.op))
+                regtypes.OP_WARM_PURE_SIDECAR
+            else if (regtypes.isInternalInst8Alias(ins.op))
                 regtypes.OP_COLD_SIDECAR
             else if (regtypes.isHotInst8OpcodeRuntime(ins.op))
                 ins.op
@@ -901,6 +947,51 @@ pub fn buildPredecodedFunctionWithCompact(
                         const imm_u: u32 = @as(u32, @intCast(ins.imm32)) |
                             (if ((ins.extra & regtypes.CALL_FLAG_OVERLAP_OK) != 0) regtypes.CALL_IMM_OVERLAP_BIT else 0);
                         out_imm32 = @bitCast(imm_u);
+                    }
+                },
+                @intFromEnum(bc.Op.array_set) => {
+                    if ((ins.extra & super_mod.ARRAY_SET_EXTRA_SWAP) != 0) {
+                        out_op = regtypes.OP_ARRAY_SWAP_I32_IC;
+                        out_imm32 = if ((ins.extra & super_mod.ARRAY_SET_EXTRA_SWAP_SCRATCH) != 0) 1 else 0;
+                    }
+                },
+                regtypes.OP_ARRAY_GET_IC => {
+                    if (ins.b < reg_types.entry_tags.len and reg_types.is_static_scalar.isSet(ins.b) and
+                        (reg_types.entry_tags[ins.b] == .i32 or reg_types.entry_tags[ins.b] == .u32) and
+                        ins.a < bc.MAX_REGS)
+                    {
+                        const ak = local_arr_kinds[ins.a];
+                        if (ak == 6) {
+                            out_op = regtypes.OP_ARRAY_GET_I32_IC_SS;
+                        } else if (ak == 11) {
+                            out_op = regtypes.OP_ARRAY_GET_F64_IC_SS;
+                        } else if (ak == 12 and ins.dst < bc.MAX_REGS and ref_info.mask.isSet(ins.dst)) {
+                            out_op = regtypes.OP_ARRAY_GET_PACKED_REF_IC;
+                        }
+                    }
+                },
+                regtypes.OP_ARRAY_SET_IC => {
+                    if (ins.b < reg_types.entry_tags.len and reg_types.is_static_scalar.isSet(ins.b) and
+                        (reg_types.entry_tags[ins.b] == .i32 or reg_types.entry_tags[ins.b] == .u32) and
+                        ins.a < bc.MAX_REGS and local_arr_kinds[ins.a] == 6 and
+                        ins.dst < reg_types.entry_tags.len and reg_types.is_static_scalar.isSet(ins.dst) and
+                        reg_types.entry_tags[ins.dst] == .i32)
+                    {
+                        out_op = regtypes.OP_ARRAY_SET_I32_IC_SS;
+                    }
+                },
+                @intFromEnum(bc.Op.scratch_span_get) => {
+                    if ((ins.extra & super_mod.SCRATCH_GET_EXTRA_CONST_IDX) == 0 and
+                        (ins.extra & regtypes.SCRATCH_GET_EXTRA_STATIC_DST) != 0 and
+                        ins.b < reg_types.entry_tags.len)
+                    {
+                        out_op = regtypes.OP_SCRATCH_GET_SS;
+                        out_imm32 = if (reg_types.is_static_scalar.isSet(ins.b) and reg_types.entry_tags[ins.b] == .u32)
+                            regtypes.SCRATCH_GET_SS_STATIC_U32_IDX
+                        else if (reg_types.is_static_scalar.isSet(ins.b) and reg_types.entry_tags[ins.b] == .i32)
+                            regtypes.SCRATCH_GET_SS_STATIC_I32_IDX
+                        else
+                            0;
                     }
                 },
                 @intFromEnum(bc.Op.new_obj) => {

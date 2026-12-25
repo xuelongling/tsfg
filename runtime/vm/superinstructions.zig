@@ -39,6 +39,9 @@ pub const SCRATCH_SET_EXTRA_COPY_SPAN: u32 = 2;
 pub const SCRATCH_SET_EXTRA_FUSED_IDX: u32 = 4;
 pub const SCRATCH_GET_EXTRA_CONST_IDX: u32 = 2;
 pub const SCRATCH_GET_EXTRA_FUSED_IDX: u32 = 4;
+/// Flags in `PredecodedInst.extra` for fused in-place swap (`op == Op.array_set`).
+pub const ARRAY_SET_EXTRA_SWAP: u32 = 1 << 30;
+pub const ARRAY_SET_EXTRA_SWAP_SCRATCH: u32 = 1 << 29;
 
 pub const ArithKind = enum(u8) {
     add_i32 = 0,
@@ -1721,6 +1724,117 @@ pub fn fuseFunctionStream(
                     }
                 }
             }
+        }
+
+        // ----------------------------------------------------------------
+        // Pattern 13: In-place element swap (`a[i], a[j] = a[j], a[i]`) for GcArray & ScratchSpan
+        // ----------------------------------------------------------------
+        if (pc + 4 <= n) {
+            var conv_sw: usize = 0;
+            var sw_cu0: u16 = 0xFFFF;
+            var sw_s0: u16 = 0xFFFF;
+            var sw_cu1: u16 = 0xFFFF;
+            var sw_s1: u16 = 0xFFFF;
+            if (c0.op == @intFromEnum(Op.conv_scalar) and c0.imm32 == @intFromEnum(bc.ConvCode.checked_to_u32)) {
+                conv_sw = 1;
+                sw_cu0 = c0.dst;
+                sw_s0 = c0.a;
+                if (pc + 1 < n and !is_target[pc + 1]) {
+                    const c1sw = unfused[pc + 1];
+                    if (c1sw.op == @intFromEnum(Op.conv_scalar) and c1sw.imm32 == @intFromEnum(bc.ConvCode.checked_to_u32) and
+                        c1sw.dst != sw_cu0 and c1sw.a != sw_cu0)
+                    {
+                        conv_sw = 2;
+                        sw_cu1 = c1sw.dst;
+                        sw_s1 = c1sw.a;
+                    }
+                }
+            }
+            var try_sw: usize = conv_sw;
+            var fused_swap = false;
+            while (true) {
+                const g_pc = pc + try_sw;
+                const end_sw = g_pc + 4;
+                if (end_sw <= n and !anyTargetInRange(is_target, pc + 1, end_sw)) {
+                    const g0 = unfused[g_pc];
+                    const g1 = unfused[g_pc + 1];
+                    const s0 = unfused[g_pc + 2];
+                    const s1 = unfused[g_pc + 3];
+                    const is_arr = (try_sw == 0 and
+                        g0.op == @intFromEnum(Op.array_get) and g1.op == @intFromEnum(Op.array_get) and
+                        s0.op == @intFromEnum(Op.array_set) and s1.op == @intFromEnum(Op.array_set));
+                    const is_sc = (g0.op == @intFromEnum(Op.scratch_span_get) and g1.op == @intFromEnum(Op.scratch_span_get) and
+                        s0.op == @intFromEnum(Op.scratch_span_set) and s1.op == @intFromEnum(Op.scratch_span_set));
+                    if ((is_arr or is_sc) and g1.a == g0.a and s0.a == g0.a and s1.a == g0.a) {
+                        const tmp = g0.dst;
+                        const t2 = g1.dst;
+                        const arr_r = g0.a;
+                        const raw_i = g0.b;
+                        const raw_j = g1.b;
+                        const store_ok = (s0.b == raw_i and s0.dst == t2 and s1.b == raw_j and s1.dst == tmp) or
+                            (s0.b == raw_j and s0.dst == tmp and s1.b == raw_i and s1.dst == t2);
+                        const distinct_ok = tmp != t2 and tmp != arr_r and tmp != raw_i and tmp != raw_j and
+                            t2 != arr_r and t2 != raw_i and t2 != raw_j;
+                        if (store_ok and distinct_ok) {
+                            var used0 = false;
+                            var used1 = false;
+                            var i_reg = raw_i;
+                            if (try_sw >= 2 and raw_i == sw_cu1) {
+                                i_reg = sw_s1;
+                                used1 = true;
+                            } else if (try_sw >= 1 and raw_i == sw_cu0) {
+                                i_reg = sw_s0;
+                                used0 = true;
+                            }
+                            var j_reg = raw_j;
+                            if (try_sw >= 2 and raw_j == sw_cu1) {
+                                j_reg = sw_s1;
+                                used1 = true;
+                            } else if (try_sw >= 1 and raw_j == sw_cu0) {
+                                j_reg = sw_s0;
+                                used0 = true;
+                            }
+                            const spans_ok = (try_sw < 1 or arr_r != sw_cu0) and (try_sw < 2 or arr_r != sw_cu1);
+                            const convs_ok = (try_sw < 1 or used0) and (try_sw < 2 or used1);
+                            if (spans_ok and convs_ok) {
+                                var dead_ok = try isRegDeadAfter(allocator, unfused, handlers, end_sw, tmp);
+                                if (dead_ok) dead_ok = try isRegDeadAfter(allocator, unfused, handlers, end_sw, t2);
+                                if (dead_ok and try_sw >= 1 and sw_cu0 != tmp and sw_cu0 != t2) {
+                                    dead_ok = try isRegDeadAfter(allocator, unfused, handlers, end_sw, sw_cu0);
+                                }
+                                if (dead_ok and try_sw >= 2 and sw_cu1 != tmp and sw_cu1 != t2) {
+                                    dead_ok = try isRegDeadAfter(allocator, unfused, handlers, end_sw, sw_cu1);
+                                }
+                                if (dead_ok) {
+                                    const consumed_sw = try_sw + 4;
+                                    fused_list.append(allocator, .{
+                                        .op = @intFromEnum(Op.array_set),
+                                        .phys_cost = @intCast(consumed_sw),
+                                        .dst = j_reg,
+                                        .a = arr_r,
+                                        .b = i_reg,
+                                        .imm32 = 0,
+                                        .extra = ARRAY_SET_EXTRA_SWAP | (if (is_sc) ARRAY_SET_EXTRA_SWAP_SCRATCH else 0),
+                                    }) catch return error.OutOfMemory;
+                                    meta_list.append(allocator, .{
+                                        .orig_pc = @intCast(pc),
+                                        .trap_phys_cost = 0,
+                                        .sub_op_count = @intCast(consumed_sw),
+                                    }) catch return error.OutOfMemory;
+                                    for (0..consumed_sw) |j| orig_to_fused[pc + j] = f_idx;
+                                    hist.local_arith_mov += 1;
+                                    pc += consumed_sw;
+                                    fused_swap = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (try_sw == 0) break;
+                try_sw -= 1;
+            }
+            if (fused_swap) continue;
         }
 
         // ----------------------------------------------------------------
