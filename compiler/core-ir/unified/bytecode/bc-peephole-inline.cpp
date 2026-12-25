@@ -1534,35 +1534,94 @@ static bool runPassScalarizeVec2f(RawFn &fn, const HirFunction &hirFn, bool isV3
         }
       }
     }
-    // Only hoist entry OP_VEC_FIELD_GET for a Vec2f param when block 0 unconditionally
-    // reads it via OP_VEC_FIELD_GET or OP_VEC_OP before any branch, return, or throw.
-    auto isTarget = buildTargetFlags(fn.ops, fn.handlers);
+    // Only hoist entry OP_VEC_FIELD_GET for a Vec2f param when the unique definitely-taken
+    // entry path (including constant-true loop entry like `for (i = 0; i < 512; ...)`)
+    // unconditionally reads it via OP_VEC_FIELD_GET, OP_VEC_OP, or OP_MACRO_VEC_MATH
+    // before any non-constant branch, return, guard, or throw.
     std::vector<int32_t> entryAlias(R, -1);
+    std::vector<uint8_t> constKind(R, 0); // 0=unknown, 1=i32, 2=u32, 3=bool
+    std::vector<uint32_t> constVal(R, 0);
     std::vector<uint8_t> paramReadInBlock0(R, 0);
+    std::vector<uint8_t> visitedEntry(n, 0);
     for (uint16_t r = 0; r < R; ++r) {
       if (paramVecSrc[r] <= -2) entryAlias[r] = static_cast<int32_t>(r);
     }
-    for (size_t pc = 0; pc < n; ++pc) {
-      if (pc > 0 && isTarget[pc]) break;
+    auto markAliasRead = [&](uint16_t r) {
+      if (r < R && entryAlias[r] >= 0) paramReadInBlock0[static_cast<size_t>(entryAlias[r])] = 1;
+    };
+    size_t pc = 0;
+    while (pc < n && !visitedEntry[pc]) {
+      visitedEntry[pc] = 1;
       const RawOp &ins = fn.ops[pc];
-      if (ins.op == OP_VEC_FIELD_GET && ins.imm32 == 0 && ins.a < R && entryAlias[ins.a] >= 0) {
-        paramReadInBlock0[static_cast<size_t>(entryAlias[ins.a])] = 1;
+      if (ins.op == OP_VEC_FIELD_GET && (ins.imm32 == 0 || ins.imm32 == 1)) {
+        markAliasRead(ins.a);
       } else if (ins.op == OP_VEC_OP) {
         for (uint16_t k = 0; k < ins.b && static_cast<uint32_t>(ins.a) + k < R; ++k) {
-          int32_t p = entryAlias[static_cast<uint16_t>(ins.a + k)];
-          if (p >= 0) paramReadInBlock0[static_cast<size_t>(p)] = 1;
+          markAliasRead(static_cast<uint16_t>(ins.a + k));
         }
+      } else if (ins.op == OP_MACRO_VEC_MATH) {
+        markAliasRead(ins.a);
+        markAliasRead(ins.b);
+        markAliasRead(unpackMacroRegC(ins.imm32));
+      }
+      if (ins.op == OP_BR) {
+        if (ins.imm32 < 0 || static_cast<size_t>(ins.imm32) >= n) break;
+        pc = static_cast<size_t>(ins.imm32);
+        continue;
+      }
+      if (ins.op == OP_COND_BR) {
+        if (ins.a < R && constKind[ins.a] == 3) {
+          if (constVal[ins.a] != 0) {
+            if (ins.imm32 < 0 || static_cast<size_t>(ins.imm32) >= n) break;
+            pc = static_cast<size_t>(ins.imm32);
+          } else {
+            pc += 1;
+          }
+          continue;
+        }
+        break;
+      }
+      if (ins.op == OP_MACRO_BRANCH_LOOP) {
+        if (unpackMacroSub(ins.imm32) == MACRO_BR_IF_LT_IMM_I32 &&
+            ins.a < R && constKind[ins.a] == 1) {
+          int32_t lhs = static_cast<int32_t>(constVal[ins.a]);
+          int32_t rhs = ins.imm32 >> 3;
+          pc = (lhs < rhs) ? static_cast<size_t>(ins.dst) : (pc + 1);
+          continue;
+        }
+        break;
       }
       if (isBlockTerminator(ins.op) || opCanThrow(ins.op)) break;
-      if (ins.op == OP_MOV && ins.dst < R && ins.a < R) {
+      if (ins.op == OP_CONST_I32 && ins.dst < R) {
+        entryAlias[ins.dst] = -1; constKind[ins.dst] = 1; constVal[ins.dst] = static_cast<uint32_t>(ins.imm32);
+      } else if (ins.op == OP_CONST_U32 && ins.dst < R) {
+        entryAlias[ins.dst] = -1; constKind[ins.dst] = 2; constVal[ins.dst] = static_cast<uint32_t>(ins.imm32);
+      } else if (ins.op == OP_CONST_BOOL && ins.dst < R) {
+        entryAlias[ins.dst] = -1; constKind[ins.dst] = 3; constVal[ins.dst] = ins.imm32 != 0 ? 1u : 0u;
+      } else if (ins.op == OP_MOV && ins.dst < R && ins.a < R) {
         entryAlias[ins.dst] = entryAlias[ins.a];
-      } else if (opKillsRegOnNormalFlow(ins, ins.dst) && ins.dst < R) {
-        entryAlias[ins.dst] = -1;
-      } else if (opMayWriteMacroDst(ins) && ins.dst < R) {
-        entryAlias[ins.dst] = -1;
+        constKind[ins.dst] = constKind[ins.a];
+        constVal[ins.dst] = constVal[ins.a];
+      } else if (ins.op == OP_BOOL_NOT && ins.dst < R && ins.a < R && constKind[ins.a] == 3) {
+        entryAlias[ins.dst] = -1; constKind[ins.dst] = 3; constVal[ins.dst] = constVal[ins.a] == 0 ? 1u : 0u;
+      } else if ((ins.op == OP_LT_I32 || ins.op == OP_LE_I32 || ins.op == OP_GT_I32 || ins.op == OP_GE_I32) &&
+                 ins.dst < R && ins.a < R && ins.b < R && constKind[ins.a] == 1 && constKind[ins.b] == 1) {
+        int32_t av = static_cast<int32_t>(constVal[ins.a]), bv = static_cast<int32_t>(constVal[ins.b]);
+        bool res = (ins.op == OP_LT_I32) ? (av < bv) : (ins.op == OP_LE_I32) ? (av <= bv) : (ins.op == OP_GT_I32) ? (av > bv) : (av >= bv);
+        entryAlias[ins.dst] = -1; constKind[ins.dst] = 3; constVal[ins.dst] = res ? 1u : 0u;
+      } else if ((ins.op == OP_LT_U32 || ins.op == OP_LE_U32 || ins.op == OP_GT_U32 || ins.op == OP_GE_U32) &&
+                 ins.dst < R && ins.a < R && ins.b < R && constKind[ins.a] == 2 && constKind[ins.b] == 2) {
+        uint32_t av = constVal[ins.a], bv = constVal[ins.b];
+        bool res = (ins.op == OP_LT_U32) ? (av < bv) : (ins.op == OP_LE_U32) ? (av <= bv) : (ins.op == OP_GT_U32) ? (av > bv) : (av >= bv);
+        entryAlias[ins.dst] = -1; constKind[ins.dst] = 3; constVal[ins.dst] = res ? 1u : 0u;
       } else if (ins.op == OP_MACRO_VEC_MATH) {
-        for (uint16_t k = 0; k < 3 && ins.dst + k < R; ++k) entryAlias[ins.dst + k] = -1;
+        for (uint16_t k = 0; k < 3 && ins.dst + k < R; ++k) {
+          entryAlias[ins.dst + k] = -1; constKind[ins.dst + k] = 0;
+        }
+      } else if ((opKillsRegOnNormalFlow(ins, ins.dst) || opMayWriteMacroDst(ins)) && ins.dst < R) {
+        entryAlias[ins.dst] = -1; constKind[ins.dst] = 0;
       }
+      pc += 1;
     }
     for (uint16_t r = 0; r < R; ++r) {
       if (paramVecSrc[r] <= -2 && !paramReadInBlock0[r]) paramVecSrc[r] = -1;
