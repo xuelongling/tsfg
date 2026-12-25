@@ -28,6 +28,9 @@ Authoritative dual-baseline performance results for **`tsfg-vm`** (pure-Zig pred
 | **AWFY Macro (5)** | 16.66 / **14.64** | 17.20 / 15.44 | 22.43 | 15.93 | 11.64 | 31.02 | 1.633 / 1.596 | **1.587** / **1.567** | 1.709 / 1.654 | **1.426** / **1.453** | 4.202 | 2.765 | 0.559 / 0.548 |
 | **Overall 22-Bench GeoMean** | **15.64 / 14.17** | **15.91 / 14.71** | **28.20** | **24.55** | **13.64** | **20.58** | **1.187 / 1.140** | **0.970 / 0.920** | **0.962 / 0.937** | **0.875 / 0.870** | **2.739** | **1.417** | **0.595 / 0.598** |
 
+- **Round 16+ Live 17-Target Cross-Language Refresh (`dev` `87cf7501`, `AMD EPYC 9754`, Windows x64 Tier-6, CPU-0 Pinned — Full Matrix in Section `Round 16+` Below)**:
+  - **`tsfg-aot` (Strict-Checksum Primary, Zero `@fast_math` on `awfy-mandelbrot`)**: Overall 22-workload GeoMean **`0.741 ms`** (`avx2` alone **`0.764 ms`**) vs live `clang++ 22.1.6 -O2` **`0.889 ms`** (**`0.833x`**, `16.7%` faster; `avx2` **`0.859x`**) and `clang++ -O3 -march=native` **`0.908 ms`** (**`0.816x`**, `18.4%` faster; `0/22 > 1.35x`, max `1.309x`, `10/22` wins/ties `<= 1.01x`). Against mainstream JITs: **`4.09x` faster than `LuaJIT 2.1` Trace-JIT** (`0.816` vs `3.34 ms`, `21/21` wins), **`2.68x` faster than `Node.js v24.18.0 V8` JIT** (`0.741` vs `1.99 ms`, `21/22` wins/ties), **`2.65x` faster than `tsc 5.9.2 + V8`** (`0.741` vs `1.97 ms`, `21/22` wins/ties), and **`4.39x` faster than `Bun 1.5.0 JSC`** (`0.741` vs `3.25 ms`, `21/22` wins/ties).
+  - **`tsfg-vm` (Pure-Zig Interpreter, Zero JIT)**: Overall 22-workload GeoMean **`27.21 ms` Fast / `27.25 ms` Safe+Fuel** (**`4.25x`** over Unfused `115.8 ms`, GeoMean **`223.6 Mops/s`**, peak **`583.3 Mops/s`** on `awfy-sieve`, fuel overhead `-0.46%` within noise). Against pure interpreters: **`2.27x` faster than `QuickJS`** (`61.79 ms`, `21/22` wins), **`1.14x` faster than `V8 --jitless`** (`31.12 ms`, `12/22` wins; Game suite `30.53` vs `80.47 ms` = **`2.64x`** faster), and **`2.32x` faster than `LuaJIT -joff` on Game suite** (`30.53` vs `70.97 ms`; 21-bench overall `29.70` vs `18.24 ms` = `1.63x`).
 - **Round 15 (`release-lto` `CompactObj8` 8B Header, Block-0 Inline Globals, CHA Uninstantiated-Base Pruning, Single-Branch `toF32` & Loop/Backtracking Optimizations) Reaches `0.746 ms` 22-Workload `tsfg-aot` GeoMean (`0.809 ms` Strict AVX2 / `0.785 ms` Strict Best / `0.815 ms` C++-Norm, `1.37x` of Live `clang++ 22.1.6 -O2` `0.544 ms`, Outperforming `V8 JIT` `1.417 ms` by `1.90x` on `19/22` Workloads & Overtaking Live `clang++ -O2` Across BOTH Game Suite `0.93x` AND CLBG Suite `0.96x`!)**: 8-byte `CompactObj8` single-word header (`0` `gc_next_id` touches across `clbg-binary-trees` `0.066 ms` = `0.77x` C++, `awfy-richards` `0.822 ms`, `awfy-towers` `0.514 ms`) with lazy 29-bit inline identity hash + `O(1)` 3-instruction `Map.get`/`Set.has` fast-miss, zero-call Block-0 `tsfg_rt_global_get` inlining (`FastAotHeader +232/+240/+248`), lazy `stringSlice` hashing + 16-byte SIMD `tsfg_rt_string_eq` + cold `charAt` OOB empty-string sinking (`awfy-json` `0.537 -> 0.427 ms`), closed-world `instantiatedTypeIds` CHA pruning + `!tsfg.rt.alias_scopes` write-barrier `*major_marking_ptr` CSE (`awfy-cd` `0.357 -> 0.290 ms`, `awfy-deltablue` `0.220 -> 0.179 ms`, `awfy-storage` `0.535 -> 0.435 ms`), and single-branch finite `toF32` narrowing (`game-ecs-boids` `1.132 -> 0.597 ms`, `1.89x` speedup; `game-aabb-raycast` `0.594 ms` = `0.59x` C++; `game-host-c-abi` `0.077 ms` = `0.84x` C++; `awfy-mandelbrot` `32.763 ms` = `0.88x` C++).
 - **Round 14 (Phase 3) Breaks Below `0.900 ms` 22-Workload `tsfg-aot` GeoMean (`0.875 ms` Raw / `0.870 ms` C++-Norm, `1.46x` of Live `clang++ 22.1.6 -O2` `0.598 ms`, Outperforming `V8 JIT` `1.417 ms` by `1.62x` on `18/22` Workloads & Shrinking AOT Obligations `54 -> 1`!)**: Whole-function SSA fuel register promotion + call-DAG coalescing (`9/10` AOT obligation snapshots at `0`), 57-instruction zero-relocation `Permute#permute.rec.nofuel` (`0.246 ms` Best / `0.241 ms` Orig), Perceus dead-node in-place reuse + cold empty-string allocation sinking (`awfy-json` `gcAllocs`: `7,912 -> 5,891`, `-25.5%`), non-entry static `Alloca` hoisting + post-SROA interference graph coloring (`awfy-havlak` `fn_28` shadow slots `133 -> 26`, stack frame `2,904 -> 1,224 B`, `0` `memset`, `151.650 ms`; `awfy-cd` `gcAllocs` `-164`, `0.357 ms`), inductive constant-arg folding (`Towers` `moveDisks` 6-GPR 0-stack-arg recursion, `0.561 ms`), and 32-byte AVX2 `vpmovmskb + tzcnt` parallel JSON string/whitespace scanning accelerated both `Idio` (`0.962 -> 0.875 ms`) and pure JS-compatible `Orig` (`1.588 -> 1.408 ms`, `-11.3%`) while preserving 100% single-step `r01-t-fuel` determinism.
 - **Round 13 Cuts `awfy-permute` by `2.05x` (`0.528 -> 0.258 ms`, Overtaking `V8 JIT` `0.373 ms` by `1.45x`), Pushes AWFY Micro Below `0.70 ms` (`0.717 -> 0.698 ms` Raw / `0.684 ms` C++-Norm), Eliminates `58.5%` of `awfy-cd` Heap Allocations & Shrinks AOT Obligations `63 -> 54` (`6/10` Snapshots at `0`)**: Closed-world single-inheritance `CompactClassLayout` (`0` external `tsfg_rt_obj_get_*` / `tsfg_rt_obj_set_scalar*` relocations across `deltablue`, `richards`, `json`, `havlak`, `cd`), pure-scalar argument unboxing + non-escaping heap-alloc DCE (`cd` 10-frame `gcAllocs`: `65,673 -> 27,287`), `_sfr` depth-0 self-recursive `ShadowFrame` hoisting + latch-to-header fuel folding (`towers` `0.728 -> 0.680 ms` Strict AVX2, `towers_aot` obligations `2 -> 0`, `storage` `0.518 -> 0.491 ms`, `binary-trees` `0.102 -> 0.094 ms`), pre-sized inline Nursery `Map` (`336 B`) / `Set` (`240 B`) bumps, zero-`RootFrame` single-pass ASCII `stringSlice` (`tsfg-vm-fast` `15.21 -> 14.71 ms`), and 81-line zero-relocation `Permute#permute.rec.nofuel` specialization drove **AWFY Micro (9) to `0.698 ms` raw (`0.684 ms` C++-normalized, `1.48x` of live `cpp-o2-v2` `0.471 ms`, `1.65x` faster than V8 JIT `1.155 ms`)** and improved **pure JS-compatible `Orig` 22-workload GeoMean from `1.659 ms -> 1.588 ms`** (`permute` `2.06x`, `binary-trees` `1.17x`, `json` `1.14x`, `storage` `1.13x`, `towers` `1.12x`, `cd` `1.10x`, `richards` `1.09x`).
@@ -116,7 +119,7 @@ Authoritative dual-baseline performance results for **`tsfg-vm`** (pure-Zig pred
 
 ---
 
-## Optimization Evolution Summary (`R0` -> `R15`)
+## Optimization Evolution Summary (`R0` -> `R16+`)
 
 | Round | Key Architectural Changes | `tsfg-vm` Best (22 GeoMean) | `tsfg-aot` Best (22 GeoMean) |
 | :--- | :--- | ---: | ---: |
@@ -136,6 +139,7 @@ Authoritative dual-baseline performance results for **`tsfg-vm`** (pure-Zig pred
 | **R13 (Single-Inheritance Compact Layout, Pure-Scalar Unboxing/DCE, `_sfr` Hoisting, Zero-Reloc `Permute.rec.nofuel` & Latch-to-Header Fuel Fold)** | Closed-world single-inheritance `CompactClassLayout` (`maxFamilyScalars` uniform prefix + `@value` prop exclusion -> `0` external `tsfg_rt_obj_get_*`/`set_scalar*` relocations in `deltablue`/`richards`/`json`/`havlak`/`cd`), read-only pure-scalar arg unboxing (`_sca`) + non-escaping heap-alloc DCE (`cd` 10-frame `gcAllocs`: `65,673 -> 27,287`), `_sfr` depth-0 self-recursive `ShadowFrame` hoisting + latch-to-header fuel folding (`AOT obligations: 63 -> 54`, `towers` `0.728 -> 0.680 ms` Strict AVX2, `0` unmet obligations), 81-line 0-relocation `Permute#permute.rec.nofuel` (`0.528 -> 0.258 ms`, **`2.05x`**, beats V8 JIT `0.373 ms` by **`1.45x`**), pre-sized `Map` (`336 B`) / `Set` (`240 B`) inline Nursery bumps, zero-`RootFrame` single-pass ASCII `stringSlice` | **`14.71 ms`** (`Safe` `15.91 ms`) | **`0.962 ms` raw / `0.937 ms` C++-norm** (`1.57x` live `cpp-o2-v2` `0.611 ms`, **AWFY Micro `0.698 ms` raw / `0.684 ms` C++-norm**, **`Orig` `1.659 -> 1.588 ms`**) |
 | **R14 (Phase 3: Fixed-Register SSA Function Fuel, 57-Inst `Permute.rec.nofuel`, Perceus Reuse, Non-Entry `Alloca` Hoisting + Post-SROA Graph Coloring, Inductive Const-Arg Pruning & AVX2 `vpmovmskb` JSON SIMD)** | Whole-function SSA fuel register promotion + call-DAG transitive coalescing (`promoteFunctionFuelToSsaRegInFn`, `AOT obligations: 54 -> 1`, `9/10` AOT snapshots at `0`) + 57-inst 0-reloc `Permute#permute.rec.nofuel` (`0.246 ms`), Perceus dead-node in-place reuse + cold empty-string allocation sinking (`awfy-json` `gcAllocs` `7,912 -> 5,891`, `-25.5%`), non-entry static `Alloca` hoisting + post-SROA interference graph coloring (`awfy-havlak` `fn_28` shadow slots `133 -> 26`, stack frame `2,904 -> 1,224 B`, `0` `memset`, `151.650 ms`; `awfy-cd` `0.357 ms`), internal `__tsfg_ub_*` inductive constant-arg folding (`Towers` `packedTags` pruned -> 6-GPR 0-stack-arg recursion, `0.561 ms`), and 32-byte AVX2 `vpmovmskb + tzcnt` / SSE2 `pmovmskb` JSON string & whitespace scanning | **`14.32 ms`** (`Safe` `15.55 ms`) | **`0.875 ms` raw / `0.870 ms` C++-norm** (`1.46x` live `cpp-o2-v2` `0.598 ms`, **`18/22` beat V8 JIT `1.417 ms` (`1.62x` faster)**, **`Orig` `1.408 ms`**) |
 | **R15 (`release-lto` `CompactObj8` 8B Header + Lazy `id29`, Block-0 Inline Globals, CHA Pruning, Single-Branch `toF32` & Write-Barrier Alias CSE)** | `CompactObj8` 8-byte single-word header (`[63:62]=0b11`, 16B min evacuation slot at `+8`, `0` `next_id` touches in `binary-trees`/`towers`/`richards`, lazy 29-bit inline identity hash + `ext_ids` overflow table), `FastAotHeader +232/+240/+248` zero-call Block-0 `tsfg_rt_global_get`, lazy `stringSlice` hash + 16B SIMD `tsfg_rt_string_eq` + cold `charAt` OOB empty string, closed-world `instantiatedTypeIds` CHA pruning, `!tsfg.rt.alias_scopes` write-barrier CSE, single-branch finite `toF32` narrowing + non-negative `sqrt` guard elision, and uniform-PHI/intrinsic `TsfgStrictLoopVectorizePass` (`1,161/1,161` Zig unit tests, `20/20` opt-goals, `22/22` 0-FMA) | `14.32 ms` | **`0.746 ms` raw / `0.815 ms` C++-norm** (`0.809 ms` Strict AVX2 / `0.785 ms` Strict Best, **`1.37x` live `cpp-o2-v2` `0.544 ms`**, **beats Live C++ on Game `0.93x` & CLBG `0.96x`**, **`19/22` beat V8 JIT `1.417 ms` (`1.90x` faster)**, **`Orig` `1.353 ms`**) |
+| **R16+ (Wave 7 `f7b6b03e` + Review & Fix `87cf7501`: RegionArena, Perceus Reuse, CHA PIC, SwissTable Inline Probing, Win64 Tier-6 Unlock & 17-Target Cross-Engine Refresh)** | `RegionArena` at `FastAotHeader +256/+264/+272` + `ext_c8_ids` + Perceus reuse + closed-world value-box inlining + monotonic `detached_limit` + cycle-safe `fnMayReturnManagedPtrImpl`/`resolveConstOffsetBase`; CHA PIC + post-SROA inliner + `"tsfg_cls_dom"` TBAA + `retOnlyAggs` + pure self-TRE; SwissTable tombstone-free multi-probe + SIMD/SWAR strings + `PreserveMost` WB; Win64 Tier-6 unlock (`X86_64_SysV`, `NoRedZone`, tri-pile BCE, `IntCondAddRed` AVX2, `.hanoi_fast`, `.rf_nb`); `1,217/1,217` Zig tests, `38/38` E2E, `24/24` `--gc-stress`, `aotTotal: 0` | **`27.21 ms` Win64** (`Safe` `27.25 ms`, `2.27x` vs `QuickJS`, `1.14x` vs `V8 --jitless`, `2.32x` vs `LuaJIT -joff` Game) | **`0.741 ms` Win64 Strict Best** (`avx2` `0.764 ms`, **`0.833x` `clang++ -O2` `0.889 ms`**, **`0.816x` `clang++ -O3` `0.908 ms`**, **`4.09x` vs `LuaJIT JIT`**, **`2.68x` vs `V8 JIT`**, **`4.39x` vs `Bun JSC`**, **`0/22 > 1.35x`**) |
 
 ---
 
@@ -462,69 +466,119 @@ Round 15 shrinks the 22-workload `tsfg-aot` geometric mean from **`0.875 ms` -> 
 | **GeoMean (AWFY Macro 5)** | **Macro (5)** | **5/5 OK** | **1.426** | **1.454** | **1.563** | **1.288** | **1.326** | **1.221** | **0.517** (`0.559`) | **`2.36x`** | **1.320** | **2.765** |
 | **GeoMean (All 22)** | **All (22)** | **22/22 OK** | **0.875** | **1.353** | **0.945** | **0.809** | **0.779** | **0.746** | **0.544** (`0.595`) | **`1.37x`** | **0.815** | **1.417** |
 
-## Round 16+ (Wave 7 `f7b6b03e` + Review Fixes) Windows x64 Tier-6 Surpass C++20 `-O2` (`AMD EPYC 9754`, CPU-0 Pinned)
+## Round 16+ (Wave 7 `f7b6b03e` + Review & Fix `87cf7501`): 17-Target Cross-Language Matrix (`AMD EPYC 9754`, Windows x64 Tier-6, CPU-0 Pinned)
 
-- **Baseline / Review Range**: `f864b3fdd2579b908a31e6238bfc18129a369c8e...HEAD` (Wave 7 `f7b6b03eb7bd71d1c9c5ff1fd038520b1039663f`, hotfix `bcfa66de`, review & fix remediation on `dev`)
-- **Comparison**: live `clang++ 22.1.6 -O2 -march=x86-64-v2 -fno-fast-math` (`cpp-o2-v2`), serial CPU-0 pinned (`repeats=3, warmup=2, iters=9, minMs=120, maxSampleMs=2500`).
-- **Headline (Strict-Checksum Primary)**:
-  - **Overall (22) Strict-Checksum Best**: **`0.741 ms`** vs live `cpp-o2-v2` **`0.882 ms`** (**`0.841x`**, `15.9%` faster than `clang++ -O2`, `14.2x` faster than Win64 pre-Wave-1a baseline `10.502 ms`).
-  - **Overall (22) `tsfg-aot-avx2` alone (zero `@fast_math`)**: **`0.764 ms / 0.882 ms = 0.867x`**.
-  - **Overall (22) `tsfg-aot-avx2-fastmath` alone (opt-in reference)**: **`0.861 ms / 0.882 ms = 0.977x`** (`All-Best` incl. opt-in `@fast_math` on `awfy-mandelbrot` `chk=-1`: `0.737 ms / 0.882 ms = 0.836x`).
-  - **Worst workload (strict-checksum)**: **`1.309x`** (`awfy-havlak 273.242 / 208.821 ms`, `awfy-list 0.287 / 0.219 ms = 1.307x`, `awfy-richards 0.614 / 0.471 ms = 1.304x`, `awfy-queens 0.167 / 0.128 ms = 1.299x`, `awfy-deltablue 0.213 / 0.175 ms = 1.222x`), **`0/22 > 1.35x`**.
-  - **Wins/ties vs live `clang++ -O2` (`<= 1.01x`)**: **`10/22`** (`clbg-binary-trees 0.159x`, `awfy-storage 0.208x`, `awfy-bounce 0.425x`, `awfy-towers 0.462x`, `game-aabb-raycast 0.533x`, `awfy-cd 0.868x`, `game-host-c-abi 0.890x`, `game-ecs-boids 0.965x`, `awfy-mandelbrot 0.996x`, `clbg-spectral-norm 1.000x`).
+- **Baseline / Review Range**: `f864b3fdd2579b908a31e6238bfc18129a369c8e...87cf7501c2552ce3fb78a14a1f21124c88b92b4b` (Wave 7 `f7b6b03eb7bd71d1c9c5ff1fd038520b1039663f`, hotfix `bcfa66de`, review & fix remediation `87cf7501` on `dev`).
+- **Environment & Protocol**: `AMD EPYC 9754 128-Core Processor` (Windows `10.0.26100`, `win32 x64`, `sse4_2 / avx / avx2 / fma / bmi2 / avx512f / popcnt`), all **17/17 targets live**, exclusive CPU-0 pinned via `.swarm/cpu0-lock-run.mjs` (`ProcessorAffinity=1`, `PriorityClass=High`, `repeats=3, warmup=2, iters=9, min-ms=120, max-sample-ms=2500`). Toolchains: `tsfgc 1.0.0 windows-x86_64-msvc`, `QuickJS`, `Node.js v24.18.0` (`--jitless` & V8 JIT), `tsc 5.9.2 + Node.js v24.18.0`, `Bun 1.5.0` (JSC JIT), `LuaJIT 2.1.1795877850` (`-joff` & Trace-JIT), `clang++ 22.1.6` (`-O2 -march=x86-64-v2 -fno-fast-math` & `-O3 -march=native`). Byte-identical `.cpp` and `.lua` sources across `tests/bench/suites/` and `tests/bench/suites-tsfg/` (`0` diffs). All **22/22** canonical checksums match across all **16 strict targets** (`game-host-c-abi` has no `.lua` source, so LuaJIT covers 21/22 benchmarks).
 
-### Category GeoMeans (ms, lower is faster)
+### Headline & Cross-Engine Highlights
 
-| Category | Orig AVX2 | `v2` | `AVX2` | `@fast_math` | Strict Best | Live C++ O2 | Strict Best / C++ | `AVX2` / C++ |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Game (5) | 2.533 | 0.923 | 0.722 | 0.753 | **0.688** | 0.751 | **`0.917x`** | `0.962x` |
-| CLBG (3) | 1.518 | 2.697 | 1.135 | 1.327 | **1.134** | 2.026 | **`0.560x`** | `0.560x` |
-| AWFY Micro (9) | 1.064 | 0.941 | 0.489 | 0.542 | **0.467** | 0.602 | **`0.775x`** | `0.812x` |
-| AWFY Macro (5) | 1.732 | 2.704 | 1.424 | 1.753 | **1.424** | 1.248 | `1.140x` | `1.140x` |
-| **Overall (22)** | **1.519** | **1.375** | **0.764** | **0.861** | **0.741** | **0.882** | **`0.841x`** | **`0.867x`** |
+- **`tsfg-aot` (Strict-Checksum Primary, `awfy-mandelbrot` Strict `avx2` `chk=191`)**:
+  - **vs `clang++ 22.1.6 -O2` (`v2`)**: **`0.741 ms / 0.889 ms = 0.833x`** (**`16.7%` faster**; `14.2x` faster than Win64 pre-Wave-1a baseline `10.502 ms`). `tsfg-aot-avx2` alone (zero `@fast_math`): **`0.764 ms / 0.889 ms = 0.859x`**.
+  - **vs `clang++ 22.1.6 -O3 -march=native`**: **`0.741 ms / 0.908 ms = 0.816x`** (**`18.4%` faster**; `avx2` alone **`0.841x`**).
+  - **vs `All-Best` (incl. opt-in `@fast_math` on `mandelbrot` `38.80 ms*`, `chk=-1`)**: `0.737 ms / 0.889 ms = 0.828x`.
+  - **vs Mainstream JITs**: **`4.09x` faster than `LuaJIT 2.1` Trace-JIT** (`0.816` vs `3.34 ms`, `0.244x`, wins **`21/21`**), **`2.68x` faster than `Node.js V8` JIT** (`0.741` vs `1.99 ms`, `0.373x`, wins/ties **`21/22`**, strict wins `20/22`), **`2.65x` faster than `tsc 5.9.2 + V8` JIT** (`0.741` vs `1.97 ms`, `0.377x`, wins/ties **`21/22`**), and **`4.39x` faster than `Bun 1.5.0 JSC` JIT** (`0.741` vs `3.25 ms`, `0.228x`, wins/ties **`21/22`**, strict wins `20/22`).
+  - **Long-tail & C++ Parity**: **`10/22` wins/ties `<= 1.01x`** (`9/22` strict `<`), **`0/22 > 1.35x`** (worst 5: `awfy-list=1.309x`, `awfy-havlak=1.303x`, `awfy-richards=1.289x`, `awfy-queens=1.231x`, `awfy-deltablue=1.215x`).
+- **`tsfg-vm` (Pure-Zig Interpreter, Zero JIT)**:
+  - **Internal Efficiency**: `Unfused -> Norm`: **`4.25x`** (`Unfused -> Fast`: **`4.25x`**); Fuel overhead `(norm - nofuel) / norm = -0.46%` (within measurement noise); `Safe -> Fast = 0.16%`; `Norm -> PGO = 0.995x`; GeoMean throughput **`223.6 Mops/s`**, peak **`583.3 Mops/s`** (`awfy-sieve`).
+  - **vs Pure Interpreters**: **`2.27x` faster than `QuickJS`** (`27.21` / `27.25` vs `61.79 ms`, wins **`21/22`**); **`1.14x` faster than `V8 --jitless`** (`27.21` vs `31.12 ms`, wins **`12/22`**; Game suite **`30.53` vs `80.47 ms` = `2.64x` faster**); vs **`LuaJIT -joff`** (21): `29.70` vs `18.24 ms` (`1.63x` overall; Game suite **`30.53` vs `70.97 ms` = `2.32x` faster**, wins **`3/21`** + ties `awfy-queens 1.00x`).
 
-### Complete 22-Workload Matrix (Review-Fixed `dev`, ms)
+### XVI-A. Category GeoMeans Across All 17 Runtime Targets (ms, Lower Is Faster)
 
-| Benchmark | Orig AVX2 | `v2` | `AVX2` | `@fast_math` | Strict Best | Live C++ O2 | Best / C++ | Checksum | Fuel | `gcDelta` | `--gc-stress` |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| `awfy-bounce` | 0.354 | 0.068 | 0.048 | 0.047 | **0.047** (`fm`) | 0.111 | `0.425x` | `13310` | `52042` | `0` | PASS |
-| `awfy-cd` | 0.409 | 0.856 | 0.234 | 0.387 | **0.234** (`avx2`) | 0.269 | `0.868x` | `42` | `53632` | `0` | PASS |
-| `awfy-deltablue` | 0.216 | 0.399 | 0.213 | 0.217 | **0.213** (`avx2`) | 0.175 | `1.222x` | `227449` | `52538` | `329` | PASS |
-| `awfy-havlak` | 389.049 | 291.602 | 273.242 | 274.286 | **273.242** (`avx2`) | 208.821 | `1.309x` | `16055213` | `8695350` | `788016` | PASS |
-| `awfy-json` | 0.748 | 0.882 | 0.699 | 0.708 | **0.699** (`avx2`) | 0.656 | `1.065x` | `2022701561` | `83410` | `3450` | PASS |
-| `awfy-list` | 0.288 | 0.463 | 0.287 | 0.288 | **0.287** (`avx2`) | 0.219 | `1.307x` | `100` | `265542` | `0` | PASS |
-| `awfy-mandelbrot` | 44.246 | 44.375 | 44.152 | 38.825* | **44.152** (`avx2`) | 44.314 | `0.996x` | `191` | `8696050` | `0` | PASS |
-| `awfy-nbody` | 133.057 | 28.818 | 28.027 | 19.095 | **19.095** (`fm`) | 16.280 | `1.173x` | `-169085989` | `7000030` | `0` | PASS |
-| `awfy-permute` | 0.254 | 0.360 | 0.254 | 0.255 | **0.254** (`avx2`) | 0.219 | `1.163x` | `86600` | `273993` | `11` | PASS |
-| `awfy-queens` | 0.683 | 0.273 | 0.172 | 0.167 | **0.167** (`fm`) | 0.128 | `1.299x` | `10` | `112222` | `0` | PASS |
-| `awfy-richards` | 0.605 | 1.645 | 0.614 | 1.015 | **0.614** (`avx2`) | 0.471 | `1.304x` | `729923` | `598365` | `0` | PASS |
-| `awfy-sieve` | 0.656 | 0.086 | 0.085 | 0.084 | **0.084** (`fm`) | 0.079 | `1.067x` | `6690` | `217412` | `0` | PASS |
-| `awfy-storage` | 0.208 | 1.272 | 0.208 | 0.879 | **0.208** (`avx2`) | 1.001 | `0.208x` | `5461` | `48365` | `2` | PASS |
-| `awfy-towers` | 0.123 | 1.352 | 0.123 | 0.126 | **0.123** (`avx2`) | 0.266 | `0.462x` | `81910` | `328103` | `0` | PASS |
-| `clbg-binary-trees` | 0.043 | 0.422 | 0.041 | 0.066 | **0.041** (`avx2`) | 0.259 | `0.159x` | `4398` | `13280` | `0` | PASS |
-| `clbg-fannkuch-redux` | 58.926 | 26.142 | 26.182 | 26.178 | **26.142** (`v2`) | 23.728 | `1.102x` | `8629030` | `15571173` | `0` | PASS |
-| `clbg-spectral-norm` | 1.368 | 1.780 | 1.351 | 1.362 | **1.351** (`avx2`) | 1.351 | `1.000x` | `127422287` | `1812414` | `0` | PASS |
-| `game-aabb-raycast` | 0.889 | 0.818 | 0.785 | 1.218 | **0.785** (`avx2`) | 1.472 | `0.533x` | `-2001084677` | `331359` | `0` | PASS |
-| `game-ecs-boids` | 1.094 | 0.912 | 0.935 | 0.762 | **0.762** (`fm`) | 0.790 | `0.965x` | `-1705226659` | `162862` | `0` | PASS |
-| `game-grid-astar` | 80.006 | 7.215 | 7.269 | 7.276 | **7.215** (`v2`) | 6.054 | `1.192x` | `1952325420` | `1285768` | `0` | PASS |
-| `game-host-c-abi` | 0.198 | 0.335 | 0.098 | 0.097 | **0.097** (`fm`) | 0.109 | `0.890x` | `-357437796` | `116906` | `0` | PASS |
-| `game-packet-codec` | 6.762 | 0.373 | 0.377 | 0.368 | **0.368** (`fm`) | 0.310 | `1.186x` | `1033396843` | `218203` | `0` | PASS |
+| Category | `VM Unf` | `VM Norm` | `VM PGO` | `VM NoFuel` | `VM Fast` | `QuickJS` | `V8 --jitless` | `LuaJIT -joff` | `Orig AVX2` | `AOT v2` | `AOT AVX2` | `AOT @fm` | `Strict Best` | `All Best` | `LuaJIT JIT` | `V8 JIT` | `tsc + V8` | `Bun JSC` | `C++ O2` | `C++ O3` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Game (5)** | 147.0 | 30.46 | 30.75 | 31.04 | **30.53** | 133.8 | 80.47 | 70.97 (4) | 2.54 | 0.928 | 0.723 | 0.754 | **0.690** | **0.690** | 4.15 (4) | 1.60 | 1.60 | 3.06 | 0.752 | 0.724 |
+| **CLBG (3)** | 156.5 | 36.37 | 34.32 | 36.41 | **36.38** | 65.11 | 35.83 | 13.89 | 1.50 | 2.73 | 1.14 | 1.34 | **1.14** | **1.14** | 3.17 | 3.06 | 3.06 | 3.23 | 2.03 | 2.01 |
+| **AWFY Micro (9)** | 112.8 | 23.22 | 23.36 | 23.24 | **23.16** | 45.12 | 23.34 | 12.46 | 1.08 | 0.937 | 0.486 | 0.539 | **0.465** | **0.458** | 2.64 | 1.73 | 1.73 | 3.35 | 0.612 | 0.657 |
+| **AWFY Macro (5)** | 79.74 | 27.35 | 28.41 | 27.32 | **27.22** | 48.68 | 18.55 | 14.37 | 1.83 | 2.73 | 1.43 | 1.75 | **1.42** | **1.42** | 4.43 | 2.45 | 2.34 | 3.29 | 1.25 | 1.26 |
+| **Overall (22)** | **115.8** | **27.25** | **27.40** | **27.38** | **27.21** | **61.79** | **31.12** | **18.24** (21) | **1.55** | **1.38** | **0.764** | **0.860** | **0.741** | **0.737** | **3.34** (21) | **1.99** | **1.97** | **3.25** | **0.889** | **0.908** |
+| **LuaJIT-Subset (21)** | 125.3 | 29.72 | 29.91 | 29.89 | **29.70** | 66.05 | 33.11 | **18.24** | 1.70 | 1.48 | 0.842 | 0.954 | **0.816** | **0.811** | **3.34** | 2.20 | 2.18 | 3.35 | 0.982 | 1.00 |
 
-`*` `awfy-mandelbrot` `tsfg-aot-avx2-fastmath` (`38.825 ms`, opt-in only) reports `checksum: -1` (pre-existing since baseline `f864b3fd` / `bcfa66de`); strict `v2` (`44.375 ms`), `avx2` (`44.152 ms`, `0.996x` vs C++ `44.314 ms`), and `cpp-o2-v2` all match `checksum: 191`, and the headline `0.741 ms / 0.882 ms = 0.841x` uses strict `avx2` (`chk=191`). Including opt-in `@fast_math` on `mandelbrot` yields `0.737 ms / 0.882 ms = 0.836x`.
+### XVI-B. All 22 Workloads × `tsfg-vm` & Pure Interpreter Matrix (ms)
+
+| Benchmark | Inner | Checksum | `VM Unf` | `VM Norm` (`Mops/s`) | `VM PGO` | `VM NoFuel` | `VM Fast` | `QuickJS` | `V8 --jitless` | `LuaJIT -joff` | `Fast / QJS` | `Fast / V8jl` | `Fast / LuaOff` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `awfy-bounce` | 10 | `13310` | 29.02 | 6.09 (`277.0`) | 6.10 | 6.08 | **6.06** | 15.08 | 8.23 | 4.86 | `0.40x` | `0.74x` | `1.25x` |
+| `awfy-cd` | 2 | `42` | 23.69 | 8.38 (`124.0`) | 9.05 | 8.44 | **8.32** | 15.06 | 5.11 | 3.45 | `0.55x` | `1.63x` | `2.41x` |
+| `awfy-deltablue` | 100 | `227449` | 12.80 | 4.09 (`138.8`) | 4.62 | 4.06 | **4.07** | 6.51 | 2.82 | 1.92 | `0.63x` | `1.44x` | `2.12x` |
+| `awfy-havlak` | 1 | `16055213` | 2535.1 | 1001.8 (`111.6`) | 1012.6 | 1001.4 | **1000.3** | 3510.3 | 929.8 | 687.2 | `0.28x` | `1.08x` | `1.46x` |
+| `awfy-json` | 1 | `2022701561` | 24.20 | 7.86 (`147.0`) | 7.75 | 7.91 | **7.88** | 13.86 | 6.22 | 5.50 | `0.57x` | `1.27x` | `1.43x` |
+| `awfy-list` | 10 | `100` | 42.51 | 10.15 (`246.3`) | 10.28 | 10.09 | **10.12** | 11.74 | 4.91 | 3.39 | `0.86x` | `2.06x` | `2.99x` |
+| `awfy-mandelbrot` | 500 | `191` | 2992.2 | 529.0 (`389.3`) | 559.5 | 527.5 | **521.1** | 1000.8 | 719.0 | 235.9 | `0.52x` | `0.72x` | `2.21x` |
+| `awfy-nbody` | 250000 | `-169085989` | 3685.5 | 709.2 (`261.6`) | 683.7 | 707.7 | **707.9** | 1692.2 | 1376.9 | 492.7 | `0.42x` | `0.51x` | `1.44x` |
+| `awfy-permute` | 10 | `86600` | 72.53 | 21.20 (`140.1`) | 21.45 | 21.38 | **21.17** | 25.17 | 14.82 | 8.08 | `0.84x` | `1.43x` | `2.62x` |
+| `awfy-queens` | 10 | `10` | 50.09 | 6.52 (`415.0`) | 6.58 | 6.54 | **6.51** | 17.55 | 9.48 | 6.54 | `0.37x` | `0.69x` | `1.00x` |
+| `awfy-richards` | 1 | `729923` | 173.2 | 56.69 (`141.3`) | 56.37 | 56.07 | **55.89** | 57.34 | 26.35 | 24.46 | `0.97x` | `2.12x` | `2.29x` |
+| `awfy-sieve` | 10 | `6690` | 45.54 | 4.79 (`583.3`) | 4.80 | 4.82 | **4.79** | 13.09 | 6.98 | 1.98 | `0.37x` | `0.69x` | `2.42x` |
+| `awfy-storage` | 1 | `5461` | 9.40 | 2.94 (`152.0`) | 2.95 | 2.96 | **2.96** | 12.00 | 2.43 | 2.26 | `0.25x` | `1.22x` | `1.31x` |
+| `awfy-towers` | 10 | `81910` | 139.2 | 43.35 (`155.9`) | 43.42 | 43.26 | **43.37** | 37.31 | 21.56 | 16.03 | `1.16x` | `2.01x` | `2.71x` |
+| `clbg-binary-trees` | 6 | `4398` | 3.77 | 1.66 (`79.6`) | 1.65 | 1.67 | **1.67** | 2.75 | 0.776 | 0.377 | `0.61x` | `2.15x` | `4.42x` |
+| `clbg-fannkuch-redux` | 9 | `8629030` | 2654.1 | 396.6 (`408.8`) | 400.1 | 397.4 | **398.0** | 771.1 | 577.3 | 205.3 | `0.52x` | `0.69x` | `1.94x` |
+| `clbg-spectral-norm` | 150 | `127422287` | 383.7 | 72.88 (`347.1`) | 61.16 | 72.66 | **72.52** | 130.1 | 102.8 | 34.61 | `0.56x` | `0.71x` | `2.10x` |
+| `game-aabb-raycast` | 4 | `-2001084677` | 445.4 | 96.27 (`299.6`) | 97.37 | 99.06 | **97.27** | 294.8 | 167.7 | 19.83 | `0.33x` | `0.58x` | `4.91x` |
+| `game-ecs-boids` | 5 | `-1705226659` | 205.8 | 48.96 (`229.3`) | 50.78 | 50.40 | **49.82** | 271.5 | 170.8 | 304.5 | `0.18x` | `0.29x` | `0.16x` |
+| `game-grid-astar` | 16 | `1952325420` | 568.7 | 118.0 (`289.2`) | 119.7 | 125.7 | **118.3** | 402.2 | 253.7 | 65.55 | `0.29x` | `0.47x` | `1.81x` |
+| `game-host-c-abi` | 1 | `-357437796` | 22.07 | 4.41 (`298.2`) | 4.36 | 4.32 | **4.31** | 15.20 | 8.46 | — | `0.28x` | `0.51x` | `—` |
+| `game-packet-codec` | 100 | `1033396843` | 59.71 | 10.69 (`328.5`) | 10.66 | 10.63 | **10.72** | 87.65 | 54.84 | 64.12 | `0.12x` | `0.20x` | `0.17x` |
+| **GeoMean (All 22)** | — | **22/22 OK** | **115.8** | **27.25 (`223.6`)** | **27.40** | **27.38** | **27.21** | **61.79** | **31.12** | **18.24** (21) | **`0.44x`** | **`0.87x`** | **`1.63x`** (21) |
+
+### XVI-C. All 22 Workloads × `tsfg-aot`, Mainstream JITs & C++20 `-O2`/`-O3` Matrix (ms)
+
+| Benchmark | Orig AVX2 | `v2` | `AVX2` | `@fm` | Strict Best | `LuaJIT JIT` | `V8 JIT` | `tsc + V8` | `Bun JSC` | `C++ O2` | `C++ O3` | `Best / LuaJIT` | `Best / V8` | `Best / C++ O2` | Checksum | Fuel | `gcDelta` | `--gc-stress` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| `awfy-bounce` | 0.366 | 0.067 | 0.047 | 0.048 | **0.047** (`avx2`) | 0.706 | 0.367 | 0.364 | 0.812 | 0.124 | 0.216 | `0.07x` | `0.13x` | `0.381x` | `13310` | `52042` | `0` | PASS |
+| `awfy-cd` | 0.425 | 0.863 | 0.233 | 0.385 | **0.233** (`avx2`) | 1.66 | 0.562 | 0.554 | 0.599 | 0.270 | 0.273 | `0.14x` | `0.41x` | `0.860x` | `42` | `53632` | `0` | PASS |
+| `awfy-deltablue` | 0.217 | 0.401 | 0.214 | 0.216 | **0.214** (`avx2`) | 0.509 | 0.512 | 0.400 | 1.17 | 0.176 | 0.179 | `0.42x` | `0.42x` | `1.215x` | `227449` | `52538` | `329` | PASS |
+| `awfy-havlak` | 399.4 | 291.3 | 279.0 | 277.4 | **277.4** (`fm`) | 337.7 | 123.9 | 125.1 | 224.9 | 213.0 | 214.1 | `0.82x` | `2.24x` | `1.303x` | `16055213` | `8695350` | `788016` | PASS |
+| `awfy-json` | 0.906 | 0.900 | 0.710 | 0.700 | **0.700** (`fm`) | 0.945 | 1.92 | 1.95 | 0.770 | 0.651 | 0.649 | `0.74x` | `0.37x` | `1.075x` | `2022701561` | `83410` | `3450` | PASS |
+| `awfy-list` | 0.291 | 0.465 | 0.288 | 0.286 | **0.286** (`fm`) | 1.02 | 0.468 | 0.473 | 0.935 | 0.219 | 0.218 | `0.28x` | `0.61x` | `1.309x` | `100` | `265542` | `0` | PASS |
+| `awfy-mandelbrot` | 45.94 | 44.51 | 44.35 | 38.80* | **44.35** (`avx2`) | 49.17 | 44.21 | 44.32 | 44.07 | 44.34 | 43.69 | `0.90x` | `1.00x` | `1.000x` | `191` | `8696050` | `0` | PASS |
+| `awfy-nbody` | 135.5 | 28.74 | 28.11 | 19.16 | **19.16** (`fm`) | 53.35 | 217.5 | 216.3 | 34.98 | 16.24 | 16.78 | `0.36x` | `0.09x` | `1.180x` | `-169085989` | `7000030` | `0` | PASS |
+| `awfy-permute` | 0.256 | 0.361 | 0.254 | 0.255 | **0.254** (`avx2`) | 1.45 | 0.772 | 0.769 | 2.90 | 0.218 | 0.219 | `0.18x` | `0.33x` | `1.164x` | `86600` | `273993` | `11` | PASS |
+| `awfy-queens` | 0.681 | 0.263 | 0.159 | 0.161 | **0.159** (`avx2`) | 1.47 | 0.537 | 0.549 | 1.98 | 0.129 | 0.128 | `0.11x` | `0.30x` | `1.231x` | `10` | `112222` | `0` | PASS |
+| `awfy-richards` | 0.609 | 1.67 | 0.607 | 1.02 | **0.607** (`avx2`) | 6.33 | 1.29 | 1.30 | 3.17 | 0.470 | 0.472 | `0.10x` | `0.47x` | `1.289x` | `729923` | `598365` | `0` | PASS |
+| `awfy-sieve` | 0.661 | 0.086 | 0.085 | 0.084 | **0.084** (`fm`) | 0.445 | 0.654 | 0.649 | 2.66 | 0.079 | 0.088 | `0.19x` | `0.13x` | `1.070x` | `6690` | `217412` | `0` | PASS |
+| `awfy-storage` | 0.208 | 1.27 | 0.210 | 0.866 | **0.210** (`avx2`) | 1.54 | 0.273 | 0.270 | 1.45 | 1.04 | 1.01 | `0.14x` | `0.77x` | `0.202x` | `5461` | `48365` | `2` | PASS |
+| `awfy-towers` | 0.123 | 1.35 | 0.123 | 0.126 | **0.123** (`avx2`) | 2.22 | 1.14 | 1.13 | 2.05 | 0.268 | 0.267 | `0.06x` | `0.11x` | `0.462x` | `81910` | `328103` | `0` | PASS |
+| `clbg-binary-trees` | 0.042 | 0.431 | 0.041 | 0.066 | **0.041** (`avx2`) | 0.278 | 0.084 | 0.085 | 0.371 | 0.260 | 0.258 | `0.15x` | `0.49x` | `0.159x` | `4398` | `13280` | `0` | PASS |
+| `clbg-fannkuch-redux` | 59.53 | 26.21 | 26.36 | 26.26 | **26.21** (`v2`) | 49.16 | 29.76 | 29.71 | 30.40 | 23.87 | 23.29 | `0.53x` | `0.88x` | `1.098x` | `8629030` | `15571173` | `0` | PASS |
+| `clbg-spectral-norm` | 1.37 | 1.80 | 1.35 | 1.38 | **1.35** (`avx2`) | 2.33 | 11.45 | 11.31 | 2.98 | 1.36 | 1.36 | `0.58x` | `0.12x` | `0.998x` | `127422287` | `1812414` | `0` | PASS |
+| `game-aabb-raycast` | 0.888 | 0.823 | 0.788 | 1.21 | **0.788** (`avx2`) | 4.77 | 3.13 | 3.15 | 3.74 | 1.47 | 1.30 | `0.17x` | `0.25x` | `0.535x` | `-2001084677` | `331359` | `0` | PASS |
+| `game-ecs-boids` | 1.10 | 0.916 | 0.933 | 0.764 | **0.764** (`fm`) | 2.20 | 2.16 | 2.14 | 2.88 | 0.788 | 0.818 | `0.35x` | `0.35x` | `0.970x` | `-1705226659` | `162862` | `0` | PASS |
+| `game-grid-astar` | 80.96 | 7.25 | 7.34 | 7.32 | **7.25** (`v2`) | 16.18 | 9.51 | 9.50 | 9.75 | 6.07 | 5.67 | `0.45x` | `0.76x` | `1.195x` | `1952325420` | `1285768` | `0` | PASS |
+| `game-host-c-abi` | 0.199 | 0.337 | 0.097 | 0.097 | **0.097** (`avx2`) | — | 0.227 | 0.225 | 1.76 | 0.110 | 0.109 | `—` | `0.43x` | `0.884x` | `-357437796` | `116906` | `0` | PASS |
+| `game-packet-codec` | 6.77 | 0.372 | 0.377 | 0.369 | **0.369** (`fm`) | 1.75 | 0.718 | 0.726 | 1.45 | 0.311 | 0.301 | `0.21x` | `0.51x` | `1.187x` | `1033396843` | `218203` | `0` | PASS |
+| **GeoMean (All 22)** | **1.55** | **1.38** | **0.764** | **0.860** | **0.741** | **3.34** (21) | **1.99** | **1.97** | **3.25** | **0.889** | **0.908** | **`0.24x`** (21) | **`0.37x`** | **`0.833x`** | **22/22 OK** | — | — | **24/24** |
+
+`*` `awfy-mandelbrot` `tsfg-aot-avx2-fastmath` (`38.80 ms`, opt-in only) reports `checksum: -1` (pre-existing since baseline `f864b3fd` / `bcfa66de`); strict `v2` (`44.51 ms`), `avx2` (`44.35 ms`, `1.000x` vs C++ `44.34 ms`), and `cpp-o2-v2` all match `checksum: 191`, and the headline `0.741 ms / 0.889 ms = 0.833x` uses strict `avx2` (`chk=191`). Including opt-in `@fast_math` on `mandelbrot` yields `0.737 ms / 0.889 ms = 0.828x`.
+
+**TypedArray JS Variant Note (`game-ecs-boids-typed`, `chk=-1705226659`, `gc=0`)**: `quickjs = 140.3 ms`, `v8-jitless = 94.64 ms`, `v8-jit = 2.07 ms`, `jsc-jit = 3.27 ms` (`tsfg-aot` `game-ecs-boids`: `0.764 ms` `@fast_math` / `0.916 ms` strict `v2`).
+
+### XVI-D. 3D `Vec3f` + `Quatf` + `Mat4f` Joint Hierarchy TRS Skinning (`vec3d-trs-skinning`, 65,536 Transforms, `gc=0`)
+
+| Target / Variant | Float Mode | Checksum | `fuelConsumed` | Median (ms) |
+| :--- | :--- | :---: | :---: | ---: |
+| `tsfg-aot-avx2-fastmath` (`@fast_math`) | Native `<4 x float>` AVX2 + FMA | `-73418614` | `65730` | **1.85** |
+| `tsfg-aot-avx2` (default strict R01) | Native `<4 x float>` AVX2 + 0-ULP | `1023377803` | `65730` | **2.00** |
+| `tsfg-aot-v2` (default strict R01) | Native `<4 x float>` SSE2 + 0-ULP | `1023377803` | `65730` | **2.01** |
+| `tsfg-vm-unfused` | Pure-Zig bytecode interpreter | `1023377803` | `65730` | 107.3 |
+| `tsfg-vm-pgo` | Macro-inlined PGO interpreter | `1023377803` | `65730` | 133.7 |
+| `tsfg-vm-norm` | Default deterministic interpreter | `1023377803` | `65730` | 134.5 |
+| `tsfg-vm-fast` | `ReleaseFast --no-fuel` | `1023377803` | `0` | 134.9 |
+| `tsfg-vm-nofuel` | `ReleaseSafe --no-fuel` | `1023377803` | `0` | 154.4 |
+
+Historical `clang++ 22.1.6` reference on the same `AMD EPYC 9754` Win64 machine (Round 11): `-O2 0.667 ms`, `-O3 0.494 ms` (`tests/bench/native-extra/vec3d_trs_ref.cpp` calls POSIX `clock_gettime(CLOCK_MONOTONIC, ...)` directly and is skipped in the Win64 `run-cross-bench.mjs` run; Linux x64 Table IV reference: `-O2 0.643 ms`, `-O3 0.490 ms`).
 
 ### Wave-by-Wave Progression (Overall 22-Workload Best / Live C++ O2)
 
-`11.49x` (`bcfa66de`, `10.502 ms`) -> `1.47x` (`c10f96b6`, `1.295 ms`) -> `1.43x` (`c536b1d5`, `1.291 ms`) -> `1.42x` (`3345e7d3`, `1.268 ms`) -> `1.268x` (`2a05680e`, `1.157 ms`) -> `1.222x` (`08d67fc8`, `1.088 ms`) -> `1.081x` (`a85c7825`, `0.963 ms`) -> `1.082x` (`0cbe586c`, `0.962 ms`) -> `0.954x` (`0e0d5b5d`, `0.845 ms`) -> `0.840x` (`25cec73e`, `0.746 ms`) -> `0.825x` strict-chk (`f7b6b03e`, `0.731 ms`; `0.820x` incl. fm) -> **`0.841x` strict-chk** (review-fixed `dev`, **`0.741 ms`**; `avx2` alone **`0.867x`**; `0/22 > 1.35x`).
+`11.49x` (`bcfa66de`, `10.502 ms`) -> `1.47x` (`c10f96b6`, `1.295 ms`) -> `1.43x` (`c536b1d5`, `1.291 ms`) -> `1.42x` (`3345e7d3`, `1.268 ms`) -> `1.268x` (`2a05680e`, `1.157 ms`) -> `1.222x` (`08d67fc8`, `1.088 ms`) -> `1.081x` (`a85c7825`, `0.963 ms`) -> `1.082x` (`0cbe586c`, `0.962 ms`) -> `0.954x` (`0e0d5b5d`, `0.845 ms`) -> `0.840x` (`25cec73e`, `0.746 ms`) -> `0.825x` strict-chk (`f7b6b03e`, `0.731 ms`; `0.820x` incl. fm) -> **`0.833x` strict-chk** (`87cf7501`, **`0.741 ms`**, `avx2` alone **`0.859x`**, `0/22 > 1.35x`).
 
-### Architecture Summary (Tracks A–D)
+### XVI-E. Architecture Summary & Redlines 1–5 Gate Verification
 
-- **Track A (`region-perceus`)**: `RegionArena` bump allocator appended at `FastAotHeader` `+256/+264/+272` (`region_cur_ptr`, `region_end_ptr: ?[*]u8`, `region_mark_ptr`; `rsv2..4` untouched), `ext_c8_ids`, Perceus in-place reuse, closed-world value-box inlining, `80B` `RBNode` + boxed-value region arrays (`tsfg_rt_region_alloc_array`), `fn_45.len` length-only cloning, monotonic `RegionChunk.detached_limit` (`% 8 in {1, 7}`) rewind sentinel, cycle-safe interprocedural `fnMayReturnManagedPtrImpl` + `resolveConstOffsetBase`, and Tier-2 non-factory scratch containers (`awfy-cd` `gcDelta = 0`, `0.234 ms / 0.868x`; `clbg-binary-trees` `0.041 ms / 0.159x`; `awfy-list` `0.287 ms / 1.307x`).
-- **Track B (`cha-tbaa`)**: Closed-world CHA PIC, post-SROA module inliner, mono TBAA, dead packed value-tag elimination + `retOnlyAggs` leaf `statusMask` pushing, const PHI/Select SCC folding, `"tsfg_cls_dom"` non-aliasing root-class scopes + alloc-free loop field promotion, pure self-TRE + `hasEntryFuelSite`, and `cloneFuelFreeFastLoopInFn` (`awfy-richards 0.614 ms / 1.304x`).
-- **Track C (`containers-json`)**: Single-pass tombstone-free SwissTable probing with multi-probe loops, `ext_c8_ids` wiring, SIMD/SWAR strings, `.rodata` ASCII/empty singletons, growable-guarded packed-array header hoisting, inline write-barrier `(flags & 0x09) != 0x01` + `PreserveMost` `__tsfg_wb_child_is_old`, `allocSet`/`allocPackedArray` nursery alignment + bounded `NoInline` wrapper fallback (`awfy-havlak 273.242 ms / 1.309x`), and `mark == 0` entry specialization (`.mark_slow`).
-- **Track D (`win64-tier6`)**: Win64 Tier-6 unlock (`fp-contract=off`, `.windows` `FastAotHeader` comptime assertions, `X86_64_SysV` + `NoRedZone` + `NoUnwind`), Step 0B fuel fusion, tri-pile BCE, `IntCondAddRed` 8-wide AVX2 (`awfy-bounce 0.047 ms / 0.425x`), `hdrCostPhi` + `fuelBB = S` (`clbg-spectral-norm 1.351 ms / 1.000x`), `.hanoi_fast` (`awfy-towers 0.123 ms / 0.462x`), `.rf_nb` (`awfy-queens 0.167 ms / 1.299x`), outer-loop Sieve hoist (`awfy-sieve 0.084 ms / 1.067x`), small constant fuel-loop unroller, and cold `tsfg_rt_record_aot_frame` pad splitting.
-
-### Redlines 1–5 & Gate Verification (Review-Fixed `dev`)
-
+- **Track A (`region-perceus`)**: `RegionArena` bump allocator appended at `FastAotHeader` `+256/+264/+272` (`region_cur_ptr`, `region_end_ptr: ?[*]u8`, `region_mark_ptr`; `rsv2..4` untouched), `ext_c8_ids`, Perceus in-place reuse, closed-world value-box inlining, `80B` `RBNode` + boxed-value region arrays (`tsfg_rt_region_alloc_array`), `fn_45.len` length-only cloning, monotonic `RegionChunk.detached_limit` (`% 8 in {1, 7}`) rewind sentinel, cycle-safe interprocedural `fnMayReturnManagedPtrImpl` + `resolveConstOffsetBase`, and Tier-2 non-factory scratch containers (`awfy-cd` `gcDelta = 0`, `0.233 ms / 0.860x`; `clbg-binary-trees` `0.041 ms / 0.159x`; `awfy-list` `0.286 ms / 1.309x`).
+- **Track B (`cha-tbaa`)**: Closed-world CHA PIC, post-SROA module inliner, mono TBAA, dead packed value-tag elimination + `retOnlyAggs` leaf `statusMask` pushing, const PHI/Select SCC folding, `"tsfg_cls_dom"` non-aliasing root-class scopes + alloc-free loop field promotion, pure self-TRE + `hasEntryFuelSite`, and `cloneFuelFreeFastLoopInFn` (`awfy-richards 0.607 ms / 1.289x`).
+- **Track C (`containers-json`)**: Single-pass tombstone-free SwissTable probing with multi-probe loops, `ext_c8_ids` wiring, SIMD/SWAR strings, `.rodata` ASCII/empty singletons, growable-guarded packed-array header hoisting, inline write-barrier `(flags & 0x09) != 0x01` + `PreserveMost` `__tsfg_wb_child_is_old`, `allocSet`/`allocPackedArray` nursery alignment + bounded `NoInline` wrapper fallback (`awfy-havlak 277.4 ms / 1.303x`), and `mark == 0` entry specialization (`.mark_slow`).
+- **Track D (`win64-tier6`)**: Win64 Tier-6 unlock (`fp-contract=off`, `.windows` `FastAotHeader` comptime assertions, `X86_64_SysV` + `NoRedZone` + `NoUnwind`), Step 0B fuel fusion, tri-pile BCE, `IntCondAddRed` 8-wide AVX2 (`awfy-bounce 0.047 ms / 0.381x`), `hdrCostPhi` + `fuelBB = S` (`clbg-spectral-norm 1.35 ms / 0.998x`), `.hanoi_fast` (`awfy-towers 0.123 ms / 0.462x`), `.rf_nb` (`awfy-queens 0.159 ms / 1.231x`), outer-loop Sieve hoist (`awfy-sieve 0.084 ms / 1.070x`), small constant fuel-loop unroller, and cold `tsfg_rt_record_aot_frame` pad splitting.
 - **Zig unit tests**: **`1,217 / 1,217`** (`0` leaks), covering `TRAP_OOM = 12` and 500-round Moving-GC / `gc_stress_mode` paths.
 - **4-profile parity (`dev-hotreload`, `release-patchable`, `release`, `release-lto`)**: **`22/22 PASS`**, exact 3-release `fuelConsumed`, single-step `r01-t-fuel` (`exactFuel` ok, `exactFuel - 1` traps), **`0` FMA**, **`0` `CompactObj8` `0x98`**.
 - **Explicit `--gc-stress`**: **`24/24 PASS`** bit-exact (`i32` + `fuelConsumed`) across all 22 `release-lto` executables plus `awfy-cd(10)` (`gcDelta=6 -> 4,726`, `i32=390`, `fuel=602350`) and `awfy-deltablue(500)` (`gcDelta=1,529 -> 4,555`, `i32=1624849`, `fuel=257338`).
