@@ -19,10 +19,26 @@ const RegFrame = reg_file_mod.RegFrame;
 const TrapCtx = dispatch_fast.TrapCtx;
 const StepOutcome = dispatch_fast.StepOutcome;
 
-pub inline fn readCompact8Field(mod: *const bc.VerifiedModule, obj: *const gc_mod.GcObject, fidx: usize) TypedVal {
-    @setRuntimeSafety(false);
+pub inline fn findCompactClassDescWithFallback(
+    active_mod: *const bc.VerifiedModule,
+    base_mod: *const bc.VerifiedModule,
+    obj: *const gc_mod.GcObject,
+) ?*const predecode.VmCompactClassDesc {
     const c8 = obj.asCompact8Const();
-    const desc = mod.findCompactClassDesc(c8.type_id) orelse return TypedVal.undef();
+    if (active_mod.findCompactClassDesc(c8.type_id)) |d| {
+        if (d.shape == c8.shape) return d;
+    }
+    if (active_mod != base_mod) {
+        if (base_mod.findCompactClassDesc(c8.type_id)) |d| {
+            if (d.shape == c8.shape) return d;
+        }
+    }
+    return null;
+}
+
+pub inline fn readCompact8Field(active_mod: *const bc.VerifiedModule, base_mod: *const bc.VerifiedModule, obj: *const gc_mod.GcObject, fidx: usize) TypedVal {
+    @setRuntimeSafety(false);
+    const desc = findCompactClassDescWithFallback(active_mod, base_mod, obj) orelse return TypedVal.undef();
     if (fidx >= desc.fields.len) return TypedVal.undef();
     const fm = desc.fields[fidx];
     const p: [*]align(8) const u64 = @ptrCast(@alignCast(obj));
@@ -35,19 +51,31 @@ pub inline fn readCompact8Field(mod: *const bc.VerifiedModule, obj: *const gc_mo
     return .{ .tag = fm.static_tag, .payload = word, .obj_ptr = null };
 }
 
-pub fn writeCompact8Field(gc: *gc_mod.GenGc, mod: *const bc.VerifiedModule, obj: *gc_mod.GcObject, fidx: usize, val_tag: ValTag, val_raw: u64) gc_mod.GcError!bool {
-    const c8 = obj.asCompact8();
-    const desc = mod.findCompactClassDesc(c8.type_id) orelse return false;
+pub fn writeCompact8Field(gc: *gc_mod.GenGc, active_mod: *const bc.VerifiedModule, base_mod: *const bc.VerifiedModule, obj: *gc_mod.GcObject, fidx: usize, val_tag: ValTag, val_raw: u64) gc_mod.GcError!bool {
+    const desc = findCompactClassDescWithFallback(active_mod, base_mod, obj) orelse return false;
     if (fidx >= desc.fields.len) return false;
     const fm = desc.fields[fidx];
     const p: [*]align(8) u64 = @ptrCast(@alignCast(obj));
     if (fm.is_edge != 0) {
-        const child: ?*gc_mod.GcObject = if (val_tag == .@"null" or val_raw == 0) null else if (val_tag.isManagedRef()) @ptrFromInt(@as(usize, @intCast(val_raw))) else return false;
+        if (val_tag != .@"null" and val_tag != fm.static_tag) return false;
+        const child: ?*gc_mod.GcObject = if (val_tag == .@"null" or val_raw == 0) null else @ptrFromInt(@as(usize, @intCast(val_raw)));
         const edge_idx: usize = @as(usize, fm.word_offset) - 1 - desc.num_scalars;
         try gc.writeEdge(obj, edge_idx, child);
         return true;
     }
-    p[fm.word_offset] = val_raw;
+    if (val_tag != fm.static_tag) return false;
+    var store_val: u64 = val_raw;
+    if (fm.static_tag == .f64) {
+        const d: f64 = @bitCast(store_val);
+        if (d != d) store_val = types.CANON_NAN_F64;
+    } else if (fm.static_tag == .f32) {
+        const raw32: u32 = @truncate(store_val);
+        const f: f32 = @bitCast(raw32);
+        store_val = if (f != f) types.CANON_NAN_F32 else raw32;
+    } else if (fm.static_tag == .i32 or fm.static_tag == .u32) {
+        store_val = @as(u32, @truncate(store_val));
+    }
+    p[fm.word_offset] = store_val;
     return true;
 }
 
@@ -188,7 +216,7 @@ pub fn execObjectOp(
             };
             const fidx: usize = ins.b;
             if (obj.isCompact8()) {
-                const tv = readCompact8Field(self.mod, obj, fidx);
+                const tv = readCompact8Field(active_mod, self.mod, obj, fidx);
                 frame.fromTypedVal(ins.dst, tv);
                 return .next;
             }
@@ -225,7 +253,7 @@ pub fn execObjectOp(
             const fidx: usize = ins.b;
             const val_tag = frame.readTag(ins.dst);
             if (obj.isCompact8()) {
-                const ok = writeCompact8Field(&self.rt.gc, self.mod, obj, fidx, val_tag, frame.readRaw(ins.dst)) catch {
+                const ok = writeCompact8Field(&self.rt.gc, active_mod, self.mod, obj, fidx, val_tag, frame.readRaw(ins.dst)) catch {
                     self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
                     return .{ .ret = TypedVal.undef() };
                 };

@@ -138,7 +138,7 @@ pub const VmInstance = struct {
     pgo_profiler: ?*profiler_pgo.PgoProfiler = null,
     pgo_deopt: profiler_pgo.PgoDeoptState = .{},
     stencil_cache: dispatch_fast.StencilCache = .{},
-    stencil_interrupt_armed: bool = false,
+    stencil_depth: u32 = 0,
     active_stencil_fs: ?*dispatch_fast.LoopFrameState = null,
 
     pub fn create(
@@ -284,9 +284,10 @@ pub const VmInstance = struct {
         for (&self.field_caches) |*fc| fc.invalidate();
         for (&self.method_caches) |*mc| mc.invalidate();
         self.call_frames.invalidateVtableIcs();
-        self.stencil_cache.retireAll(self.rt.allocator, self.active_stencil_fs == null and self.call_frames.sp == 0);
-        if (self.active_stencil_fs) |afs| {
-            self.stencil_interrupt_armed = true;
+        self.stencil_cache.retireAll(self.rt.allocator, self.stencil_depth == 0 and self.active_stencil_fs == null and self.call_frames.sp == 0);
+        var cur_fs = self.active_stencil_fs;
+        while (cur_fs) |afs| : (cur_fs = afs.prev_stencil_fs) {
+            afs.stencil_interrupt_armed = true;
             afs.phys_limit = 0;
         }
     }
@@ -737,6 +738,10 @@ pub const VmInstance = struct {
         rv: TypedVal,
     ) void {
         if (rv.tag.isManagedRef() and rv.obj_ptr != null) {
+            if (fctx.frame_idx == call_frames_mod.NO_ACTIVE_FRAME) {
+                self.setAbort("r05-execution-abort-invalid-frame", .{ .start = 0, .end = 0 });
+                return;
+            }
             if (fctx.frame.is_pure_scalar or !fctx.frame.may_hold_ref.isSet(dst)) {
                 self.reg_file.promoteSlotToRef(self.rt.allocator, fctx.frame_idx, &fctx.frame, fctx.eff_mask, func, dst);
             }

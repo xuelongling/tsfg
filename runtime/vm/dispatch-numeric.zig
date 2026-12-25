@@ -298,6 +298,7 @@ pub fn execNumericOp(
             const tr = frame.readTag(ins.b);
             const eq = if (tl != tr) false else switch (tl) {
                 .@"undefined", .@"null" => true,
+                .i32, .u32 => frame.readU32(ins.a) == frame.readU32(ins.b),
                 .f32 => frame.readF32(ins.a) == frame.readF32(ins.b),
                 .f64 => frame.readF64(ins.a) == frame.readF64(ins.b),
                 .string => blk: {
@@ -667,17 +668,8 @@ pub fn execNumericOp(
             frame.writeF32Bits(ins.dst, canonF32(f));
         },
         .int_wrap => {
-            const raw: u64 = frame.readRaw(ins.a);
-            switch (ins.imm32) {
-                8 => frame.writeI32(ins.dst, @as(i32, @as(i8, @bitCast(@as(u8, @truncate(raw)))))),
-                -8 => frame.writeU32(ins.dst, @as(u32, @as(u8, @truncate(raw)))),
-                16 => frame.writeI32(ins.dst, @as(i32, @as(i16, @bitCast(@as(u16, @truncate(raw)))))),
-                -16 => frame.writeU32(ins.dst, @as(u32, @as(u16, @truncate(raw)))),
-                -32 => frame.writeU32(ins.dst, @as(u32, @truncate(raw))),
-                -64 => frame.writeU64(ins.dst, raw),
-                64 => frame.writeI64(ins.dst, @bitCast(raw)),
-                else => frame.writeI32(ins.dst, @bitCast(@as(u32, @truncate(raw)))),
-            }
+            const res = types.evalIntWrapVal(frame.readTag(ins.a), frame.readRaw(ins.a), ins.imm32);
+            frame.writeScalar(ins.dst, res.tag, res.bits);
         },
         .math_unary => {
             @setFloatMode(.strict);

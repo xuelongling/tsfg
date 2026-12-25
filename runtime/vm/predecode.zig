@@ -501,7 +501,6 @@ pub fn buildFusedBlocks(
     fused_stream: []const PredecodedInst,
     fused_handlers: []const bc.ExceptionHandler,
 ) bc.VerifyError![]const BlockMeta {
-    _ = fused_handlers;
     const n = fused_stream.len;
     if (n == 0) return &.{};
 
@@ -523,8 +522,35 @@ pub fn buildFusedBlocks(
         }
         blocks[i] = .{
             .phys_cost = @intCast(cur_cost),
-            .end_pc = cur_end,
+            .end_pc = cur_end & 0x7FFF,
         };
+    }
+
+    // Tag branch targets and handler PCs in bit 15 of `end_pc` for O(1) fallthrough sync.
+    blocks[0].end_pc |= 0x8000;
+    for (fused_handlers) |h| {
+        if (h.handler_pc < n) blocks[h.handler_pc].end_pc |= 0x8000;
+    }
+    for (fused_stream) |ins| {
+        const op_e: bc.Op = @enumFromInt(ins.op);
+        switch (op_e) {
+            .br, .cond_br, .super_br_if_eq_imm, .super_br_if_lt_i32, .super_br_if_cmp_i32, .super_fuel_br_if_cmp => {
+                if (ins.imm32 >= 0 and @as(usize, @intCast(ins.imm32)) < n) blocks[@intCast(ins.imm32)].end_pc |= 0x8000;
+            },
+            .super_for_inc_lt_backedge, .super_for_inc_imm_backedge => {
+                const body_pc: usize = @intCast(@as(u32, @bitCast(ins.imm32)) & 0x3FFF);
+                const exit_pc: usize = @intCast((ins.extra >> 16) & 0x3FFF);
+                if (body_pc < n) blocks[body_pc].end_pc |= 0x8000;
+                if (exit_pc < n) blocks[exit_pc].end_pc |= 0x8000;
+            },
+            .macro_branch_loop => {
+                if (ins.dst < n) blocks[ins.dst].end_pc |= 0x8000;
+            },
+            .guard_fn_id, .guard_shape => {
+                if (ins.dst < n) blocks[ins.dst].end_pc |= 0x8000;
+            },
+            else => {},
+        }
     }
 
     return blocks[0..n];
@@ -540,7 +566,7 @@ fn canBuildInst8Stream(
     // When `entry_tags_len <= 255` (`reg_count <= 255`), every valid register index is in `0..254`
     // (`< NO_REG8 = 0xFF`). Only check non-register `u8` fields read directly from `Inst8` (`ip[0]`)
     // in `execHotLeafArm` (all sidecar/cold ops read full 16-bit `s16` fields).
-    if (param_count > 255 or entry_tags_len > 255) return false;
+    if (param_count >= 255 or entry_tags_len > 255) return false;
     for (fused_stream) |ins| {
         switch (ins.op) {
             @intFromEnum(bc.Op.field_get),
@@ -1018,12 +1044,16 @@ pub fn buildPredecodedFunctionWithCompact(
                         ins.a < bc.MAX_REGS)
                     {
                         const ak = local_arr_kinds[ins.a];
+                        const dst_ss = ins.dst < reg_types.entry_tags.len and reg_types.is_static_scalar.isSet(ins.dst);
                         if (ak == 6) {
                             out_op = regtypes.OP_ARRAY_GET_I32_IC_SS;
+                            out_imm32 = if (dst_ss and reg_types.entry_tags[ins.dst] == .i32) 1 else 0;
                         } else if (ak == 11) {
                             out_op = regtypes.OP_ARRAY_GET_F64_IC_SS;
+                            out_imm32 = if (dst_ss and reg_types.entry_tags[ins.dst] == .f64) 1 else 0;
                         } else if (ak == 3) {
                             out_op = regtypes.OP_ARRAY_GET_BOOL_IC_SS;
+                            out_imm32 = if (dst_ss and reg_types.entry_tags[ins.dst] == .bool) 1 else 0;
                         } else if (ak == 12 and ins.dst < bc.MAX_REGS and ref_info.mask.isSet(ins.dst)) {
                             out_op = regtypes.OP_ARRAY_GET_PACKED_REF_IC;
                         }
@@ -1111,10 +1141,10 @@ pub fn buildPredecodedFunctionWithCompact(
                                 const desc = &compact_descs[didx];
                                 if (desc.eligible and ins.b < desc.fields.len) {
                                     const fm = desc.fields[ins.b];
-                                    const dst_is_ss: u32 = if (fm.is_edge == 0 and ins.dst < reg_types.entry_tags.len and reg_types.is_static_scalar.isSet(ins.dst)) (1 << 24) else 0;
+                                    const dst_is_ss: u32 = if (fm.is_edge == 0 and ins.dst < reg_types.entry_tags.len and reg_types.is_static_scalar.isSet(ins.dst) and reg_types.entry_tags[ins.dst] == fm.static_tag) (1 << 23) else 0;
                                     out_op = if (fm.is_edge == 0) regtypes.OP_FIELD_GET_COMPACT_SCALAR else regtypes.OP_FIELD_GET_COMPACT_REF;
                                     out_b = fm.word_offset;
-                                    const packed_u: u32 = @as(u32, desc.type_id16) | (@as(u32, @intFromEnum(fm.static_tag)) << 16) | dst_is_ss;
+                                    const packed_u: u32 = @as(u32, desc.type_id16) | (@as(u32, @intFromEnum(fm.static_tag) & 0x7F) << 16) | dst_is_ss | (@as(u32, desc.shape) << 24);
                                     out_imm32 = @bitCast(packed_u);
                                 }
                             }
@@ -1132,7 +1162,7 @@ pub fn buildPredecodedFunctionWithCompact(
                                     const fm = desc.fields[ins.b];
                                     out_op = if (fm.is_edge == 0) regtypes.OP_FIELD_SET_COMPACT_SCALAR else regtypes.OP_FIELD_SET_COMPACT_REF;
                                     out_b = fm.word_offset;
-                                    const packed_u: u32 = @as(u32, desc.type_id16) | (@as(u32, @intFromEnum(fm.static_tag)) << 16);
+                                    const packed_u: u32 = @as(u32, desc.type_id16) | (@as(u32, @intFromEnum(fm.static_tag) & 0x7F) << 16) | (@as(u32, desc.shape) << 24);
                                     out_imm32 = @bitCast(packed_u);
                                 }
                             }
@@ -2345,6 +2375,17 @@ pub fn inferAndBuildCompactClasses(
         }
     }.f;
 
+    const markAbsValEscaped = struct {
+        fn f(av: AbsVal, esc: []bool, s_esc: []bool, n_types: usize, mask_mode: bool) bool {
+            var ch = markTidSetEscaped(av.tid, esc, n_types, mask_mode);
+            if (av.site < s_esc.len and !s_esc[av.site]) {
+                s_esc[av.site] = true;
+                ch = true;
+            }
+            return ch;
+        }
+    }.f;
+
     const joinReg = struct {
         fn f(dst: *AbsVal, val: AbsVal, esc: []bool, s_esc: []bool, n_types: usize, mask_mode: bool, changed: *bool) void {
             const prev = dst.*;
@@ -2381,9 +2422,9 @@ pub fn inferAndBuildCompactClasses(
                             const val_v = reg_abs[rb + ins.b];
                             if (arr_v.site < site_elems.len) {
                                 joinReg(&site_elems[arr_v.site], val_v, escaped_to_many, site_escaped, num_types, use_mask, &changed);
-                                if (site_escaped[arr_v.site] and markTidSetEscaped(val_v.tid, escaped_to_many, num_types, use_mask)) changed = true;
+                                if (site_escaped[arr_v.site] and markAbsValEscaped(val_v, escaped_to_many, site_escaped, num_types, use_mask)) changed = true;
                             } else if (arr_v.site == MANY_SITE) {
-                                if (markTidSetEscaped(val_v.tid, escaped_to_many, num_types, use_mask)) changed = true;
+                                if (markAbsValEscaped(val_v, escaped_to_many, site_escaped, num_types, use_mask)) changed = true;
                             }
                         }
                         if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], .{ .tag = .u32 }, escaped_to_many, site_escaped, num_types, use_mask, &changed);
@@ -2413,12 +2454,12 @@ pub fn inferAndBuildCompactClasses(
                                 if (ins.a + k < rcnt) {
                                     const ev = reg_abs[rb + ins.a + k];
                                     joinReg(&site_elems[sid], ev, escaped_to_many, site_escaped, num_types, use_mask, &changed);
-                                    if (site_escaped[sid] and markTidSetEscaped(ev.tid, escaped_to_many, num_types, use_mask)) changed = true;
+                                    if (site_escaped[sid] and markAbsValEscaped(ev, escaped_to_many, site_escaped, num_types, use_mask)) changed = true;
                                 }
                             }
                         } else if (ins.imm32 <= 0 or ins.imm32 == 12) {
                             for (0..ins.b) |k| {
-                                if (ins.a + k < rcnt and markTidSetEscaped(reg_abs[rb + ins.a + k].tid, escaped_to_many, num_types, use_mask)) changed = true;
+                                if (ins.a + k < rcnt and markAbsValEscaped(reg_abs[rb + ins.a + k], escaped_to_many, site_escaped, num_types, use_mask)) changed = true;
                             }
                         }
                     },
@@ -2427,9 +2468,9 @@ pub fn inferAndBuildCompactClasses(
                         const val_v = reg_abs[rb + ins.dst];
                         if (arr_v.site < site_elems.len) {
                             joinReg(&site_elems[arr_v.site], val_v, escaped_to_many, site_escaped, num_types, use_mask, &changed);
-                            if (site_escaped[arr_v.site] and markTidSetEscaped(val_v.tid, escaped_to_many, num_types, use_mask)) changed = true;
+                            if (site_escaped[arr_v.site] and markAbsValEscaped(val_v, escaped_to_many, site_escaped, num_types, use_mask)) changed = true;
                         } else if (arr_v.site == MANY_SITE or arr_v.tag == .conflict) {
-                            if (markTidSetEscaped(val_v.tid, escaped_to_many, num_types, use_mask)) changed = true;
+                            if (markAbsValEscaped(val_v, escaped_to_many, site_escaped, num_types, use_mask)) changed = true;
                         }
                     },
                     .array_get => if (ins.a < rcnt and ins.dst < rcnt) {
@@ -2472,11 +2513,11 @@ pub fn inferAndBuildCompactClasses(
                         const vv = reg_abs[rb + ins.dst];
                         if (mv.site < site_elems.len) {
                             joinReg(&site_elems[mv.site], vv, escaped_to_many, site_escaped, num_types, use_mask, &changed);
-                            if (site_escaped[mv.site] and markTidSetEscaped(vv.tid, escaped_to_many, num_types, use_mask)) changed = true;
-                        } else if (markTidSetEscaped(vv.tid, escaped_to_many, num_types, use_mask)) {
+                            if (site_escaped[mv.site] and markAbsValEscaped(vv, escaped_to_many, site_escaped, num_types, use_mask)) changed = true;
+                        } else if (markAbsValEscaped(vv, escaped_to_many, site_escaped, num_types, use_mask)) {
                             changed = true;
                         }
-                        if (ins.b < rcnt and markTidSetEscaped(reg_abs[rb + ins.b].tid, escaped_to_many, num_types, use_mask)) changed = true;
+                        if (ins.b < rcnt and markAbsValEscaped(reg_abs[rb + ins.b], escaped_to_many, site_escaped, num_types, use_mask)) changed = true;
                     },
                     .map_get => if (ins.a < rcnt and ins.dst < rcnt) {
                         const mv = reg_abs[rb + ins.a];
@@ -2488,7 +2529,7 @@ pub fn inferAndBuildCompactClasses(
                             joinReg(&reg_abs[rb + ins.dst], AbsVal.unknownAll(), escaped_to_many, site_escaped, num_types, use_mask, &changed);
                         }
                     },
-                    .set_add => if (ins.b < rcnt and markTidSetEscaped(reg_abs[rb + ins.b].tid, escaped_to_many, num_types, use_mask)) {
+                    .set_add => if (ins.b < rcnt and markAbsValEscaped(reg_abs[rb + ins.b], escaped_to_many, site_escaped, num_types, use_mask)) {
                         changed = true;
                     },
                     .mov, .assert_non_null, .clone_obj => if (ins.a < rcnt and ins.dst < rcnt) {
@@ -2713,17 +2754,17 @@ pub fn inferAndBuildCompactClasses(
                     .call_indirect, .call_host, .host_call => {
                         if (op_e == .call_indirect) {
                             for (0..ins.b) |k| {
-                                if (ins.a + 1 + k < rcnt and markTidSetEscaped(reg_abs[rb + ins.a + 1 + k].tid, escaped_to_many, num_types, use_mask)) changed = true;
+                                if (ins.a + 1 + k < rcnt and markAbsValEscaped(reg_abs[rb + ins.a + 1 + k], escaped_to_many, site_escaped, num_types, use_mask)) changed = true;
                             }
                         } else {
                             for (0..ins.b) |k| {
-                                if (ins.a + k < rcnt and markTidSetEscaped(reg_abs[rb + ins.a + k].tid, escaped_to_many, num_types, use_mask)) changed = true;
+                                if (ins.a + k < rcnt and markAbsValEscaped(reg_abs[rb + ins.a + k], escaped_to_many, site_escaped, num_types, use_mask)) changed = true;
                             }
                         }
                         if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], AbsVal.unknownAll(), escaped_to_many, site_escaped, num_types, use_mask, &changed);
                     },
                     .env_set => {
-                        if (ins.dst < rcnt and markTidSetEscaped(reg_abs[rb + ins.dst].tid, escaped_to_many, num_types, use_mask)) changed = true;
+                        if (ins.dst < rcnt and markAbsValEscaped(reg_abs[rb + ins.dst], escaped_to_many, site_escaped, num_types, use_mask)) changed = true;
                     },
                     .macro_field_ic => {
                         const sub: bc.MacroFieldIc = @enumFromInt(bc.unpackMacroSub(ins.imm32));
@@ -2789,14 +2830,27 @@ pub fn inferAndBuildCompactClasses(
                     .ret => {
                         const rv = if (ins.a == 0xFFFF) AbsVal{ .has_undef = true } else if (ins.a < rcnt) reg_abs[rb + ins.a] else AbsVal{};
                         joinReg(&fn_ret_abs[fi], rv, escaped_to_many, site_escaped, num_types, use_mask, &changed);
-                        if (f.is_exported and markTidSetEscaped(rv.tid, escaped_to_many, num_types, use_mask)) changed = true;
+                        if (f.is_exported and markAbsValEscaped(rv, escaped_to_many, site_escaped, num_types, use_mask)) changed = true;
                     },
                     .throw_exc => {
-                        if (ins.a < rcnt and markTidSetEscaped(reg_abs[rb + ins.a].tid, escaped_to_many, num_types, use_mask)) changed = true;
+                        if (ins.a < rcnt and markAbsValEscaped(reg_abs[rb + ins.a], escaped_to_many, site_escaped, num_types, use_mask)) changed = true;
                     },
                     else => {},
                 }
             }
+        }
+        // Transitively close `escaped_to_many` / `site_escaped` over escaped object fields and containers.
+        for (0..num_types) |ti| {
+            if (!escaped_to_many[ti]) continue;
+            const foff = field_offsets[ti];
+            const fcnt = field_offsets[ti + 1] - foff;
+            for (0..fcnt) |fidx| {
+                if (markAbsValEscaped(field_abs[foff + fidx], escaped_to_many, site_escaped, num_types, use_mask)) changed = true;
+            }
+        }
+        for (0..next_site) |sid| {
+            if (!site_escaped[sid]) continue;
+            if (markAbsValEscaped(site_elems[sid], escaped_to_many, site_escaped, num_types, use_mask)) changed = true;
         }
         if (!changed) break;
     }
@@ -2887,6 +2941,11 @@ pub fn inferAndBuildCompactClasses(
                             }
                         }
                     }.p;
+                    if (opCanThrow(op_e)) {
+                        if (findHandlerForPc(fns[ctor_fi].handlers, pc)) |hpc| {
+                            propSucc(hpc, cur, in_mask, vis, &changed_any);
+                        }
+                    }
                     switch (op_e) {
                         .ret => {
                             saw_ret = true;
@@ -2895,6 +2954,10 @@ pub fn inferAndBuildCompactClasses(
                         .br => propSucc(@intCast(ins.imm32), cur, in_mask, vis, &changed_any),
                         .cond_br => {
                             propSucc(@intCast(ins.imm32), cur, in_mask, vis, &changed_any);
+                            propSucc(pc + 1, cur, in_mask, vis, &changed_any);
+                        },
+                        .guard_fn_id, .guard_shape, .macro_branch_loop => {
+                            propSucc(ins.dst, cur, in_mask, vis, &changed_any);
                             propSucc(pc + 1, cur, in_mask, vis, &changed_any);
                         },
                         .throw_exc, .unreachable_trap => {},
@@ -2920,6 +2983,8 @@ pub fn inferAndBuildCompactClasses(
             var alias_len: usize = 1;
             aliases[0] = ins.dst;
             var inited: u32 = 0;
+            var have_fb = false;
+            var fb_inited: u32 = all_bits;
             var p = pc + 1;
             while (p < ops.len and inited != all_bits) : (p += 1) {
                 const s = ops[p];
@@ -2960,7 +3025,26 @@ pub fn inferAndBuildCompactClasses(
                     inited |= try computeCtorMustInit(allocator, functions, ctor_fi, ti, foff, fcnt, field_maybe_uninit, 0);
                     break;
                 }
-                if (sop == .br or sop == .cond_br or sop == .ret or sop == .throw_exc or sop == .unreachable_trap) break;
+                if (sop == .guard_fn_id and s.b == @intFromEnum(bc.GuardFnMode.direct_fn_unpatched) and s.dst < ops.len) {
+                    const fb = ops[s.dst];
+                    var fb_a_alias = false;
+                    for (aliases[0..alias_len]) |ar| {
+                        if (ar == fb.a) {
+                            fb_a_alias = true;
+                            break;
+                        }
+                    }
+                    if ((fb.op == @intFromEnum(bc.Op.call_hot) or fb.op == @intFromEnum(bc.Op.call_direct)) and
+                        fb.b > 0 and fb.imm32 >= 0 and @as(usize, @intCast(fb.imm32)) < functions.len and fb_a_alias)
+                    {
+                        const fb_ctor_fi: usize = @intCast(fb.imm32);
+                        fb_inited &= (inited | try computeCtorMustInit(allocator, functions, fb_ctor_fi, ti, foff, fcnt, field_maybe_uninit, 0));
+                        have_fb = true;
+                        continue;
+                    }
+                    break;
+                }
+                if (sop == .br or sop == .cond_br or sop == .ret or sop == .throw_exc or sop == .unreachable_trap or sop == .guard_fn_id or sop == .guard_shape or sop == .macro_branch_loop) break;
                 if (sop == .call_direct or sop == .call_hot or sop == .call_method) {
                     var arg_hit = false;
                     var ai: usize = 0;
@@ -3002,6 +3086,7 @@ pub fn inferAndBuildCompactClasses(
                 }
                 if (alias_len == 0) break;
             }
+            if (have_fb) inited &= fb_inited;
             if (inited != all_bits) {
                 for (0..fcnt) |fidx| {
                     if ((inited & (@as(u32, 1) << @intCast(fidx))) == 0) {
@@ -3228,6 +3313,7 @@ pub fn finalizeInst8CrossFnHints(functions: []bc.VerifiedFunction) void {
     for (functions) |*f| {
         const fn_ic_base = running_ic_base;
         running_ic_base +|= f.predecoded.vtable_ic_count;
+        if (f.reg_count > 255) f.predecoded.has_inst8 = false;
         if (!f.predecoded.has_inst8) continue;
         const inst8_mut = @constCast(f.predecoded.inst8_stream);
         const s16_slice = f.predecoded.fused_stream;

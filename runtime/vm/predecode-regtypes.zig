@@ -1137,7 +1137,11 @@ fn compactUnusedHighRegs(unfused: []bc.DecodedOp, param_count: u16, reg_count: *
                 ins.b = mapOpt(&remap, ins.b, rcnt);
                 if (ins.imm32 >= 0 and @as(usize, @intCast(ins.imm32)) < rcnt) ins.imm32 = @intCast(remap[@intCast(ins.imm32)]);
             },
-            .call_direct, .call_hot, .call_host, .call_vtable, .call_method, .array_new, .vec_op, .scratch_write, .call_indirect, .make_closure => {
+            .call_direct, .call_hot, .call_host, .call_vtable, .call_method, .array_new => {
+                ins.dst = mapOpt(&remap, ins.dst, rcnt);
+                ins.a = if (ins.b == 0) 0 else mapOpt(&remap, ins.a, rcnt);
+            },
+            .vec_op, .scratch_write, .call_indirect, .make_closure => {
                 ins.dst = mapOpt(&remap, ins.dst, rcnt);
                 ins.a = mapOpt(&remap, ins.a, rcnt);
             },
@@ -1511,11 +1515,12 @@ pub fn splitPolymorphicScalarWebs(
                             const pop: Op = @enumFromInt(p_ins.op);
                             const safe_zero_read = switch (pop) {
                                 .add_i32, .sub_i32, .mul_i32, .div_i32, .rem_i32, .div_u32, .rem_u32, .neg_i32,
-                                .bit_and, .bit_or, .bit_xor, .bit_not, .shl_i32, .shr_i32, .ushr_i32,
+                                .shl_i32, .shr_i32, .ushr_i32,
                                 .lt_i32, .le_i32, .gt_i32, .ge_i32, .lt_u32, .le_u32, .gt_u32, .ge_u32,
                                 .add_f32, .sub_f32, .mul_f32, .div_f32, .neg_f32, .lt_f32, .le_f32, .gt_f32, .ge_f32,
                                 .cond_br, .bool_not, .int_wrap,
                                 => true,
+                                .bit_and, .bit_or, .bit_xor, .bit_not => t_zero == .i32,
                                 else => false,
                             };
                             if (!safe_zero_read) {
@@ -2528,7 +2533,7 @@ pub fn specializeFusedStream(
                 ins.extra = array_ic_count;
                 array_ic_count += 1;
             },
-            .array_set, .span_set => {
+            .array_set => {
                 if ((ins.extra & ARRAY_SET_EXTRA_SWAP) != 0) continue;
                 ins.op = OP_ARRAY_SET_IC;
                 ins.imm32 = @intCast(array_ic_count);

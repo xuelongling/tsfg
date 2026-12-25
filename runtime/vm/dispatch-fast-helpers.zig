@@ -6,6 +6,7 @@ const std = @import("std");
 const bc = @import("../tsfg-bytecode.zig");
 const gc_mod = @import("../gen-gc.zig");
 const rt_mod = @import("../tsfg-core-runtime.zig");
+const coll_ops = @import("../core/collection-ops.zig");
 const numeric_ops = @import("../core/numeric-ops.zig");
 const predecode = @import("predecode.zig");
 const regtypes = @import("predecode-regtypes.zig");
@@ -14,6 +15,7 @@ const reg_file_mod = @import("reg-file.zig");
 const call_frames_mod = @import("call-frames.zig");
 const dispatch_simd = @import("dispatch-simd.zig");
 const dispatch_fast = @import("dispatch-fast.zig");
+const dispatch_objects = @import("dispatch-objects.zig");
 const types = @import("types.zig");
 const interp = @import("interpreter.zig");
 
@@ -262,6 +264,7 @@ pub inline fn evalStrictEqRegs(vals: [*]u64, tags: [*]ValTag, a: usize, b: usize
     const tr = tags[b];
     const eq = if (tl != tr) false else switch (tl) {
         .@"undefined", .@"null" => true,
+        .i32, .u32 => rU32(vals, a) == rU32(vals, b),
         .f32 => rF32(vals, a) == rF32(vals, b),
         .f64 => @as(f64, @bitCast(vals[a])) == @as(f64, @bitCast(vals[b])),
         .string => blk: {
@@ -285,6 +288,7 @@ pub inline fn evalStrictEqLeaf(vals: [*]u64, tags: [*]ValTag, a: usize, b: usize
     const tr = tags[b];
     const eq: bool = if (tl != tr) false else switch (tl) {
         .@"undefined", .@"null" => true,
+        .i32, .u32 => rU32(vals, a) == rU32(vals, b),
         .f32 => rF32(vals, a) == rF32(vals, b),
         .f64 => @as(f64, @bitCast(vals[a])) == @as(f64, @bitCast(vals[b])),
         .string => blk: {
@@ -367,13 +371,29 @@ pub inline fn canWriteEdgeLeaf(gc: *const gc_mod.GenGc, parent: *const gc_mod.Gc
         (parent.generation == .young or child == null or parent.in_remembered_set);
 }
 
-/// Zero-call leaf fast path for `field_get` on `Inst8`.
-pub inline fn execFieldGetLeafFast(vals: [*]u64, tags: [*]ValTag, ins: Inst8) bool {
+/// Zero-call leaf fast path for `field_get` on `Inst8` (supports both `CompactObj8` and `GcObject`).
+pub inline fn execFieldGetLeafFast(active_mod: *const bc.VerifiedModule, base_mod: *const bc.VerifiedModule, vals: [*]u64, tags: [*]ValTag, ins: Inst8) bool {
     @setRuntimeSafety(false);
-    if (!tags[ins.a].isManagedRef()) return false;
+    if (!isManagedRefTagFast(tags[ins.a])) return false;
     const obj = ptrFromRaw(vals[ins.a]) orelse return false;
-    if (obj.isCompact()) return false;
     const fidx: usize = ins.b;
+    if (obj.isCompact()) {
+        if (!obj.isCompact8()) return false;
+        const desc = dispatch_objects.findCompactClassDescWithFallback(active_mod, base_mod, obj) orelse return false;
+        if (fidx >= desc.fields.len) {
+            writeDyn(vals, tags, ins.dst, .@"undefined", 0);
+            return true;
+        }
+        const fm = desc.fields[fidx];
+        const p: [*]align(8) const u64 = @ptrCast(@alignCast(obj));
+        const word = p[fm.word_offset];
+        if (fm.is_edge != 0) {
+            writeRefOrNull(vals, tags, ins.dst, fm.static_tag, if (word == 0) null else @ptrFromInt(@as(usize, @intCast(word))));
+        } else {
+            writeDyn(vals, tags, ins.dst, fm.static_tag, word);
+        }
+        return true;
+    }
     if (obj.kind == .class_instance) {
         if (1 + 2 * fidx + 1 >= obj.scalars.len) {
             writeDyn(vals, tags, ins.dst, .@"undefined", 0);
@@ -405,13 +425,41 @@ pub inline fn execFieldGetLeafFast(vals: [*]u64, tags: [*]ValTag, ins: Inst8) bo
     return true;
 }
 
-/// Zero-call leaf fast path for `field_set` on `Inst8` (preserves `child.id` on heap, zero `callq`).
-pub inline fn execFieldSetLeafFast(gc: *gc_mod.GenGc, vals: [*]u64, tags: [*]ValTag, ins: Inst8) bool {
+/// Zero-call leaf fast path for `field_set` on `Inst8` (supports both `CompactObj8` and `GcObject`, zero `callq`).
+pub inline fn execFieldSetLeafFast(gc: *gc_mod.GenGc, active_mod: *const bc.VerifiedModule, base_mod: *const bc.VerifiedModule, vals: [*]u64, tags: [*]ValTag, ins: Inst8) bool {
     @setRuntimeSafety(false);
-    if (!tags[ins.a].isManagedRef()) return false;
+    if (!isManagedRefTagFast(tags[ins.a])) return false;
     const obj = ptrFromRaw(vals[ins.a]) orelse return false;
-    if (obj.isCompact()) return false;
     const fidx: usize = ins.b;
+    if (obj.isCompact()) {
+        if (!obj.isCompact8()) return false;
+        const desc = dispatch_objects.findCompactClassDescWithFallback(active_mod, base_mod, obj) orelse return false;
+        if (fidx >= desc.fields.len) return false;
+        const fm = desc.fields[fidx];
+        const val_tag = tags[ins.dst];
+        const p: [*]align(8) u64 = @ptrCast(@alignCast(obj));
+        if (fm.is_edge != 0) {
+            if (val_tag != .@"null" and val_tag != fm.static_tag) return false;
+            const c8 = obj.asCompact8Const();
+            if ((c8.flags & 0x01) != 0 or gc.major_marking_active) return false;
+            p[fm.word_offset] = if (val_tag == .@"null") 0 else vals[ins.dst];
+            return true;
+        }
+        if (val_tag != fm.static_tag) return false;
+        var store_val = vals[ins.dst];
+        if (fm.static_tag == .f64) {
+            const d: f64 = @bitCast(store_val);
+            if (d != d) store_val = types.CANON_NAN_F64;
+        } else if (fm.static_tag == .f32) {
+            const raw32: u32 = @truncate(store_val);
+            const f: f32 = @bitCast(raw32);
+            store_val = if (f != f) types.CANON_NAN_F32 else raw32;
+        } else if (fm.static_tag == .i32 or fm.static_tag == .u32) {
+            store_val = @as(u32, @truncate(store_val));
+        }
+        p[fm.word_offset] = store_val;
+        return true;
+    }
     if (1 + 2 * fidx + 1 >= obj.scalars.len) return false;
     const val_tag = tags[ins.dst];
     const sp: [*]u64 = if (obj.kind == .class_instance) objFixedScalarsMut(obj) else obj.scalars.ptr;
@@ -635,7 +683,7 @@ pub inline fn execSuperSpanGetAddIcLeaf(array_ics: [*]const u8, vals: [*]u64, ta
 }
 
 /// Zero-call leaf fast path for `super_field_get_ic_arith` (210).
-pub inline fn execSuperFieldGetIcArithLeaf(mod: *const bc.VerifiedModule, vals: [*]u64, tags: [*]ValTag, s16: PredecodedInst) bool {
+pub inline fn execSuperFieldGetIcArithLeaf(active_mod: *const bc.VerifiedModule, base_mod: *const bc.VerifiedModule, vals: [*]u64, tags: [*]ValTag, s16: PredecodedInst) bool {
     @setRuntimeSafety(false);
     if (!isManagedRefTagFast(tags[s16.a])) return false;
     const obj = ptrFromRaw(vals[s16.a]) orelse return false;
@@ -644,7 +692,7 @@ pub inline fn execSuperFieldGetIcArithLeaf(mod: *const bc.VerifiedModule, vals: 
     var fraw: u64 = 0;
     if (obj.isCompact()) {
         if (!obj.isCompact8()) return false;
-        const desc = mod.findCompactClassDesc(obj.asCompact8Const().type_id) orelse return false;
+        const desc = dispatch_objects.findCompactClassDescWithFallback(active_mod, base_mod, obj) orelse return false;
         if (fidx >= desc.fields.len) return false;
         const fm = desc.fields[fidx];
         if (fm.is_edge != 0) return false;
@@ -705,7 +753,7 @@ pub inline fn execSuperFieldGetIcArithLeaf(mod: *const bc.VerifiedModule, vals: 
 }
 
 /// Zero-call leaf fast path for `super_field_inc_ic` (211).
-pub inline fn execSuperFieldIncIcLeaf(mod: *const bc.VerifiedModule, vals: [*]u64, tags: [*]ValTag, s16: PredecodedInst) bool {
+pub inline fn execSuperFieldIncIcLeaf(active_mod: *const bc.VerifiedModule, base_mod: *const bc.VerifiedModule, vals: [*]u64, tags: [*]ValTag, s16: PredecodedInst) bool {
     @setRuntimeSafety(false);
     if (!isManagedRefTagFast(tags[s16.a])) return false;
     const obj = ptrFromRaw(vals[s16.a]) orelse return false;
@@ -714,7 +762,7 @@ pub inline fn execSuperFieldIncIcLeaf(mod: *const bc.VerifiedModule, vals: [*]u6
     var rt: u8 = 0;
     if (obj.isCompact()) {
         if (!obj.isCompact8()) return false;
-        const desc = mod.findCompactClassDesc(obj.asCompact8Const().type_id) orelse return false;
+        const desc = dispatch_objects.findCompactClassDescWithFallback(active_mod, base_mod, obj) orelse return false;
         if (fidx >= desc.fields.len) return false;
         const fm = desc.fields[fidx];
         if (fm.is_edge != 0) return false;
@@ -915,9 +963,7 @@ inline fn execSwissFirstBucket(comptime is_map: bool, vals: [*]u64, tags: [*]Val
     var key_cmp: u64 = 0;
     if (is_i32) {
         const kv = rI32(vals, ins.b);
-        const f: f64 = @floatFromInt(kv);
-        const norm_bits: u64 = if (kv == 0) 0 else @bitCast(f);
-        full_hash = rt_mod.values.hashU64(norm_bits ^ 0x1111_2222_3333_4444);
+        full_hash = coll_ops.hashI32Key(kv);
         key_cmp = @as(u32, @bitCast(kv));
     } else if (ktag != .string and isManagedRefTagFast(ktag)) {
         const kobj = ptrFromRaw(vals[ins.b]) orelse return false;
@@ -945,11 +991,10 @@ inline fn execSwissFirstBucket(comptime is_map: bool, vals: [*]u64, tags: [*]Val
         if (is_map) writeDyn(vals, tags, ins.dst, .@"undefined", 0) else writeDyn(vals, tags, ins.dst, .bool, 0);
         return true;
     }
-    const h2_raw: u8 = @truncate(full_hash >> 56);
-    const h2: u8 = if (h2_raw == 0) 1 else if (h2_raw == 0xFF) 0xFE else h2_raw;
-    if (buck == 0xFFFF_FFFF or @as(u8, @truncate(buck >> 24)) != h2) return false;
+    const h2 = coll_ops.h2FromHash(full_hash);
+    if (buck == 0xFFFF_FFFF or !coll_ops.bucketH2Matches(buck, h2)) return false;
 
-    const slot: usize = (buck & 0x00FF_FFFF) - 1;
+    const slot: usize = coll_ops.bucketSlotIndex(buck);
     const stride: usize = if (is_map) 4 else 2;
     const sc = obj.scalars.ptr;
     const slot_tag: u16 = @truncate(sc[stride * slot]);
@@ -1647,17 +1692,8 @@ pub fn execBitNotFast(vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) void {
 }
 
 pub inline fn execIntWrapFast(vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) void {
-    const raw = vals[ins.a];
-    switch (ins.imm32) {
-        8 => writeDyn(vals, tags, ins.dst, .i32, @as(u32, @bitCast(@as(i32, @as(i8, @bitCast(@as(u8, @truncate(raw)))))))),
-        -8 => writeDyn(vals, tags, ins.dst, .u32, @as(u8, @truncate(raw))),
-        16 => writeDyn(vals, tags, ins.dst, .i32, @as(u32, @bitCast(@as(i32, @as(i16, @bitCast(@as(u16, @truncate(raw)))))))),
-        -16 => writeDyn(vals, tags, ins.dst, .u32, @as(u16, @truncate(raw))),
-        -32 => writeDyn(vals, tags, ins.dst, .u32, @as(u32, @truncate(raw))),
-        -64 => writeDyn(vals, tags, ins.dst, .u64, raw),
-        64 => writeDyn(vals, tags, ins.dst, .i64, raw),
-        else => writeDyn(vals, tags, ins.dst, .i32, @as(u32, @truncate(raw))),
-    }
+    const res = types.evalIntWrapVal(tags[ins.a], vals[ins.a], ins.imm32);
+    writeDyn(vals, tags, ins.dst, res.tag, res.bits);
 }
 
 pub inline fn execConvScalarFast(vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) bool {
@@ -1922,10 +1958,10 @@ pub fn execMacroVecMathFast(vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) 
     return true;
 }
 
-inline fn readObjScalarFast(mod: *const bc.VerifiedModule, obj: *gc_mod.GcObject, fidx: usize) ?TypedVal {
+inline fn readObjScalarFast(active_mod: *const bc.VerifiedModule, base_mod: *const bc.VerifiedModule, obj: *gc_mod.GcObject, fidx: usize) ?TypedVal {
     if (obj.isCompact()) {
         if (!obj.isCompact8()) return null;
-        const desc = mod.findCompactClassDesc(obj.asCompact8Const().type_id) orelse return null;
+        const desc = dispatch_objects.findCompactClassDescWithFallback(active_mod, base_mod, obj) orelse return null;
         if (fidx >= desc.fields.len) return TypedVal.undef();
         const fm = desc.fields[fidx];
         if (fm.is_edge != 0) return null;
@@ -1948,23 +1984,23 @@ pub fn execMacroFieldIcFast(self: *VmInstance, mod: *const bc.VerifiedModule, va
     const sub: bc.MacroFieldIc = @enumFromInt(bc.unpackMacroSub(ins.imm32));
     switch (sub) {
         .field_get_i32_add => {
-            const f0 = readObjScalarFast(mod, obj, bc.unpackMacroRegC(ins.imm32)) orelse return false;
+            const f0 = readObjScalarFast(mod, self.mod, obj, bc.unpackMacroRegC(ins.imm32)) orelse return false;
             writeDyn(vals, tags, ins.dst, .i32, @as(u32, @bitCast(f0.asI32() +% rI32(vals, ins.b))));
         },
         .field_get_f32_add => {
-            const f0 = readObjScalarFast(mod, obj, bc.unpackMacroRegC(ins.imm32)) orelse return false;
+            const f0 = readObjScalarFast(mod, self.mod, obj, bc.unpackMacroRegC(ins.imm32)) orelse return false;
             writeDyn(vals, tags, ins.dst, .f32, numeric_ops.strictAddF32(f0.asF32(), rF32(vals, ins.b)));
         },
         .field_get_f64_add => {
-            const f0 = readObjScalarFast(mod, obj, bc.unpackMacroRegC(ins.imm32)) orelse return false;
+            const f0 = readObjScalarFast(mod, self.mod, obj, bc.unpackMacroRegC(ins.imm32)) orelse return false;
             writeDyn(vals, tags, ins.dst, .f64, numeric_ops.strictAddF64(f0.asF64(), rF64(vals, tags, ins.b)));
         },
         .field_add_i32_store => {
             const fidx: usize = bc.unpackMacroRegC(ins.imm32);
-            const f0 = readObjScalarFast(mod, obj, fidx) orelse return false;
+            const f0 = readObjScalarFast(mod, self.mod, obj, fidx) orelse return false;
             const next_v = f0.asI32() +% rI32(vals, ins.b);
             if (obj.isCompact8()) {
-                const desc = mod.findCompactClassDesc(obj.asCompact8Const().type_id) orelse return false;
+                const desc = dispatch_objects.findCompactClassDescWithFallback(mod, self.mod, obj) orelse return false;
                 if (fidx >= desc.fields.len) return false;
                 const fm = desc.fields[fidx];
                 if (fm.is_edge != 0 or fm.static_tag != .i32) return false;
@@ -1984,10 +2020,10 @@ pub fn execMacroFieldIcFast(self: *VmInstance, mod: *const bc.VerifiedModule, va
         },
         .field_add_f32_store => {
             const fidx: usize = bc.unpackMacroRegC(ins.imm32);
-            const f0 = readObjScalarFast(mod, obj, fidx) orelse return false;
+            const f0 = readObjScalarFast(mod, self.mod, obj, fidx) orelse return false;
             const next_bits = numeric_ops.strictAddF32(f0.asF32(), rF32(vals, ins.b));
             if (obj.isCompact8()) {
-                const desc = mod.findCompactClassDesc(obj.asCompact8Const().type_id) orelse return false;
+                const desc = dispatch_objects.findCompactClassDescWithFallback(mod, self.mod, obj) orelse return false;
                 if (fidx >= desc.fields.len) return false;
                 const fm = desc.fields[fidx];
                 if (fm.is_edge != 0 or fm.static_tag != .f32) return false;
@@ -2006,19 +2042,19 @@ pub fn execMacroFieldIcFast(self: *VmInstance, mod: *const bc.VerifiedModule, va
             if (ins.dst != 0xFFFF) writeDyn(vals, tags, ins.dst, .f32, next_bits);
         },
         .field_get2_add_i32 => {
-            const f0 = readObjScalarFast(mod, obj, ins.b) orelse return false;
-            const f1 = readObjScalarFast(mod, obj, bc.unpackMacroRegC(ins.imm32)) orelse return false;
+            const f0 = readObjScalarFast(mod, self.mod, obj, ins.b) orelse return false;
+            const f1 = readObjScalarFast(mod, self.mod, obj, bc.unpackMacroRegC(ins.imm32)) orelse return false;
             writeDyn(vals, tags, ins.dst, .i32, @as(u32, @bitCast(f0.asI32() +% f1.asI32())));
         },
         .field_get2_madd_f32 => {
-            const f0 = readObjScalarFast(mod, obj, ins.b) orelse return false;
-            const f1 = readObjScalarFast(mod, obj, bc.unpackMacroRegC(ins.imm32)) orelse return false;
+            const f0 = readObjScalarFast(mod, self.mod, obj, ins.b) orelse return false;
+            const f1 = readObjScalarFast(mod, self.mod, obj, bc.unpackMacroRegC(ins.imm32)) orelse return false;
             const mul_v = rF32(vals, bc.unpackMacroRegD(ins.imm32));
             writeDyn(vals, tags, ins.dst, .f32, numeric_ops.strictAddF32(@bitCast(numeric_ops.strictMulF32(f0.asF32(), mul_v)), f1.asF32()));
         },
         .field_get_mul_add_i32 => {
-            const f0 = readObjScalarFast(mod, obj, bc.unpackMacroRegC(ins.imm32)) orelse return false;
-            const f1 = readObjScalarFast(mod, obj, bc.unpackMacroRegD(ins.imm32)) orelse return false;
+            const f0 = readObjScalarFast(mod, self.mod, obj, bc.unpackMacroRegC(ins.imm32)) orelse return false;
+            const f1 = readObjScalarFast(mod, self.mod, obj, bc.unpackMacroRegD(ins.imm32)) orelse return false;
             writeDyn(vals, tags, ins.dst, .i32, @as(u32, @bitCast((f0.asI32() *% rI32(vals, ins.b)) +% f1.asI32())));
         },
     }
@@ -2692,7 +2728,7 @@ pub fn execEcsColSetFast(self: *VmInstance, vals: [*]u64, ins: PredecodedInst) b
     return true;
 }
 
-pub fn execSuperFieldGetIcArithFull(mod: *const bc.VerifiedModule, vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) bool {
+pub fn execSuperFieldGetIcArithFull(active_mod: *const bc.VerifiedModule, base_mod: *const bc.VerifiedModule, vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) bool {
     if (!isManagedRefTagFast(tags[ins.a])) return false;
     const obj = ptrFromRaw(vals[ins.a]) orelse return false;
     const fidx: usize = @intCast(ins.imm32);
@@ -2700,7 +2736,7 @@ pub fn execSuperFieldGetIcArithFull(mod: *const bc.VerifiedModule, vals: [*]u64,
     var fraw: u64 = 0;
     if (obj.isCompact()) {
         if (!obj.isCompact8()) return false;
-        const desc = mod.findCompactClassDesc(obj.asCompact8Const().type_id) orelse return false;
+        const desc = dispatch_objects.findCompactClassDescWithFallback(active_mod, base_mod, obj) orelse return false;
         if (fidx < desc.fields.len) {
             const fm = desc.fields[fidx];
             if (fm.is_edge != 0) return false;
@@ -2725,7 +2761,7 @@ pub fn execSuperFieldGetIcArithFull(mod: *const bc.VerifiedModule, vals: [*]u64,
     return true;
 }
 
-pub fn execSuperFieldIncIcFull(self: *VmInstance, mod: *const bc.VerifiedModule, vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) bool {
+pub fn execSuperFieldIncIcFull(self: *VmInstance, active_mod: *const bc.VerifiedModule, base_mod: *const bc.VerifiedModule, vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) bool {
     if (!isManagedRefTagFast(tags[ins.a])) return false;
     const obj = ptrFromRaw(vals[ins.a]) orelse return false;
     const fidx: usize = @intCast(ins.imm32);
@@ -2736,7 +2772,7 @@ pub fn execSuperFieldIncIcFull(self: *VmInstance, mod: *const bc.VerifiedModule,
     const ak: ArithKind = @enumFromInt(@as(u8, @truncate((ins.extra >> 16) & 0xFF)));
     if (obj.isCompact()) {
         if (!obj.isCompact8()) return false;
-        const desc = mod.findCompactClassDesc(obj.asCompact8Const().type_id) orelse return false;
+        const desc = dispatch_objects.findCompactClassDescWithFallback(active_mod, base_mod, obj) orelse return false;
         if (fidx >= desc.fields.len) return false;
         const fm = desc.fields[fidx];
         if (fm.is_edge != 0) return false;
@@ -3568,6 +3604,7 @@ pub inline fn syncCalleeFramePointers(self: *VmInstance, fstate: *dispatch_fast.
     if (cf.caller_mod != fstate.cur_mod) {
         fstate.cur_mod = cf.caller_mod;
         fstate.const_f64 = fstate.cur_mod.const_pool_f64.ptr;
+        fstate.compact_descs = fstate.cur_mod.compact_descs.ptr;
     }
     if (!same_fn) {
         fstate.cur_func = cf.caller_func;
