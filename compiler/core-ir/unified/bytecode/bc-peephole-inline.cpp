@@ -101,12 +101,9 @@ static void scanInlineStmt(const HirStmt &s, const HirProgram &prog, InlineBodyM
 static bool hasUniqueClosedWorldMethodTarget(const FnCompiler &fc, const HirExpr *e,
                                              const HirFunction &callee) {
   if (!e->receiver || e->optional || callee.kind != "method") return false;
+  if (e->receiver->type.empty() || e->receiver->type.find('|') != std::string::npos) return false;
   std::string recvKey = stripGenericTypeKey(e->receiver->type);
   const HirTypeDecl *rootTd = recvKey.empty() ? nullptr : fc.mc.prog.findType(recvKey);
-  if (!rootTd && !e->ownerType.empty()) {
-    recvKey = stripGenericTypeKey(e->ownerType);
-    rootTd = recvKey.empty() ? nullptr : fc.mc.prog.findType(recvKey);
-  }
   if (!rootTd || rootTd->isAbi) return false;
 
   std::set<std::string> visited;
@@ -121,14 +118,32 @@ static bool hasUniqueClosedWorldMethodTarget(const FnCompiler &fc, const HirExpr
   for (size_t qi = 0; qi < queue.size(); ++qi) {
     const HirTypeDecl *cur = queue[qi];
     if (cur->isAbi) return false;
-    for (const auto &m : cur->methods) {
-      if (m.kind != "method") continue;
-      const bool matchesSlot = (e->vtableSlot >= 0 && m.vtableSlot == e->vtableSlot);
-      const bool matchesName = (!e->name.empty() && m.name == e->name);
-      if (matchesSlot || matchesName) {
-        if (m.functionId != callee.id) return false;
-        sawCallee = true;
+    if (cur->kind == "interface") {
+      for (const auto &m : cur->methods) {
+        if (m.kind != "method") continue;
+        const bool matchesSlot = (e->vtableSlot >= 0 && m.vtableSlot == e->vtableSlot);
+        const bool matchesName = (!e->name.empty() && m.name == e->name);
+        if ((matchesSlot || matchesName) && m.functionId != callee.id) return false;
       }
+    } else {
+      bool foundEffective = false;
+      const HirTypeDecl *anc = cur;
+      for (int depth = 0; anc != nullptr && depth < 64; ++depth) {
+        for (const auto &m : anc->methods) {
+          if (m.kind != "method") continue;
+          const bool matchesSlot = (e->vtableSlot >= 0 && m.vtableSlot == e->vtableSlot);
+          const bool matchesName = (!e->name.empty() && m.name == e->name);
+          if (matchesSlot || matchesName) {
+            if (m.functionId != callee.id) return false;
+            sawCallee = true;
+            foundEffective = true;
+            break;
+          }
+        }
+        if (foundEffective) break;
+        anc = anc->baseClass.empty() ? nullptr : fc.mc.prog.findType(anc->baseClass);
+      }
+      if (!foundEffective) return false;
     }
     for (const auto &implId : cur->implementingClasses) {
       enqueue(fc.mc.prog.findType(implId));
@@ -189,12 +204,36 @@ static bool isLocalMutatedInStmts(const std::vector<HirStmt> &stmts, llvm::Strin
   return false;
 }
 
+static uint32_t countHirStmtsCapped(const std::vector<HirStmt> &stmts, uint32_t cap) {
+  uint32_t total = 0;
+  for (const auto &s : stmts) {
+    if (++total >= cap) return total;
+    if (s.init) total += 1;
+    total += countHirStmtsCapped(s.thenStmts, cap - std::min(total, cap));
+    if (total >= cap) return cap;
+    total += countHirStmtsCapped(s.elseStmts, cap - std::min(total, cap));
+    if (total >= cap) return cap;
+    total += countHirStmtsCapped(s.body, cap - std::min(total, cap));
+    if (total >= cap) return cap;
+    for (const auto &cs : s.cases) {
+      total += countHirStmtsCapped(cs.body, cap - std::min(total, cap));
+      if (total >= cap) return cap;
+    }
+    total += countHirStmtsCapped(s.catchBody, cap - std::min(total, cap));
+    if (total >= cap) return cap;
+    total += countHirStmtsCapped(s.finallyBody, cap - std::min(total, cap));
+    if (total >= cap) return cap;
+  }
+  return total;
+}
+
 static bool isMicroLeafInlineCandidate(const FnCompiler &fc, const HirFunction &callee, const HirExpr *e) {
   if (!fc.mc.isV3 || callee.exported || callee.isAbi ||
       callee.modulePath != fc.fn.modulePath || callee.id == fc.fn.id ||
       fc.fn.isInterpreted() != callee.isInterpreted() ||
       callee.needsEnv || !callee.captures.empty() || fc.mc.fnExpectsEnvParam(callee) ||
-      fc.inlineFrames.size() >= 2 || fc.out.ops.size() >= 12000 || fc.nextReg >= 380) return false;
+      fc.inlineFrames.size() >= 2 || fc.out.ops.size() >= 12000 || fc.nextReg >= 192 ||
+      (e->kind == "method_call" && countHirStmtsCapped(fc.fn.body, 56) >= 56)) return false;
 
   const bool isMethod = (e->kind == "method_call");
   if (e->kind == "call") {
@@ -927,6 +966,46 @@ static bool runPassBasicBlockConstReuse(RawFn &fn) {
 // Public Entry Points
 // ============================================================================
 
+static void emitGuardedHotFallback(FnCompiler &fc, uint16_t dst, uint16_t argBase,
+                                   uint16_t callArgc, uint32_t calleeFnIdx,
+                                   llvm::StringRef retType, const HirSpan &callSpan) {
+  llvm::StringRef rt = retType.trim();
+  const bool isI8 = (rt == "i8"), isI16 = (rt == "i16"), isI32 = (rt == "i32");
+  const bool isU8 = (rt == "u8"), isU16 = (rt == "u16"), isU32 = (rt == "u32");
+  const bool isI64 = (rt == "i64" || rt == "isize");
+  const bool isU64 = (rt == "u64" || rt == "usize");
+  const bool isF32 = (rt == "f32"), isF16 = (rt == "f16");
+  const bool isF64 = (rt == "f64" || rt == "number");
+  const bool isBool = (rt == "bool" || rt == "boolean");
+  const bool isScalar = isI8 || isI16 || isI32 || isU8 || isU16 || isU32 ||
+                        isI64 || isU64 || isF32 || isF16 || isF64 || isBool;
+  if (!isScalar) {
+    fc.emit(OP_CALL_HOT, dst, argBase, callArgc, static_cast<int32_t>(calleeFnIdx), callSpan);
+    return;
+  }
+  // Keep cold fallback OP_CALL_HOT off `dst` and re-tag via a fixed-scalar op so
+  // predecode static-scalar inference preserves `_SS` promotion and avoids
+  // VM_POLYMORPHIC_REG_WEB regressions.
+  uint16_t hotRet = fc.allocRefReg();
+  fc.emit(OP_CALL_HOT, hotRet, argBase, callArgc, static_cast<int32_t>(calleeFnIdx), callSpan);
+  if (isI8) fc.emit(OP_INT_WRAP, dst, hotRet, 0, 8, callSpan);
+  else if (isI16) fc.emit(OP_INT_WRAP, dst, hotRet, 0, 16, callSpan);
+  else if (isI32) fc.emit(OP_INT_WRAP, dst, hotRet, 0, 32, callSpan);
+  else if (isU8) fc.emit(OP_INT_WRAP, dst, hotRet, 0, -8, callSpan);
+  else if (isU16) fc.emit(OP_INT_WRAP, dst, hotRet, 0, -16, callSpan);
+  else if (isU32) fc.emit(OP_INT_WRAP, dst, hotRet, 0, -32, callSpan);
+  else if (isI64) fc.emit(OP_INT_WRAP, dst, hotRet, 0, 64, callSpan);
+  else if (isU64) fc.emit(OP_INT_WRAP, dst, hotRet, 0, -64, callSpan);
+  else if (isF16) fc.emit(OP_F16_ROUND, dst, hotRet, 0, 0, callSpan);
+  else if (isF32) fc.emit(OP_F32_ROUND, dst, hotRet, 0, 0, callSpan);
+  else if (isF64) fc.emit(OP_CONV_SCALAR, dst, hotRet, 0, 9, callSpan);
+  else {
+    uint16_t nb = fc.allocScalarReg();
+    fc.emit(OP_BOOL_NOT, nb, hotRet, 0, 0, callSpan);
+    fc.emit(OP_BOOL_NOT, dst, nb, 0, 0, callSpan);
+  }
+}
+
 bool tryInlineMicroLeafCall(FnCompiler &fc, const HirExpr *e, const HirFunction &calleeFn,
                             uint32_t calleeFnIdx, uint16_t dst, const HirSpan &callSpan) {
   if (!isMicroLeafInlineCandidate(fc, calleeFn, e)) return false;
@@ -965,8 +1044,9 @@ bool tryInlineMicroLeafCall(FnCompiler &fc, const HirExpr *e, const HirFunction 
   }
   uint16_t boundThisReg = 0xFFFF;
   if (isMethod) {
-    boundThisReg = fc.allocRefReg();
-    fc.emit(OP_ASSERT_NON_NULL, boundThisReg, recvReg, 0, 0, callSpan);
+    // Self-assert in place on `recvReg` to avoid pinning an extra ref slot past `inlineMark`.
+    boundThisReg = recvReg;
+    fc.emit(OP_ASSERT_NON_NULL, recvReg, recvReg, 0, 0, callSpan);
   }
   fc.emit(OP_FUEL, 0, 1, 0, 0, calleeFn.span);
 
@@ -1009,7 +1089,7 @@ bool tryInlineMicroLeafCall(FnCompiler &fc, const HirExpr *e, const HirFunction 
   if (needGuard) {
     size_t brAfterInline = endedWithRetBr ? SIZE_MAX : fc.emit(OP_BR, 0, 0, 0, 0, callSpan);
     fc.out.ops[guardIdx].dst = static_cast<uint16_t>(fc.curPc());
-    fc.emit(OP_CALL_HOT, dst, argBase, callArgc, static_cast<int32_t>(calleeFnIdx), callSpan);
+    emitGuardedHotFallback(fc, dst, argBase, callArgc, calleeFnIdx, calleeFn.returnType, callSpan);
     uint32_t joinPc = fc.curPc();
     if (brAfterInline != SIZE_MAX) fc.patchJump(brAfterInline, joinPc);
     for (size_t rp : retPatches) fc.patchJump(rp, joinPc);
