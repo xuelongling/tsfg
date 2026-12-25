@@ -800,6 +800,42 @@ pub fn buildPredecodedFunctionWithCompact(
                                         (if (want_ne) regtypes.OP_BR_IF_NE_I32_FAST else regtypes.OP_BR_IF_EQ_I32_FAST);
                                 }
                             },
+                            .lt_u32 => {
+                                if (!inv) {
+                                    out_op = if (with_fuel) regtypes.OP_FUEL_BR_IF_LT_U32_FAST else regtypes.OP_BR_IF_LT_U32_FAST;
+                                } else {
+                                    out_op = if (with_fuel) regtypes.OP_FUEL_BR_IF_LE_U32_FAST else regtypes.OP_BR_IF_LE_U32_FAST;
+                                    out_a = b8;
+                                    out_b = a8;
+                                }
+                            },
+                            .le_u32 => {
+                                if (!inv) {
+                                    out_op = if (with_fuel) regtypes.OP_FUEL_BR_IF_LE_U32_FAST else regtypes.OP_BR_IF_LE_U32_FAST;
+                                } else {
+                                    out_op = if (with_fuel) regtypes.OP_FUEL_BR_IF_LT_U32_FAST else regtypes.OP_BR_IF_LT_U32_FAST;
+                                    out_a = b8;
+                                    out_b = a8;
+                                }
+                            },
+                            .gt_u32 => {
+                                if (!inv) {
+                                    out_op = if (with_fuel) regtypes.OP_FUEL_BR_IF_LT_U32_FAST else regtypes.OP_BR_IF_LT_U32_FAST;
+                                    out_a = b8;
+                                    out_b = a8;
+                                } else {
+                                    out_op = if (with_fuel) regtypes.OP_FUEL_BR_IF_LE_U32_FAST else regtypes.OP_BR_IF_LE_U32_FAST;
+                                }
+                            },
+                            .ge_u32 => {
+                                if (!inv) {
+                                    out_op = if (with_fuel) regtypes.OP_FUEL_BR_IF_LE_U32_FAST else regtypes.OP_BR_IF_LE_U32_FAST;
+                                    out_a = b8;
+                                    out_b = a8;
+                                } else {
+                                    out_op = if (with_fuel) regtypes.OP_FUEL_BR_IF_LT_U32_FAST else regtypes.OP_BR_IF_LT_U32_FAST;
+                                }
+                            },
                             .lt_f64, .gt_f64 => {
                                 if ((ins.extra & regtypes.CMP_EXTRA_STATIC_F64) != 0) {
                                     if (ck == .gt_f64) {
@@ -812,22 +848,48 @@ pub fn buildPredecodedFunctionWithCompact(
                                         (if (inv) regtypes.OP_BR_IF_NLT_F64_SS else regtypes.OP_BR_IF_LT_F64_SS);
                                 }
                             },
+                            .le_f64, .ge_f64 => {
+                                if ((ins.extra & regtypes.CMP_EXTRA_STATIC_F64) != 0) {
+                                    if (ck == .ge_f64) {
+                                        out_a = b8;
+                                        out_b = a8;
+                                    }
+                                    out_op = if (with_fuel)
+                                        (if (inv) regtypes.OP_FUEL_BR_IF_NLE_F64_SS else regtypes.OP_FUEL_BR_IF_LE_F64_SS)
+                                    else
+                                        (if (inv) regtypes.OP_BR_IF_NLE_F64_SS else regtypes.OP_BR_IF_LE_F64_SS);
+                                }
+                            },
                             .lt_f32, .gt_f32 => {
                                 const both_f32 = ins.a < reg_types.entry_tags.len and ins.b < reg_types.entry_tags.len and
                                     reg_types.is_static_scalar.isSet(ins.a) and reg_types.entry_tags[ins.a] == .f32 and
                                     reg_types.is_static_scalar.isSet(ins.b) and reg_types.entry_tags[ins.b] == .f32;
-                                if (both_f32 and (!with_fuel or !inv)) {
+                                if (both_f32) {
                                     if (ck == .gt_f32) {
                                         out_a = b8;
                                         out_b = a8;
                                     }
                                     out_op = if (with_fuel)
-                                        regtypes.OP_FUEL_BR_IF_LT_F32_SS
+                                        (if (inv) regtypes.OP_FUEL_BR_IF_NLT_F32_SS else regtypes.OP_FUEL_BR_IF_LT_F32_SS)
                                     else
                                         (if (inv) regtypes.OP_BR_IF_NLT_F32_SS else regtypes.OP_BR_IF_LT_F32_SS);
                                 }
                             },
-                            else => {},
+                            .le_f32, .ge_f32 => {
+                                const both_f32 = ins.a < reg_types.entry_tags.len and ins.b < reg_types.entry_tags.len and
+                                    reg_types.is_static_scalar.isSet(ins.a) and reg_types.entry_tags[ins.a] == .f32 and
+                                    reg_types.is_static_scalar.isSet(ins.b) and reg_types.entry_tags[ins.b] == .f32;
+                                if (both_f32) {
+                                    if (ck == .ge_f32) {
+                                        out_a = b8;
+                                        out_b = a8;
+                                    }
+                                    out_op = if (with_fuel)
+                                        (if (inv) regtypes.OP_FUEL_BR_IF_NLE_F32_SS else regtypes.OP_FUEL_BR_IF_LE_F32_SS)
+                                    else
+                                        (if (inv) regtypes.OP_BR_IF_NLE_F32_SS else regtypes.OP_BR_IF_LE_F32_SS);
+                                }
+                            },
                         }
                     }
                 },

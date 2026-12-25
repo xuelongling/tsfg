@@ -2668,14 +2668,74 @@ inline fn execHotLeafArm(
         regtypes.OP_BR_IF_LT_F32_SS,
         regtypes.OP_BR_IF_NLT_F32_SS,
         regtypes.OP_FUEL_BR_IF_LT_F32_SS,
+        regtypes.OP_FUEL_BR_IF_NLT_F32_SS,
+        regtypes.OP_BR_IF_LE_F32_SS,
+        regtypes.OP_BR_IF_NLE_F32_SS,
+        regtypes.OP_FUEL_BR_IF_LE_F32_SS,
+        regtypes.OP_FUEL_BR_IF_NLE_F32_SS,
         => {
             const ins = ip[0];
-            if (opc == regtypes.OP_FUEL_BR_IF_LT_F32_SS and fs.fuel_enabled) {
+            if ((opc == regtypes.OP_FUEL_BR_IF_LT_F32_SS or opc == regtypes.OP_FUEL_BR_IF_NLT_F32_SS or
+                opc == regtypes.OP_FUEL_BR_IF_LE_F32_SS or opc == regtypes.OP_FUEL_BR_IF_NLE_F32_SS) and fs.fuel_enabled)
+            {
                 if (fuel_rem == 0) { @call(TAIL_MOD, &execTrapFuelCold, .{ ip, vals, tags, fuel_rem, fs }); return; }
                 fuel_rem -= 1;
             }
-            const lt = rF32(vals, ins.a) < rF32(vals, ins.b);
-            const take = if (opc == regtypes.OP_BR_IF_NLT_F32_SS) !lt else lt;
+            const fa = rF32(vals, ins.a);
+            const fb = rF32(vals, ins.b);
+            const take = switch (opc) {
+                regtypes.OP_BR_IF_LT_F32_SS, regtypes.OP_FUEL_BR_IF_LT_F32_SS => fa < fb,
+                regtypes.OP_BR_IF_NLT_F32_SS, regtypes.OP_FUEL_BR_IF_NLT_F32_SS => !(fa < fb),
+                regtypes.OP_BR_IF_LE_F32_SS, regtypes.OP_FUEL_BR_IF_LE_F32_SS => fa <= fb,
+                else => !(fa <= fb),
+            };
+            const next_phys = fs.phys_ops + fs.blk_cost;
+            fs.phys_ops = next_phys;
+            const tgt: usize = if (take) @intCast(ins.imm32) else pcFromIp8(ip, fs.ops_base) + 1;
+            const next_blk = fs.blocks[tgt];
+            if (next_phys + next_blk.phys_cost > fs.phys_limit) { fs.deopt_tgt_pc = tgt; @call(TAIL_MOD, &execStateDeoptTgt, .{ ip, vals, tags, fuel_rem, fs }); return; }
+            fs.blk_start = tgt;
+            fs.blk_cost = next_blk.phys_cost;
+            ip = fs.ops_base + tgt;
+            @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+            return;
+        },
+        regtypes.OP_BR_IF_LE_F64_SS,
+        regtypes.OP_BR_IF_NLE_F64_SS,
+        regtypes.OP_FUEL_BR_IF_LE_F64_SS,
+        regtypes.OP_FUEL_BR_IF_NLE_F64_SS,
+        => {
+            const ins = ip[0];
+            if ((opc == regtypes.OP_FUEL_BR_IF_LE_F64_SS or opc == regtypes.OP_FUEL_BR_IF_NLE_F64_SS) and fs.fuel_enabled) {
+                if (fuel_rem == 0) { @call(TAIL_MOD, &execTrapFuelCold, .{ ip, vals, tags, fuel_rem, fs }); return; }
+                fuel_rem -= 1;
+            }
+            const le = @as(f64, @bitCast(vals[ins.a])) <= @as(f64, @bitCast(vals[ins.b]));
+            const take = if (opc == regtypes.OP_BR_IF_NLE_F64_SS or opc == regtypes.OP_FUEL_BR_IF_NLE_F64_SS) !le else le;
+            const next_phys = fs.phys_ops + fs.blk_cost;
+            fs.phys_ops = next_phys;
+            const tgt: usize = if (take) @intCast(ins.imm32) else pcFromIp8(ip, fs.ops_base) + 1;
+            const next_blk = fs.blocks[tgt];
+            if (next_phys + next_blk.phys_cost > fs.phys_limit) { fs.deopt_tgt_pc = tgt; @call(TAIL_MOD, &execStateDeoptTgt, .{ ip, vals, tags, fuel_rem, fs }); return; }
+            fs.blk_start = tgt;
+            fs.blk_cost = next_blk.phys_cost;
+            ip = fs.ops_base + tgt;
+            @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+            return;
+        },
+        regtypes.OP_BR_IF_LT_U32_FAST,
+        regtypes.OP_BR_IF_LE_U32_FAST,
+        regtypes.OP_FUEL_BR_IF_LT_U32_FAST,
+        regtypes.OP_FUEL_BR_IF_LE_U32_FAST,
+        => {
+            const ins = ip[0];
+            if ((opc == regtypes.OP_FUEL_BR_IF_LT_U32_FAST or opc == regtypes.OP_FUEL_BR_IF_LE_U32_FAST) and fs.fuel_enabled) {
+                if (fuel_rem == 0) { @call(TAIL_MOD, &execTrapFuelCold, .{ ip, vals, tags, fuel_rem, fs }); return; }
+                fuel_rem -= 1;
+            }
+            const av = rU32(vals, ins.a);
+            const bv = rU32(vals, ins.b);
+            const take = if (opc == regtypes.OP_BR_IF_LE_U32_FAST or opc == regtypes.OP_FUEL_BR_IF_LE_U32_FAST) av <= bv else av < bv;
             const next_phys = fs.phys_ops + fs.blk_cost;
             fs.phys_ops = next_phys;
             const tgt: usize = if (take) @intCast(ins.imm32) else pcFromIp8(ip, fs.ops_base) + 1;

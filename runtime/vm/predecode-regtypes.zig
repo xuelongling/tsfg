@@ -108,6 +108,19 @@ pub const OP_FUEL_BR_IF_NLT_F64_SS: u8 = 161;
 pub const OP_BR_IF_LT_F32_SS: u8 = 162;
 pub const OP_BR_IF_NLT_F32_SS: u8 = 163;
 pub const OP_FUEL_BR_IF_LT_F32_SS: u8 = 164;
+pub const OP_BR_IF_LT_U32_FAST: u8 = 183;
+pub const OP_BR_IF_LE_U32_FAST: u8 = 184;
+pub const OP_FUEL_BR_IF_LT_U32_FAST: u8 = 185;
+pub const OP_FUEL_BR_IF_LE_U32_FAST: u8 = 186;
+pub const OP_BR_IF_LE_F64_SS: u8 = 187;
+pub const OP_BR_IF_NLE_F64_SS: u8 = 188;
+pub const OP_FUEL_BR_IF_LE_F64_SS: u8 = 189;
+pub const OP_FUEL_BR_IF_NLE_F64_SS: u8 = 190;
+pub const OP_BR_IF_LE_F32_SS: u8 = 191;
+pub const OP_BR_IF_NLE_F32_SS: u8 = 192;
+pub const OP_FUEL_BR_IF_LE_F32_SS: u8 = 193;
+pub const OP_FUEL_BR_IF_NLE_F32_SS: u8 = 194;
+pub const OP_FUEL_BR_IF_NLT_F32_SS: u8 = 195;
 
 /// True iff `opc` is reused inside `inst8_stream` for an internal alias whose colliding canonical
 /// `bc.Op` must be redirected to `OP_COLD_SIDECAR` before internal `inst8` rewrites run.
@@ -115,7 +128,8 @@ pub inline fn isInternalInst8Alias(opc: u8) bool {
     return (opc >= 126 and opc <= 134) or
         (opc >= 139 and opc <= 144) or
         (opc >= 148 and opc <= 156) or
-        (opc >= 158 and opc <= 164);
+        (opc >= 158 and opc <= 164) or
+        (opc >= 183 and opc <= 195);
 }
 
 /// Single source of truth for dedicated `DISPATCH_TABLE` hot leaf handlers in `Inst8.op` space.
@@ -200,6 +214,19 @@ pub fn isHotInst8Opcode(comptime opc: u8) bool {
         OP_BR_IF_LT_F32_SS,
         OP_BR_IF_NLT_F32_SS,
         OP_FUEL_BR_IF_LT_F32_SS,
+        OP_BR_IF_LT_U32_FAST,
+        OP_BR_IF_LE_U32_FAST,
+        OP_FUEL_BR_IF_LT_U32_FAST,
+        OP_FUEL_BR_IF_LE_U32_FAST,
+        OP_BR_IF_LE_F64_SS,
+        OP_BR_IF_NLE_F64_SS,
+        OP_FUEL_BR_IF_LE_F64_SS,
+        OP_FUEL_BR_IF_NLE_F64_SS,
+        OP_BR_IF_LE_F32_SS,
+        OP_BR_IF_NLE_F32_SS,
+        OP_FUEL_BR_IF_LE_F32_SS,
+        OP_FUEL_BR_IF_NLE_F32_SS,
+        OP_FUEL_BR_IF_NLT_F32_SS,
         @intFromEnum(Op.nop),
         @intFromEnum(Op.fuel),
         @intFromEnum(Op.const_i32),
