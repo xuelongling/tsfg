@@ -2983,6 +2983,8 @@ pub fn inferAndBuildCompactClasses(
             var alias_len: usize = 1;
             aliases[0] = ins.dst;
             var inited: u32 = 0;
+            var have_fb = false;
+            var fb_inited: u32 = all_bits;
             var p = pc + 1;
             while (p < ops.len and inited != all_bits) : (p += 1) {
                 const s = ops[p];
@@ -3021,6 +3023,25 @@ pub fn inferAndBuildCompactClasses(
                 if ((sop == .call_direct or sop == .call_hot) and s.b > 0 and is_a_alias and s.imm32 >= 0) {
                     const ctor_fi: usize = @intCast(s.imm32);
                     inited |= try computeCtorMustInit(allocator, functions, ctor_fi, ti, foff, fcnt, field_maybe_uninit, 0);
+                    break;
+                }
+                if (sop == .guard_fn_id and s.b == @intFromEnum(bc.GuardFnMode.direct_fn_unpatched) and s.dst < ops.len) {
+                    const fb = ops[s.dst];
+                    var fb_a_alias = false;
+                    for (aliases[0..alias_len]) |ar| {
+                        if (ar == fb.a) {
+                            fb_a_alias = true;
+                            break;
+                        }
+                    }
+                    if ((fb.op == @intFromEnum(bc.Op.call_hot) or fb.op == @intFromEnum(bc.Op.call_direct)) and
+                        fb.b > 0 and fb.imm32 >= 0 and @as(usize, @intCast(fb.imm32)) < functions.len and fb_a_alias)
+                    {
+                        const fb_ctor_fi: usize = @intCast(fb.imm32);
+                        fb_inited &= (inited | try computeCtorMustInit(allocator, functions, fb_ctor_fi, ti, foff, fcnt, field_maybe_uninit, 0));
+                        have_fb = true;
+                        continue;
+                    }
                     break;
                 }
                 if (sop == .br or sop == .cond_br or sop == .ret or sop == .throw_exc or sop == .unreachable_trap or sop == .guard_fn_id or sop == .guard_shape or sop == .macro_branch_loop) break;
@@ -3065,6 +3086,7 @@ pub fn inferAndBuildCompactClasses(
                 }
                 if (alias_len == 0) break;
             }
+            if (have_fb) inited &= fb_inited;
             if (inited != all_bits) {
                 for (0..fcnt) |fidx| {
                     if ((inited & (@as(u32, 1) << @intCast(fidx))) == 0) {

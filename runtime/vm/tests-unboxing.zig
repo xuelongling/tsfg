@@ -3131,3 +3131,77 @@ test "Fix: inferAndBuildCompactClasses transitively escapes objects inside expor
     const arr_res = vm_eval.eval_bytecode(rt, &mod, makeFnId(252), &.{}, &rt.capabilities, .{ .semantic_fuel = 1000, .use_superinstructions = true });
     try std.testing.expectEqual(OutcomeStatus.ok, arr_res.status);
 }
+
+test "Fix: inlined ctor guard_fn_id(direct_fn_unpatched) preserves CompactObj8 only when fallback also initializes" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 2 * 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    const make_full = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .new_obj, .dst = 0, .a = 2, .b = 0, .imm32 = 1 },
+        .{ .op = .mov, .dst = 1, .a = 0 },
+        .{ .op = .guard_fn_id, .dst = 9, .a = 1, .b = @intFromEnum(bc.GuardFnMode.direct_fn_unpatched), .imm32 = 1 },
+        .{ .op = .const_i32, .dst = 2, .imm32 = 10 },
+        .{ .op = .const_i32, .dst = 3, .imm32 = 20 },
+        .{ .op = .field_set, .dst = 2, .a = 1, .b = 0 },
+        .{ .op = .field_set, .dst = 3, .a = 1, .b = 1 },
+        .{ .op = .br, .imm32 = 10 },
+        .{ .op = .call_hot, .dst = 4, .a = 1, .b = 1, .imm32 = 1 },
+        .{ .op = .mark_init, .a = 1 },
+        .{ .op = .ret, .a = 0 },
+    };
+    const ctor_full = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 10 },
+        .{ .op = .const_i32, .dst = 2, .imm32 = 20 },
+        .{ .op = .field_set, .dst = 1, .a = 0, .b = 0 },
+        .{ .op = .field_set, .dst = 2, .a = 0, .b = 1 },
+        .{ .op = .ret, .a = 0 },
+    };
+    const make_partial = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .new_obj, .dst = 0, .a = 2, .b = 0, .imm32 = 2 },
+        .{ .op = .mov, .dst = 1, .a = 0 },
+        .{ .op = .guard_fn_id, .dst = 9, .a = 1, .b = @intFromEnum(bc.GuardFnMode.direct_fn_unpatched), .imm32 = 3 },
+        .{ .op = .const_i32, .dst = 2, .imm32 = 10 },
+        .{ .op = .const_i32, .dst = 3, .imm32 = 20 },
+        .{ .op = .field_set, .dst = 2, .a = 1, .b = 0 },
+        .{ .op = .field_set, .dst = 3, .a = 1, .b = 1 },
+        .{ .op = .br, .imm32 = 10 },
+        .{ .op = .call_hot, .dst = 4, .a = 1, .b = 1, .imm32 = 3 },
+        .{ .op = .mark_init, .a = 1 },
+        .{ .op = .ret, .a = 0 },
+    };
+    const ctor_partial = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 10 },
+        .{ .op = .field_set, .dst = 1, .a = 0, .b = 0 },
+        .{ .op = .ret, .a = 0 },
+    };
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = [_]u8{0xE6} ** 32,
+        .abi_hash = [_]u8{0x01} ** 32,
+        .static_schema_hash = [_]u8{0x02} ** 32,
+        .type_table = &.{
+            .{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 2, .ref_fields = 0 },
+            .{ .numeric_type_id = 2, .kind = .class, .scalar_fields = 2, .ref_fields = 0 },
+        },
+        .functions = &.{
+            .{ .function_id = makeFnId(1), .param_count = 0, .reg_count = 5, .ops = &make_full },
+            .{ .function_id = makeFnId(2), .param_count = 1, .reg_count = 3, .ops = &ctor_full },
+            .{ .function_id = makeFnId(3), .param_count = 0, .reg_count = 5, .ops = &make_partial },
+            .{ .function_id = makeFnId(4), .param_count = 1, .reg_count = 3, .ops = &ctor_partial },
+        },
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, [_]u8{0x01} ** 32);
+    defer mod.deinit();
+
+    try std.testing.expect(mod.findCompactClassDesc(1) != null);
+    try std.testing.expect(mod.findCompactClassDesc(2) == null);
+    const r1 = vm_eval.eval_bytecode(rt, &mod, makeFnId(1), &.{}, &rt.capabilities, .{ .semantic_fuel = 1000, .use_superinstructions = true });
+    try std.testing.expectEqual(OutcomeStatus.ok, r1.status);
+    try std.testing.expect(r1.value.obj_ptr.?.isCompact8());
+}
