@@ -16,7 +16,7 @@
 | Chunk 批量解释执行 | R10 / R05 / R08；类型化内核、布局、借用及效果证明 | 满足第 5 节的语义条件并通过标量对照；不依赖 AOT 向量化完成 |
 | AOT 向量化 | R10 / R07 / R08；对应后端能力 | 同一内核语义下验证并测量，不以基础 ISA 与增强 ISA 的差距证明解释机制更优 |
 
-这些优化不阻挡首条正确执行链，也不新增完整 R03 的关闭条件。实现复用已有正式入口和合格结果；每项改动只增加受影响检查。运行时使用预编译 handler，不在请求执行期间生成机器码或引入 LLVM；现有编译服务与原生补丁生命周期仍按 R09 处理。无 JIT 不自动证明其他平台准入。
+这些优化不阻挡首条正确执行链，也不新增完整 R03 的关闭条件。实现复用已有正式入口和合格结果；每项改动只增加受影响检查。默认纯解释档位（`enable_stencil = false`）仅使用预编译 handler，不申请任何可执行内存页或引入 LLVM；严格 opt-in 的 `--stencil` / `TSFG_VM_STENCIL=1` 档位启用两阶段 `W^X`（`RW -> RX`）直接运行时 x86-64 SSE2 Stencil 发射器（`StencilCodeBuf`）；现有编译服务与原生补丁生命周期仍按 R09 处理。无 JIT 不自动证明其他平台准入。
 
 <a id="decoded"></a>
 
@@ -98,3 +98,15 @@ CPython 的尾调用解释器数据是相对其原解释器的特定配置结果
 - **寄存器驻留 `Fuel` 与显式非递归调用栈 + 调用点 IC**：热循环局部 `fuel_rem` 仅在跨调用/safepoint/退栈时单次差值同步（`Fuel` 净开销降至 **`1.0%`**，同时提供 `tsfg-vm --no-fuel` 受控归因开关）；`runtime/vm/call-frames.zig` 实现显式非递归 `VmCallFrame` 栈、重叠寄存器窗口与真实生效的单点调用 vtable 内联缓存。
 - **全标量紧凑数组、Core IR 字节码窥孔/微内联与 Bump-Pointer Nursery**：`runtime/core/array-ops.zig` 实现 `ARRAY_PACKED_SCALAR`（`PackedArrayKind 1..11`，零 GC `edges`）；`compiler/core-ir/unified/bytecode/bc-peephole-inline.{h,cpp}` 落地微叶函数卫生内联、比较跳转窥孔折叠与确定性 v3 宏指令默认下沉；`runtime/gc/{nursery,major-mark,stackmap-roots}.zig` 完成 `GenGc` 模块拆解、单块变长对象与 2 MiB 年轻代 Bump-Pointer Nursery。
 - **实测总收益（22 负载 GeoMean）**：规范安全档 `tsfg-vm-norm`（`ReleaseSafe` + `Fuel`）由 `206.0 ms` 提速至 **`84.40 ms`（`2.44x`）**，其中 Game 套件 **`4.09x`**（快于 QuickJS `1.89x`、V8 `--jitless` `1.67x`）、CLBG 套件 **`3.27x`**（快于 QuickJS `1.05x`），**10/22** 单项超越 QuickJS、**9/22** 超越 V8 Ignition `--jitless`。
+
+---
+
+## 8. Wave V1–V4 与 Review-Fix 增量附录（2026-12-25 归档）
+
+在 `2026-12-vm-surpass-luajit-interp` 专项及合入后的 Review-Fix（`bf18737d` + `53ff26f9`）中，解释器在不改动磁盘 `.tbc 0.12.0` 格式的前提下完成以下结构性升级（完整数据见 [`benchmarks.md`](benchmarks.md) 与 [`plans/archive/2026-12-vm-surpass-luajit-interp/progress.md`](plans/archive/2026-12-vm-surpass-luajit-interp/progress.md)）：
+
+- **旁表槽位扩展**：新增内部操作码 `OP_COLD_SIDECAR = 212` 与 `OP_WARM_PURE_SIDECAR = 19`，释放 60+ 热 `u8` 槽位，支撑无 `side16` 自包含超级指令与定型数组交换（`OP_ARRAY_SWAP_I32_IC`）。
+- **`CompactObj8` 紧凑对象与跨模块安全**：加载期推导 `VmCompactClassDesc` 并通过 `OP_NEW_COMPACT8_FAST` / `OP_FIELD_{GET,SET}_COMPACT_{SCALAR,REF}` 与 `Op.guard_shape` 校验 `shape`；`predecode.zig` 对 `guard_fn_id(direct_fn_unpatched)` 的回退构造路径执行 `computeCtorMustInit` 交集验证；跨模块调用同步 `fs.compact_descs`；`execCallIntraScalarFast` 执行引用扫描与活跃帧安全检查；`OP_INT_WRAP` 改为 tag-safe；`execSwissFirstBucket` 直接复用 `core/collection-ops.zig`。
+- **热分发表 L1i 与零债务清零**：`callconv(.x86_64_sysv)` 5-GPR 零栈帧尾调用 `DISPATCH_TABLE.run` 共 `181` 个热处理器，累计 `.text = 31,968 B <= 32,768 B`（余量 `800 B`、`0` `callq`、`0` 栈溢出、`0` FMA）；全量 22 基准 VM `opt-goals` 与 20 个 AOT/VM 快照全部达到 **`0/0/0/0`**。
+- **严格 opt-in Tier-0.5 直接运行时 x86-64 SSE2 `W^X` Stencil 发射器（`StencilCodeBuf`）**：默认 `enable_stencil = false`（零 `PROT_EXEC` 分配）；显式 `--stencil` / `TSFG_VM_STENCIL=1` 时直接在运行期发射 x86-64 SSE2 机器码（Win64 `VirtualProtect` / POSIX `std.c.mprotect` 与 `std.os.linux.mprotect` 两阶段 `RW -> RX`，零 `RWX`、零 FMA），配套打包 `pc_offsets: []u64` 精确 `phys_ops` 续执行记账、内联 `GuardFnMode.vtable_type_id`、`ucomisd`（`66 0F 2E C0`）`+qNaN` 规范化、可重入 `prev_stencil_fs`/`stencil_depth` Gates A/B/C `code_version_epoch` OSR 与 `retired_stencil_slabs` 无悬垂回收。
+- **Review-Fix 后实测（Windows x64 CPU-0，22 基准 / 21 项 LuaJIT 子集）**：`tsfg-vm-fast` 纯解释 `GM22 = 19.188 ms` / `GM21 = 20.802 ms`；`tsfg-vm-fast --stencil` **`GM22 = 16.772 ms` / `GM21 = 17.966 ms`**（持续快于同场 `luajit-interp` `18.052 ms`）；`runtime` 单测 **`1,397/1,397`**、`tsfgc` **`51/51`**、6 档一致性 **`23/23`**、AOT-vs-VM 差分 **`200/200`**。

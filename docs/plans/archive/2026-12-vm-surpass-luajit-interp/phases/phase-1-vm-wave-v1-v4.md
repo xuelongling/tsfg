@@ -4,7 +4,7 @@
 
 - **所属专项**：[plan.md](../plan.md)
 - **实时台账**：[progress.md](../progress.md)
-- **最终合入**：`dev` `6b90263e`（红线锚点 `f864b3fdd2579b908a31e6238bfc18129a369c8e`）
+- **最终合入**：Wave V1–V4 `dev` `6b90263e`，Review-Fix `dev` `76faa4cc`（`bf18737d` + `53ff26f9`，红线锚点 `f864b3fdd2579b908a31e6238bfc18129a369c8e`）
 
 ## 1. Wave V1：门禁基线 + `OP_COLD_SIDECAR` + P0 对象紧凑化 + P1 调用链瘦身
 
@@ -28,23 +28,27 @@
 - [x] 微构造器内联、`<192` 类型池分离、参数窄化、`field_get` CSE 与未钉住分量 Web 分裂，实现全量 22 基准 **`opt-goals: 0/0/0/0`**。
 - [x] 零 `TypedVal` `ret_raw`/`ret_tag` 返回、`call_ready_ref_mask`、`entry_tags_u64`、内联 `Op.call_host`、`can_elide_active_frame` 不动点与外提 `execCallIntraScalarFast`，将 `DISPATCH_TABLE.run` 收口至 **`30,224 B <= 32,768 B`（`181` handlers，`0` `callq`，`0` 栈溢出）**。
 
-## 4. Wave V4：可选 Tier-0.5 `W^X` Copy-and-Patch Stencil（严格 `--stencil` opt-in）
+## 4. Wave V4：可选 Tier-0.5 直接运行时 x86-64 SSE2 `W^X` Stencil 发射器（严格 `--stencil` opt-in）
 
 - [x] 默认 `enable_stencil = false`（零 `StencilSlab`、零 `VirtualAlloc`/`VirtualProtect`/`mmap`/`mprotect`）；支持 `--stencil` / `TSFG_VM_STENCIL=1`。
-- [x] 统一 `callconv(.x86_64_sysv)` 5-GPR 契约，仅使用易失 `%rax,%r9..%r11` 与 `%xmm0..%xmm1`（零 `%xmm6..%xmm15` 破坏、零 `.rodata %rip`、零 FMA、严格 `+qNaN` 规范化）。
-- [x] 256 B 16 槽跳板岛 + 15 B 冷尾桩 PC 物化 + 两阶段 `W^X`（`RW -> RX` + `FlushInstructionCache`）。
-- [x] 三道 `code_version_epoch` OSR 关口（Gates A/B/C）与 `active_stencil_fs == null and call_frames.sp == 0` 退役页无悬垂回收。
+- [x] 通过 `StencilCodeBuf` 直接在运行期发射 x86-64 SSE2 指令（非 `callconv(.naked)` `memcpy` 模板），统一 `callconv(.x86_64_sysv)` 5-GPR 契约，仅使用易失 `%rax,%r9..%r11` 与 `%xmm0..%xmm1`（零 `%xmm6..%xmm15` 破坏、零 `.rodata %rip`、零 FMA、严格 `+qNaN` 规范化）。
+- [x] 256 B 16 槽跳板岛 + 15 B 冷尾桩 PC 物化 + 两阶段 `W^X`（Win64 `VirtualProtect` + `FlushInstructionCache` / POSIX `std.c.mprotect` 与 `std.os.linux.mprotect`，`RW -> RX`）。
+- [x] 可重入 `prev_stencil_fs`/`stencil_depth` 三道 `code_version_epoch` OSR 关口（Gates A/B/C）与 `stencil_depth == 0 and call_frames.sp == 0` 退役页无悬垂回收。
 - [x] 修复 V3.5B `Op.int_wrap (104)`、`active_stencil_fs` 绑定、`OP_WARM_PURE_SIDECAR (19)`、`Op.unreachable_trap` 与 `Op.strict_eq` `ValTag` 序缺陷（`7fed6ca8`），达成 **`tsfg-vm-fast --stencil` `GM21 = 16.595 ms` 反超 `LuaJIT 2.1 -joff` (`18.007 ms`) `1.085x`**。
 
-## 5. 最终八门禁验收结论
+## 5. Review-Fix 闭环与最终八门禁验收结论（`bf18737d` + `53ff26f9` -> `76faa4cc`）
 
-| 门禁 | 终态结果 |
+- [x] `swarm/fix-bc` (`bf18737d`)：修复 BB `field_get` CSE `dst != a`、void/构造器内联早返 `0xFFFF`、虚方法内联 `GUARD_VTABLE_TYPE_ID`/`OP_CALL_VTABLE`/`OP_FUEL(1)`、`isStrictInt32OrU32Expr`、`stripGenericTypeKey`、`runPassScalarizeVec2f` 双向不动点与常量入口可读性检查、`isNamedLocal[512]` 与 `tooling/debugger/` 同步。
+- [x] `swarm/fix-vm` (`53ff26f9`)：修复 POSIX `mprotect`、`CompactObj8` `shape` 与跨模块 `fs.compact_descs`、`guard_fn_id` 回退构造器 `computeCtorMustInit` 交集、`execCallIntraScalarFast` 引用扫描、tag-safe `OP_INT_WRAP`、`execSwissFirstBucket` 复用 `core/collection-ops.zig`、打包 `pc_offsets` 精确 `phys_ops`、内联 `GuardFnMode.vtable_type_id`、移除 22 条非内联桥接操作码、可重入 `prev_stencil_fs`/`stencil_depth`，以及 `OP_FIELD_SET_COMPACT_SCALAR` `.f64` `ucomisd`（`66 0F 2E C0`）编码。
+
+| 门禁 | 终态结果（Wave V4 -> Review-Fix） |
 | :--- | :--- |
 | Gate 1（受管文件 + 未登记源文件 + 仓库策略 + 红线） | **PASS**（0 diff、0 新未登记源文件、策略与红线 `5/5`） |
-| Gate 2（Zig 单元测试 `--run-tests`） | **PASS**（`runtime 1,313/1,313` + `tsfgc 51/51`，0 泄漏） |
-| Gate 3（跨层 22/22 Checksum + `vec3d-trs-skinning`） | **PASS**（6 档全一致 + `Idio <= Orig +10%`） |
-| Gate 4（单步 `r01-t-fuel`） | **PASS**（7/7 × 5 档 `SourceSpan` 严格一致） |
-| Gate 5（严格零 FMA） | **PASS**（VM fast/safe + 3 严格 AOT `.obj` 均为 `0` 条 FMA） |
-| Gate 6（500 轮 `--gc-stress`） | **PASS**（纯解释 `fast` 与 `fast --stencil` 双模式 4×500r + `awfy-havlak` 2r） |
-| Gate 7 & E2E | `51/58` PASS（`0` Wave V4 回归；7 项既有 SDK/平台/受管表环境项） |
-| Gate 8（`opt-goals` & L1i 体积） | **PASS**（`0/0/0/0` + `181` handlers / `30,224 B <= 32,768 B`） |
+| Gate 2（Zig 单元测试 `--run-tests`） | **PASS**（`runtime 1,313/1,313 -> 1,397/1,397` + `tsfgc 51/51`，0 泄漏；POSIX ELF64 构建通过） |
+| Gate 3（跨层 22/22 Checksum + `vec3d-trs-skinning`） | **PASS**（`23/23` 6 档 `checksum` + `fuelConsumed` + `instructions` 全一致，含 `vec3d-trs-skinning` `1023377803` / `4,003,149`） |
+| Gate 4（单步 `r01-t-fuel`） | **PASS**（`7/7` × 5 档 `SourceSpan` 严格一致） |
+| Gate 5（严格零 FMA） | **PASS**（`tsfg_runtime.lib` 与 VM fast/safe 均为 `0` 条 FMA） |
+| Gate 6（500 轮 `--gc-stress`） | **PASS**（纯解释 `fast` 与 `fast --stencil` 双模式 `4×500r` + `awfy-havlak 2r`，`10/10`） |
+| Gate 7 & E2E | `devtools 15/15`、`sdk-acceptance 4/4`（**`200/200` AOT-vs-VM 差分一致，`0` DIFF / `0` ERR**）、`hot-reload 7/8`（仅既有 `regressions-a` 链接项） |
+| Gate 8（`opt-goals` & L1i 体积） | **PASS**（`0/0/0/0` + `181` handlers / **`31,968 B <= 32,768 B`**，余量 `800 B`、`0` `callq`、`0` 栈溢出） |
+| CPU-0 复测 `GM22 / GM21` | 纯解释 `fast` `19.188 / 20.802 ms`；opt-in **`fast --stencil` `16.772 / 17.966 ms`**（快于 `luajit-interp` `18.052 ms`） |

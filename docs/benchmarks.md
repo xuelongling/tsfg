@@ -30,7 +30,7 @@ Authoritative dual-baseline performance results for **`tsfg-vm`** (pure-Zig pred
 
 - **Round 16+ Live 17-Target Cross-Language Refresh (`dev` `87cf7501`, `AMD EPYC 9754`, Windows x64 Tier-6, CPU-0 Pinned — Full Matrix in Section `Round 16+` Below)**:
   - **`tsfg-aot` (Strict-Checksum Primary, Zero `@fast_math` on `awfy-mandelbrot`)**: Overall 22-workload GeoMean **`0.741 ms`** (`avx2` alone **`0.764 ms`**) vs live `clang++ 22.1.6 -O2` **`0.889 ms`** (**`0.833x`**, `16.7%` faster; `avx2` **`0.859x`**) and `clang++ -O3 -march=native` **`0.908 ms`** (**`0.816x`**, `18.4%` faster; `0/22 > 1.35x`, max `1.309x`, `10/22` wins/ties `<= 1.01x`). Against mainstream JITs: **`4.09x` faster than `LuaJIT 2.1` Trace-JIT** (`0.816` vs `3.34 ms`, `21/21` wins), **`2.68x` faster than `Node.js v24.18.0 V8` JIT** (`0.741` vs `1.99 ms`, `21/22` wins/ties), **`2.65x` faster than `tsc 5.9.2 + V8`** (`0.741` vs `1.97 ms`, `21/22` wins/ties), and **`4.39x` faster than `Bun 1.5.0 JSC`** (`0.741` vs `3.25 ms`, `21/22` wins/ties).
-  - **`tsfg-vm` (Pure-Zig Interpreter, Zero JIT)**: Overall 22-workload GeoMean **`27.21 ms` Fast / `27.25 ms` Safe+Fuel** (**`4.25x`** over Unfused `115.8 ms`, GeoMean **`223.6 Mops/s`**, peak **`583.3 Mops/s`** on `awfy-sieve`, fuel overhead `-0.46%` within noise). Against pure interpreters: **`2.27x` faster than `QuickJS`** (`61.79 ms`, `21/22` wins), **`1.14x` faster than `V8 --jitless`** (`31.12 ms`, `12/22` wins; Game suite `30.53` vs `80.47 ms` = **`2.64x`** faster), and **`2.32x` faster than `LuaJIT -joff` on Game suite** (`30.53` vs `70.97 ms`; 21-bench overall `29.70` vs `18.24 ms` = `1.63x`).
+  - **`tsfg-vm` (Pure-Zig Interpreter + Opt-In Tier-0.5 `W^X` Stencil)**: Baseline Wave 7 pure-Zig `GM22 = 27.21 ms` Fast / `27.25 ms` Safe+Fuel (`4.25x` over Unfused `115.8 ms`, `2.27x` faster than `QuickJS` `61.79 ms`, `1.14x` faster than `V8 --jitless` `31.12 ms`, Game `30.53` vs `LuaJIT -joff` `70.97 ms` = `2.32x`). After Wave V1–V4 + Review-Fix (`bf18737d` + `53ff26f9`, full Moving-GC / `CompactObj8` `shape` / tag-safe `OP_INT_WRAP` hardening, `181` handlers / `31,968 B <= 32,768 B` L1i, `0/0/0/0` `opt-goals`), pure **`tsfg-vm-fast`** reaches **`GM22 = 19.188 ms` / `GM21 = 20.802 ms`** (`awfy-cd` `5.480 ms`) and opt-in **`tsfg-vm-fast --stencil`** (direct runtime x86-64 SSE2 `W^X` stencil emitter `StencilCodeBuf`) reaches **`GM22 = 16.772 ms` / `GM21 = 17.966 ms`**, outperforming co-scheduled **`luajit-interp` (`-joff`, `18.052 ms`)**.
 - **Round 15 (`release-lto` `CompactObj8` 8B Header, Block-0 Inline Globals, CHA Uninstantiated-Base Pruning, Single-Branch `toF32` & Loop/Backtracking Optimizations) Reaches `0.746 ms` 22-Workload `tsfg-aot` GeoMean (`0.809 ms` Strict AVX2 / `0.785 ms` Strict Best / `0.815 ms` C++-Norm, `1.37x` of Live `clang++ 22.1.6 -O2` `0.544 ms`, Outperforming `V8 JIT` `1.417 ms` by `1.90x` on `19/22` Workloads & Overtaking Live `clang++ -O2` Across BOTH Game Suite `0.93x` AND CLBG Suite `0.96x`!)**: 8-byte `CompactObj8` single-word header (`0` `gc_next_id` touches across `clbg-binary-trees` `0.066 ms` = `0.77x` C++, `awfy-richards` `0.822 ms`, `awfy-towers` `0.514 ms`) with lazy 29-bit inline identity hash + `O(1)` 3-instruction `Map.get`/`Set.has` fast-miss, zero-call Block-0 `tsfg_rt_global_get` inlining (`FastAotHeader +232/+240/+248`), lazy `stringSlice` hashing + 16-byte SIMD `tsfg_rt_string_eq` + cold `charAt` OOB empty-string sinking (`awfy-json` `0.537 -> 0.427 ms`), closed-world `instantiatedTypeIds` CHA pruning + `!tsfg.rt.alias_scopes` write-barrier `*major_marking_ptr` CSE (`awfy-cd` `0.357 -> 0.290 ms`, `awfy-deltablue` `0.220 -> 0.179 ms`, `awfy-storage` `0.535 -> 0.435 ms`), and single-branch finite `toF32` narrowing (`game-ecs-boids` `1.132 -> 0.597 ms`, `1.89x` speedup; `game-aabb-raycast` `0.594 ms` = `0.59x` C++; `game-host-c-abi` `0.077 ms` = `0.84x` C++; `awfy-mandelbrot` `32.763 ms` = `0.88x` C++).
 - **Round 14 (Phase 3) Breaks Below `0.900 ms` 22-Workload `tsfg-aot` GeoMean (`0.875 ms` Raw / `0.870 ms` C++-Norm, `1.46x` of Live `clang++ 22.1.6 -O2` `0.598 ms`, Outperforming `V8 JIT` `1.417 ms` by `1.62x` on `18/22` Workloads & Shrinking AOT Obligations `54 -> 1`!)**: Whole-function SSA fuel register promotion + call-DAG coalescing (`9/10` AOT obligation snapshots at `0`), 57-instruction zero-relocation `Permute#permute.rec.nofuel` (`0.246 ms` Best / `0.241 ms` Orig), Perceus dead-node in-place reuse + cold empty-string allocation sinking (`awfy-json` `gcAllocs`: `7,912 -> 5,891`, `-25.5%`), non-entry static `Alloca` hoisting + post-SROA interference graph coloring (`awfy-havlak` `fn_28` shadow slots `133 -> 26`, stack frame `2,904 -> 1,224 B`, `0` `memset`, `151.650 ms`; `awfy-cd` `gcAllocs` `-164`, `0.357 ms`), inductive constant-arg folding (`Towers` `moveDisks` 6-GPR 0-stack-arg recursion, `0.561 ms`), and 32-byte AVX2 `vpmovmskb + tzcnt` parallel JSON string/whitespace scanning accelerated both `Idio` (`0.962 -> 0.875 ms`) and pure JS-compatible `Orig` (`1.588 -> 1.408 ms`, `-11.3%`) while preserving 100% single-step `r01-t-fuel` determinism.
 - **Round 13 Cuts `awfy-permute` by `2.05x` (`0.528 -> 0.258 ms`, Overtaking `V8 JIT` `0.373 ms` by `1.45x`), Pushes AWFY Micro Below `0.70 ms` (`0.717 -> 0.698 ms` Raw / `0.684 ms` C++-Norm), Eliminates `58.5%` of `awfy-cd` Heap Allocations & Shrinks AOT Obligations `63 -> 54` (`6/10` Snapshots at `0`)**: Closed-world single-inheritance `CompactClassLayout` (`0` external `tsfg_rt_obj_get_*` / `tsfg_rt_obj_set_scalar*` relocations across `deltablue`, `richards`, `json`, `havlak`, `cd`), pure-scalar argument unboxing + non-escaping heap-alloc DCE (`cd` 10-frame `gcAllocs`: `65,673 -> 27,287`), `_sfr` depth-0 self-recursive `ShadowFrame` hoisting + latch-to-header fuel folding (`towers` `0.728 -> 0.680 ms` Strict AVX2, `towers_aot` obligations `2 -> 0`, `storage` `0.518 -> 0.491 ms`, `binary-trees` `0.102 -> 0.094 ms`), pre-sized inline Nursery `Map` (`336 B`) / `Set` (`240 B`) bumps, zero-`RootFrame` single-pass ASCII `stringSlice` (`tsfg-vm-fast` `15.21 -> 14.71 ms`), and 81-line zero-relocation `Permute#permute.rec.nofuel` specialization drove **AWFY Micro (9) to `0.698 ms` raw (`0.684 ms` C++-normalized, `1.48x` of live `cpp-o2-v2` `0.471 ms`, `1.65x` faster than V8 JIT `1.155 ms`)** and improved **pure JS-compatible `Orig` 22-workload GeoMean from `1.659 ms -> 1.588 ms`** (`permute` `2.06x`, `binary-trees` `1.17x`, `json` `1.14x`, `storage` `1.13x`, `towers` `1.12x`, `cd` `1.10x`, `richards` `1.09x`).
@@ -586,65 +586,68 @@ Historical `clang++ 22.1.6` reference on the same `AMD EPYC 9754` Win64 machine 
 
 ---
 
-## Wave V4 Refresh: Pure `tsfg-vm`, Opt-In Tier-0.5 W^X `--stencil` & Full 17-Target Ecosystem (`AMD EPYC 9754`, Windows x64, CPU-0 Pinned)
+## Wave V4 Refresh & Review-Fix Closure: Pure `tsfg-vm`, Opt-In Tier-0.5 `W^X` `--stencil` & Full 17-Target Ecosystem (`AMD EPYC 9754`, Windows x64, CPU-0 Pinned)
 
-- **Commit**: `7fed6ca8` (`swarm/vm-stencil` merged into `dev`, paired with Wave V3.5B `tsfgc` / `tsfg_core_ir.dll` from `75190246`; redline anchor `f864b3fd`).
-- **Methodology**: Locked single-core CPU-0 (`--pin-cpu 0`), `2` warmup + `7` measured runs (`suites-tsfg` 22 canonical workloads + `vec3d-trs-skinning`; `quickjs`/`v8-jitless`/`v8-jit`/`ts-v8-jit`/`jsc-jit` and `tsfg-aot-avx2-orig` on JS-compatible `Orig` `tests/bench/suites`). Pure G1 interpreters (`tsfg-vm-norm`, `tsfg-vm-nofuel`, `tsfg-vm-fast`, `0` executable memory allocations) are strictly separated from opt-in Tier-0.5 W^X `Copy-and-Patch` Stencil (`--stencil` / `TSFG_VM_STENCIL=1`, 2-phase `PAGE_READWRITE -> PAGE_EXECUTE_READ` + `FlushInstructionCache`, zero RWX).
-- **Headline Results**:
-  - **Pure G1 Interpreter (`tsfg-vm-fast`, zero JIT / zero `PROT_EXEC`)**: `GM22` dropped **`27.441 -> 18.017 ms` (`1.523x` vs V0 baseline; `1.72x` faster than `V8 --jitless` `31.022 ms`, `3.42x` faster than `QuickJS` `61.644 ms`)**; `GM21` **`19.500 ms`** (`1.083x` of `LuaJIT 2.1 -joff` `18.007 ms`).
-  - **Opt-In Tier-0.5 W^X Stencil (`tsfg-vm-fast --stencil`)**: **`GM21 = 16.595 ms` (`1.085x` faster than hand-written assembly `LuaJIT 2.1 -joff` `18.007 ms`!)**, **`GM22 = 15.501 ms` (`1.770x` vs V0 baseline `27.441 ms`, `1.162x` vs pure `tsfg-vm-fast`, `2.001x` faster than `V8 --jitless`, `3.977x` faster than `QuickJS`)**. Even fuel-metered **`tsfg-vm-norm --stencil` (`GM21 = 17.790 ms`)** beats `LuaJIT 2.1 -joff` (`18.007 ms`).
-  - **Native AOT (`tsfg-aot-avx2` strict R01 `Idio`)**: **`GM22 = 0.748 ms`** vs live `clang++ 22.1.6 -O2` **`0.885 ms` (`0.844x`)** and `clang++ -O3 -march=native` **`0.906 ms` (`0.825x`)**; `Idio <= Orig (+10%)` PASS.
-  - **Gates & Audits**: G1 PASS (redlines `5/5`, policy OK), G2 PASS (`runtime 1,313/1,313`, `tsfgc 51/51`, `0` leaks), G3 PASS (`22/22` checksum + exact `fuelConsumed` + exact `instructions` across `unfused`, `norm`, `nofuel`, `fast`, `norm --stencil`, `fast --stencil` + `vec3d-trs-skinning` `1023377803`), G4 PASS (`7/7` exact `fuel - 1` `r01-t-fuel` + `SourceSpan` across all 5 tiers), G5 PASS (`0` FMA in `tsfg-vm.exe` fast/safe + strict AOT `.obj`), G6 PASS (`500` rounds × 4 benches + `2` rounds `awfy-havlak` in both pure and `--stencil`), G7/E2E (`51/58` product suites pass, `0` V4 regressions; 7 non-zero suites are pre-existing SDK/platform/governed-table items), G8 PASS (**`0/0/0/0` `opt-goals`** across all 22 benches, L1i **`181` `DISPATCH_TABLE.run` handlers / `30,224 B` / `29.52 KiB <= 32,768 B`**, `0` `callq`, `0` stack spills).
+- **Commits**: Initial Wave V4 `7fed6ca8` (`swarm/vm-stencil`, paired with Wave V3.5B `75190246`); **Review-Fix Closure** `bf18737d` (`swarm/fix-bc`) + `53ff26f9` (`swarm/fix-vm`) merged onto `dev` (`76faa4cc`; redline anchor `f864b3fd`).
+- **Methodology**: Locked single-core CPU-0 (`--pin-cpu 0`), `3` repeats, `2` warmup + `7` measured runs (`suites-tsfg` 22 canonical workloads + `vec3d-trs-skinning`; cross-ecosystem `quickjs`/`v8-jitless`/`v8-jit`/`ts-v8-jit`/`jsc-jit` and `tsfg-aot-*` columns below preserve the Wave V4 17-target sweep on the same host). Pure G1 interpreters (`tsfg-vm-norm`, `tsfg-vm-nofuel`, `tsfg-vm-fast`, `0` executable memory allocations) are strictly separated from opt-in Tier-0.5 `W^X` Stencil (`--stencil` / `TSFG_VM_STENCIL=1`, a **direct runtime x86-64 SSE2 `W^X` stencil emitter `StencilCodeBuf`**, NOT `callconv(.naked)` `memcpy` templates; 2-phase Win64 `VirtualProtect` `PAGE_READWRITE -> PAGE_EXECUTE_READ` + `FlushInstructionCache` / POSIX `std.c.mprotect` & `std.os.linux.mprotect`, zero `RWX`).
+- **Post-Review-Fix Headline Results (`fix-bench-report.json`, with Full Safety Hardening)**:
+  - **Pure G1 Interpreter (`tsfg-vm-fast`, zero `PROT_EXEC`)**: **`GM22 = 19.188 ms` / `GM21 = 20.802 ms`** (`tsfg-vm-norm` `21.297 / 23.121 ms`, `tsfg-vm-nofuel` `21.273 / 23.108 ms`; Wave V4 pre-fix reference: `18.017 / 19.500 ms`). Carrying full Moving-GC non-pure ref-passthrough & active-frame safety (`execCallIntraScalarFast` ref scan + `(!can_overlap or fs.cur_pure)`), `CompactObj8` `shape` checks, fallback-ctor `computeCtorMustInit` intersection, cross-module `fs.compact_descs`, and tag-safe `OP_INT_WRAP` (`awfy-cd` improved vs Wave V4: `6.561 -> 5.480 ms` pure, `6.877 -> 5.774 ms` `--stencil`).
+  - **Opt-In Tier-0.5 `W^X` Stencil (`tsfg-vm-fast --stencil`)**: **`GM22 = 16.772 ms` / `GM21 = 17.966 ms`**, continuing to **beat co-scheduled `luajit-interp` (`-joff`, `18.052 ms`)** (`tsfg-vm-norm --stencil` `17.857 / 19.170 ms`; Wave V4 pre-fix reference: `15.501 / 16.595 ms`). Fixes in `53ff26f9` add packed `(blk_start << 48) | (blk_cost << 32) | off_u32` `pc_offsets` exact `phys_ops` resume accounting, inline `GuardFnMode.vtable_type_id`, re-entrant `prev_stencil_fs`/`stencil_depth` Gates A/B/C OSR, removal of 22 non-inline bridge-only ops from `stencilOpcodeSupported`, and the `ucomisd %xmm0, %xmm0` (`66 0F 2E C0`) encoding fix for `.f64` `CompactObj8` field writes.
+  - **Native AOT (`tsfg-aot-avx2` strict R01 `Idio`, Wave V4 sweep)**: **`GM22 = 0.748 ms`** vs live `clang++ 22.1.6 -O2` **`0.885 ms` (`0.844x`)** and `clang++ -O3 -march=native` **`0.906 ms` (`0.825x`)**; `Idio <= Orig (+10%)` PASS.
+  - **Post-Review-Fix Gates & E2E**: G1 PASS (redlines `5/5`, policy OK, `0` governed diffs, `0` `LLVMipo`), G2 PASS (`runtime 1,397/1,397`, `tsfgc 51/51`, `0` leaks, POSIX `x86_64-linux-gnu` `ReleaseFast` ELF64 verified), G3 PASS (**`23/23`** `checksum` + exact `fuelConsumed` + exact `instructions` parity across `unfused`, `norm`, `nofuel`, `fast`, `norm --stencil`, `fast --stencil`, incl. `vec3d-trs-skinning` `1023377803` / `4,003,149` insts), G4 PASS (`7/7` exact `fuel - 1` `r01-t-fuel` + byte-offset `SourceSpan` across all 5 tiers), G5 PASS (`0` FMA in `tsfg_runtime.lib` and `tsfg-vm.exe` fast/safe), G6 PASS (`500` rounds × 4 benches + `2` rounds `awfy-havlak` in both pure and `--stencil`, `10/10`), G8 PASS (**`0/0/0/0` `opt-goals`** across all 22 benches + 20 AOT/VM obligation snapshots, L1i **`181` `DISPATCH_TABLE.run` handlers / `31,968 B` / `31.22 KiB <= 32,768 B`**, `800 B` headroom, `0` `callq`, `0` stack spills), `devtools` **`15/15`**, `sdk-acceptance` **`4/4`** (`108/108` cases, `391/391` probes, `67/67` deep areas, **`200/200` AOT-vs-VM diff parity: `MATCH 200 / DIFF 0 / AOT_ERR 0 / VM_ERR 0`**), `hot-reload` **`7/8`** (only pre-existing `regressions-a` `tsfg_rt_alloc_packed_array` link item).
 
 ### V4-A. Multi-Target Category GeoMeans (ms — Lower Is Faster)
 
 | Target | GM22 | GM21 | `awfy-micro` (9) | `awfy-macro` (5) | `clbg` (3) | `game` (5 / 4 LJ) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `tsfg-vm-norm` (Pure G1, Fuel) | 20.080 | 21.761 | 16.086 | 23.460 | 26.121 | 21.879 |
-| `tsfg-vm-nofuel` (Pure G1, `--no-fuel`) | 20.055 | 21.741 | 16.077 | 23.474 | 25.896 | 21.882 |
-| `tsfg-vm-fast` (Pure G1, ReleaseFast) | 18.017 | 19.500 | 14.287 | 21.096 | 23.128 | 20.109 |
-| **`tsfg-vm-norm --stencil` (Opt-in W^X Tier-0.5, Fuel)** | 16.574 | 17.790 | 11.769 | 24.320 | 14.691 | 22.490 |
-| **`tsfg-vm-fast --stencil` (Opt-in W^X Tier-0.5)** | 15.501 | 16.595 | 11.242 | 21.772 | 14.038 | 20.884 |
-| `luajit-interp` (`-joff`, `n=21`) | — | 18.006 | 12.322 | 14.332 | 13.684 | 69.091 |
-| `v8-jitless` (`Orig`) | 31.021 | 33.053 | 23.378 | 18.563 | 35.772 | 79.195 |
-| `quickjs` (`Orig`) | 61.644 | 65.988 | 45.135 | 48.477 | 64.922 | 133.171 |
-| `jsc-jit` (`Orig`) | 3.937 | 3.948 | 3.881 | 5.152 | 3.255 | 3.463 |
-| `luajit-jit` (`n=21`) | — | 3.396 | 2.622 | 4.870 | 3.161 | 4.088 |
-| `ts-v8-jit` (`Orig`) | 1.861 | 2.058 | 1.726 | 1.879 | 3.054 | 1.570 |
-| `v8-jit` (`Orig`) | 1.823 | 2.015 | 1.717 | 1.749 | 3.006 | 1.569 |
-| `tsfg-aot-avx2` (`Orig`) | 1.471 | 1.624 | 1.055 | 1.557 | 1.515 | 2.482 |
-| `tsfg-aot-v2` (`Idio`) | 1.299 | 1.385 | 0.900 | 2.384 | 2.483 | 0.929 |
-| `cpp-o3-native` (`clang++ -O3`) | 0.906 | 1.002 | 0.658 | 1.248 | 2.025 | 0.721 |
-| `cpp-o2-v2` (`clang++ -O2`) | 0.885 | 0.978 | 0.604 | 1.254 | 2.041 | 0.753 |
-| `tsfg-aot-avx2-fastmath` (`@fast_math`) | 0.842 | 0.933 | 0.522 | 1.618 | 1.420 | 0.756 |
-| **`tsfg-aot-avx2` (`Idio`, strict R01)** | 0.748 | 0.824 | 0.482 | 1.295 | 1.177 | 0.723 |
+| `tsfg-vm-norm` (Review-Fix Pure G1, Fuel) | 21.297 | 23.121 | 17.227 | 24.603 | 26.750 | 23.553 |
+| `tsfg-vm-nofuel` (Review-Fix Pure G1, `--no-fuel`) | 21.273 | 23.108 | 17.200 | 24.501 | 26.798 | 23.576 |
+| `tsfg-vm-fast` (Review-Fix Pure G1, ReleaseFast) | 19.188 | 20.802 | 15.352 | 22.339 | 23.760 | 21.662 |
+| `tsfg-vm-norm --stencil` (Review-Fix Opt-in `W^X` Tier-0.5, Fuel) | 17.857 | 19.170 | 12.656 | 25.551 | 16.159 | 24.626 |
+| **`tsfg-vm-fast --stencil` (Review-Fix Opt-in `W^X` Tier-0.5)** | **16.772** | **17.966** | **12.108** | 23.168 | **15.410** | **22.967** |
+| `luajit-interp` (`-joff`, Review-Fix co-run, `n=21`) | — | 18.052 | 12.237 | 14.650 | 13.669 | 69.230 |
+| `tsfg-vm-fast` (Wave V4 pre-fix reference) | 18.017 | 19.500 | 14.287 | 21.096 | 23.128 | 20.109 |
+| `tsfg-vm-fast --stencil` (Wave V4 pre-fix reference) | 15.501 | 16.595 | 11.242 | 21.772 | 14.038 | 20.884 |
+| `luajit-interp` (`-joff`, Wave V4 reference, `n=21`) | — | 18.007 | 12.322 | 14.332 | 13.684 | 69.091 |
+| `v8-jitless` (`Orig`, Wave V4 sweep) | 31.021 | 33.053 | 23.378 | 18.563 | 35.772 | 79.195 |
+| `quickjs` (`Orig`, Wave V4 sweep) | 61.644 | 65.988 | 45.135 | 48.477 | 64.922 | 133.171 |
+| `jsc-jit` (`Orig`, Wave V4 sweep) | 3.937 | 3.948 | 3.881 | 5.152 | 3.255 | 3.463 |
+| `luajit-jit` (`n=21`, Wave V4 sweep) | — | 3.396 | 2.622 | 4.870 | 3.161 | 4.088 |
+| `ts-v8-jit` (`Orig`, Wave V4 sweep) | 1.861 | 2.058 | 1.726 | 1.879 | 3.054 | 1.570 |
+| `v8-jit` (`Orig`, Wave V4 sweep) | 1.823 | 2.015 | 1.717 | 1.749 | 3.006 | 1.569 |
+| `tsfg-aot-avx2` (`Orig`, Wave V4 sweep) | 1.471 | 1.624 | 1.055 | 1.557 | 1.515 | 2.482 |
+| `tsfg-aot-v2` (`Idio`, Wave V4 sweep) | 1.299 | 1.385 | 0.900 | 2.384 | 2.483 | 0.929 |
+| `cpp-o3-native` (`clang++ -O3`, Wave V4 sweep) | 0.906 | 1.002 | 0.658 | 1.248 | 2.025 | 0.721 |
+| `cpp-o2-v2` (`clang++ -O2`, Wave V4 sweep) | 0.885 | 0.978 | 0.604 | 1.254 | 2.041 | 0.753 |
+| `tsfg-aot-avx2-fastmath` (`@fast_math`, Wave V4 sweep) | 0.842 | 0.933 | 0.522 | 1.618 | 1.420 | 0.756 |
+| **`tsfg-aot-avx2` (`Idio`, strict R01, Wave V4 sweep)** | 0.748 | 0.824 | 0.482 | 1.295 | 1.177 | 0.723 |
 
-### V4-B. All 22 Workloads × Pure `tsfg-vm`, Tier-0.5 `--stencil` & Pure Interpreters (ms)
+### V4-B. All 22 Workloads × Review-Fix Pure `tsfg-vm`, Tier-0.5 `--stencil` & Pure Interpreters (ms)
 
-| Benchmark | Checksum | `VM Norm` | `VM NoFuel` | `VM Fast` | `Norm --stencil` | `Fast --stencil` | `Pure / Stencil` | `LuaJIT -joff` | `StFast / LJ` | `V8 --jitless` | `QuickJS` |
+| Benchmark | Checksum | `VM Norm` | `VM NoFuel` | `VM Fast` | `Norm --stencil` | `Fast --stencil` | `Pure / Stencil` | `LuaJIT -joff` | `StFast / LJ` | `V8 --jitless` (V4) | `QuickJS` (V4) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `awfy-bounce` | `13310` | 3.546 | 3.533 | 3.257 | 1.813 | **1.793** | `1.817x` | 4.853 | `0.369x` | 8.248 | 15.066 |
-| `awfy-cd` | `42` | 7.126 | 7.160 | 6.561 | 7.409 | **6.877** | `0.954x` | 3.469 | `1.983x` | 5.065 | 14.930 |
-| `awfy-deltablue` | `227449` | 3.318 | 3.313 | 2.995 | 3.569 | **3.200** | `0.936x` | 1.936 | `1.652x` | 2.822 | 6.534 |
-| `awfy-havlak` | `16055213` | 972.236 | 979.279 | 822.538 | 1010.921 | **855.563** | `0.961x` | 665.546 | `1.286x` | 940.734 | 3631.674 |
-| `awfy-json` | `2022701561` | 7.672 | 7.605 | 7.143 | 7.607 | **7.056** | `1.012x` | 5.626 | `1.254x` | 6.213 | 14.048 |
-| `awfy-list` | `100` | 7.897 | 7.716 | 6.852 | 6.865 | **6.537** | `1.048x` | 3.537 | `1.848x` | 4.940 | 11.789 |
-| `awfy-mandelbrot` | `191` | 325.042 | 324.736 | 273.427 | 152.353 | **154.326** | `1.772x` | 230.621 | `0.669x` | 722.101 | 1005.933 |
-| `awfy-nbody` | `-169085989` | 448.688 | 451.497 | 421.617 | 241.474 | **240.396** | `1.754x` | 473.094 | `0.508x` | 1383.346 | 1697.799 |
-| `awfy-permute` | `86600` | 12.916 | 13.046 | 11.436 | 13.378 | **11.881** | `0.962x` | 8.053 | `1.475x` | 14.738 | 25.091 |
-| `awfy-queens` | `10` | 5.293 | 5.359 | 4.371 | 4.356 | **4.259** | `1.026x` | 6.396 | `0.666x` | 9.481 | 17.265 |
-| `awfy-richards` | `729923` | 40.292 | 40.344 | 36.190 | 41.838 | **36.830** | `0.983x` | 24.044 | `1.532x` | 26.382 | 53.792 |
-| `awfy-sieve` | `6690` | 3.666 | 3.666 | 3.366 | 2.144 | **2.131** | `1.580x` | 1.926 | `1.107x` | 6.993 | 13.239 |
-| `awfy-storage` | `5461` | 1.924 | 1.913 | 1.790 | 2.030 | **1.841** | `0.973x` | 2.250 | `0.818x` | 2.445 | 12.005 |
-| `awfy-towers` | `81910` | 36.601 | 36.621 | 32.009 | 37.313 | **33.245** | `0.963x` | 15.660 | `2.123x` | 21.450 | 37.220 |
-| `clbg-binary-trees` | `4398` | 1.108 | 1.109 | 0.967 | 1.118 | **1.014** | `0.954x` | 0.376 | `2.695x` | 0.776 | 2.697 |
-| `clbg-fannkuch-redux` | `8629030` | 260.955 | 255.742 | 239.168 | 113.955 | **113.973** | `2.098x` | 204.739 | `0.557x` | 577.451 | 776.451 |
-| `clbg-spectral-norm` | `127422287` | 61.620 | 61.245 | 53.493 | 24.878 | **23.940** | `2.234x` | 33.271 | `0.720x` | 102.153 | 130.689 |
-| `game-aabb-raycast` | `-2001084677` | 37.923 | 37.826 | 33.569 | 38.479 | **33.914** | `0.990x` | 19.383 | `1.750x` | 166.732 | 296.323 |
-| `game-ecs-boids` | `-1705226659` | 34.436 | 34.502 | 33.019 | 34.963 | **32.874** | `1.004x` | 298.778 | `0.110x` | 169.570 | 272.121 |
-| `game-grid-astar` | `1952325420` | 95.453 | 95.865 | 85.979 | 98.129 | **89.909** | `0.956x` | 64.465 | `1.395x` | 251.266 | 397.666 |
-| `game-host-c-abi` | `-357437796` | 3.711 | 3.683 | 3.421 | 3.750 | **3.705** | `0.923x` | — | — | 8.187 | 14.749 |
-| `game-packet-codec` | `1033396843` | 10.837 | 10.887 | 10.086 | 11.622 | **10.696** | `0.943x` | 61.036 | `0.175x` | 53.564 | 88.560 |
+| `awfy-bounce` | `13310` | 3.565 | 3.562 | 3.344 | 1.877 | **1.847** | `1.811x` | 4.815 | `0.383x` | 8.248 | 15.066 |
+| `awfy-cd` | `42` | 5.977 | 5.961 | 5.480 | 6.235 | **5.774** | `0.949x` | 3.475 | `1.662x` | 5.065 | 14.930 |
+| `awfy-deltablue` | `227449` | 4.264 | 4.220 | 3.772 | 4.461 | **4.028** | `0.936x` | 2.001 | `2.013x` | 2.822 | 6.534 |
+| `awfy-havlak` | `16055213` | 990.314 | 992.255 | 883.985 | 1032.646 | **878.102** | `1.007x` | 718.327 | `1.222x` | 940.734 | 3631.674 |
+| `awfy-json` | `2022701561` | 7.732 | 7.655 | 7.180 | 7.921 | **7.524** | `0.954x` | 5.555 | `1.355x` | 6.213 | 14.048 |
+| `awfy-list` | `100` | 7.987 | 7.992 | 7.027 | 7.081 | **6.785** | `1.036x` | 3.369 | `2.014x` | 4.940 | 11.789 |
+| `awfy-mandelbrot` | `191` | 325.702 | 325.473 | 272.347 | 154.438 | **154.454** | `1.763x` | 230.436 | `0.670x` | 722.101 | 1005.933 |
+| `awfy-nbody` | `-169085989` | 450.401 | 445.494 | 427.071 | 241.742 | **239.684** | `1.782x` | 476.313 | `0.503x` | 1383.346 | 1697.799 |
+| `awfy-permute` | `86600` | 19.155 | 19.212 | 17.092 | 20.197 | **18.141** | `0.942x` | 7.991 | `2.270x` | 14.738 | 25.091 |
+| `awfy-queens` | `10` | 5.215 | 5.242 | 4.400 | 4.383 | **4.322** | `1.018x` | 6.438 | `0.671x` | 9.481 | 17.265 |
+| `awfy-richards` | `729923` | 46.197 | 46.202 | 42.399 | 47.872 | **43.442** | `0.976x` | 24.330 | `1.786x` | 26.382 | 53.792 |
+| `awfy-sieve` | `6690` | 3.673 | 3.657 | 3.288 | 2.128 | **2.076** | `1.584x` | 1.945 | `1.067x` | 6.993 | 13.239 |
+| `awfy-storage` | `5461` | 2.020 | 2.061 | 1.818 | 2.084 | **1.871** | `0.972x` | 2.241 | `0.835x` | 2.445 | 12.005 |
+| `awfy-towers` | `81910` | 43.162 | 42.057 | 38.553 | 42.762 | **39.614** | `0.973x` | 15.417 | `2.569x` | 21.450 | 37.220 |
+| `clbg-binary-trees` | `4398` | 1.138 | 1.141 | 1.002 | 1.153 | **1.062** | `0.944x` | 0.375 | `2.830x` | 0.776 | 2.697 |
+| `clbg-fannkuch-redux` | `8629030` | 262.769 | 263.426 | 236.569 | 119.206 | **114.820** | `2.060x` | 205.912 | `0.558x` | 577.451 | 776.451 |
+| `clbg-spectral-norm` | `127422287` | 64.013 | 64.001 | 56.572 | 30.686 | **30.019** | `1.885x` | 33.069 | `0.908x` | 102.153 | 130.689 |
+| `game-aabb-raycast` | `-2001084677` | 45.462 | 45.529 | 39.461 | 46.436 | **40.543** | `0.973x` | 19.925 | `2.035x` | 166.732 | 296.323 |
+| `game-ecs-boids` | `-1705226659` | 39.033 | 39.039 | 37.694 | 39.080 | **38.072** | `0.990x` | 298.513 | `0.128x` | 169.570 | 272.121 |
+| `game-grid-astar` | `1952325420` | 98.638 | 100.025 | 90.491 | 102.761 | **94.059** | `0.962x` | 63.459 | `1.482x` | 251.266 | 397.666 |
+| `game-host-c-abi` | `-357437796` | 3.793 | 3.742 | 3.520 | 4.025 | **3.957** | `0.889x` | — | — | 8.187 | 14.749 |
+| `game-packet-codec` | `1033396843` | 10.920 | 10.948 | 10.066 | 12.065 | **11.122** | `0.905x` | 60.859 | `0.183x` | 53.564 | 88.560 |
 
 ### V4-C. All 22 Workloads × `tsfg-aot`, Mainstream JITs & C++20 `-O2`/`-O3` (ms)
 
@@ -686,5 +689,5 @@ Historical `clang++ 22.1.6` reference on the same `AMD EPYC 9754` Win64 machine 
   - `game-packet-codec`, `game-host-c-abi`: `byte_view_new`, `byte_op`.
   - `awfy-json`: `str_view_byte_at`, `const_str`.
   - `awfy-permute`, `game-grid-astar`: `OP_ARRAY_GET_IC` / `OP_ARRAY_SET_IC` on param/field arrays (`inferLocalArrayKinds == 0xFF`).
-  - `awfy-deltablue`, `awfy-richards`, `awfy-havlak`: non-`CompactObj8` (`>8`-word) `field_get` / `field_set` + `array_push` / `set_add`.
+  - `awfy-deltablue`, `awfy-richards`, `awfy-havlak`: non-`CompactObj8` (`>8`-word) or polymorphic `field_get` / `field_set` + `array_push` / `set_add`.
   - `awfy-cd`, `awfy-towers`, `clbg-binary-trees`, `awfy-storage`: leaf stencils compiled; recursive ref-holding calls cross the 256B Trampoline Island (`execStateCallPush` / `execStateReturn`).

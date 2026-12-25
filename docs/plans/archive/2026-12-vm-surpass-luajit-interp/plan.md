@@ -2,13 +2,13 @@
 
 # tsfg-vm 解释执行引擎深度优化与超越 LuaJIT `-joff` 方案
 
-- **专项代号**：`2026-12-vm-surpass-luajit-interp`（**已完结归档，合入 `dev` `6b90263e`**）
+- **专项代号**：`2026-12-vm-surpass-luajit-interp`（**已完结归档，Wave V1–V4 合入 `dev` `6b90263e`，Review-Fix 合入 `dev` `76faa4cc`**）
 - **目标基线**：`dev` `8ecdff3c46cf28438114a0a60bdb8ca48206b794`（受管红线锚点 `f864b3fdd2579b908a31e6238bfc18129a369c8e`）
 - **核心模块**：`runtime/vm/`、`runtime/gen-gc.zig`、`runtime/gc/nursery.zig`、`runtime/tsfg-bytecode.zig`、`runtime/tsfg-vm-cli.zig`、`compiler/core-ir/unified/bytecode/`
 
 ## 1. 目标与刚性边界
 
-在完成 `tsfg-aot` 跨平台原生编译攻坚之后，本专项聚焦纯 Zig 字节码解释器 **`tsfg-vm`** 的吞吐率跃升，分 Wave V1–V3 完成纯软件解释器全链路升级，并预留严格可选的 Wave V4（`--stencil`）Copy-and-Patch 基线层。
+在完成 `tsfg-aot` 跨平台原生编译攻坚之后，本专项聚焦纯 Zig 字节码解释器 **`tsfg-vm`** 的吞吐率跃升，分 Wave V1–V3 完成纯软件解释器全链路升级，并预留严格可选的 Wave V4（`--stencil`）直接运行时 x86-64 SSE2 `W^X` Stencil 发射器（`StencilCodeBuf`）基线层。
 
 ### 量化目标
 1. **纯解释器赛道反超 `LuaJIT 2.1 -joff`**：在不引入任何动态机器码生成的前提下，将 `tsfg-vm-fast` 全量 22 项几何均值大幅压降，在参考 Xeon 8481C 上由 `14.17–14.32 ms` 降至 `8.40–9.20 ms`（整体反超 `LuaJIT -joff` `13.64 ms` 达 `1.48x+`）；在当前 Windows x64 CPU-0 基线上同步追踪 `tsfg-vm-fast`、`tsfg-vm-norm` 与 `luajit-interp`（21 项子集）及 `quickjs` / `v8-jitless`（22 项全集）倍率。
@@ -36,7 +36,7 @@
 | **Wave V1** | 门禁基线 + `OP_COLD_SIDECAR` + P0 + P1 | 8 门禁校验器、干净 CPU-0 基线与 22 基准 `opt-goals` 快照；`OP_COLD_SIDECAR = 212` 释放 60+ 槽位；`VmCompactClassDesc` + `OP_NEW_COMPACT8_FAST` + `OP_FIELD_{GET,SET}_COMPACT_{SCALAR,REF}` + 内联 Nursery 游标 + `readObjTypeIdFast` 双态加固 + `patch-manager` 门控；`bc-peephole-inline.cpp` CHA 单态微方法内联 + `CALL_FLAG_OVERLAP_OK` 入驻 `imm32` + 预计算 `global_ic_idx` + 跳过非重叠帧 `clearFrameRefsOnExit` + `OP_CALL_INTRA_SCALAR_FAST` | 解锁槽位、压缩对象与调用开销，冲击纯解释器反超 `LuaJIT -joff` |
 | **Wave V2** | P2 + P3 | 整数与控制流超级指令全面去 `side16`（`OP_{ADD,SUB,MUL}_I32_IMM_SS`、`OP_BR_IF_{LT,LE,EQ,NE}_I32_FAST`、`OP_FOR_INC_STRIDE_LT_I32_SS`）；6 条严格零 FMA 浮点融合超级指令（`OP_FMUL_{FADD,FSUB}_{F64,F32}_SS`、`OP_FUEL_BR_IF_{LT,GT}_F64_SS`，`@setFloatMode(.strict)` + 末端单次 `+qNaN` 规范化）；支配性 `const_undef` 消除 + SSA Web Fission 清零 `VM_POLYMORPHIC_REG_WEB` | 消除双流取指与浮点逐指令 NaN 检查，清零多态寄存器债务 |
 | **Wave V3** | P4 + L1i 收口 + GC 压测 CLI | 定型数组 `OP_ARRAY_{GET,SET}_{I32,F64}_IC_SS`、`OP_ARRAY_GET_PACKED_REF_IC`、`OP_ARRAY_SWAP_I32_IC`；`Op.set_has` 入热表 + `Map/Set` 内联 `id29` 惰性哈希快失配与 SwissTable 首控制组 `h2` 探测；热分发表 L1i 紧凑重排确保 `HotHandler.run` 累计 `.text <= 32,768 B`；在 `runtime/tsfg-vm-cli.zig` 接入 `--gc-stress` / `--gc-stress-interval` 以跑通 500 轮 Moving-GC 压测门禁 | 补齐容器与数组短板，闭环全部 8 项强制门禁 |
-| **Wave V4（可选）** | 第九章 Tier-0.5 Stencil（严格 `--stencil` opt-in） | 显式 `callconv(.x86_64_sysv)` 统一 5-GPR 契约、`callconv(.naked)` 内联汇编标签定界模板、`disp8/disp32` 双变体、函数冷尾桩 PC 物化、每页 `256 B` 跳板岛、严格 `W^X`（`RW -> RX`，权限拒绝静默回退解释器）、三层 `code_version_epoch` OSR 降级与退役页无悬垂回收 | 可选加速档位；默认 `tsfg-vm-norm` 与 `tsfg-vm-fast` 保持 100% 纯字节码解释器 |
+| **Wave V4（可选）** | 第九章 Tier-0.5 Stencil（严格 `--stencil` opt-in） | 显式 `callconv(.x86_64_sysv)` 统一 5-GPR 契约、运行期直接发射 x86-64 SSE2 指令（`StencilCodeBuf`，替代原设计草稿中的 `callconv(.naked)` 模板拷贝）、`disp8/disp32` 双变体、函数冷尾桩 PC 物化、每页 `256 B` 跳板岛、严格 `W^X`（Win64 `VirtualProtect` / POSIX `std.c.mprotect` 与 `std.os.linux.mprotect`，`RW -> RX`，权限拒绝静默回退解释器）、可重入 `prev_stencil_fs`/`stencil_depth` 三层 `code_version_epoch` OSR 降级与退役页无悬垂回收 | 可选加速档位；默认 `tsfg-vm-norm` 与 `tsfg-vm-fast` 保持 100% 纯字节码解释器 |
 
 ## 4. 八项强制工程验收门禁（§8.2）
 
