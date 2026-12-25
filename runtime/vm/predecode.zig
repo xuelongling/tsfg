@@ -1000,7 +1000,8 @@ pub fn buildPredecodedFunctionWithCompact(
                             out_op = regtypes.OP_ARRAY_SWAP_I32_IC;
                             out_imm32 = 2;
                         } else {
-                            out_op = regtypes.OP_COLD_SIDECAR;
+                            out_op = regtypes.OP_ARRAY_SWAP_I32_IC;
+                            out_imm32 = 3;
                         }
                     }
                 },
@@ -1057,6 +1058,24 @@ pub fn buildPredecodedFunctionWithCompact(
                             regtypes.SCRATCH_GET_SS_STATIC_I32_IDX
                         else
                             0;
+                    }
+                },
+                @intFromEnum(bc.Op.scratch_span_set) => {
+                    if (ins.extra == 0 and
+                        ins.b < reg_types.entry_tags.len and reg_types.is_static_scalar.isSet(ins.b) and
+                        (reg_types.entry_tags[ins.b] == .i32 or reg_types.entry_tags[ins.b] == .u32) and
+                        ins.dst < reg_types.entry_tags.len and reg_types.is_static_scalar.isSet(ins.dst))
+                    {
+                        const vt = reg_types.entry_tags[ins.dst];
+                        if (vt == .i32 or vt == .u32 or vt == .f32 or vt == .f64 or vt == .bool) {
+                            out_op = regtypes.OP_SCRATCH_SET_SS;
+                            out_imm32 = @intFromEnum(vt);
+                        }
+                    }
+                },
+                @intFromEnum(bc.Op.conv_scalar) => {
+                    if (ins.extra == regtypes.CONV_EXTRA_STATIC_I32_TO_U32) {
+                        out_op = regtypes.OP_CONV_I32_TO_U32_SS;
                     }
                 },
                 @intFromEnum(bc.Op.new_obj) => {

@@ -133,12 +133,14 @@ pub const OP_SCRATCH_GET_SS: u8 = 18;
 pub const OP_WARM_PURE_SIDECAR: u8 = 19;
 
 // Wave V3.5A sidecar-free `f64[]` set, `bool[]` get/set, and null-branch leaf opcodes
-// (colliding canonical `bc.Op` values `88..92` redirect to `OP_COLD_SIDECAR = 212`).
+// (colliding canonical `bc.Op` values `88..94` redirect to `OP_COLD_SIDECAR = 212`).
 pub const OP_ARRAY_SET_F64_IC_SS: u8 = 88;
 pub const OP_ARRAY_GET_BOOL_IC_SS: u8 = 89;
 pub const OP_ARRAY_SET_BOOL_IC_SS: u8 = 90;
 pub const OP_BR_IF_NULL_FAST: u8 = 91;
 pub const OP_BR_IF_NOT_NULL_FAST: u8 = 92;
+pub const OP_SCRATCH_SET_SS: u8 = 93;
+pub const OP_CONV_I32_TO_U32_SS: u8 = 94;
 
 /// Flags in `PredecodedInst.extra` for fused swap inside `fused_stream` (`op == Op.array_set`).
 pub const ARRAY_SET_EXTRA_SWAP: u32 = super_mod.ARRAY_SET_EXTRA_SWAP;
@@ -151,7 +153,7 @@ pub const SCRATCH_GET_SS_STATIC_U32_IDX: i32 = 2;
 /// `bc.Op` must be redirected to `OP_COLD_SIDECAR` before internal `inst8` rewrites run.
 pub inline fn isInternalInst8Alias(opc: u8) bool {
     return (opc >= 13 and opc <= 19) or
-        (opc >= 88 and opc <= 92) or
+        (opc >= 88 and opc <= 94) or
         (opc >= 126 and opc <= 134) or
         (opc >= 139 and opc <= 144) or
         (opc >= 148 and opc <= 156) or
@@ -265,6 +267,8 @@ pub fn isHotInst8Opcode(comptime opc: u8) bool {
         OP_ARRAY_SET_BOOL_IC_SS,
         OP_BR_IF_NULL_FAST,
         OP_BR_IF_NOT_NULL_FAST,
+        OP_SCRATCH_SET_SS,
+        OP_CONV_I32_TO_U32_SS,
         @intFromEnum(Op.nop),
         @intFromEnum(Op.fuel),
         @intFromEnum(Op.const_i32),
