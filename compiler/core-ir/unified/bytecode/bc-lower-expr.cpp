@@ -15,7 +15,12 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
       if (r != 0xFFFF) return r;
     }
   }
-  uint16_t dst = (preferredDst != 0xFFFF) ? preferredDst : allocReg();
+  uint16_t dst = preferredDst;
+  if (dst == 0xFFFF) {
+    const bool useTyped = e && !e->type.empty() && e->type != "any" && e->type != "unknown" &&
+                          e->kind != "undef" && e->kind != "null";
+    dst = useTyped ? allocTypedReg(e->type) : allocReg();
+  }
   if (!e) {
     emit(OP_CONST_UNDEF, dst, 0, 0, 0, fn.span);
     return dst;

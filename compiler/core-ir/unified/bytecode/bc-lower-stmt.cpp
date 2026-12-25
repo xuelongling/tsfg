@@ -216,8 +216,102 @@ uint16_t FnCompiler::allocRefReg() {
   return r;
 }
 
+static uint8_t classifyHirRegTypeTag(llvm::StringRef ty, const HirProgram &prog) {
+  auto t = ty.trim();
+  if (t.empty()) return 10;
+  if (t == "i32" || t == "i16" || t == "i8") return 1;
+  if (t == "u32" || t == "u16" || t == "u8") return 2;
+  if (t == "i64" || t == "isize") return 3;
+  if (t == "u64" || t == "usize") return 4;
+  if (t == "f32" || t == "f16") return 5;
+  if (t == "f64" || t == "number") return 6;
+  if (t == "bool" || t == "boolean" || t == "true" || t == "false") return 7;
+  if (t == "Vec2f") return 8;
+  if (!FnCompiler::isPureScalarHirType(t, prog)) return 9;
+  return 10;
+}
+
+static void mergeRegTypeTag(uint8_t &slot, uint8_t incoming) {
+  if (incoming == 0) return;
+  if (slot == 0) slot = incoming;
+  else if (slot != incoming) slot = 10;
+}
+
+static uint8_t classifyOpResultTypeTag(const RawOp &ins, const ModuleCompiler &mc) {
+  switch (ins.op) {
+    case OP_CONST_I32: case OP_ADD_I32: case OP_SUB_I32: case OP_MUL_I32:
+    case OP_DIV_I32: case OP_REM_I32: case OP_NEG_I32: case OP_SHL_I32:
+    case OP_SHR_I32: case OP_USHR_I32: case OP_NARROW_I32: case OP_GET_TYPE_ID:
+    case OP_STR_LEN: case OP_STR_CHAR_CODE_AT: case OP_ECS_CHUNK_LEN: case OP_MACRO_ARITH_I32:
+      return 1;
+    case OP_CONST_U32: case OP_DIV_U32: case OP_REM_U32: case OP_ARRAY_LEN:
+    case OP_ARRAY_PUSH: case OP_STR_VIEW_LEN: case OP_STR_VIEW_BYTE_AT:
+    case OP_SCRATCH_SPAN_LEN: case OP_SCRATCH_WRITE:
+      return 2;
+    case OP_CONST_I64: case OP_ADD_I64: case OP_SUB_I64: case OP_MUL_I64:
+    case OP_DIV_I64: case OP_REM_I64: case OP_SHL_I64: case OP_SHR_I64: case OP_USHR_I64:
+      return 3;
+    case OP_CONST_U64: case OP_DIV_U64: case OP_REM_U64: case OP_SCRATCH_MARK:
+      return 4;
+    case OP_CONST_F32: case OP_ADD_F32: case OP_SUB_F32: case OP_MUL_F32:
+    case OP_DIV_F32: case OP_REM_F32: case OP_NEG_F32: case OP_F32_ROUND:
+    case OP_VEC_FIELD_GET:
+      return 5;
+    case OP_CONST_F64: case OP_ADD_F64: case OP_SUB_F64: case OP_MUL_F64:
+    case OP_DIV_F64: case OP_NEG_F64:
+      return 6;
+    case OP_CONST_BOOL: case OP_BOOL_NOT: case OP_STRICT_EQ:
+    case OP_LT_I32: case OP_LE_I32: case OP_GT_I32: case OP_GE_I32:
+    case OP_LT_U32: case OP_LE_U32: case OP_GT_U32: case OP_GE_U32:
+    case OP_LT_I64: case OP_LE_I64: case OP_GT_I64: case OP_GE_I64:
+    case OP_LT_U64: case OP_LE_U64: case OP_GT_U64: case OP_GE_U64:
+    case OP_LT_F32: case OP_LE_F32: case OP_GT_F32: case OP_GE_F32:
+    case OP_LT_F64: case OP_LE_F64: case OP_GT_F64: case OP_GE_F64:
+    case OP_LT_DYN: case OP_LE_DYN: case OP_GT_DYN: case OP_GE_DYN:
+    case OP_INSTANCEOF_OP: case OP_MAP_HAS: case OP_MAP_DELETE:
+    case OP_SET_HAS: case OP_SET_DELETE:
+      return 7;
+    case OP_INT_WRAP:
+      return (ins.imm32 == 8 || ins.imm32 == 16 || ins.imm32 == 32) ? 1
+           : (ins.imm32 == -8 || ins.imm32 == -16 || ins.imm32 == -32) ? 2
+           : (ins.imm32 == 64) ? 3 : (ins.imm32 == -64) ? 4 : 1;
+    case OP_F16_ROUND:
+      return (ins.imm32 == 1) ? 2 : 5;
+    case OP_CALL_DIRECT: case OP_CALL_METHOD: case OP_CALL_HOT:
+      if (ins.imm32 >= 0 && static_cast<size_t>(ins.imm32) < mc.prog.functions.size()) {
+        return classifyHirRegTypeTag(mc.prog.functions[static_cast<size_t>(ins.imm32)].returnType, mc.prog);
+      }
+      return 9;
+    default:
+      return FnCompiler::opMayProduceManagedRef(ins.op) ? 9 : 0;
+  }
+}
+
 uint16_t FnCompiler::allocTypedReg(llvm::StringRef ty) {
-  return isPureScalarHirType(ty, mc.prog) ? allocScalarReg() : allocRefReg();
+  const bool pureScalar = isPureScalarHirType(ty, mc.prog);
+  const uint8_t wantTag = classifyHirRegTypeTag(ty, mc.prog);
+  // Keep distinct scalar/vec2f/ref temp slots while well under Inst8's <= 255 ceiling
+  // so VM splitPolymorphicScalarWebs retains ample headroom in large functions.
+  if (nextReg < 160 && wantTag != 10) {
+    const uint8_t badBank = pureScalar ? 2 : 1;
+    for (uint16_t r = nextReg; r < 160; ++r) {
+      if (regBankUsed[r] == badBank) continue;
+      if (regTypeTag[r] == 0 || regTypeTag[r] == wantTag) {
+        nextReg = static_cast<uint16_t>(r + 1);
+        if (nextReg > maxReg) maxReg = nextReg;
+        if (pureScalar) {
+          if (regBankUsed[r] == 0) regBankUsed[r] = 1;
+        } else {
+          regBankUsed[r] = 2;
+        }
+        if (regTypeTag[r] == 0) regTypeTag[r] = wantTag;
+        return r;
+      }
+    }
+  }
+  uint16_t r = pureScalar ? allocScalarReg() : allocRefReg();
+  if (r < 512) mergeRegTypeTag(regTypeTag[r], wantTag);
+  return r;
 }
 
 void FnCompiler::rewindTempRegs(uint16_t mark) {
@@ -239,7 +333,11 @@ void FnCompiler::recordEmitRegBank(uint8_t op, uint16_t dst, uint16_t a) {
   if (op == OP_MOV || op == OP_ASSERT_NON_NULL) {
     if (a < 512 && regBankUsed[a] == 2) regBankUsed[dst] = 2;
     else if (regBankUsed[dst] == 0) regBankUsed[dst] = 1;
+    if (a < 512) mergeRegTypeTag(regTypeTag[dst], regTypeTag[a]);
     return;
+  }
+  if (!out.ops.empty()) {
+    mergeRegTypeTag(regTypeTag[dst], classifyOpResultTypeTag(out.ops.back(), mc));
   }
   if (op == OP_CALL_DIRECT || op == OP_CALL_METHOD || op == OP_CALL_HOT) {
     if (!out.ops.empty()) {
@@ -861,11 +959,14 @@ bool FnCompiler::compile() {
   // 1. Assign parameter registers contiguously (`parentEnv` first if this function captures!).
   if (mc.fnExpectsEnvParam(fn)) {
     parentEnvReg = allocReg();
-    if (parentEnvReg < 512) regBankUsed[parentEnvReg] = 2;
+    if (parentEnvReg < 512) { regBankUsed[parentEnvReg] = 2; regTypeTag[parentEnvReg] = 9; }
   }
   for (const auto &p : fn.params) {
     uint16_t r = allocReg();
-    if (r < 512) regBankUsed[r] = isPureScalarHirType(p.type, mc.prog) ? 1 : 2;
+    if (r < 512) {
+      regBankUsed[r] = isPureScalarHirType(p.type, mc.prog) ? 1 : 2;
+      regTypeTag[r] = classifyHirRegTypeTag(p.type, mc.prog);
+    }
     defineLocal(p.name, r, p.type);
     if (p.name == "this") thisReg = r;
   }
