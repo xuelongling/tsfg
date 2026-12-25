@@ -251,9 +251,9 @@ uint16_t FnCompiler::allocContig(uint16_t count) {
   if (count == 0) return nextReg;
   // Avoid reusing previously typed/ref-capable temp windows while keeping ample headroom
   // under Inst8's <= 255 ceiling for VM splitPolymorphicScalarWebs.
-  if (nextReg < 160 && nextReg + count <= 160) {
+  if (nextReg < 192 && nextReg + count <= 192) {
     uint16_t cand = nextReg;
-    while (cand + count <= 160) {
+    while (cand + count <= 192) {
       bool clean = true;
       for (uint16_t k = 0; k < count; ++k) {
         if (regBankUsed[cand + k] != 0) {

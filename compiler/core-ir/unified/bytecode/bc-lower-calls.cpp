@@ -290,15 +290,18 @@ uint16_t compileNewExpr(FnCompiler &fc, const HirExpr *e, uint16_t dst, const Hi
   fc.emit(OP_NEW_OBJ, dst, scalarF, refF, typeId, sp);
   auto fit = fc.mc.prog.fnIndexById.find(ctorId);
   if (fit != fc.mc.prog.fnIndexById.end()) {
-    uint16_t argCount = static_cast<uint16_t>(1 + e->args.size());
-    uint16_t argBase = fc.allocContig(argCount);
-    fc.emit(OP_MOV, argBase, dst, 0, 0, sp);
-    for (size_t i = 0; i < e->args.size(); ++i) {
-      fc.compileExpr(e->args[i].get(), argBase + 1 + static_cast<uint16_t>(i));
+    const auto &ctorFn = fc.mc.prog.functions[fit->second];
+    if (!tryInlineMicroLeafCtor(fc, e, td, ctorFn, static_cast<uint32_t>(fit->second), dst, sp)) {
+      uint16_t argCount = static_cast<uint16_t>(1 + e->args.size());
+      uint16_t argBase = fc.allocContig(argCount);
+      fc.emit(OP_MOV, argBase, dst, 0, 0, sp);
+      for (size_t i = 0; i < e->args.size(); ++i) {
+        fc.compileExpr(e->args[i].get(), argBase + 1 + static_cast<uint16_t>(i));
+      }
+      uint16_t tmpRet = fc.allocRefReg();
+      fc.emit(fc.mc.isV3 && fc.mc.opts.useHotCalls ? OP_CALL_HOT : OP_CALL_DIRECT,
+              tmpRet, argBase, argCount, static_cast<int32_t>(fit->second), sp);
     }
-    uint16_t tmpRet = fc.allocReg();
-    fc.emit(fc.mc.isV3 && fc.mc.opts.useHotCalls ? OP_CALL_HOT : OP_CALL_DIRECT,
-            tmpRet, argBase, argCount, static_cast<int32_t>(fit->second), sp);
   }
   fc.emit(OP_MARK_INIT, 0, dst, 0, 0, sp);
   return dst;

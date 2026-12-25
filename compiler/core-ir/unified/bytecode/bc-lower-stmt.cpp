@@ -255,11 +255,23 @@ static uint8_t classifyOpResultTypeTag(const RawOp &ins, const ModuleCompiler &m
       return 4;
     case OP_CONST_F32: case OP_ADD_F32: case OP_SUB_F32: case OP_MUL_F32:
     case OP_DIV_F32: case OP_REM_F32: case OP_NEG_F32: case OP_F32_ROUND:
-    case OP_VEC_FIELD_GET:
+    case OP_MACRO_ARITH_F32:
       return 5;
+    case OP_VEC_FIELD_GET:
+      return (ins.imm32 >= 0 && ins.imm32 <= 3) ? 5 : 10;
     case OP_CONST_F64: case OP_ADD_F64: case OP_SUB_F64: case OP_MUL_F64:
-    case OP_DIV_F64: case OP_NEG_F64:
+    case OP_DIV_F64: case OP_NEG_F64: case OP_MACRO_ARITH_F64:
       return 6;
+    case OP_CONV_SCALAR:
+      switch (ins.imm32) {
+        case 0: case 1: case 2: case 10: case 11: case 12: case 22: return 1;
+        case 4: case 5: case 6: case 14: case 15: case 16: case 18: return 2;
+        case 3: case 13: case 24: return 3;
+        case 7: case 17: case 20: return 4;
+        case 8: case 19: case 23: return 5;
+        case 9: case 21: case 25: return 6;
+        default: return 10;
+      }
     case OP_CONST_BOOL: case OP_BOOL_NOT: case OP_STRICT_EQ:
     case OP_LT_I32: case OP_LE_I32: case OP_GT_I32: case OP_GE_I32:
     case OP_LT_U32: case OP_LE_U32: case OP_GT_U32: case OP_GE_U32:
@@ -278,10 +290,14 @@ static uint8_t classifyOpResultTypeTag(const RawOp &ins, const ModuleCompiler &m
     case OP_F16_ROUND:
       return (ins.imm32 == 1) ? 2 : 5;
     case OP_CALL_DIRECT: case OP_CALL_METHOD: case OP_CALL_HOT:
-      if (ins.imm32 >= 0 && static_cast<size_t>(ins.imm32) < mc.prog.functions.size()) {
-        return classifyHirRegTypeTag(mc.prog.functions[static_cast<size_t>(ins.imm32)].returnType, mc.prog);
-      }
-      return 9;
+    case OP_CALL_VTABLE: case OP_CALL_INDIRECT: case OP_CALL_HOST:
+    case OP_HOST_CALL: case OP_FIELD_GET: case OP_ARRAY_GET:
+    case OP_SCRATCH_SPAN_GET: case OP_ECS_COL_GET: case OP_MAP_GET:
+    case OP_MAP_SIZE: case OP_SET_SIZE: case OP_CATCH_TAKE:
+    case OP_ARRAY_POP: case OP_MATH_UNARY: case OP_MATH_BINARY:
+    case OP_ADD_DYN: case OP_SUB_DYN: case OP_MUL_DYN: case OP_DIV_DYN:
+    case OP_REM_DYN: case OP_NEG_DYN: case OP_CONST_UNDEF: case OP_CONST_NULL:
+      return 10;
     default:
       return FnCompiler::opMayProduceManagedRef(ins.op) ? 9 : 0;
   }
@@ -292,9 +308,9 @@ uint16_t FnCompiler::allocTypedReg(llvm::StringRef ty) {
   const uint8_t wantTag = classifyHirRegTypeTag(ty, mc.prog);
   // Keep distinct scalar/vec2f/ref temp slots while well under Inst8's <= 255 ceiling
   // so VM splitPolymorphicScalarWebs retains ample headroom in large functions.
-  if (nextReg < 160 && wantTag != 10) {
+  if (nextReg < 192 && wantTag != 10) {
     const uint8_t badBank = pureScalar ? 2 : 1;
-    for (uint16_t r = nextReg; r < 160; ++r) {
+    for (uint16_t r = nextReg; r < 192; ++r) {
       if (regBankUsed[r] == badBank) continue;
       if (regTypeTag[r] == 0 || regTypeTag[r] == wantTag) {
         nextReg = static_cast<uint16_t>(r + 1);
@@ -311,6 +327,41 @@ uint16_t FnCompiler::allocTypedReg(llvm::StringRef ty) {
   }
   uint16_t r = pureScalar ? allocScalarReg() : allocRefReg();
   if (r < 512) mergeRegTypeTag(regTypeTag[r], wantTag);
+  return r;
+}
+
+bool FnCompiler::isExprDynInPredecode(const HirExpr *e) {
+  return e && (e->kind == "call" || e->kind == "method_call" ||
+               e->kind == "call_indirect" || e->kind == "opt_call" ||
+               ((e->kind == "prop_get" || e->kind == "opt_prop") && e->name != "length") ||
+               e->kind == "elem_get" || e->kind == "opt_elem" ||
+               e->kind == "math_op" ||
+               (e->kind == "map_op" && (e->op == "get" || e->op == "size" || e->op == "clear")) ||
+               (e->kind == "set_op" && (e->op == "size" || e->op == "clear")) ||
+               (e->kind == "arr_op" && e->op == "pop"));
+}
+
+uint16_t FnCompiler::allocDynReg(llvm::StringRef ty) {
+  const bool pureScalar = !ty.empty() && isPureScalarHirType(ty, mc.prog);
+  const uint8_t badBank = pureScalar ? 2 : 1;
+  if (nextReg < 192) {
+    for (uint16_t r = nextReg; r < 192; ++r) {
+      if (regBankUsed[r] == badBank) continue;
+      if (regTypeTag[r] == 0 || regTypeTag[r] == 10) {
+        nextReg = static_cast<uint16_t>(r + 1);
+        if (nextReg > maxReg) maxReg = nextReg;
+        if (pureScalar) {
+          if (regBankUsed[r] == 0) regBankUsed[r] = 1;
+        } else {
+          regBankUsed[r] = 2;
+        }
+        regTypeTag[r] = 10;
+        return r;
+      }
+    }
+  }
+  uint16_t r = pureScalar ? allocScalarReg() : allocRefReg();
+  if (r < 512) regTypeTag[r] = 10;
   return r;
 }
 
@@ -533,6 +584,8 @@ void FnCompiler::compileStmt(const HirStmt &s) {
       }
       if (spanScopes.back().size() == spanCnt && byteViewScopes.back().size() == bvCnt) rewindTempRegs(stmtMark);
       defineLocal(s.name, r, s.type);
+      if (s.expr && isExprDynInPredecode(s.expr.get())) dynInitLocals.insert(s.name);
+      else dynInitLocals.erase(s.name);
     }
     return;
   }
@@ -552,9 +605,11 @@ void FnCompiler::compileStmt(const HirStmt &s) {
     if (!inlineFrames.empty()) {
       auto &frame = inlineFrames.back();
       if (s.expr) {
-        uint16_t raw = compileExpr(s.expr.get(), frame.dstReg);
-        emitValueCloneIfNeeded(frame.dstReg, raw, frame.returnType, s.expr.get(), sp);
-      } else {
+        if (!(frame.returnType == "void" && s.expr->kind == "this")) {
+          uint16_t raw = compileExpr(s.expr.get(), frame.dstReg);
+          emitValueCloneIfNeeded(frame.dstReg, raw, frame.returnType, s.expr.get(), sp);
+        }
+      } else if (frame.returnType != "void") {
         emit(OP_CONST_UNDEF, frame.dstReg, 0, 0, 0, sp);
       }
       frame.returnPatches.push_back(emit(OP_BR, 0, 0, 0, 0, sp));
@@ -562,7 +617,8 @@ void FnCompiler::compileStmt(const HirStmt &s) {
     }
     uint16_t retReg = 0xFFFF;
     if (s.expr) {
-      retReg = allocTypedReg(fn.returnType);
+      retReg = isExprDynInPredecode(s.expr.get()) ? allocDynReg(fn.returnType)
+                                                  : allocTypedReg(fn.returnType);
       uint16_t raw = compileExpr(s.expr.get());
       emitValueCloneIfNeeded(retReg, raw, fn.returnType, s.expr.get(), sp);
     }
@@ -610,7 +666,7 @@ void FnCompiler::compileStmt(const HirStmt &s) {
     size_t spanCnt = spanScopes.back().size();
     size_t bvCnt = byteViewScopes.back().size();
     uint16_t c = compileExpr(s.cond.get());
-    uint16_t notC = allocScalarReg();
+    uint16_t notC = allocTypedReg("bool");
     emit(OP_BOOL_NOT, notC, c, 0, 0, sp);
     size_t brElse = emit(OP_COND_BR, 0, notC, 0, 0, sp);
     if (spanScopes.back().size() == spanCnt && byteViewScopes.back().size() == bvCnt) {
@@ -641,7 +697,7 @@ void FnCompiler::compileStmt(const HirStmt &s) {
     uint32_t headerPc = curPc();
     emit(OP_FUEL, 0, 2, 0, 0, sp); // Mandatory loop fuel!
     uint16_t c = compileExpr(s.cond.get());
-    uint16_t notC = allocScalarReg();
+    uint16_t notC = allocTypedReg("bool");
     emit(OP_BOOL_NOT, notC, c, 0, 0, sp);
     size_t brExit = emit(OP_COND_BR, 0, notC, 0, 0, sp);
     pushScope();
@@ -685,7 +741,7 @@ void FnCompiler::compileStmt(const HirStmt &s) {
     size_t brExit = SIZE_MAX;
     if (s.cond) {
       uint16_t c = compileExpr(s.cond.get());
-      uint16_t notC = allocScalarReg();
+      uint16_t notC = allocTypedReg("bool");
       emit(OP_BOOL_NOT, notC, c, 0, 0, sp);
       brExit = emit(OP_COND_BR, 0, notC, 0, 0, sp);
     }
@@ -714,14 +770,14 @@ void FnCompiler::compileStmt(const HirStmt &s) {
       emit(OP_COLLECTION_ENTRIES, snap, iter, 0, isSetType(iterTy) ? 1 : 0, sp);
       iter = snap;
     }
-    uint16_t len = allocScalarReg(), idx = allocScalarReg(), one = allocScalarReg();
+    uint16_t len = allocTypedReg("u32"), idx = allocTypedReg("i32"), one = allocTypedReg("i32");
     emit(OP_ARRAY_LEN, len, iter, 0, 0, sp);
     emit(OP_CONST_I32, idx, 0, 0, 0, sp);
     emit(OP_CONST_I32, one, 0, 0, 1, sp);
     loopStack.push_back({std::move(loopLabels), {}, {}, activeFinallyStack.size(), spanScopes.size(), true});
     uint32_t headerPc = curPc();
     emit(OP_FUEL, 0, 2, 0, 0, sp);
-    uint16_t cond = allocScalarReg(), notCond = allocScalarReg();
+    uint16_t cond = allocTypedReg("bool"), notCond = allocTypedReg("bool");
     emit(OP_LT_I32, cond, idx, len, 0, sp);
     emit(OP_BOOL_NOT, notCond, cond, 0, 0, sp);
     size_t brExit = emit(OP_COND_BR, 0, notCond, 0, 0, sp);
@@ -756,14 +812,14 @@ void FnCompiler::compileStmt(const HirStmt &s) {
       popScope(sp);
       return;
     }
-    uint16_t len = allocScalarReg(), row = allocScalarReg(), one = allocScalarReg();
+    uint16_t len = allocTypedReg("i32"), row = allocTypedReg("i32"), one = allocTypedReg("i32");
     emit(mc.isV3 ? OP_ECS_CHUNK_LEN : OP_ARRAY_LEN, len, chunkCtx, 0, 0, sp);
     emit(OP_CONST_I32, row, 0, 0, 0, sp);
     emit(OP_CONST_I32, one, 0, 0, 1, sp);
     loopStack.push_back({std::move(loopLabels), {}, {}, activeFinallyStack.size(), spanScopes.size(), true});
     uint32_t headerPc = curPc();
     emit(OP_FUEL, 0, 2, 0, 0, sp);
-    uint16_t cond = allocScalarReg(), notCond = allocScalarReg();
+    uint16_t cond = allocTypedReg("bool"), notCond = allocTypedReg("bool");
     emit(OP_LT_I32, cond, row, len, 0, sp);
     emit(OP_BOOL_NOT, notCond, cond, 0, 0, sp);
     size_t brExit = emit(OP_COND_BR, 0, notCond, 0, 0, sp);
