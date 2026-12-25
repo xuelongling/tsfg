@@ -474,6 +474,9 @@ struct FnCompiler {
   uint16_t maxReg = 0;
   /// Per-register bank usage tag: 0=unused, 1=scalar-only, 2=ref-capable (prevents cross-type reuse).
   std::array<uint8_t, 512> regBankUsed{};
+  /// Fine-grained scalar/vec/ref type tag (0=unused, 1=i32, 2=u32, 3=i64, 4=u64, 5=f32, 6=f64,
+  /// 7=bool, 8=vec2f, 9=ref, 10=mixed) to avoid heterogeneous scalar/vec2f temp reuse under reg 160.
+  std::array<uint8_t, 512> regTypeTag{};
   uint16_t parentEnvReg = 0xFFFF;
   uint16_t ownEnvReg = 0xFFFF;
   uint16_t thisReg = 0xFFFF;

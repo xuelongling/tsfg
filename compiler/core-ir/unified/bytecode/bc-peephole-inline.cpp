@@ -596,7 +596,8 @@ static bool runPassDeadMovAndCleanup(RawFn &fn) {
       }
       if ((o1.op == OP_FIELD_SET && o1.dst == o0.dst && o1.a != o0.dst &&
            fn.handlers.empty() && isRegDeadAfter(fn.ops, fn.handlers, pc + 2, o0.dst)) ||
-          (o1.op == OP_ARRAY_SET && o1.dst == o0.dst && o1.a != o0.dst && o1.b != o0.dst &&
+          ((o1.op == OP_ARRAY_SET || o1.op == OP_SCRATCH_SPAN_SET || o1.op == OP_SPAN_SET) &&
+           o1.dst == o0.dst && o1.a != o0.dst && o1.b != o0.dst &&
            fn.handlers.empty() && isRegDeadAfter(fn.ops, fn.handlers, pc + 2, o0.dst))) {
         RawOp merged = o1;
         merged.dst = o0.a;
@@ -623,7 +624,41 @@ static bool runPassDeadMovAndCleanup(RawFn &fn) {
       }
     }
 
-    // 4. Eliminate redundant 32-bit `OP_INT_WRAP` before wrapping `OP_CONV_SCALAR` or `OP_INT_WRAP`.
+    // 4a. Constant-fold `(OP_CONST_I32 | OP_CONST_U32) + OP_INT_WRAP` (8/-8/16/-16/32/-32).
+    if ((o0.op == OP_CONST_I32 || o0.op == OP_CONST_U32) && pc + 2 <= n && !isTarget[pc + 1]) {
+      const RawOp &o1 = fn.ops[pc + 1];
+      if (o1.op == OP_INT_WRAP && o1.a == o0.dst &&
+          (o1.imm32 == 8 || o1.imm32 == -8 || o1.imm32 == 16 || o1.imm32 == -16 ||
+           o1.imm32 == 32 || o1.imm32 == -32)) {
+        uint32_t raw = static_cast<uint32_t>(o0.imm32);
+        uint8_t newOp = OP_CONST_I32;
+        int32_t newImm = 0;
+        switch (o1.imm32) {
+          case 8:   newOp = OP_CONST_I32; newImm = static_cast<int32_t>(static_cast<int8_t>(static_cast<uint8_t>(raw))); break;
+          case -8:  newOp = OP_CONST_U32; newImm = static_cast<int32_t>(static_cast<uint8_t>(raw)); break;
+          case 16:  newOp = OP_CONST_I32; newImm = static_cast<int32_t>(static_cast<int16_t>(static_cast<uint16_t>(raw))); break;
+          case -16: newOp = OP_CONST_U32; newImm = static_cast<int32_t>(static_cast<uint16_t>(raw)); break;
+          case -32: newOp = OP_CONST_U32; newImm = static_cast<int32_t>(raw); break;
+          default:  newOp = OP_CONST_I32; newImm = static_cast<int32_t>(raw); break;
+        }
+        RawOp folded = o1;
+        folded.op = newOp;
+        folded.a = 0;
+        folded.b = 0;
+        folded.imm32 = newImm;
+        if (o1.dst == o0.dst || isRegDeadAfter(fn.ops, fn.handlers, pc + 2, o0.dst)) {
+          emitFusedOp(out, oldToNew, pc, 2, folded);
+        } else {
+          emitFusedOp(out, oldToNew, pc, 1, o0);
+          emitFusedOp(out, oldToNew, pc + 1, 1, folded);
+        }
+        changed = true;
+        pc += 2;
+        continue;
+      }
+    }
+
+    // 4b. Eliminate redundant 32-bit `OP_INT_WRAP` before wrapping `OP_CONV_SCALAR` or `OP_INT_WRAP`.
     if (o0.op == OP_INT_WRAP && (o0.imm32 == 32 || o0.imm32 == -32) && pc + 2 <= n && !isTarget[pc + 1]) {
       const RawOp &o1 = fn.ops[pc + 1];
       bool isWrapConv = (o1.op == OP_CONV_SCALAR && o1.a == o0.dst &&
