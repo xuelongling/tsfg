@@ -7,10 +7,12 @@
 
 namespace tsfg::unified::bc {
 
-// Attempt to inline a small, private, same-module leaf function call into `fc`.
-// Preserves exact argument evaluation order, lexical hygiene, trap locations,
-// exact Semantic Fuel (`OP_FUEL a=1` entry step), and live hot-patch guards
-// (`OP_GUARD_FN_ID direct_fn_unpatched`) whenever `useHotCalls` is enabled.
+// Attempt to inline a small, private, same-module leaf function or closed-world
+// monomorphic class method call into `fc`.
+// Preserves exact evaluation order, `OP_ASSERT_NON_NULL` trap anchor for method
+// receivers, lexical hygiene, `this` binding, exact Semantic Fuel (`OP_FUEL a=1`
+// entry step), and live hot-patch guards (`OP_GUARD_FN_ID direct_fn_unpatched`)
+// whenever `useHotCalls` is enabled.
 // Returns `true` if the call was lowered inline into `dst`.
 bool tryInlineMicroLeafCall(FnCompiler &fc, const HirExpr *e, const HirFunction &calleeFn,
                             uint32_t calleeFnIdx, uint16_t dst, const HirSpan &callSpan);
