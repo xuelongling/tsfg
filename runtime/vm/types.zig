@@ -385,6 +385,7 @@ pub const RequestLimits = struct {
     physical_instructions: u64 = 10_000_000,
     use_superinstructions: bool = true,
     enable_fuel_metering: bool = true,
+    enable_stencil: bool = false,
     gc_stress_interval: u32 = 0,
     debug_hook: ?*DebugHook = null,
     pgo_profiler: ?*@import("profiler-pgo.zig").PgoProfiler = null,

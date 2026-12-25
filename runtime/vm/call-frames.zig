@@ -52,6 +52,8 @@ pub const VmCallFrame = struct {
     callee_hot_slot: u32,
     was_overlapped: bool = false,
     pushed_active_frame: bool = true,
+    caller_stencil_ret: ?[*]const u8 = null,
+    caller_stencil_epoch: u64 = 0,
 };
 
 /// 8-way Polymorphic per-call-site vtable dispatch cache (fast monomorphic slot 0 + 7 polymorphic slots).

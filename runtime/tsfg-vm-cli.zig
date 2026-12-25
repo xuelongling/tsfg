@@ -8,6 +8,7 @@ const std = @import("std");
 const bc = @import("tsfg-bytecode.zig");
 const vm = @import("tsfg-vm.zig");
 const rt_mod = @import("tsfg-core-runtime.zig");
+const platform = @import("tsfg-platform.zig");
 
 fn writeFilePath(io: std.Io, path: []const u8, bytes: []const u8) !void {
     if (std.fs.path.dirname(path)) |dir| {
@@ -136,7 +137,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     if (args.len < 2 or std.mem.eql(u8, args[1], "--help") or std.mem.eql(u8, args[1], "-h")) {
-        const usage = "tsfg-vm usage (reads .tbc bytecode module from stdin):\n  --verify-only [--emit-opt-goals[=<path>]]\n  --emit-opt-goals[=<path>]\n  --run <fn_idx> [--unfused] [--no-fuel] [--gc-stress] [--fuel N] [--init-fn i | --init-fns i0,i1] [--args a,b] [--breakpoint-pc P] [--breakpoint-offset O] [--debug-step] [--profile-trace] [--emit-opt-goals[=<path>]]\n  --bench <fn_idx> <iters> [--unfused] [--no-fuel] [--gc-stress] [--fuel N] [--warmup W] [--init-fn i | --init-fns i0,i1] [--args a,b] [--emit-opt-goals[=<path>]]\n";
+        const usage = "tsfg-vm usage (reads .tbc bytecode module from stdin):\n  --verify-only [--emit-opt-goals[=<path>]]\n  --emit-opt-goals[=<path>]\n  --run <fn_idx> [--unfused] [--no-fuel] [--stencil] [--gc-stress] [--fuel N] [--init-fn i | --init-fns i0,i1] [--args a,b] [--breakpoint-pc P] [--breakpoint-offset O] [--debug-step] [--profile-trace] [--emit-opt-goals[=<path>]]\n  --bench <fn_idx> <iters> [--unfused] [--no-fuel] [--stencil] [--gc-stress] [--fuel N] [--warmup W] [--init-fn i | --init-fns i0,i1] [--args a,b] [--emit-opt-goals[=<path>]]\n";
         if (args.len >= 2) {
             try writeStdout(io, usage);
             return;
@@ -219,6 +220,11 @@ pub fn main(init: std.process.Init) !void {
     var unfused = false;
     var no_fuel = false;
     var gc_stress = false;
+    var use_stencil = false;
+    var env_buf: [16]u8 = undefined;
+    if (platform.getEnvBuf("TSFG_VM_STENCIL", &env_buf)) |env_val| {
+        if (std.mem.eql(u8, env_val, "1")) use_stencil = true;
+    }
     var fuel: u64 = 100_000;
     var warmup_iters: usize = 0;
     var profile_trace = false;
@@ -244,6 +250,8 @@ pub fn main(init: std.process.Init) !void {
             no_fuel = true;
         } else if (std.mem.eql(u8, args[ai], "--gc-stress")) {
             gc_stress = true;
+        } else if (std.mem.eql(u8, args[ai], "--stencil")) {
+            use_stencil = true;
         } else if (std.mem.eql(u8, args[ai], "--profile-trace")) {
             profile_trace = true;
         } else if (std.mem.eql(u8, args[ai], "--debug-step")) {
@@ -317,6 +325,7 @@ pub fn main(init: std.process.Init) !void {
             .physical_instructions = if (no_fuel) std.math.maxInt(u64) else @max(@as(u64, 10_000_000), fuel *| 256),
             .use_superinstructions = !unfused,
             .enable_fuel_metering = !no_fuel,
+            .enable_stencil = use_stencil,
             .gc_stress_interval = if (gc_stress) 1 else 0,
         };
         const inst = try vm.VmInstance.create(rt, &mod, &rt.capabilities, bench_limits);
@@ -405,6 +414,7 @@ pub fn main(init: std.process.Init) !void {
         .physical_instructions = if (no_fuel) std.math.maxInt(u64) else @max(@as(u64, 10_000_000), fuel *| 256),
         .use_superinstructions = !unfused,
         .enable_fuel_metering = !no_fuel,
+        .enable_stencil = use_stencil,
         .gc_stress_interval = if (gc_stress) 1 else 0,
         .debug_hook = if (use_debug) &debug_hook else null,
     }, &str_buf);
