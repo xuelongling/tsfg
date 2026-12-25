@@ -672,16 +672,165 @@ pub fn buildPredecodedFunctionWithCompact(
             const dst8: u8 = if (ins.dst == 0xFFFF) NO_REG8 else @truncate(ins.dst);
             const a8: u8 = if (ins.a == 0xFFFF) NO_REG8 else @truncate(ins.a);
             const b8: u8 = if (ins.b == 0xFFFF) NO_REG8 else @truncate(ins.b);
-            var out_op: u8 = if (ins.op >= regtypes.OP_NEW_COMPACT8_FAST and ins.op <= regtypes.OP_CALL_INTRA_SCALAR_FAST)
+            var out_op: u8 = if (regtypes.isInternalInst8Alias(ins.op))
                 regtypes.OP_COLD_SIDECAR
             else if (regtypes.isHotInst8OpcodeRuntime(ins.op))
                 ins.op
             else
                 regtypes.OP_COLD_SIDECAR;
+            var out_a: u8 = a8;
             var out_b: u8 = b8;
             var out_imm32: i32 = ins.imm32;
 
             switch (ins.op) {
+                regtypes.OP_SUPER_ADD_I32_IMM_SS => {
+                    if ((ins.extra & (super_mod.SUPER_ARITH_EXTRA_U32_OUT | super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT)) == 0) {
+                        out_op = regtypes.OP_ADD_I32_IMM_SS;
+                    }
+                },
+                regtypes.OP_SUPER_SUB_MUL_I32_IMM_SS => {
+                    if ((ins.extra & (super_mod.SUPER_ARITH_EXTRA_U32_OUT | super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT)) == 0) {
+                        const mode = ins.extra & 3;
+                        if (mode == 0) {
+                            out_op = regtypes.OP_SUB_I32_IMM_SS;
+                            out_b = 0;
+                        } else if (mode == 1) {
+                            out_op = regtypes.OP_SUB_I32_IMM_SS;
+                            out_b = 1;
+                        } else {
+                            out_op = regtypes.OP_MUL_I32_IMM_SS;
+                        }
+                    }
+                },
+                regtypes.OP_SUPER_ARITH2_SS => {
+                    const ak0: super_mod.ArithKind = @enumFromInt(@as(u8, @truncate(ins.extra & 0xF)));
+                    const ak1: super_mod.ArithKind = @enumFromInt(@as(u8, @truncate((ins.extra >> 4) & 0xF)));
+                    const lhs_is_t0 = ((ins.extra >> 8) & 1) != 0;
+                    const both_t0 = ((ins.extra >> 9) & 1) != 0;
+                    const z_reg: u32 = @intCast(ins.imm32);
+                    if (z_reg < 256) {
+                        const packed_z: i32 = @bitCast(z_reg | (if (lhs_is_t0) @as(u32, 0x100) else 0) | (if (both_t0) @as(u32, 0x200) else 0));
+                        if (ak0 == .mul_f64 and ak1 == .add_f64) {
+                            out_op = regtypes.OP_FMUL_FADD_F64_SS;
+                            out_imm32 = packed_z;
+                        } else if (ak0 == .mul_f64 and ak1 == .sub_f64) {
+                            out_op = regtypes.OP_FMUL_FSUB_F64_SS;
+                            out_imm32 = packed_z;
+                        } else if (ak0 == .mul_f32 and (ak1 == .add_f32 or ak1 == .sub_f32)) {
+                            const f32_all = ins.a < reg_types.entry_tags.len and ins.b < reg_types.entry_tags.len and
+                                reg_types.is_static_scalar.isSet(ins.a) and reg_types.entry_tags[ins.a] == .f32 and
+                                reg_types.is_static_scalar.isSet(ins.b) and reg_types.entry_tags[ins.b] == .f32 and
+                                (both_t0 or (z_reg < reg_types.entry_tags.len and reg_types.is_static_scalar.isSet(z_reg) and reg_types.entry_tags[z_reg] == .f32));
+                            if (f32_all) {
+                                out_op = if (ak1 == .add_f32) regtypes.OP_FMUL_FADD_F32_SS else regtypes.OP_FMUL_FSUB_F32_SS;
+                                out_imm32 = packed_z;
+                            }
+                        }
+                    }
+                },
+                @intFromEnum(bc.Op.super_for_inc_lt_backedge) => {
+                    if ((@as(u32, @bitCast(ins.imm32)) & super_mod.STRIDE_REG_BIT) != 0) {
+                        const is_ss = ins.dst < reg_types.entry_tags.len and reg_types.is_static_scalar.isSet(ins.dst) and reg_types.entry_tags[ins.dst] == .i32 and
+                            ins.b < reg_types.entry_tags.len and reg_types.is_static_scalar.isSet(ins.b) and reg_types.entry_tags[ins.b] == .i32 and
+                            ins.a < reg_types.entry_tags.len and reg_types.is_static_scalar.isSet(ins.a) and reg_types.entry_tags[ins.a] == .i32;
+                        if (is_ss) {
+                            const has_fuel = ((ins.extra >> 15) & 1) != 0;
+                            out_op = if (has_fuel) regtypes.OP_FUEL_FOR_INC_STRIDE_LT_I32_SS else regtypes.OP_FOR_INC_STRIDE_LT_I32_SS;
+                            out_imm32 = @intCast(@as(u32, @bitCast(ins.imm32)) & 0x3FFF);
+                        }
+                    }
+                },
+                @intFromEnum(bc.Op.super_br_if_lt_i32) => {
+                    if (ins.dst == 0xFFFF) {
+                        out_op = regtypes.OP_BR_IF_LT_I32_FAST;
+                    }
+                },
+                @intFromEnum(bc.Op.super_br_if_cmp_i32), @intFromEnum(bc.Op.super_fuel_br_if_cmp) => {
+                    if (ins.dst == 0xFFFF) {
+                        const with_fuel = (ins.op == @intFromEnum(bc.Op.super_fuel_br_if_cmp));
+                        const ck: super_mod.CmpKind = @enumFromInt(@as(u8, @truncate(ins.extra & 0xFF)));
+                        const inv = ((ins.extra >> 8) & 1) != 0;
+                        switch (ck) {
+                            .lt_i32 => {
+                                if (!inv) {
+                                    out_op = if (with_fuel) regtypes.OP_FUEL_BR_IF_LT_I32_FAST else regtypes.OP_BR_IF_LT_I32_FAST;
+                                } else {
+                                    out_op = if (with_fuel) regtypes.OP_FUEL_BR_IF_LE_I32_FAST else regtypes.OP_BR_IF_LE_I32_FAST;
+                                    out_a = b8;
+                                    out_b = a8;
+                                }
+                            },
+                            .le_i32 => {
+                                if (!inv) {
+                                    out_op = if (with_fuel) regtypes.OP_FUEL_BR_IF_LE_I32_FAST else regtypes.OP_BR_IF_LE_I32_FAST;
+                                } else {
+                                    out_op = if (with_fuel) regtypes.OP_FUEL_BR_IF_LT_I32_FAST else regtypes.OP_BR_IF_LT_I32_FAST;
+                                    out_a = b8;
+                                    out_b = a8;
+                                }
+                            },
+                            .gt_i32 => {
+                                if (!inv) {
+                                    out_op = if (with_fuel) regtypes.OP_FUEL_BR_IF_LT_I32_FAST else regtypes.OP_BR_IF_LT_I32_FAST;
+                                    out_a = b8;
+                                    out_b = a8;
+                                } else {
+                                    out_op = if (with_fuel) regtypes.OP_FUEL_BR_IF_LE_I32_FAST else regtypes.OP_BR_IF_LE_I32_FAST;
+                                }
+                            },
+                            .ge_i32 => {
+                                if (!inv) {
+                                    out_op = if (with_fuel) regtypes.OP_FUEL_BR_IF_LE_I32_FAST else regtypes.OP_BR_IF_LE_I32_FAST;
+                                    out_a = b8;
+                                    out_b = a8;
+                                } else {
+                                    out_op = if (with_fuel) regtypes.OP_FUEL_BR_IF_LT_I32_FAST else regtypes.OP_BR_IF_LT_I32_FAST;
+                                }
+                            },
+                            .eq_strict, .ne_strict => {
+                                const same_int_tag = ins.a < reg_types.entry_tags.len and ins.b < reg_types.entry_tags.len and
+                                    reg_types.is_static_scalar.isSet(ins.a) and reg_types.is_static_scalar.isSet(ins.b) and
+                                    reg_types.entry_tags[ins.a] == reg_types.entry_tags[ins.b] and
+                                    (reg_types.entry_tags[ins.a] == .i32 or reg_types.entry_tags[ins.a] == .u32 or reg_types.entry_tags[ins.a] == .bool);
+                                if (same_int_tag) {
+                                    const want_ne = (ck == .ne_strict) != inv;
+                                    out_op = if (with_fuel)
+                                        (if (want_ne) regtypes.OP_FUEL_BR_IF_NE_I32_FAST else regtypes.OP_FUEL_BR_IF_EQ_I32_FAST)
+                                    else
+                                        (if (want_ne) regtypes.OP_BR_IF_NE_I32_FAST else regtypes.OP_BR_IF_EQ_I32_FAST);
+                                }
+                            },
+                            .lt_f64, .gt_f64 => {
+                                if ((ins.extra & regtypes.CMP_EXTRA_STATIC_F64) != 0) {
+                                    if (ck == .gt_f64) {
+                                        out_a = b8;
+                                        out_b = a8;
+                                    }
+                                    out_op = if (with_fuel)
+                                        (if (inv) regtypes.OP_FUEL_BR_IF_NLT_F64_SS else regtypes.OP_FUEL_BR_IF_LT_F64_SS)
+                                    else
+                                        (if (inv) regtypes.OP_BR_IF_NLT_F64_SS else regtypes.OP_BR_IF_LT_F64_SS);
+                                }
+                            },
+                            .lt_f32, .gt_f32 => {
+                                const both_f32 = ins.a < reg_types.entry_tags.len and ins.b < reg_types.entry_tags.len and
+                                    reg_types.is_static_scalar.isSet(ins.a) and reg_types.entry_tags[ins.a] == .f32 and
+                                    reg_types.is_static_scalar.isSet(ins.b) and reg_types.entry_tags[ins.b] == .f32;
+                                if (both_f32 and (!with_fuel or !inv)) {
+                                    if (ck == .gt_f32) {
+                                        out_a = b8;
+                                        out_b = a8;
+                                    }
+                                    out_op = if (with_fuel)
+                                        regtypes.OP_FUEL_BR_IF_LT_F32_SS
+                                    else
+                                        (if (inv) regtypes.OP_BR_IF_NLT_F32_SS else regtypes.OP_BR_IF_LT_F32_SS);
+                                }
+                            },
+                            else => {},
+                        }
+                    }
+                },
                 @intFromEnum(bc.Op.call_direct),
                 @intFromEnum(bc.Op.call_method),
                 @intFromEnum(bc.Op.call_hot),
@@ -759,7 +908,7 @@ pub fn buildPredecodedFunctionWithCompact(
             inst8_buf[i] = .{
                 .op = out_op,
                 .dst = dst8,
-                .a = a8,
+                .a = out_a,
                 .b = out_b,
                 .imm32 = out_imm32,
             };
@@ -1431,6 +1580,12 @@ fn classifyVmOptGoalOpcode(op_byte: u8) enum { fast_inline, untyped_dyn, cold_fa
         @intFromEnum(Op.set_add),
         @intFromEnum(Op.set_has),
         @intFromEnum(Op.set_size),
+        @intFromEnum(Op.collection_entries),
+        @intFromEnum(Op.span_new),
+        @intFromEnum(Op.span_mut_new),
+        @intFromEnum(Op.span_release),
+        @intFromEnum(Op.byte_view_new),
+        @intFromEnum(Op.byte_view_release),
         @intFromEnum(Op.super_span_get_const),
         @intFromEnum(Op.super_span_get_add),
         @intFromEnum(Op.super_field_get_ic_arith),
@@ -2325,7 +2480,65 @@ pub fn inferAndBuildCompactClasses(
                     .env_set => {
                         if (ins.dst < rcnt and markTidSetEscaped(reg_abs[rb + ins.dst].tid, escaped_to_many, num_types, use_mask)) changed = true;
                     },
-                    .env_get, .catch_take, .add_dyn, .sub_dyn, .mul_dyn, .div_dyn, .rem_dyn, .neg_dyn, .byte_op, .ecs_col_get, .scratch_span_get, .macro_field_ic, .macro_array_span, .macro_soa_ecs => {
+                    .macro_field_ic => {
+                        const sub: bc.MacroFieldIc = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+                        const dst_tag: AbsTag = switch (sub) {
+                            .field_get_i32_add, .field_add_i32_store, .field_get2_add_i32, .field_get_mul_add_i32 => .i32,
+                            .field_get_f32_add, .field_add_f32_store, .field_get2_madd_f32 => .f32,
+                            .field_get_f64_add => .f64,
+                        };
+                        if (sub == .field_add_i32_store or sub == .field_add_f32_store) {
+                            const fidx: usize = bc.unpackMacroRegC(ins.imm32);
+                            const val_v = AbsVal{ .tag = if (sub == .field_add_i32_store) .i32 else .f32 };
+                            if (ins.a < rcnt) {
+                                const obj_v = reg_abs[rb + ins.a];
+                                if (obj_v.tid.kind == 1) {
+                                    if (use_mask) {
+                                        var m = obj_v.tid.mask;
+                                        while (m != 0) {
+                                            const ti: usize = @ctz(m);
+                                            m &= m - 1;
+                                            if (ti < num_types and !disqualified[ti]) {
+                                                const foff = field_offsets[ti];
+                                                const fcnt = field_offsets[ti + 1] - foff;
+                                                if (fidx < fcnt) {
+                                                    joinReg(&field_abs[foff + fidx], val_v, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                                                } else {
+                                                    disqualified[ti] = true;
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        const ti: usize = obj_v.tid.one;
+                                        if (ti < num_types and !disqualified[ti]) {
+                                            const foff = field_offsets[ti];
+                                            const fcnt = field_offsets[ti + 1] - foff;
+                                            if (fidx < fcnt) {
+                                                joinReg(&field_abs[foff + fidx], val_v, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                                            } else {
+                                                disqualified[ti] = true;
+                                            }
+                                        }
+                                    }
+                                } else if (obj_v.tid.kind == 2 or obj_v.tag == .conflict) {
+                                    if (fidx < wildcard_writes.len) {
+                                        const prev = wildcard_writes[fidx];
+                                        const next = prev.join(val_v, use_mask);
+                                        if (!next.eql(prev)) {
+                                            wildcard_writes[fidx] = next;
+                                            changed = true;
+                                        }
+                                    } else {
+                                        wildcard_overflow = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (ins.dst != 0xFFFF and ins.dst < rcnt) {
+                            joinReg(&reg_abs[rb + ins.dst], .{ .tag = dst_tag }, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                        }
+                    },
+                    .env_get, .catch_take, .add_dyn, .sub_dyn, .mul_dyn, .div_dyn, .rem_dyn, .neg_dyn, .byte_op, .ecs_col_get, .scratch_span_get, .macro_array_span, .macro_soa_ecs => {
                         if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], AbsVal.unknownAll(), escaped_to_many, site_escaped, num_types, use_mask, &changed);
                     },
                     .ret => {

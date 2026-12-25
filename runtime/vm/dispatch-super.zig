@@ -274,7 +274,10 @@ pub fn execSuperOp(
             return .{ .jump = if (take) @intCast(ins.imm32) else cur_pc + 1 };
         },
         .super_for_inc_lt_backedge => {
-            const step_i32: i32 = @as(i16, @bitCast(ins.b));
+            const imm_u: u32 = @bitCast(ins.imm32);
+            const is_stride_reg = (imm_u & super_mod.STRIDE_REG_BIT) != 0;
+            const body_pc: usize = @intCast(imm_u & 0x3FFF);
+            const step_i32: i32 = if (is_stride_reg) frame.readI32(ins.b) else @as(i16, @bitCast(ins.b));
             const is_u32 = ((ins.extra >> 30) & 1) != 0;
             const has_fuel = ((ins.extra >> 15) & 1) != 0;
             const is_le = ((ins.extra >> 14) & 1) != 0;
@@ -323,7 +326,7 @@ pub fn execSuperOp(
                     (if (is_le) frame.readI32(ins.dst) >= frame.readI32(ins.a) else frame.readI32(ins.dst) > frame.readI32(ins.a))
                 else
                     (if (is_le) frame.readI32(ins.dst) <= frame.readI32(ins.a) else frame.readI32(ins.dst) < frame.readI32(ins.a)));
-            return .{ .jump = if (cont) @intCast(ins.imm32) else exit_pc };
+            return .{ .jump = if (cont) body_pc else exit_pc };
         },
         .super_span_get_const => {
             const elem = loadArrayOrSpanElem(self, frame, ins.a, ins.imm32, tctx, 1, 2) orelse return .{ .ret = TypedVal.undef() };

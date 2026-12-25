@@ -32,6 +32,8 @@ const isRegDeadAtBoth = predecode.isRegDeadAtBoth;
 /// Flag in `PredecodedInst.extra` for `super_add_i32_imm`, `super_sub_mul_i32_imm`, and `super_local_arith_mov` when result tag is `.u32`.
 pub const SUPER_ARITH_EXTRA_U32_OUT: u32 = 1 << 16;
 pub const SUPER_ARITH_EXTRA_CHECKED_U32_OUT: u32 = 1 << 17;
+/// Bit 30 in `PredecodedInst.imm32` for `super_for_inc_lt_backedge` indicating `ins.b` is a stride register (not `i16` immediate).
+pub const STRIDE_REG_BIT: u32 = 1 << 30;
 pub const SCRATCH_SET_EXTRA_IMM_INT: u32 = 1;
 pub const SCRATCH_SET_EXTRA_COPY_SPAN: u32 = 2;
 pub const SCRATCH_SET_EXTRA_FUSED_IDX: u32 = 4;
@@ -346,6 +348,41 @@ fn matchIncSequence(ops: []const DecodedOp, is_target: []const bool, pc: usize) 
         }
     }
     return out;
+}
+
+const StrideIncMatch = struct {
+    idx_reg: u16,
+    stride_reg: u16,
+    len: usize,
+    tmp_reg: u16, // 0xFFFF if none
+};
+
+fn matchStrideIncSequence(ops: []const DecodedOp, is_target: []const bool, pc: usize) ?StrideIncMatch {
+    if (pc >= ops.len) return null;
+    const c0 = ops[pc];
+    if (c0.op != @intFromEnum(Op.add_i32)) return null;
+    const rhs_match = (c0.a != c0.b);
+    if (!rhs_match) return null;
+    // Direct form: `add_i32 idx, idx, stride` or `add_i32 idx, stride, idx`
+    if (c0.dst == c0.a) {
+        return .{ .idx_reg = c0.a, .stride_reg = c0.b, .len = 1, .tmp_reg = 0xFFFF };
+    }
+    if (c0.dst == c0.b) {
+        return .{ .idx_reg = c0.b, .stride_reg = c0.a, .len = 1, .tmp_reg = 0xFFFF };
+    }
+    // 2-op form: `add_i32 tmp, idx, stride; mov idx, tmp`
+    if (pc + 2 <= ops.len and !is_target[pc + 1]) {
+        const c1 = ops[pc + 1];
+        if (c1.op == @intFromEnum(Op.mov) and c1.a == c0.dst) {
+            if (c1.dst == c0.a) {
+                return .{ .idx_reg = c0.a, .stride_reg = c0.b, .len = 2, .tmp_reg = c0.dst };
+            }
+            if (c1.dst == c0.b) {
+                return .{ .idx_reg = c0.b, .stride_reg = c0.a, .len = 2, .tmp_reg = c0.dst };
+            }
+        }
+    }
+    return null;
 }
 
 const CmpBranchMatch = struct {
@@ -802,6 +839,119 @@ pub fn fuseFunctionStream(
                     }
                 }
             }
+        }
+
+        // ----------------------------------------------------------------
+        // Pattern 1S: Register-stride loop induction `idx += stride_reg` + `<`/`<=`/`>`/`>=` backedge
+        // ----------------------------------------------------------------
+        if (matchStrideIncSequence(unfused, is_target, pc)) |sinc| {
+            const after_inc = pc + sinc.len;
+            var fused_stride = false;
+            // Shape 1S-A: `inc + br header_pc` where header is `fuel(2) + (lt|le|gt|ge)_i32 + [bool_not +] cond_br`
+            if (after_inc < n and unfused[after_inc].op == @intFromEnum(Op.br) and !is_target[after_inc]) {
+                const hdr_pc: usize = @intCast(unfused[after_inc].imm32);
+                if (hdr_pc < pc and hdr_pc + 3 <= n and unfused[hdr_pc].op == @intFromEnum(Op.fuel) and unfused[hdr_pc].a == 2 and !is_target[hdr_pc + 1]) {
+                    var dummy_skip: u32 = 0;
+                    if (matchCmpBranch(unfused, is_target, hdr_pc + 1, &dummy_skip)) |cb| {
+                        const cmp_ok = (cb.kind == .lt_i32 or cb.kind == .le_i32 or cb.kind == .gt_i32 or cb.kind == .ge_i32);
+                        if (cmp_ok and cb.lhs == sinc.idx_reg) {
+                            const hdr_end = hdr_pc + 1 + cb.len;
+                            const body_orig_pc: u32 = if (cb.invert) @intCast(hdr_end) else cb.target_pc;
+                            const exit_orig_pc: u32 = if (cb.invert) cb.target_pc else @intCast(hdr_end);
+                            const tmp_dead = (sinc.tmp_reg == 0xFFFF) or try isRegDeadAfter(allocator, unfused, handlers, hdr_pc, sinc.tmp_reg);
+                            const cond_dead = try isRegDeadAtBoth(allocator, unfused, handlers, hdr_end, cb.target_pc, cb.cond_reg);
+                            const not_dead = if (cb.not_reg != 0xFFFF)
+                                try isRegDeadAtBoth(allocator, unfused, handlers, hdr_end, cb.target_pc, cb.not_reg)
+                            else
+                                true;
+                            if (tmp_dead and cond_dead and not_dead and hdr_pc < 16384 and exit_orig_pc < 16384 and body_orig_pc < 16384) {
+                                const is_le: u32 = if (cb.kind == .le_i32 or cb.kind == .ge_i32) 1 else 0;
+                                const gt_bit: u32 = if (cb.kind == .gt_i32 or cb.kind == .ge_i32) 1 else 0;
+                                const consumed = sinc.len + 1;
+                                const total_phys = consumed + 1 + cb.len;
+                                const trap_phys: u8 = @intCast(consumed + 1);
+                                const extra_val: u32 =
+                                    (gt_bit << 31) |
+                                    (@as(u32, exit_orig_pc) << 16) |
+                                    (@as(u32, 1) << 15) |
+                                    (is_le << 14) |
+                                    @as(u32, @intCast(hdr_pc));
+                                fused_list.append(allocator, .{
+                                    .op = @intFromEnum(Op.super_for_inc_lt_backedge),
+                                    .phys_cost = @intCast(total_phys),
+                                    .dst = sinc.idx_reg,
+                                    .a = cb.rhs,
+                                    .b = sinc.stride_reg,
+                                    .imm32 = @bitCast(STRIDE_REG_BIT | body_orig_pc),
+                                    .extra = extra_val,
+                                }) catch return error.OutOfMemory;
+                                meta_list.append(allocator, .{
+                                    .orig_pc = @intCast(pc),
+                                    .trap_phys_cost = trap_phys,
+                                    .sub_op_count = @intCast(consumed),
+                                }) catch return error.OutOfMemory;
+                                for (0..consumed) |j| orig_to_fused[pc + j] = f_idx;
+                                hist.for_inc_lt_backedge += 1;
+                                pc += consumed;
+                                fused_stride = true;
+                            }
+                        }
+                    }
+                }
+            }
+            // Shape 1S-B: Inline bottom-tested backedge `inc + [fuel(2) +] (lt|le|gt|ge)_i32 + cond_br(body)`
+            if (!fused_stride and after_inc < n and !is_target[after_inc]) {
+                var p = after_inc;
+                var has_fuel = false;
+                var fuel_pc: usize = 0;
+                if (unfused[p].op == @intFromEnum(Op.fuel) and unfused[p].a == 2) {
+                    has_fuel = true;
+                    fuel_pc = p;
+                    p += 1;
+                }
+                if (p + 2 <= n and (!has_fuel or !is_target[p])) {
+                    var dummy_skip: u32 = 0;
+                    if (matchCmpBranch(unfused, is_target, p, &dummy_skip)) |cb| {
+                        const cmp_ok = (cb.kind == .lt_i32 or cb.kind == .le_i32 or cb.kind == .gt_i32 or cb.kind == .ge_i32);
+                        if (!cb.invert and cmp_ok and cb.lhs == sinc.idx_reg) {
+                            const end_pc = p + cb.len;
+                            const tmp_dead = (sinc.tmp_reg == 0xFFFF) or try isRegDeadAtBoth(allocator, unfused, handlers, end_pc, cb.target_pc, sinc.tmp_reg);
+                            if (tmp_dead and try isRegDeadAtBoth(allocator, unfused, handlers, end_pc, cb.target_pc, cb.cond_reg) and end_pc < 16384 and fuel_pc < 16384 and cb.target_pc < 16384) {
+                                const is_le: u32 = if (cb.kind == .le_i32 or cb.kind == .ge_i32) 1 else 0;
+                                const gt_bit: u32 = if (cb.kind == .gt_i32 or cb.kind == .ge_i32) 1 else 0;
+                                const fuel_bit: u32 = if (has_fuel) 1 else 0;
+                                const consumed = end_pc - pc;
+                                const trap_phys: u8 = if (has_fuel) @intCast(sinc.len + 1) else 0;
+                                const extra_val: u32 =
+                                    (gt_bit << 31) |
+                                    (@as(u32, @intCast(end_pc)) << 16) |
+                                    (fuel_bit << 15) |
+                                    (is_le << 14) |
+                                    @as(u32, @intCast(fuel_pc));
+                                fused_list.append(allocator, .{
+                                    .op = @intFromEnum(Op.super_for_inc_lt_backedge),
+                                    .phys_cost = @intCast(consumed),
+                                    .dst = sinc.idx_reg,
+                                    .a = cb.rhs,
+                                    .b = sinc.stride_reg,
+                                    .imm32 = @bitCast(STRIDE_REG_BIT | cb.target_pc),
+                                    .extra = extra_val,
+                                }) catch return error.OutOfMemory;
+                                meta_list.append(allocator, .{
+                                    .orig_pc = @intCast(pc),
+                                    .trap_phys_cost = trap_phys,
+                                    .sub_op_count = @intCast(consumed),
+                                }) catch return error.OutOfMemory;
+                                for (0..consumed) |j| orig_to_fused[pc + j] = f_idx;
+                                hist.for_inc_lt_backedge += 1;
+                                pc += consumed;
+                                fused_stride = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (fused_stride) continue;
         }
 
         // ----------------------------------------------------------------
@@ -1809,7 +1959,9 @@ pub fn fuseFunctionStream(
                 ins.imm32 = @intCast(orig_to_fused[@intCast(ins.imm32)]);
             },
             .super_for_inc_lt_backedge, .super_for_inc_imm_backedge => {
-                ins.imm32 = @intCast(orig_to_fused[@intCast(ins.imm32)]);
+                const imm_u: u32 = @bitCast(ins.imm32);
+                const stride_bit: u32 = if (op_e == .super_for_inc_lt_backedge) (imm_u & STRIDE_REG_BIT) else 0;
+                ins.imm32 = @bitCast(stride_bit | orig_to_fused[imm_u & 0x3FFF]);
                 const orig_exit: usize = (ins.extra >> 16) & 0x3FFF;
                 const fused_exit: u32 = orig_to_fused[orig_exit];
                 const preserved_bits: u32 = ins.extra & 0xC000_FFFF;
