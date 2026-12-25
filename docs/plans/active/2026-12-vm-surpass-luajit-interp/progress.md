@@ -2,7 +2,7 @@
 
 # Progress — `2026-12-vm-surpass-luajit-interp`
 
-- **状态**：Wave V2 已通过全量门禁验证并合入 `dev`（`vm-bc-v2` `25726f81` + `vm-core-v2` `2e660039`）；Overall (22) `tsfg-vm-fast` **`27.441 -> 21.402 -> 20.685 ms`（`1.327x` vs Base、`1.035x` vs V1）**，`tsfg-vm-norm` **`27.336 -> 23.703 -> 22.748 ms`（`1.202x`）**，21 项 LuaJIT 子集 **`22.564 ms`（`1.241x` vs `luajit-interp`）**；`opt-goals` **`80 -> 68 -> 42`**（`cold: 15 -> 1`、`poly: 65 -> 53 -> 41`）。
+- **状态**：Wave V3 已通过全量门禁验证并合入 `dev`（`vm-bc-v3` `abdaebb7` + `vm-core-v3` `6f586e54`）；Overall (22) `tsfg-vm-fast` **`27.441 -> 21.402 -> 20.685 -> 19.722 ms`（`1.391x` vs Base、`1.049x` vs V2；`3.13x` 快于 `QuickJS`、`1.58x` 快于 `V8 --jitless`）**，`tsfg-vm-norm` **`21.631 ms`（`1.264x`）**，21 项 LuaJIT 子集 **`21.286 ms`（`1.170x` vs `luajit-interp` `18.189 ms`，6/21 反超 LuaJIT）**；**L1i `HotHandler.run` 达标 `31,200 B <= 32,768 B`（`175` handlers、`0` `callq`、`0` 栈溢出、`0` FMA）**；`opt-goals` **`80 -> 68 -> 42 -> 41`**（`--assert-opt-goals` 22/22 PASS，`0` 回归）。
 - **基线提交**：`dev` `8ecdff3c46cf28438114a0a60bdb8ca48206b794`（受管红线锚点 `f864b3fdd2579b908a31e6238bfc18129a369c8e`）
 - **实测平台**：Windows x64（MSVC ABI, CPU-0 绑核，3 repeats × warmup 2 × iters 9，`min-ms=120`, `max-sample-ms=2500`）
 
@@ -59,25 +59,26 @@
   - **Gate 7**：VM `patch_bytecode`/批次/类方法/闭包/`.tpak` 全过（仅预存 `patch_native` 测试桩 SDK 导入库不匹配）。
   - **Gate 8**：`--assert-opt-goals` 22/22 PASS（0 债务增加），`totalUnmet: 80 -> 68`（`VM_POLYMORPHIC_REG_WEB: 65 -> 53`，`VM_COLD_DISPATCH_FALLBACK: 15`，`DYNAMIC_ARRAY_KIND_SWITCH: 0`）；`HotHandler.run` 为 `131` 个、`38,400 B`（`37.50 KiB`，待 Wave V2/V3 压至 `<= 32,768 B`）。
 
-## Wave V2 实测几何均值对比（ms，越低越快）
+## Wave V3 实测几何均值对比（ms，越低越快）
 
-| 分类 | 项数 | Base `fast` | V1 `fast` | **V2 `fast`** | V2 / Base | V2 / V1 | V2 `norm` | `luajit-interp` | V2 `fast / luajit` |
+| 分类 | 项数 | Base `fast` | V2 `fast` | **V3 `fast`** | V3 / Base | V3 / V2 | V3 `norm` | `luajit-interp` | V3 `fast / luajit` |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Game | 5 | 30.730 | 23.581 | **24.126** | `1.274x` | `0.977x` | 26.203 | 70.339 | `0.34x` |
-| CLBG | 3 | 36.476 | 26.925 | **27.295** | `1.336x` | `0.986x` | 29.570 | 13.888 | `1.97x` |
-| AWFY Micro | 9 | 23.322 | 17.975 | **16.433** | `1.419x` | `1.094x` | 18.301 | 12.388 | `1.33x` |
-| AWFY Macro | 5 | 27.686 | 23.169 | **22.722** | `1.219x` | `1.020x` | 24.959 | 14.468 | `1.57x` |
-| **Overall (22)** | **22** | **27.441** | **21.402** | **20.685** | **`1.327x`** | **`1.035x`** | **22.748** | — | — |
-| **LuaJIT Subset (21)** | **21** | **29.982** | **23.394** | **22.564** | **`1.329x`** | **`1.037x`** | **24.830** | **18.189** | **`1.24x`** |
+| Game | 5 | 30.730 | 24.126 | **21.917** | `1.402x` | `1.101x` | 23.136 | 70.339 | `0.31x` |
+| CLBG | 3 | 36.476 | 27.295 | **25.079** | `1.454x` | `1.088x` | 28.259 | 13.888 | `1.81x` |
+| AWFY Micro | 9 | 23.322 | 16.433 | **15.625** | `1.493x` | `1.052x` | 17.412 | 12.388 | `1.26x` |
+| AWFY Macro | 5 | 27.686 | 22.722 | **23.367** | `1.185x` | `0.972x` | 25.458 | 14.468 | `1.62x` |
+| **Overall (22)** | **22** | **27.441** | **20.685** | **19.722** | **`1.391x`** | **`1.049x`** | **21.631** | — | — |
+| **LuaJIT Subset (21)** | **21** | **29.982** | **22.564** | **21.286** | **`1.409x`** | **`1.060x`** | **23.403** | **18.189** | **`1.17x`** |
 
-- **Wave V2 验证结果（`vm-bc-v2` `25726f81` + `vm-core-v2` `2e660039`）**：
+- **6/21 基准反超 `LuaJIT 2.1 -joff`**：`game-ecs-boids`（`0.128x`）、`game-packet-codec`（`0.144x`）、`awfy-queens`（`0.751x`）、`awfy-bounce`（`0.857x`）、`awfy-nbody`（`0.885x`）、`awfy-storage`（`0.957x`）。
+- **Wave V3 验证结果（`vm-bc-v3` `abdaebb7` + `vm-core-v3` `6f586e54`）**：
   - **Gate 1**：PASS（0 受管文件 diff、0 未登记源文件、0 `LLVMipo`、策略与红线 5/5 通过）。
-  - **Gate 2**：PASS（`runtime` **1,222/1,222** + `tooling/tsfgc` **51/51** = **1,273/1,273**，0 泄漏）。
+  - **Gate 2**：PASS（`runtime` **1,250/1,250** + `tooling/tsfgc` **51/51** = **1,301/1,301**，0 泄漏）。
   - **Gate 3**：PASS（22/22 跨档 Checksum 与 `unfused == norm` 燃料一致）。
-  - **Gate 4**：PASS（**7/7** 代表基准含 `game-aabb-raycast` 与 `awfy-sieve` 精确 `fuel - 1` `r01-t-fuel` 与 `SourceSpan` 一致）。
-  - **Gate 5**：PASS（`runtime-fast` 与 `runtime-safe` 均为 `0` 条 FMA；165 个 `HotHandler.run` 全员 `0` 栈溢出）。
+  - **Gate 4**：PASS（**7/7** 代表基准精确 `fuel - 1` `r01-t-fuel` 与 `SourceSpan` 一致）。
+  - **Gate 5**：PASS（`runtime-fast` 与 `runtime-safe` 均为 `0` 条 FMA；175 个 `HotHandler.run` 全员 `0` `callq`、`0` 栈溢出）。
   - **Gate 6**：PASS（CLI `--gc-stress` 实测 `clbg-binary-trees`/`awfy-cd`/`awfy-json`/`awfy-storage` 各 500 轮 + `awfy-havlak` 2 轮零崩溃、零漂移）。
-  - **Gate 8**：PASS（`totalUnmet: 80 -> 68 -> 42`、`VM_POLYMORPHIC_REG_WEB: 65 -> 53 -> 41`、`VM_COLD_DISPATCH_FALLBACK: 15 -> 15 -> 1`、`DYNAMIC_ARRAY_KIND_SWITCH: 0`；`HotHandler.run` 为 `165` 个、`37,776 B` / `36.89 KiB`，较 V1 缩减 `624 B`）。
+  - **Gate 8**：PASS（`--assert-opt-goals` 22/22 `0` 回归；`totalUnmet: 80 -> 68 -> 42 -> 41`、`VM_POLYMORPHIC_REG_WEB: 65 -> 53 -> 41 -> 40`、`VM_COLD_DISPATCH_FALLBACK: 15 -> 1`、`DYNAMIC_ARRAY_KIND_SWITCH: 0`；**L1i `HotHandler.run`：`175` 个、`31,200 B` / `30.47 KiB <= 32,768 B`，余量 `1,568 B`**）。
 
 ## 波次推进台账
 
@@ -87,12 +88,12 @@
 | Wave V1（`vm-bc`） | `swarm/vm-bc` (`5ae0c0b3`) | Merged (`dev`) | 4 文件，`50` 个封闭类微方法内联 + 标量回退拆箱 |
 | Wave V1（`vm-core`） | `swarm/vm-core` (`07945f58`) | Merged (`dev`) | 18 文件，`TAIL_CC`、`OP_COLD_SIDECAR = 212`、`CompactObj8` + 内联 Nursery、`OP_CALL_INTRA_SCALAR_FAST` |
 | Wave V2B（`vm-bc-v2`） | `swarm/vm-bc-v2` (`25726f81`) | Merged (`dev`) | 4 文件，`regTypeTag` 临时槽分离、`span_set` 死 `mov` 折叠、常量 `int_wrap` 折叠 |
-| Wave V2A（`vm-core-v2`） | `swarm/vm-core-v2` (`2e660039`) | Merged (`dev`) | 8 文件，`CompactObj8` `super_field_*`、零 `pushq` 字段访问、去 `side16` 超级指令（含 18 种 `CmpKind` `u32`/浮点 `le`/`ge`）、严格零 FMA 浮点融合、CLI `--gc-stress` 与 `fuel *\| 256`、`cold: 15 -> 1` |
-| Wave V3（P4 + L1i + 残余债务） | 待立项 | Pending | 定型数组 `_SS`、集合 `id29` 首桶探测、热叶 `<= 32,768 B`、`main(inner)` 与 `awfy-havlak` 债务清零 |
-| Wave V4（可选 `--stencil`） | 待立项 | Pending | 第九章 Tier-0.5 Stencil，严格显式 opt-in |
+| Wave V2A（`vm-core-v2`） | `swarm/vm-core-v2` (`2e660039`) | Merged (`dev`) | 8 文件，`CompactObj8` `super_field_*`、零 `pushq` 字段访问、去 `side16` 超级指令、严格零 FMA 浮点融合、CLI `--gc-stress` 与 `fuel *\| 256` |
+| Wave V3B（`vm-bc-v3`） | `swarm/vm-bc-v3` (`abdaebb7`) | Merged (`dev`) | 1 文件（`+587/-9`），流敏感 `Vec2f` 标量化、`OP_MOV` 折叠、三元合并与副本传播（`game-aabb-raycast -7.88M` ins） |
+| Wave V3A（`vm-core-v3`） | `swarm/vm-core-v3` (`6f586e54`) | Merged (`dev`) | 7 文件（`+1873/-195`），定型数组 `_SS`/交换、`ScratchSpan` 快读/写、SwissTable `id29` 首桶探测、`can_elide_active_frame` 纯标量帧省略、零 `callq` **`31,200 B` L1i 达标** |
+| Wave V4（可选 `--stencil` / 引用帧极速调用） | 待立项 | Pending | `OP_CALL_INTRA_REF_FAST` 主攻 5 项引用/递归差距 + 第九章 Tier-0.5 `--stencil`（严格显式 opt-in） |
 
 ## 下一会话接力点
 
-1. **L1i `<= 32 KiB` 收口（`37,776 -> <= 32,768 B`）**：拆分下沉前 5 大 `DISPATCH_TABLE.run` 处理器（合计 `8,672 B`）中的冷回退分支，预期削减 `> 6 KiB`。
-2. **冲击反超 `LuaJIT -joff`（`1.241x -> < 1.00x`）**：主攻差距最大的 5 项负载——`game-aabb-raycast`（`67.65 vs 19.67 ms`）、`clbg-binary-trees`（`1.29 vs 0.38 ms`）、`awfy-towers`（`37.83 vs 15.53 ms`）、`awfy-cd`（`8.20 vs 3.52 ms`）、`awfy-list`（`7.92 vs 3.53 ms`），叠加 Wave V3 定型数组 `_SS` 与 `Map/Set` `id29` 内联探测。
-3. **清零残余 `opt-goals`（`42 -> 0`）**：支持导出 `main(inner: i32)` 入口标量类型推导（覆盖 `22/41` `VM_POLYMORPHIC_REG_WEB`）、`awfy-havlak`（`11`）及 `call_host`（`1`）。
+1. **轻量引用帧调用/返回快路径（`OP_CALL_INTRA_REF_FAST`）**：主攻剩余 `1.170x` LuaJIT 差距的 5 项对象/递归负载——`clbg-binary-trees`（`3.29x`）、`awfy-towers`（`2.43x`）、`awfy-cd`（`2.36x`）、`awfy-list`（`2.20x`）、`awfy-richards`（`1.78x`），通过预烘焙 `entry_tags` 模板 `memcpy` + `appendAssumeCapacity` `ActiveRegFrame` + 自递归指针跳过削减调用往返成本。
+2. **可选 Wave V4（`--stencil` Copy-and-Patch 基线层）**：严格显式 opt-in（默认 `tsfg-vm-norm`/`tsfg-vm-fast` 保持 100% 纯字节码解释器），消除热循环内每指令间接 `DISPATCH_TABLE[ip[0].op]` 分支预测开销。
