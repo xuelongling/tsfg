@@ -49,6 +49,7 @@ pub const VmCallFrame = struct {
     callee_borrow_mark: usize,
     callee_byte_view_mark: usize,
     callee_hot_slot: u32,
+    was_overlapped: bool = false,
 };
 
 /// 8-way Polymorphic per-call-site vtable dispatch cache (fast monomorphic slot 0 + 7 polymorphic slots).
@@ -193,12 +194,13 @@ pub noinline fn tryResolveVtableFast(
     vslot: u32,
     ic: *VtableCallSiteIc,
 ) ?u32 {
-    const te = active_mod.findTypeEntry(@intCast(recv.type_id)) orelse
-        self.mod.findTypeEntry(@intCast(recv.type_id)) orelse return null;
+    const recv_tid = recv.getTypeId();
+    const te = active_mod.findTypeEntry(@intCast(recv_tid)) orelse
+        self.mod.findTypeEntry(@intCast(recv_tid)) orelse return null;
     if (vslot >= te.vtable_fn_indices.len) return null;
     const resolved = te.vtable_fn_indices[vslot];
     if (resolved == 0xFFFFFFFF or resolved >= active_mod.functions.len) return null;
-    ic.update(self.code_version_epoch, recv.type_id, resolved);
+    ic.update(self.code_version_epoch, recv_tid, resolved);
     return resolved;
 }
 
@@ -211,8 +213,9 @@ pub noinline fn resolveVtableMiss(
     ic_opt: ?*VtableCallSiteIc,
     tctx: TrapCtx,
 ) ?u32 {
-    const te = active_mod.findTypeEntry(@intCast(recv.type_id)) orelse
-        self.mod.findTypeEntry(@intCast(recv.type_id)) orelse {
+    const recv_tid = recv.getTypeId();
+    const te = active_mod.findTypeEntry(@intCast(recv_tid)) orelse
+        self.mod.findTypeEntry(@intCast(recv_tid)) orelse {
         self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-references");
         return null;
     };
@@ -226,7 +229,7 @@ pub noinline fn resolveVtableMiss(
         return null;
     }
     if (ic_opt) |ic| {
-        ic.update(self.code_version_epoch, recv.type_id, resolved);
+        ic.update(self.code_version_epoch, recv_tid, resolved);
     }
     return resolved;
 }
@@ -297,18 +300,20 @@ pub noinline fn unwindAllInLoopFrames(
     var cur_is_pure_scalar = cur_is_pure_scalar_in;
 
     while (self.call_frames.sp > entry_cf_sp) {
-        const active = self.reg_file.frames.pop().?;
-        VmRegFile.clearFrameRefsOnExit(.{
-            .scalars = cur_scalars,
-            .tags = cur_tags,
-            .len = cur_reg_count,
-            .may_hold_ref = self.reg_file.maskPtrFor(&active),
-            .is_pure_scalar = cur_is_pure_scalar,
-        });
-        self.reg_file.popInlineMask(active.inline_mask_idx);
-
         self.call_frames.sp -= 1;
         const cf = self.call_frames.frames[self.call_frames.sp];
+        const active = self.reg_file.frames.pop().?;
+        if (cf.was_overlapped and !cur_is_pure_scalar) {
+            VmRegFile.clearFrameRefsOnExit(.{
+                .scalars = cur_scalars,
+                .tags = cur_tags,
+                .len = cur_reg_count,
+                .may_hold_ref = self.reg_file.maskPtrFor(&active),
+                .is_pure_scalar = false,
+            });
+        }
+        self.reg_file.popInlineMask(active.inline_mask_idx);
+
         self.reg_file.sp = cf.callee_sp_restore;
         self.releaseFrameByteViews(cf.callee_byte_view_mark);
         self.releaseFrameBorrows(cf.callee_borrow_mark);
@@ -516,11 +521,12 @@ pub fn execCallVtableSlow(
     };
     const eff_ver = self.effectiveCodeVersion(active_mod);
     const cache_idx: usize = (cur_pc *% 31 +% vslot) % self.method_caches.len;
-    const target_fn_idx: u32 = if (self.method_caches[cache_idx].lookup(eff_ver, recv.type_id, vslot)) |cached|
+    const recv_tid = recv.getTypeId();
+    const target_fn_idx: u32 = if (self.method_caches[cache_idx].lookup(eff_ver, recv_tid, vslot)) |cached|
         cached
     else blk: {
         const resolved = resolveVtableMiss(self, active_mod, recv, vslot, null, tctx) orelse return .{ .ret = TypedVal.undef() };
-        self.method_caches[cache_idx].update(eff_ver, recv.type_id, vslot, resolved);
+        self.method_caches[cache_idx].update(eff_ver, recv_tid, vslot, resolved);
         break :blk resolved;
     };
     self.phys_ops = tctx.blk_base_phys + blk_cost;
@@ -583,7 +589,7 @@ pub fn execCallIndirectSlow(
         self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-closures");
         return .{ .ret = TypedVal.undef() };
     };
-    if (cl_obj.kind != .closure_obj) {
+    if (cl_obj.isCompact() or cl_obj.kind != .closure_obj) {
         self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-closures");
         return .{ .ret = TypedVal.undef() };
     }

@@ -607,14 +607,14 @@ pub fn execUnfusedProfiled(
                     },
                     .call_indirect => {
                         if (frame.getManagedObjWithTag(ins.a, .closure)) |cl| {
-                            if (cl.kind == .closure_obj) {
+                            if (!cl.isCompact() and cl.kind == .closure_obj) {
                                 entry.recordObservedId(cl.aux_u32);
                             }
                         }
                     },
                     .call_vtable => {
                         if (frame.getManagedObj(ins.a)) |recv| {
-                            entry.recordObservedId(@truncate(recv.type_id));
+                            entry.recordObservedId(@truncate(recv.getTypeId()));
                         }
                     },
                     .call_direct, .call_method, .call_hot => {
@@ -624,7 +624,7 @@ pub fn execUnfusedProfiled(
                     },
                     .field_get, .field_set => {
                         if (frame.getManagedObj(ins.a)) |obj| {
-                            entry.recordObservedId(@truncate(obj.type_id));
+                            entry.recordObservedId(@truncate(obj.getTypeId()));
                         }
                     },
                     .add_dyn, .sub_dyn, .mul_dyn, .div_dyn, .rem_dyn, .lt_dyn, .le_dyn, .gt_dyn, .ge_dyn => {

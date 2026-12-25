@@ -19,6 +19,38 @@ const RegFrame = reg_file_mod.RegFrame;
 const TrapCtx = dispatch_fast.TrapCtx;
 const StepOutcome = dispatch_fast.StepOutcome;
 
+pub inline fn readCompact8Field(mod: *const bc.VerifiedModule, obj: *const gc_mod.GcObject, fidx: usize) TypedVal {
+    @setRuntimeSafety(false);
+    const c8 = obj.asCompact8Const();
+    const desc = mod.findCompactClassDesc(c8.type_id) orelse return TypedVal.undef();
+    if (fidx >= desc.fields.len) return TypedVal.undef();
+    const fm = desc.fields[fidx];
+    const p: [*]align(8) const u64 = @ptrCast(@alignCast(obj));
+    const word = p[fm.word_offset];
+    if (fm.is_edge != 0) {
+        if (word == 0) return TypedVal.nullVal();
+        const child: *gc_mod.GcObject = @ptrFromInt(@as(usize, @intCast(word)));
+        return TypedVal.fromManaged(fm.static_tag, child);
+    }
+    return .{ .tag = fm.static_tag, .payload = word, .obj_ptr = null };
+}
+
+pub fn writeCompact8Field(gc: *gc_mod.GenGc, mod: *const bc.VerifiedModule, obj: *gc_mod.GcObject, fidx: usize, val_tag: ValTag, val_raw: u64) gc_mod.GcError!bool {
+    const c8 = obj.asCompact8();
+    const desc = mod.findCompactClassDesc(c8.type_id) orelse return false;
+    if (fidx >= desc.fields.len) return false;
+    const fm = desc.fields[fidx];
+    const p: [*]align(8) u64 = @ptrCast(@alignCast(obj));
+    if (fm.is_edge != 0) {
+        const child: ?*gc_mod.GcObject = if (val_tag == .@"null" or val_raw == 0) null else if (val_tag.isManagedRef()) @ptrFromInt(@as(usize, @intCast(val_raw))) else return false;
+        const edge_idx: usize = @as(usize, fm.word_offset) - 1 - desc.num_scalars;
+        try gc.writeEdge(obj, edge_idx, child);
+        return true;
+    }
+    p[fm.word_offset] = val_raw;
+    return true;
+}
+
 pub fn execObjectOp(
     self: *VmInstance,
     active_mod: *const bc.VerifiedModule,
@@ -88,6 +120,48 @@ pub fn execObjectOp(
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-values");
                 return .{ .ret = TypedVal.undef() };
             };
+            if (src0.isCompact8()) {
+                const c8 = src0.asCompact8Const();
+                const dst_obj = self.rt.gc.allocCompact8(c8.type_id, c8.isValueBox(), c8.getNumScalars(), c8.getNumEdges()) catch {
+                    self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
+                    return .{ .ret = TypedVal.undef() };
+                };
+                const fresh_src = frame.getManagedObj(ins.a).?.asCompact8Const();
+                const s_src = fresh_src.getScalarsConst();
+                const s_dst = dst_obj.asCompact8().getScalarsMut();
+                if (s_src.len > 0) @memcpy(s_dst, s_src);
+                const e_src = fresh_src.getEdgesConst();
+                for (e_src, 0..) |e, ei| {
+                    self.rt.gc.writeEdge(dst_obj, ei, e) catch {
+                        self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
+                        return .{ .ret = TypedVal.undef() };
+                    };
+                }
+                frame.writeRef(ins.dst, frame.readTag(ins.a), dst_obj);
+                self.maybeGcSafepointAt(false, tctx);
+                return .next;
+            }
+            if (src0.isCompact16()) {
+                const c16 = src0.asCompactConst();
+                const dst_obj = self.rt.gc.allocCompact(c16.type_id, c16.isValueBox(), c16.num_scalars, c16.num_edges) catch {
+                    self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
+                    return .{ .ret = TypedVal.undef() };
+                };
+                const fresh_src = frame.getManagedObj(ins.a).?.asCompactConst();
+                const s_src = fresh_src.getScalarsConst();
+                const s_dst = dst_obj.asCompact().getScalarsMut();
+                if (s_src.len > 0) @memcpy(s_dst, s_src);
+                const e_src = fresh_src.getEdgesConst();
+                for (e_src, 0..) |e, ei| {
+                    self.rt.gc.writeEdge(dst_obj, ei, e) catch {
+                        self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
+                        return .{ .ret = TypedVal.undef() };
+                    };
+                }
+                frame.writeRef(ins.dst, frame.readTag(ins.a), dst_obj);
+                self.maybeGcSafepointAt(false, tctx);
+                return .next;
+            }
             const dst_obj = self.rt.gc.allocFull(src0.type_id, src0.kind, src0.scalars.len, src0.edges.len, src0.bytes.len) catch {
                 self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
                 return .{ .ret = TypedVal.undef() };
@@ -113,6 +187,15 @@ pub fn execObjectOp(
                 return .{ .ret = TypedVal.undef() };
             };
             const fidx: usize = ins.b;
+            if (obj.isCompact8()) {
+                const tv = readCompact8Field(self.mod, obj, fidx);
+                frame.fromTypedVal(ins.dst, tv);
+                return .next;
+            }
+            if (obj.isCompact()) {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-references");
+                return .{ .ret = TypedVal.undef() };
+            }
             if (1 + 2 * fidx + 1 >= obj.scalars.len) {
                 frame.writeUndef(ins.dst);
                 return .next;
@@ -141,13 +224,28 @@ pub fn execObjectOp(
             };
             const fidx: usize = ins.b;
             const val_tag = frame.readTag(ins.dst);
+            if (obj.isCompact8()) {
+                const ok = writeCompact8Field(&self.rt.gc, self.mod, obj, fidx, val_tag, frame.readRaw(ins.dst)) catch {
+                    self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
+                    return .{ .ret = TypedVal.undef() };
+                };
+                if (!ok) {
+                    self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-references");
+                    return .{ .ret = TypedVal.undef() };
+                }
+                return .next;
+            }
+            if (obj.isCompact()) {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-references");
+                return .{ .ret = TypedVal.undef() };
+            }
             if (1 + 2 * fidx + 1 >= obj.scalars.len or (val_tag.isManagedRef() and fidx >= obj.edges.len)) {
                 self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-references");
                 return .{ .ret = TypedVal.undef() };
             }
             const child = if (val_tag.isManagedRef()) frame.getManagedObj(ins.dst) else null;
             obj.scalars[1 + 2 * fidx] = @intFromEnum(val_tag);
-            obj.scalars[1 + 2 * fidx + 1] = if (val_tag.isManagedRef()) (if (child) |c| c.id else 0) else frame.readRaw(ins.dst);
+            obj.scalars[1 + 2 * fidx + 1] = if (val_tag.isManagedRef()) (if (child) |c| c.getExistingStableId() else 0) else frame.readRaw(ins.dst);
             if (val_tag.isManagedRef()) {
                 self.rt.gc.writeEdge(obj, fidx, child) catch {
                     self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
@@ -222,9 +320,9 @@ pub fn execObjectOp(
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-vector");
                 return .{ .ret = TypedVal.undef() };
             };
-            if (recv_tag == .array and obj.kind == .array_backing) {
+            if (!obj.isCompact() and recv_tag == .array and obj.kind == .array_backing) {
                 frame.writeU32(ins.dst, rt_mod.R06Runtime.arrayLen(obj));
-            } else if (recv_tag == .span and obj.kind == .span_obj) {
+            } else if (!obj.isCompact() and recv_tag == .span and obj.kind == .span_obj) {
                 const slen = rt_mod.R06Runtime.spanLen(obj) catch |err| {
                     if (err == error.SpanExpired) {
                         self.trapAt(tctx, 0, 1, "r01-t-span-expired", "r01-span");
@@ -270,13 +368,13 @@ pub fn execObjectOp(
                 return .{ .ret = TypedVal.undef() };
             }
             const idx: u32 = @intCast(idx_i);
-            if (recv_tag == .array and obj.kind == .array_backing) {
+            if (!obj.isCompact() and recv_tag == .array and obj.kind == .array_backing) {
                 const elem = rt_mod.R06Runtime.arrayGet(obj, idx) catch {
                     self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-vector");
                     return .{ .ret = TypedVal.undef() };
                 };
                 frame.fromTsfgVal(ins.dst, elem);
-            } else if (recv_tag == .span and obj.kind == .span_obj) {
+            } else if (!obj.isCompact() and recv_tag == .span and obj.kind == .span_obj) {
                 const elem = rt_mod.R06Runtime.spanGet(obj, idx) catch |err| {
                     if (err == error.SpanExpired) {
                         self.trapAt(tctx, 0, 1, "r01-t-span-expired", "r01-span");
@@ -315,7 +413,7 @@ pub fn execObjectOp(
                 return .{ .ret = TypedVal.undef() };
             };
             const idx_i = frame.readI32(ins.b);
-            if (recv_tag == .span and obj.kind == .span_obj) {
+            if (!obj.isCompact() and recv_tag == .span and obj.kind == .span_obj) {
                 if (!rt_mod.R06Runtime.spanIsLive(obj)) {
                     self.trapAt(tctx, 0, 1, "r01-t-span-expired", "r01-span");
                     return .{ .ret = TypedVal.undef() };
@@ -338,7 +436,7 @@ pub fn execObjectOp(
                 };
                 return .next;
             }
-            if (recv_tag != .array or obj.kind != .array_backing) {
+            if (obj.isCompact() or recv_tag != .array or obj.kind != .array_backing) {
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-vector");
                 return .{ .ret = TypedVal.undef() };
             }
@@ -363,7 +461,7 @@ pub fn execObjectOp(
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-vector");
                 return .{ .ret = TypedVal.undef() };
             };
-            if (obj.kind != .array_backing) {
+            if (obj.isCompact() or obj.kind != .array_backing) {
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-vector");
                 return .{ .ret = TypedVal.undef() };
             }
@@ -384,7 +482,7 @@ pub fn execObjectOp(
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-vector");
                 return .{ .ret = TypedVal.undef() };
             };
-            if (obj.kind != .array_backing) {
+            if (obj.isCompact() or obj.kind != .array_backing) {
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-vector");
                 return .{ .ret = TypedVal.undef() };
             }
@@ -403,7 +501,7 @@ pub fn execObjectOp(
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-span");
                 return .{ .ret = TypedVal.undef() };
             };
-            if (arr_obj.kind != .array_backing) {
+            if (arr_obj.isCompact() or arr_obj.kind != .array_backing) {
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-span");
                 return .{ .ret = TypedVal.undef() };
             }
@@ -453,7 +551,7 @@ pub fn execObjectOp(
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-span");
                 return .{ .ret = TypedVal.undef() };
             };
-            if (sp_obj.kind != .span_obj) {
+            if (sp_obj.isCompact() or sp_obj.kind != .span_obj) {
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-span");
                 return .{ .ret = TypedVal.undef() };
             }
@@ -491,7 +589,7 @@ pub fn execObjectOp(
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-vector");
                 return .{ .ret = TypedVal.undef() };
             };
-            if (obj.kind != .array_backing) {
+            if (obj.isCompact() or obj.kind != .array_backing) {
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-vector");
                 return .{ .ret = TypedVal.undef() };
             }
@@ -518,16 +616,16 @@ pub fn execObjectOp(
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-references");
                 return .{ .ret = TypedVal.undef() };
             };
-            frame.writeI32(ins.dst, @intCast(@as(u32, @truncate(obj.type_id))));
+            frame.writeI32(ins.dst, @intCast(@as(u32, @truncate(obj.getTypeId()))));
         },
         .mark_uninit => {
             if (frame.getManagedObj(ins.a)) |obj| {
-                if (obj.scalars.len > 0) obj.scalars[0] |= 1;
+                if (!obj.isCompact() and obj.scalars.len > 0) obj.scalars[0] |= 1;
             }
         },
         .mark_init => {
             if (frame.getManagedObj(ins.a)) |obj| {
-                if (obj.scalars.len > 0) obj.scalars[0] &= ~@as(u64, 1);
+                if (!obj.isCompact() and obj.scalars.len > 0) obj.scalars[0] &= ~@as(u64, 1);
             }
         },
         .check_init => {
@@ -535,7 +633,7 @@ pub fn execObjectOp(
                 self.trapAt(tctx, 0, 1, "r01-t-tdz", "r01-references");
                 return .{ .ret = TypedVal.undef() };
             };
-            if (obj.scalars.len > 0 and (obj.scalars[0] & 1) != 0) {
+            if (!obj.isCompact() and obj.scalars.len > 0 and (obj.scalars[0] & 1) != 0) {
                 self.trapAt(tctx, 0, 1, "r01-t-tdz", "r01-references");
                 return .{ .ret = TypedVal.undef() };
             }

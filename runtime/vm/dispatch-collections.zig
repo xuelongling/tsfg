@@ -145,7 +145,7 @@ pub fn execCollectionOp(
                 return .{ .ret = TypedVal.undef() };
             };
             const arr_obj = if (ins.imm32 == 1) blk: {
-                if (c_tag != .set or c_slot.?.kind != .set_obj) {
+                if (c_tag != .set or c_slot.?.isCompact() or c_slot.?.kind != .set_obj) {
                     self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
                     return .{ .ret = TypedVal.undef() };
                 }
@@ -158,7 +158,7 @@ pub fn execCollectionOp(
                     return .{ .ret = TypedVal.undef() };
                 };
             } else blk: {
-                if (c_tag != .map or c_slot.?.kind != .map_obj) {
+                if (c_tag != .map or c_slot.?.isCompact() or c_slot.?.kind != .map_obj) {
                     self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
                     return .{ .ret = TypedVal.undef() };
                 }
@@ -227,7 +227,7 @@ pub fn execCollectionOp(
                 (frame.getManagedObjWithTag(ins.a, .set) != null)
             else blk: {
                 const obj = frame.getManagedObjWithTag(ins.a, .ref) orelse break :blk false;
-                break :blk obj.type_id == @as(u32, @bitCast(ins.imm32));
+                break :blk obj.getTypeId() == @as(u32, @bitCast(ins.imm32));
             };
             frame.writeBool(ins.dst, is_inst);
         },
@@ -252,7 +252,7 @@ pub fn execCollectionOp(
                 var cur = env_obj;
                 var d: u16 = 0;
                 while (d < ins.b) : (d += 1) {
-                    if (cur.kind != .closure_env or cur.edges.len == 0) {
+                    if (cur.isCompact() or cur.kind != .closure_env or cur.edges.len == 0) {
                         self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-closures");
                         return .{ .ret = TypedVal.undef() };
                     }
@@ -261,7 +261,7 @@ pub fn execCollectionOp(
                         return .{ .ret = TypedVal.undef() };
                     };
                 }
-                if (cur.kind != .closure_env) {
+                if (cur.isCompact() or cur.kind != .closure_env) {
                     self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-closures");
                     return .{ .ret = TypedVal.undef() };
                 }
@@ -302,7 +302,7 @@ pub fn execCollectionOp(
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
                 return .{ .ret = TypedVal.undef() };
             };
-            if (m_obj.kind != .map_obj) {
+            if (m_obj.isCompact() or m_obj.kind != .map_obj) {
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
                 return .{ .ret = TypedVal.undef() };
             }
@@ -317,7 +317,7 @@ pub fn execCollectionOp(
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
                 return .{ .ret = TypedVal.undef() };
             };
-            if (m_obj.kind != .map_obj) {
+            if (m_obj.isCompact() or m_obj.kind != .map_obj) {
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
                 return .{ .ret = TypedVal.undef() };
             }
@@ -337,7 +337,7 @@ pub fn execCollectionOp(
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
                 return .{ .ret = TypedVal.undef() };
             };
-            if (m_obj.kind != .map_obj) {
+            if (m_obj.isCompact() or m_obj.kind != .map_obj) {
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
                 return .{ .ret = TypedVal.undef() };
             }
@@ -349,7 +349,7 @@ pub fn execCollectionOp(
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
                 return .{ .ret = TypedVal.undef() };
             };
-            if (m_obj.kind != .map_obj) {
+            if (m_obj.isCompact() or m_obj.kind != .map_obj) {
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
                 return .{ .ret = TypedVal.undef() };
             }
@@ -368,7 +368,7 @@ pub fn execCollectionOp(
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
                 return .{ .ret = TypedVal.undef() };
             };
-            if (m_obj.kind != .map_obj) {
+            if (m_obj.isCompact() or m_obj.kind != .map_obj) {
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
                 return .{ .ret = TypedVal.undef() };
             }
@@ -400,7 +400,7 @@ pub fn execCollectionOp(
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
                 return .{ .ret = TypedVal.undef() };
             };
-            if (s_obj.kind != .set_obj) {
+            if (s_obj.isCompact() or s_obj.kind != .set_obj) {
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
                 return .{ .ret = TypedVal.undef() };
             }
@@ -420,7 +420,7 @@ pub fn execCollectionOp(
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
                 return .{ .ret = TypedVal.undef() };
             };
-            if (s_obj.kind != .set_obj) {
+            if (s_obj.isCompact() or s_obj.kind != .set_obj) {
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
                 return .{ .ret = TypedVal.undef() };
             }
@@ -432,7 +432,7 @@ pub fn execCollectionOp(
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
                 return .{ .ret = TypedVal.undef() };
             };
-            if (s_obj.kind != .set_obj) {
+            if (s_obj.isCompact() or s_obj.kind != .set_obj) {
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
                 return .{ .ret = TypedVal.undef() };
             }
@@ -451,7 +451,7 @@ pub fn execCollectionOp(
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
                 return .{ .ret = TypedVal.undef() };
             };
-            if (s_obj.kind != .set_obj) {
+            if (s_obj.isCompact() or s_obj.kind != .set_obj) {
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
                 return .{ .ret = TypedVal.undef() };
             }

@@ -389,6 +389,13 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
         .raw_tbc_bytes = bytes.len,
     };
 
+    const fn_targets = allocator.alloc([]bool, fn_count) catch return error.OutOfMemory;
+    var parsed_targets: usize = 0;
+    defer {
+        for (fn_targets[0..parsed_targets]) |t| allocator.free(t);
+        allocator.free(fn_targets);
+    }
+
     for (0..fn_count) |fi| {
         const fid = try cur.readBytes32();
         for (functions[0..fi]) |prev| {
@@ -487,7 +494,7 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
 
         // Track jump & handler boundaries for superinstruction safety
         const is_target = allocator.alloc(bool, op_count) catch return error.OutOfMemory;
-        defer allocator.free(is_target);
+        errdefer if (parsed_targets == fi) allocator.free(is_target);
         @memset(is_target, false);
         is_target[0] = true;
         for (handlers) |h| {
@@ -892,12 +899,8 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
         // Sound fuel-stripped CFG cycle check (rejects ANY cycle without loop fuel!)
         try verifyFuelStrippedCfgAcyclic(allocator, unfused, handlers);
 
-        // Build post-verification immutable 16-byte aligned predecoded hot streams,
-        // cold diagnostic side table, and branch-target/liveness-safe superinstructions.
+        // Split polymorphic scalar webs before module-wide CompactObj8 inference & predecode.
         try predecode.regtypes.splitPolymorphicScalarWebs(allocator, unfused, handlers, param_count, &reg_count, ref_reg_mask);
-        var predecoded_fn = try predecode.buildPredecodedFunctionFull(allocator, unfused, spans, handlers, is_target, ref_reg_mask, param_count, type_table);
-        errdefer predecoded_fn.deinit(allocator);
-        mod_predecode_stats.addFunctionStats(predecoded_fn.stats);
 
         functions[fi] = .{
             .function_id = fid,
@@ -910,11 +913,13 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
             .effect_hash = effect_hash,
             .capture_layout_hash = capture_layout_hash,
             .unfused_ops = unfused,
-            .predecoded = predecoded_fn,
+            .predecoded = .{},
             .cold_spans = spans,
             .handlers = handlers,
-            .fused_count = predecoded_fn.stats.superinstructions_fused,
+            .fused_count = 0,
         };
+        fn_targets[fi] = is_target;
+        parsed_targets += 1;
         parsed_fns += 1;
     }
 
@@ -997,6 +1002,34 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
         }
     }
 
+    // Module-wide CompactObj8 layout & field-tag inference (Pitfall D)
+    var compact_tbl = try predecode.inferAndBuildCompactClasses(allocator, type_table, global_count, functions);
+    errdefer compact_tbl.deinit(allocator);
+
+    // Build post-verification predecoded hot/cold streams using inferred CompactObj8 layouts.
+    for (functions, 0..) |*f, fi| {
+        const site_tids: []const u16 = if (fi < compact_tbl.site_tids.len) compact_tbl.site_tids[fi] else &.{};
+        var predecoded_fn = try predecode.buildPredecodedFunctionWithCompact(
+            allocator,
+            f.unfused_ops,
+            f.cold_spans,
+            f.handlers,
+            fn_targets[fi],
+            f.ref_reg_mask,
+            f.param_count,
+            type_table,
+            compact_tbl.descs,
+            compact_tbl.idx_by_tid,
+            site_tids,
+        );
+        errdefer predecoded_fn.deinit(allocator);
+        mod_predecode_stats.addFunctionStats(predecoded_fn.stats);
+        f.predecoded = predecoded_fn;
+        f.fused_count = predecoded_fn.stats.superinstructions_fused;
+    }
+    compact_tbl.deinitSiteTids(allocator);
+    predecode.finalizeInst8CrossFnHints(functions);
+
     const raw_copy = allocator.dupe(u8, bytes) catch return error.OutOfMemory;
     return .{
         .allocator = allocator,
@@ -1010,6 +1043,8 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
         .const_pool_f64 = f64_pool,
         .const_pool_str = str_pool,
         .type_table = type_table,
+        .compact_descs = compact_tbl.descs,
+        .compact_desc_idx_by_tid = compact_tbl.idx_by_tid,
         .debug_files = debug_files,
         .functions = functions,
         .raw_bytes = raw_copy,

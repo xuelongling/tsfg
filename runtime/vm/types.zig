@@ -151,7 +151,7 @@ pub const TypedVal = struct {
         return .{ .tag = .f64, .payload = bits };
     }
     pub fn fromManaged(tag: ValTag, obj: *gc_mod.GcObject) TypedVal {
-        return .{ .tag = tag, .payload = obj.id, .obj_ptr = obj };
+        return .{ .tag = tag, .payload = obj.getExistingStableId(), .obj_ptr = obj };
     }
     pub fn fromObj(obj: *gc_mod.GcObject) TypedVal {
         return fromManaged(.ref, obj);
@@ -179,7 +179,7 @@ pub const TypedVal = struct {
             return .{
                 .tag = @intFromEnum(self.tag),
                 .flags = 0,
-                .aux = if (self.obj_ptr) |p| p.aux_u32 else 0,
+                .aux = if (self.obj_ptr) |p| (if (p.isCompact()) 0 else p.aux_u32) else 0,
                 .payload = if (self.obj_ptr) |p| @intFromPtr(p) else 0,
             };
         }
@@ -196,7 +196,7 @@ pub const TypedVal = struct {
             const p = v.asGcPtr();
             return .{
                 .tag = t,
-                .payload = if (p) |o| o.id else 0,
+                .payload = if (p) |o| o.getExistingStableId() else 0,
                 .obj_ptr = p,
             };
         }

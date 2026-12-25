@@ -65,8 +65,179 @@ pub const OP_ARRAY_SET_IC: u8 = 253;
 pub const OP_SUPER_SPAN_GET_CONST_IC: u8 = 254;
 pub const OP_SUPER_SPAN_GET_ADD_IC: u8 = 255;
 
-/// Flag in `PredecodedInst.extra` for `call_direct` / `call_method` when zero-copy window overlap is proven safe.
+/// Flag in `PredecodedInst.extra` for `call_direct` / `call_method` / `call_hot` when zero-copy window overlap is proven safe.
 pub const CALL_FLAG_OVERLAP_OK: u32 = 1;
+/// Bit 30 in `Inst8.imm32` for `call_direct` / `call_method` / `call_hot` / `OP_CALL_INTRA_SCALAR_FAST` (zero `side16` load).
+pub const CALL_IMM_OVERLAP_BIT: u32 = 1 << 30;
+pub const CALL_IMM_TARGET_MASK: u32 = 0x3FFF_FFFF;
+
+// Wave V1 internal `Inst8.op` multiplexing & `CompactObj8` / ultra-light call opcodes
+// (used ONLY inside `inst8_stream`; `side16_base[pc].op` retains the original canonical `Op`).
+pub const OP_COLD_SIDECAR: u8 = 212;
+pub const OP_NEW_COMPACT8_FAST: u8 = 126;
+pub const OP_CLONE_COMPACT8_FAST: u8 = 127;
+pub const OP_FIELD_GET_COMPACT_SCALAR: u8 = 128;
+pub const OP_FIELD_GET_COMPACT_REF: u8 = 129;
+pub const OP_FIELD_SET_COMPACT_SCALAR: u8 = 130;
+pub const OP_FIELD_SET_COMPACT_REF: u8 = 131;
+pub const OP_CALL_INTRA_SCALAR_FAST: u8 = 132;
+
+/// Single source of truth for dedicated `DISPATCH_TABLE` hot leaf handlers in `Inst8.op` space.
+/// All non-hot opcodes are rewritten to `OP_COLD_SIDECAR` (212) inside `inst8_stream`, keeping
+/// `side16_base[pc].op` intact and unlocking 60+ `u8` slots for specialized hot handlers.
+pub fn isHotInst8Opcode(comptime opc: u8) bool {
+    return switch (opc) {
+        OP_SUPER_FOR_INC_IMM_BACKEDGE_SS,
+        OP_SUPER_ARITH2_SS,
+        OP_SUPER_FOR_INC1_LT_I32_SS,
+        OP_CONST_I32_SS,
+        OP_CONST_U32_SS,
+        OP_CONST_BOOL_SS,
+        OP_CONST_F32_SS,
+        OP_CONST_F64_SS,
+        OP_MOV_SS,
+        OP_ADD_I32_SS,
+        OP_SUB_I32_SS,
+        OP_MUL_I32_SS,
+        OP_NEG_I32_SS,
+        OP_LT_I32_SS,
+        OP_LE_I32_SS,
+        OP_GT_I32_SS,
+        OP_GE_I32_SS,
+        OP_ADD_F32_SS,
+        OP_SUB_F32_SS,
+        OP_MUL_F32_SS,
+        OP_DIV_F32_SS,
+        OP_ADD_F64_SS,
+        OP_SUB_F64_SS,
+        OP_MUL_F64_SS,
+        OP_DIV_F64_SS,
+        OP_NEG_F64_SS,
+        OP_LT_F64_SS,
+        OP_LE_F64_SS,
+        OP_GT_F64_SS,
+        OP_GE_F64_SS,
+        OP_BOOL_NOT_SS,
+        OP_BIT_AND_I32_SS,
+        OP_BIT_OR_I32_SS,
+        OP_BIT_XOR_I32_SS,
+        OP_SHL_I32_SS,
+        OP_SHR_I32_SS,
+        OP_USHR_I32_SS,
+        OP_SUPER_ADD_I32_IMM_SS,
+        OP_SUPER_SUB_MUL_I32_IMM_SS,
+        OP_SUPER_LOCAL_ARITH_MOV_SS,
+        OP_SUPER_FOR_INC_LT_BACKEDGE_SS,
+        OP_MACRO_ARITH_I32_SS,
+        OP_ARRAY_GET_IC,
+        OP_ARRAY_SET_IC,
+        OP_SUPER_SPAN_GET_CONST_IC,
+        OP_SUPER_SPAN_GET_ADD_IC,
+        OP_NEW_COMPACT8_FAST,
+        OP_CLONE_COMPACT8_FAST,
+        OP_FIELD_GET_COMPACT_SCALAR,
+        OP_FIELD_GET_COMPACT_REF,
+        OP_FIELD_SET_COMPACT_SCALAR,
+        OP_FIELD_SET_COMPACT_REF,
+        OP_CALL_INTRA_SCALAR_FAST,
+        @intFromEnum(Op.nop),
+        @intFromEnum(Op.fuel),
+        @intFromEnum(Op.const_i32),
+        @intFromEnum(Op.const_u32),
+        @intFromEnum(Op.const_bool),
+        @intFromEnum(Op.const_undef),
+        @intFromEnum(Op.const_null),
+        @intFromEnum(Op.const_f64),
+        @intFromEnum(Op.mov),
+        @intFromEnum(Op.assert_non_null),
+        @intFromEnum(Op.add_i32),
+        @intFromEnum(Op.sub_i32),
+        @intFromEnum(Op.mul_i32),
+        @intFromEnum(Op.lt_i32),
+        @intFromEnum(Op.le_i32),
+        @intFromEnum(Op.gt_i32),
+        @intFromEnum(Op.ge_i32),
+        @intFromEnum(Op.bool_not),
+        @intFromEnum(Op.strict_eq),
+        @intFromEnum(Op.br),
+        @intFromEnum(Op.cond_br),
+        @intFromEnum(Op.ret),
+        @intFromEnum(Op.field_get),
+        @intFromEnum(Op.field_set),
+        @intFromEnum(Op.mark_init),
+        @intFromEnum(Op.array_len),
+        @intFromEnum(Op.scratch_span_get),
+        @intFromEnum(Op.scratch_span_set),
+        @intFromEnum(Op.str_char_code_at),
+        @intFromEnum(Op.str_view_byte_at),
+        @intFromEnum(Op.super_field_get_ic_arith),
+        @intFromEnum(Op.super_field_inc_ic),
+        @intFromEnum(Op.global_get),
+        @intFromEnum(Op.global_set),
+        @intFromEnum(Op.call_direct),
+        @intFromEnum(Op.call_method),
+        @intFromEnum(Op.call_vtable),
+        @intFromEnum(Op.super_add_i32_imm),
+        @intFromEnum(Op.super_inc_local_i32),
+        @intFromEnum(Op.super_sub_mul_i32_imm),
+        @intFromEnum(Op.super_local_arith_mov),
+        @intFromEnum(Op.super_br_if_lt_i32),
+        @intFromEnum(Op.super_br_if_cmp_i32),
+        @intFromEnum(Op.super_fuel_br_if_cmp),
+        @intFromEnum(Op.guard_fn_id),
+        @intFromEnum(Op.guard_shape),
+        @intFromEnum(Op.call_hot),
+        @intFromEnum(Op.const_f32),
+        @intFromEnum(Op.add_f64),
+        @intFromEnum(Op.sub_f64),
+        @intFromEnum(Op.mul_f64),
+        @intFromEnum(Op.div_f64),
+        @intFromEnum(Op.neg_f64),
+        @intFromEnum(Op.lt_f64),
+        @intFromEnum(Op.le_f64),
+        @intFromEnum(Op.gt_f64),
+        @intFromEnum(Op.ge_f64),
+        @intFromEnum(Op.add_f32),
+        @intFromEnum(Op.sub_f32),
+        @intFromEnum(Op.mul_f32),
+        @intFromEnum(Op.div_f32),
+        @intFromEnum(Op.lt_u32),
+        @intFromEnum(Op.le_u32),
+        @intFromEnum(Op.gt_u32),
+        @intFromEnum(Op.ge_u32),
+        @intFromEnum(Op.int_wrap),
+        @intFromEnum(Op.conv_scalar),
+        @intFromEnum(Op.array_push),
+        @intFromEnum(Op.super_br_if_eq_imm),
+        @intFromEnum(Op.super_for_inc_imm_backedge),
+        @intFromEnum(Op.super_for_inc_lt_backedge),
+        @intFromEnum(Op.macro_branch_loop),
+        @intFromEnum(Op.macro_arith_i32),
+        @intFromEnum(Op.macro_arith_f32),
+        @intFromEnum(Op.macro_arith_f64),
+        @intFromEnum(Op.macro_vec_math),
+        @intFromEnum(Op.macro_field_ic),
+        @intFromEnum(Op.macro_array_span),
+        @intFromEnum(Op.vec_op),
+        @intFromEnum(Op.vec_field_get),
+        @intFromEnum(Op.math_unary),
+        @intFromEnum(Op.math_binary),
+        @intFromEnum(Op.map_get),
+        => true,
+        else => false,
+    };
+}
+
+pub const HOT_INST8_OPCODE_LUT: [256]bool = blk: {
+    @setEvalBranchQuota(100_000);
+    var lut: [256]bool = [_]bool{false} ** 256;
+    for (0..256) |i| lut[i] = isHotInst8Opcode(@intCast(i));
+    break :blk lut;
+};
+
+pub inline fn isHotInst8OpcodeRuntime(opc: u8) bool {
+    return HOT_INST8_OPCODE_LUT[opc];
+}
 
 /// Precomputed `ObjectKind` hint in `PredecodedInst.extra` for `Op.new_obj` (0 = unknown, 1 = class_instance, 2 = value_box).
 pub const NEW_OBJ_EXTRA_CLASS: u32 = 1;

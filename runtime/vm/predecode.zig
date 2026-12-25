@@ -5,8 +5,55 @@
 //! trap-budget metadata, with exact load-time memory accounting.
 const std = @import("std");
 const bc = @import("../tsfg-bytecode.zig");
+const gc_mod = @import("../gen-gc.zig");
 const super_mod = @import("superinstructions.zig");
 pub const regtypes = @import("predecode-regtypes.zig");
+
+pub const NO_COMPACT_DESC: u32 = 0xFFFF_FFFF;
+
+pub const VmFieldSlotMap = extern struct {
+    word_offset: u8, // 1 .. (num_scalars + num_edges)
+    is_edge: u8, // 0 = scalar slot (1..num_scalars), 1 = managed ref slot (1+num_scalars..)
+    static_tag: bc.ValTag,
+    reserved: u8 = 0,
+};
+
+pub const VmCompactClassDesc = struct {
+    eligible: bool = false,
+    is_value_box: bool = false,
+    type_id16: u16 = 0,
+    num_scalars: u8 = 0,
+    num_edges: u8 = 0,
+    shape: u8 = 0,
+    alloc_bytes: u8 = 0, // @max(16, 8 + (num_scalars + num_edges) * 8)
+    header_word: u64 = 0, // type_id16 | (flags << 16) | (shape << 24) | (HI32_TAG_BITS << 32)
+    fields: []const VmFieldSlotMap = &.{},
+};
+
+pub const CompactClassTable = struct {
+    descs: []VmCompactClassDesc = &.{},
+    idx_by_tid: []u32 = &.{},
+    /// Temporary per-function, per-unfused-pc inferred receiver `type_id16` (0 = unknown/ineligible).
+    site_tids: [][]u16 = &.{},
+
+    pub fn deinitSiteTids(self: *CompactClassTable, allocator: std.mem.Allocator) void {
+        for (self.site_tids) |s| {
+            if (s.len > 0) allocator.free(s);
+        }
+        if (self.site_tids.len > 0) allocator.free(self.site_tids);
+        self.site_tids = &.{};
+    }
+
+    pub fn deinit(self: *CompactClassTable, allocator: std.mem.Allocator) void {
+        self.deinitSiteTids(allocator);
+        for (self.descs) |d| {
+            if (d.fields.len > 0) allocator.free(d.fields);
+        }
+        if (self.descs.len > 0) allocator.free(self.descs);
+        if (self.idx_by_tid.len > 0) allocator.free(self.idx_by_tid);
+        self.* = .{};
+    }
+};
 
 /// Sentinel `u8` register encoding in `Inst8` corresponding to `0xFFFF` ("no register").
 pub const NO_REG8: u8 = 0xFF;
@@ -533,6 +580,22 @@ pub fn buildPredecodedFunctionFull(
     param_count: u16,
     type_table: []const bc.TypeEntry,
 ) bc.VerifyError!PredecodedFunction {
+    return buildPredecodedFunctionWithCompact(allocator, unfused_decoded, cold_spans, handlers, is_target, ref_reg_mask, param_count, type_table, &.{}, &.{}, &.{});
+}
+
+pub fn buildPredecodedFunctionWithCompact(
+    allocator: std.mem.Allocator,
+    unfused_decoded: []const bc.DecodedOp,
+    cold_spans: []const bc.SourceSpan,
+    handlers: []const bc.ExceptionHandler,
+    is_target: []const bool,
+    ref_reg_mask: u64,
+    param_count: u16,
+    type_table: []const bc.TypeEntry,
+    compact_descs: []const VmCompactClassDesc,
+    compact_idx_by_tid: []const u32,
+    fn_site_tids: []const u16,
+) bc.VerifyError!PredecodedFunction {
     const n = unfused_decoded.len;
     const unfused_buf = allocator.alignedAlloc(PredecodedInst, .@"16", n) catch return error.OutOfMemory;
     errdefer allocator.free(unfused_buf);
@@ -605,12 +668,100 @@ pub fn buildPredecodedFunctionFull(
         const alloc_len = if (fused_res.has_sentinel) f_len + 1 else f_len;
         const inst8_buf = allocator.alignedAlloc(Inst8, .@"16", alloc_len) catch return error.OutOfMemory;
         for (fused_res.fused_stream, 0..) |ins, i| {
+            const orig_pc: usize = if (i < fused_res.fused_meta.len) fused_res.fused_meta[i].orig_pc else i;
+            const dst8: u8 = if (ins.dst == 0xFFFF) NO_REG8 else @truncate(ins.dst);
+            const a8: u8 = if (ins.a == 0xFFFF) NO_REG8 else @truncate(ins.a);
+            const b8: u8 = if (ins.b == 0xFFFF) NO_REG8 else @truncate(ins.b);
+            var out_op: u8 = if (ins.op >= regtypes.OP_NEW_COMPACT8_FAST and ins.op <= regtypes.OP_CALL_INTRA_SCALAR_FAST)
+                regtypes.OP_COLD_SIDECAR
+            else if (regtypes.isHotInst8OpcodeRuntime(ins.op))
+                ins.op
+            else
+                regtypes.OP_COLD_SIDECAR;
+            var out_b: u8 = b8;
+            var out_imm32: i32 = ins.imm32;
+
+            switch (ins.op) {
+                @intFromEnum(bc.Op.call_direct),
+                @intFromEnum(bc.Op.call_method),
+                @intFromEnum(bc.Op.call_hot),
+                => {
+                    if (ins.imm32 >= 0 and @as(u32, @intCast(ins.imm32)) <= regtypes.CALL_IMM_TARGET_MASK) {
+                        const imm_u: u32 = @as(u32, @intCast(ins.imm32)) |
+                            (if ((ins.extra & regtypes.CALL_FLAG_OVERLAP_OK) != 0) regtypes.CALL_IMM_OVERLAP_BIT else 0);
+                        out_imm32 = @bitCast(imm_u);
+                    }
+                },
+                @intFromEnum(bc.Op.new_obj) => {
+                    if (ins.imm32 > 0) {
+                        const tid_u: u32 = @intCast(ins.imm32);
+                        if (tid_u < compact_idx_by_tid.len) {
+                            const didx = compact_idx_by_tid[tid_u];
+                            if (didx != NO_COMPACT_DESC and didx < compact_descs.len and compact_descs[didx].eligible) {
+                                out_op = regtypes.OP_NEW_COMPACT8_FAST;
+                                out_imm32 = @intCast(didx);
+                            }
+                        }
+                    }
+                },
+                @intFromEnum(bc.Op.clone_obj) => {
+                    if (orig_pc < fn_site_tids.len) {
+                        const tid16 = fn_site_tids[orig_pc];
+                        if (tid16 != 0 and tid16 < compact_idx_by_tid.len) {
+                            const didx = compact_idx_by_tid[tid16];
+                            if (didx != NO_COMPACT_DESC and didx < compact_descs.len and compact_descs[didx].eligible) {
+                                out_op = regtypes.OP_CLONE_COMPACT8_FAST;
+                                out_imm32 = @intCast(didx);
+                            }
+                        }
+                    }
+                },
+                @intFromEnum(bc.Op.field_get) => {
+                    if (orig_pc < fn_site_tids.len) {
+                        const tid16 = fn_site_tids[orig_pc];
+                        if (tid16 != 0 and tid16 < compact_idx_by_tid.len) {
+                            const didx = compact_idx_by_tid[tid16];
+                            if (didx != NO_COMPACT_DESC and didx < compact_descs.len) {
+                                const desc = &compact_descs[didx];
+                                if (desc.eligible and ins.b < desc.fields.len) {
+                                    const fm = desc.fields[ins.b];
+                                    const dst_is_ss: u32 = if (fm.is_edge == 0 and ins.dst < reg_types.entry_tags.len and reg_types.is_static_scalar.isSet(ins.dst)) (1 << 24) else 0;
+                                    out_op = if (fm.is_edge == 0) regtypes.OP_FIELD_GET_COMPACT_SCALAR else regtypes.OP_FIELD_GET_COMPACT_REF;
+                                    out_b = fm.word_offset;
+                                    const packed_u: u32 = @as(u32, desc.type_id16) | (@as(u32, @intFromEnum(fm.static_tag)) << 16) | dst_is_ss;
+                                    out_imm32 = @bitCast(packed_u);
+                                }
+                            }
+                        }
+                    }
+                },
+                @intFromEnum(bc.Op.field_set) => {
+                    if (orig_pc < fn_site_tids.len) {
+                        const tid16 = fn_site_tids[orig_pc];
+                        if (tid16 != 0 and tid16 < compact_idx_by_tid.len) {
+                            const didx = compact_idx_by_tid[tid16];
+                            if (didx != NO_COMPACT_DESC and didx < compact_descs.len) {
+                                const desc = &compact_descs[didx];
+                                if (desc.eligible and ins.b < desc.fields.len) {
+                                    const fm = desc.fields[ins.b];
+                                    out_op = if (fm.is_edge == 0) regtypes.OP_FIELD_SET_COMPACT_SCALAR else regtypes.OP_FIELD_SET_COMPACT_REF;
+                                    out_b = fm.word_offset;
+                                    const packed_u: u32 = @as(u32, desc.type_id16) | (@as(u32, @intFromEnum(fm.static_tag)) << 16);
+                                    out_imm32 = @bitCast(packed_u);
+                                }
+                            }
+                        }
+                    }
+                },
+                else => {},
+            }
+
             inst8_buf[i] = .{
-                .op = ins.op,
-                .dst = if (ins.dst == 0xFFFF) NO_REG8 else @truncate(ins.dst),
-                .a = if (ins.a == 0xFFFF) NO_REG8 else @truncate(ins.a),
-                .b = if (ins.b == 0xFFFF) NO_REG8 else @truncate(ins.b),
-                .imm32 = ins.imm32,
+                .op = out_op,
+                .dst = dst8,
+                .a = a8,
+                .b = out_b,
+                .imm32 = out_imm32,
             };
         }
         if (fused_res.has_sentinel) {
@@ -1471,6 +1622,1140 @@ pub fn emitVmOptGoalsJsonAlloc(allocator: std.mem.Allocator, mod: *const bc.Veri
     try out.appendSlice(allocator, fn_entries.items);
     try out.appendSlice(allocator, "]}\n");
     return out.toOwnedSlice(allocator);
+}
+
+/// Sound module-wide fixed-point class-field layout & `ValTag` inference pass for `CompactObj8`
+/// (Pitfall D). Infers per-type field tags, tracks `TidSet` (64-type exact bitmask or single-tid),
+/// container element tags (`array_new`/`array_set`/`array_push`/`map_new`/`map_set`), globals,
+/// inter-procedural calls/returns (`r0 = this` for ctors & vtable methods), escape-gated wildcard
+/// writes, and must-init proof so scalar fields can never be read as `.undefined` before init.
+pub fn inferAndBuildCompactClasses(
+    allocator: std.mem.Allocator,
+    type_table: []const bc.TypeEntry,
+    global_count: u16,
+    functions: []const bc.VerifiedFunction,
+) bc.VerifyError!CompactClassTable {
+    const num_types = type_table.len;
+    if (num_types == 0 or functions.len == 0) return .{};
+
+    var max_tid: u32 = 0;
+    for (type_table) |te| {
+        if (te.numeric_type_id <= 0xFFFF and te.numeric_type_id > max_tid) {
+            max_tid = te.numeric_type_id;
+        }
+    }
+    if (max_tid == 0) return .{};
+
+    const MAX_TRACKED_TYPES_MASK: usize = 64;
+    const use_mask = num_types <= MAX_TRACKED_TYPES_MASK;
+
+    const TidSet = struct {
+        kind: u8 = 0, // 0 = empty, 1 = set (mask or one), 2 = many
+        one: u16 = 0,
+        mask: u64 = 0,
+
+        fn eql(self: @This(), other: @This()) bool {
+            return self.kind == other.kind and self.one == other.one and self.mask == other.mask;
+        }
+        fn join(self: @This(), other: @This(), mask_mode: bool) @This() {
+            if (other.kind == 0) return self;
+            if (self.kind == 0) return other;
+            if (self.kind == 2 or other.kind == 2) return .{ .kind = 2 };
+            if (mask_mode) {
+                return .{ .kind = 1, .mask = self.mask | other.mask };
+            }
+            if (self.one == other.one) return self;
+            return .{ .kind = 2 };
+        }
+        fn single(ti: usize, mask_mode: bool) @This() {
+            return if (mask_mode)
+                .{ .kind = 1, .mask = (@as(u64, 1) << @intCast(ti)) }
+            else
+                .{ .kind = 1, .one = @intCast(ti) };
+        }
+        fn exactOne(self: @This(), mask_mode: bool) ?usize {
+            if (self.kind != 1) return null;
+            if (mask_mode) {
+                if (@popCount(self.mask) != 1) return null;
+                return @ctz(self.mask);
+            }
+            return self.one;
+        }
+    };
+
+    const AbsTag = enum(u8) {
+        bottom = 0,
+        bool = 1,
+        i32 = 2,
+        u32 = 3,
+        i64 = 4,
+        u64 = 5,
+        f32 = 6,
+        f64 = 7,
+        vec2f = 8,
+        ref = 9,
+        closure = 10,
+        array = 11,
+        span = 12,
+        string = 13,
+        map = 14,
+        set = 15,
+        conflict = 16,
+
+        fn isScalar(self: @This()) bool {
+            return switch (self) {
+                .bool, .i32, .u32, .i64, .u64, .f32, .f64, .vec2f => true,
+                else => false,
+            };
+        }
+        fn isManagedRef(self: @This()) bool {
+            return switch (self) {
+                .ref, .closure, .array, .span, .string, .map, .set => true,
+                else => false,
+            };
+        }
+        fn toValTag(self: @This()) bc.ValTag {
+            return switch (self) {
+                .bool => .bool,
+                .i32 => .i32,
+                .u32 => .u32,
+                .i64 => .i64,
+                .u64 => .u64,
+                .f32 => .f32,
+                .f64 => .f64,
+                .vec2f => .vec2f,
+                .ref => .ref,
+                .closure => .closure,
+                .array => .array,
+                .span => .span,
+                .string => .string,
+                .map => .map,
+                .set => .set,
+                else => .@"undefined",
+            };
+        }
+    };
+
+    const NO_SITE: u16 = 0xFFFF;
+    const MANY_SITE: u16 = 0xFFFE;
+    const MAX_SITES: usize = 512;
+
+    const AbsVal = struct {
+        tag: AbsTag = .bottom,
+        has_null: bool = false,
+        has_undef: bool = false,
+        site: u16 = NO_SITE,
+        tid: TidSet = .{},
+
+        fn eql(self: @This(), other: @This()) bool {
+            return self.tag == other.tag and self.has_null == other.has_null and
+                self.has_undef == other.has_undef and self.site == other.site and
+                self.tid.eql(other.tid);
+        }
+        fn joinSite(a: u16, b: u16) u16 {
+            if (a == NO_SITE) return b;
+            if (b == NO_SITE) return a;
+            if (a == b) return a;
+            return MANY_SITE;
+        }
+        fn join(self: @This(), other: @This(), mask_mode: bool) @This() {
+            const next_tag: AbsTag = if (self.tag == .bottom)
+                other.tag
+            else if (other.tag == .bottom)
+                self.tag
+            else if (self.tag == other.tag)
+                self.tag
+            else
+                .conflict;
+            return .{
+                .tag = next_tag,
+                .has_null = self.has_null or other.has_null,
+                .has_undef = self.has_undef or other.has_undef,
+                .site = joinSite(self.site, other.site),
+                .tid = self.tid.join(other.tid, mask_mode),
+            };
+        }
+        fn unknownAll() @This() {
+            return .{ .tag = .conflict, .has_null = true, .has_undef = true, .site = MANY_SITE, .tid = .{ .kind = 2 } };
+        }
+    };
+
+    const packedKindToAbs = struct {
+        fn f(k: i32) AbsTag {
+            return switch (k) {
+                1, 5, 7 => .u32,
+                2, 4, 6 => .i32,
+                3 => .bool,
+                8 => .f32,
+                9 => .i64,
+                10 => .u64,
+                11 => .f64,
+                else => .bottom,
+            };
+        }
+    }.f;
+
+    const tid_to_tidx = allocator.alloc(u32, max_tid + 1) catch return error.OutOfMemory;
+    defer allocator.free(tid_to_tidx);
+    @memset(tid_to_tidx, NO_COMPACT_DESC);
+
+    const disqualified = allocator.alloc(bool, num_types) catch return error.OutOfMemory;
+    defer allocator.free(disqualified);
+    const escaped_to_many = allocator.alloc(bool, num_types) catch return error.OutOfMemory;
+    defer allocator.free(escaped_to_many);
+    const field_offsets = allocator.alloc(usize, num_types + 1) catch return error.OutOfMemory;
+    defer allocator.free(field_offsets);
+
+    var total_field_slots: usize = 0;
+    for (type_table, 0..) |te, ti| {
+        field_offsets[ti] = total_field_slots;
+        const tot = @as(usize, te.scalar_fields) + @as(usize, te.ref_fields);
+        const ok = te.numeric_type_id > 0 and te.numeric_type_id <= 0xFFFF and
+            te.scalar_fields <= 15 and te.ref_fields <= 15 and tot <= 30;
+        disqualified[ti] = !ok;
+        escaped_to_many[ti] = false;
+        if (ok) {
+            if (tid_to_tidx[te.numeric_type_id] == NO_COMPACT_DESC) {
+                tid_to_tidx[te.numeric_type_id] = @intCast(ti);
+            } else {
+                disqualified[ti] = true;
+            }
+            total_field_slots += tot;
+        }
+    }
+    field_offsets[num_types] = total_field_slots;
+
+    const field_abs = allocator.alloc(AbsVal, total_field_slots) catch return error.OutOfMemory;
+    defer allocator.free(field_abs);
+    for (field_abs) |*fa| fa.* = .{};
+
+    const field_maybe_uninit = allocator.alloc(bool, total_field_slots) catch return error.OutOfMemory;
+    defer allocator.free(field_maybe_uninit);
+    @memset(field_maybe_uninit, false);
+
+    var wildcard_writes: [32]AbsVal = [_]AbsVal{.{}} ** 32;
+    var wildcard_overflow = false;
+    var has_unknown_mark_uninit = false;
+    var has_unknown_new_obj_dyn = false;
+
+    const global_abs = allocator.alloc(AbsVal, global_count) catch return error.OutOfMemory;
+    defer allocator.free(global_abs);
+    for (global_abs) |*ga| ga.* = .{};
+
+    const fn_count = functions.len;
+    const fn_reg_base = allocator.alloc(usize, fn_count + 1) catch return error.OutOfMemory;
+    defer allocator.free(fn_reg_base);
+    var total_regs: usize = 0;
+    for (functions, 0..) |f, fi| {
+        fn_reg_base[fi] = total_regs;
+        total_regs += f.reg_count;
+    }
+    fn_reg_base[fn_count] = total_regs;
+
+    const reg_abs = allocator.alloc(AbsVal, total_regs) catch return error.OutOfMemory;
+    defer allocator.free(reg_abs);
+    for (reg_abs) |*ra| ra.* = .{};
+
+    const fn_ret_abs = allocator.alloc(AbsVal, fn_count) catch return error.OutOfMemory;
+    defer allocator.free(fn_ret_abs);
+    for (fn_ret_abs) |*ra| ra.* = .{};
+
+    const closure_escaped = allocator.alloc(bool, fn_count) catch return error.OutOfMemory;
+    defer allocator.free(closure_escaped);
+    @memset(closure_escaped, false);
+
+    // Assign container sites for `array_new` (kind 0 or 12) and `map_new`.
+    var next_site: usize = 0;
+    const fn_op_site_base = allocator.alloc(usize, fn_count + 1) catch return error.OutOfMemory;
+    defer allocator.free(fn_op_site_base);
+    var total_ops_all: usize = 0;
+    for (functions, 0..) |f, fi| {
+        fn_op_site_base[fi] = total_ops_all;
+        total_ops_all += f.unfused_ops.len;
+    }
+    fn_op_site_base[fn_count] = total_ops_all;
+
+    const op_site = allocator.alloc(u16, total_ops_all) catch return error.OutOfMemory;
+    defer allocator.free(op_site);
+    @memset(op_site, NO_SITE);
+
+    for (functions, 0..) |f, fi| {
+        if (f.is_exported) {
+            const base = fn_reg_base[fi];
+            for (0..f.param_count) |p| reg_abs[base + p] = AbsVal.unknownAll();
+        }
+        const ob = fn_op_site_base[fi];
+        for (f.unfused_ops, 0..) |ins, pc| {
+            const op_e: bc.Op = @enumFromInt(ins.op);
+            switch (op_e) {
+                .make_closure => if (ins.imm32 >= 0 and @as(usize, @intCast(ins.imm32)) < fn_count) {
+                    const cf: usize = @intCast(ins.imm32);
+                    closure_escaped[cf] = true;
+                    const cbase = fn_reg_base[cf];
+                    for (0..functions[cf].param_count) |p| reg_abs[cbase + p] = AbsVal.unknownAll();
+                },
+                .array_new => if (ins.imm32 <= 0 or ins.imm32 == 12) {
+                    if (next_site < MAX_SITES) {
+                        op_site[ob + pc] = @intCast(next_site);
+                        next_site += 1;
+                    } else {
+                        op_site[ob + pc] = MANY_SITE;
+                    }
+                },
+                .map_new => {
+                    if (next_site < MAX_SITES) {
+                        op_site[ob + pc] = @intCast(next_site);
+                        next_site += 1;
+                    } else {
+                        op_site[ob + pc] = MANY_SITE;
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+
+    const site_elems = allocator.alloc(AbsVal, next_site) catch return error.OutOfMemory;
+    defer allocator.free(site_elems);
+    for (site_elems) |*se| se.* = .{};
+
+    const site_escaped = allocator.alloc(bool, next_site) catch return error.OutOfMemory;
+    defer allocator.free(site_escaped);
+    @memset(site_escaped, false);
+
+    const markTidSetEscaped = struct {
+        fn f(ts: TidSet, esc: []bool, n_types: usize, mask_mode: bool) bool {
+            if (ts.kind != 1) return false;
+            var ch = false;
+            if (mask_mode) {
+                var m = ts.mask;
+                while (m != 0) {
+                    const bit: usize = @ctz(m);
+                    m &= m - 1;
+                    if (bit < n_types and !esc[bit]) {
+                        esc[bit] = true;
+                        ch = true;
+                    }
+                }
+            } else if (ts.one < n_types and !esc[ts.one]) {
+                esc[ts.one] = true;
+                ch = true;
+            }
+            return ch;
+        }
+    }.f;
+
+    const joinReg = struct {
+        fn f(dst: *AbsVal, val: AbsVal, esc: []bool, s_esc: []bool, n_types: usize, mask_mode: bool, changed: *bool) void {
+            const prev = dst.*;
+            const next = prev.join(val, mask_mode);
+            if (!next.eql(prev)) {
+                dst.* = next;
+                changed.* = true;
+                if (next.tid.kind == 2 and prev.tid.kind != 2) {
+                    _ = markTidSetEscaped(prev.tid, esc, n_types, mask_mode);
+                    _ = markTidSetEscaped(val.tid, esc, n_types, mask_mode);
+                }
+                if (next.site == MANY_SITE and prev.site != MANY_SITE) {
+                    if (prev.site < s_esc.len) s_esc[prev.site] = true;
+                    if (val.site < s_esc.len) s_esc[val.site] = true;
+                }
+            }
+        }
+    }.f;
+
+    var iter: usize = 0;
+    while (iter < 16) : (iter += 1) {
+        var changed = false;
+        for (functions, 0..) |f, fi| {
+            const rb = fn_reg_base[fi];
+            const rcnt = f.reg_count;
+            const ob = fn_op_site_base[fi];
+            for (f.unfused_ops, 0..) |ins, pc| {
+                const op_e: bc.Op = @enumFromInt(ins.op);
+                switch (op_e) {
+                    .const_i32, .add_i32, .sub_i32, .mul_i32, .div_i32, .rem_i32, .neg_i32, .shl_i32, .shr_i32, .ushr_i32, .narrow_i32, .get_type_id, .str_len, .str_char_code_at, .ecs_chunk_len, .macro_arith_i32 => if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], .{ .tag = .i32 }, escaped_to_many, site_escaped, num_types, use_mask, &changed),
+                    .const_u32, .div_u32, .rem_u32, .array_len, .array_push => {
+                        if (op_e == .array_push and ins.a < rcnt and ins.b < rcnt) {
+                            const arr_v = reg_abs[rb + ins.a];
+                            const val_v = reg_abs[rb + ins.b];
+                            if (arr_v.site < site_elems.len) {
+                                joinReg(&site_elems[arr_v.site], val_v, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                                if (site_escaped[arr_v.site] and markTidSetEscaped(val_v.tid, escaped_to_many, num_types, use_mask)) changed = true;
+                            } else if (arr_v.site == MANY_SITE) {
+                                if (markTidSetEscaped(val_v.tid, escaped_to_many, num_types, use_mask)) changed = true;
+                            }
+                        }
+                        if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], .{ .tag = .u32 }, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                    },
+                    .str_view_len, .str_view_byte_at, .scratch_span_len, .scratch_write => if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], .{ .tag = .u32 }, escaped_to_many, site_escaped, num_types, use_mask, &changed),
+                    .const_i64, .add_i64, .sub_i64, .mul_i64, .div_i64, .rem_i64, .shl_i64, .shr_i64, .ushr_i64 => if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], .{ .tag = .i64 }, escaped_to_many, site_escaped, num_types, use_mask, &changed),
+                    .const_u64, .div_u64, .rem_u64, .scratch_mark => if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], .{ .tag = .u64 }, escaped_to_many, site_escaped, num_types, use_mask, &changed),
+                    .const_f32, .add_f32, .sub_f32, .mul_f32, .div_f32, .rem_f32, .neg_f32, .f32_round, .macro_arith_f32, .vec_field_get => if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], .{ .tag = .f32 }, escaped_to_many, site_escaped, num_types, use_mask, &changed),
+                    .const_f64, .add_f64, .sub_f64, .mul_f64, .div_f64, .neg_f64 => if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], .{ .tag = .f64 }, escaped_to_many, site_escaped, num_types, use_mask, &changed),
+                    .const_bool, .bool_not, .strict_eq, .lt_i32, .le_i32, .gt_i32, .ge_i32, .lt_u32, .le_u32, .gt_u32, .ge_u32, .lt_i64, .le_i64, .gt_i64, .ge_i64, .lt_u64, .le_u64, .gt_u64, .ge_u64, .lt_f32, .le_f32, .gt_f32, .ge_f32, .lt_f64, .le_f64, .gt_f64, .ge_f64, .lt_dyn, .le_dyn, .gt_dyn, .ge_dyn, .instanceof_op, .map_has, .map_delete, .set_has, .set_delete => if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], .{ .tag = .bool }, escaped_to_many, site_escaped, num_types, use_mask, &changed),
+                    .const_undef => if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], .{ .has_undef = true }, escaped_to_many, site_escaped, num_types, use_mask, &changed),
+                    .const_null => if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], .{ .has_null = true }, escaped_to_many, site_escaped, num_types, use_mask, &changed),
+                    .const_str, .str_concat, .str_slice, .str_view, .str_to_string, .str_to_case, .typeof_op => if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], .{ .tag = .string }, escaped_to_many, site_escaped, num_types, use_mask, &changed),
+                    .make_closure => if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], .{ .tag = .closure }, escaped_to_many, site_escaped, num_types, use_mask, &changed),
+                    .set_new => if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], .{ .tag = .set }, escaped_to_many, site_escaped, num_types, use_mask, &changed),
+                    .map_new => if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], .{ .tag = .map, .site = op_site[ob + pc] }, escaped_to_many, site_escaped, num_types, use_mask, &changed),
+                    .span_new, .span_mut_new => {
+                        if (ins.dst < rcnt and ins.a < rcnt) {
+                            joinReg(&reg_abs[rb + ins.dst], .{ .tag = .span, .site = reg_abs[rb + ins.a].site }, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                        }
+                    },
+                    .array_new => if (ins.dst < rcnt) {
+                        const sid = op_site[ob + pc];
+                        joinReg(&reg_abs[rb + ins.dst], .{ .tag = .array, .site = sid }, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                        if (sid < site_elems.len) {
+                            for (0..ins.b) |k| {
+                                if (ins.a + k < rcnt) {
+                                    const ev = reg_abs[rb + ins.a + k];
+                                    joinReg(&site_elems[sid], ev, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                                    if (site_escaped[sid] and markTidSetEscaped(ev.tid, escaped_to_many, num_types, use_mask)) changed = true;
+                                }
+                            }
+                        } else if (ins.imm32 <= 0 or ins.imm32 == 12) {
+                            for (0..ins.b) |k| {
+                                if (ins.a + k < rcnt and markTidSetEscaped(reg_abs[rb + ins.a + k].tid, escaped_to_many, num_types, use_mask)) changed = true;
+                            }
+                        }
+                    },
+                    .array_set, .span_set => if (ins.a < rcnt and ins.dst < rcnt) {
+                        const arr_v = reg_abs[rb + ins.a];
+                        const val_v = reg_abs[rb + ins.dst];
+                        if (arr_v.site < site_elems.len) {
+                            joinReg(&site_elems[arr_v.site], val_v, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                            if (site_escaped[arr_v.site] and markTidSetEscaped(val_v.tid, escaped_to_many, num_types, use_mask)) changed = true;
+                        } else if (arr_v.site == MANY_SITE or arr_v.tag == .conflict) {
+                            if (markTidSetEscaped(val_v.tid, escaped_to_many, num_types, use_mask)) changed = true;
+                        }
+                    },
+                    .array_get => if (ins.a < rcnt and ins.dst < rcnt) {
+                        const arr_v = reg_abs[rb + ins.a];
+                        if (arr_v.site < site_elems.len and !site_escaped[arr_v.site]) {
+                            joinReg(&reg_abs[rb + ins.dst], site_elems[arr_v.site], escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                        } else {
+                            // Check if this is a packed scalar array_new directly in this fn, otherwise conservative unknown.
+                            var packed_tag: AbsTag = .bottom;
+                            var found_other = false;
+                            for (f.unfused_ops) |dins| {
+                                if (opKillsRegOnNormalFlow(dins, ins.a)) {
+                                    if (dins.op == @intFromEnum(bc.Op.array_new) and dins.imm32 > 0 and dins.imm32 <= 11) {
+                                        const pt = packedKindToAbs(dins.imm32);
+                                        if (packed_tag == .bottom) packed_tag = pt else if (packed_tag != pt) found_other = true;
+                                    } else {
+                                        found_other = true;
+                                    }
+                                }
+                            }
+                            if (packed_tag != .bottom and !found_other) {
+                                joinReg(&reg_abs[rb + ins.dst], .{ .tag = packed_tag }, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                            } else {
+                                joinReg(&reg_abs[rb + ins.dst], AbsVal.unknownAll(), escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                            }
+                        }
+                    },
+                    .array_pop => if (ins.a < rcnt and ins.dst < rcnt) {
+                        const arr_v = reg_abs[rb + ins.a];
+                        if (arr_v.site < site_elems.len and !site_escaped[arr_v.site]) {
+                            var popped = site_elems[arr_v.site];
+                            popped.has_undef = true;
+                            joinReg(&reg_abs[rb + ins.dst], popped, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                        } else {
+                            joinReg(&reg_abs[rb + ins.dst], AbsVal.unknownAll(), escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                        }
+                    },
+                    .map_set => if (ins.a < rcnt and ins.dst < rcnt) {
+                        const mv = reg_abs[rb + ins.a];
+                        const vv = reg_abs[rb + ins.dst];
+                        if (mv.site < site_elems.len) {
+                            joinReg(&site_elems[mv.site], vv, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                            if (site_escaped[mv.site] and markTidSetEscaped(vv.tid, escaped_to_many, num_types, use_mask)) changed = true;
+                        } else if (markTidSetEscaped(vv.tid, escaped_to_many, num_types, use_mask)) {
+                            changed = true;
+                        }
+                        if (ins.b < rcnt and markTidSetEscaped(reg_abs[rb + ins.b].tid, escaped_to_many, num_types, use_mask)) changed = true;
+                    },
+                    .map_get => if (ins.a < rcnt and ins.dst < rcnt) {
+                        const mv = reg_abs[rb + ins.a];
+                        if (mv.site < site_elems.len and !site_escaped[mv.site]) {
+                            var got = site_elems[mv.site];
+                            got.has_undef = true;
+                            joinReg(&reg_abs[rb + ins.dst], got, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                        } else {
+                            joinReg(&reg_abs[rb + ins.dst], AbsVal.unknownAll(), escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                        }
+                    },
+                    .set_add => if (ins.b < rcnt and markTidSetEscaped(reg_abs[rb + ins.b].tid, escaped_to_many, num_types, use_mask)) {
+                        changed = true;
+                    },
+                    .mov, .assert_non_null, .clone_obj => if (ins.a < rcnt and ins.dst < rcnt) {
+                        var src_v = reg_abs[rb + ins.a];
+                        if (op_e == .assert_non_null) {
+                            src_v.has_null = false;
+                            src_v.has_undef = false;
+                        }
+                        joinReg(&reg_abs[rb + ins.dst], src_v, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                    },
+                    .bit_and, .bit_or, .bit_xor, .bit_not => if (ins.dst < rcnt and ins.a < rcnt) {
+                        const ta = reg_abs[rb + ins.a].tag;
+                        const out_t: AbsTag = if (ta == .u32 or ta == .i64 or ta == .u64) ta else .i32;
+                        joinReg(&reg_abs[rb + ins.dst], .{ .tag = out_t }, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                    },
+                    .int_wrap => if (ins.dst < rcnt) {
+                        const wt: AbsTag = switch (ins.imm32) {
+                            -8, -16, -32 => .u32,
+                            64 => .i64,
+                            -64 => .u64,
+                            else => .i32,
+                        };
+                        joinReg(&reg_abs[rb + ins.dst], .{ .tag = wt }, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                    },
+                    .f16_round => if (ins.dst < rcnt) {
+                        joinReg(&reg_abs[rb + ins.dst], .{ .tag = if (ins.imm32 == 1) .u32 else .f32 }, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                    },
+                    .math_unary => if (ins.dst < rcnt) {
+                        const mt: AbsTag = switch (@as(bc.MathUnaryOp, @enumFromInt(@as(u32, @intCast(ins.imm32))))) {
+                            .clz32 => .i32,
+                            .is_nan, .is_finite, .is_integer => .bool,
+                            else => .f64,
+                        };
+                        joinReg(&reg_abs[rb + ins.dst], .{ .tag = mt }, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                    },
+                    .math_binary => if (ins.dst < rcnt) {
+                        const mt: AbsTag = if (@as(bc.MathBinaryOp, @enumFromInt(@as(u32, @intCast(ins.imm32)))) == .imul) .i32 else .f64;
+                        joinReg(&reg_abs[rb + ins.dst], .{ .tag = mt }, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                    },
+                    .conv_scalar => if (ins.dst < rcnt) {
+                        const ct: AbsTag = switch (@as(bc.ConvCode, @enumFromInt(@as(u32, @intCast(ins.imm32))))) {
+                            .checked_to_i8, .checked_to_i16, .checked_to_i32, .wrap_to_i8, .wrap_to_i16, .wrap_to_i32, .bits_f32_to_i32 => .i32,
+                            .checked_to_u8, .checked_to_u16, .checked_to_u32, .wrap_to_u8, .wrap_to_u16, .wrap_to_u32, .bits_f32_to_u32 => .u32,
+                            .checked_to_i64, .wrap_to_i64, .bits_f64_to_i64 => .i64,
+                            .checked_to_u64, .wrap_to_u64, .bits_f64_to_u64 => .u64,
+                            .checked_to_f32, .bits_u32_to_f32, .bits_i32_to_f32 => .f32,
+                            .checked_to_f64, .bits_u64_to_f64, .bits_i64_to_f64 => .f64,
+                        };
+                        joinReg(&reg_abs[rb + ins.dst], .{ .tag = ct }, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                    },
+                    .map_size, .set_size => if (ins.dst < rcnt) {
+                        joinReg(&reg_abs[rb + ins.dst], if (ins.imm32 == 0) .{ .tag = .u32 } else .{ .has_undef = true }, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                    },
+                    .global_set => if (ins.a < rcnt and @as(usize, @intCast(ins.imm32)) < global_count) {
+                        joinReg(&global_abs[@intCast(ins.imm32)], reg_abs[rb + ins.a], escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                    },
+                    .global_get => if (ins.dst < rcnt and @as(usize, @intCast(ins.imm32)) < global_count) {
+                        joinReg(&reg_abs[rb + ins.dst], global_abs[@intCast(ins.imm32)], escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                    },
+                    .new_obj => {
+                        if (ins.dst < rcnt) {
+                            if (ins.imm32 > 0 and ins.imm32 <= max_tid) {
+                                const ti = tid_to_tidx[@intCast(ins.imm32)];
+                                if (ti != NO_COMPACT_DESC) {
+                                    const tot = @as(usize, type_table[ti].scalar_fields) + @as(usize, type_table[ti].ref_fields);
+                                    if (@as(usize, ins.a) + @as(usize, ins.b) > tot) disqualified[ti] = true;
+                                    joinReg(&reg_abs[rb + ins.dst], .{ .tag = .ref, .tid = TidSet.single(ti, use_mask) }, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                                } else {
+                                    joinReg(&reg_abs[rb + ins.dst], .{ .tag = .ref, .tid = .{ .kind = 2 } }, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                                }
+                            } else {
+                                joinReg(&reg_abs[rb + ins.dst], .{ .tag = .ref, .tid = .{ .kind = 2 } }, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                            }
+                        }
+                    },
+                    .new_obj_dyn => {
+                        has_unknown_new_obj_dyn = true;
+                        if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], .{ .tag = .ref, .tid = .{ .kind = 2 } }, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                    },
+                    .mark_uninit => {
+                        if (ins.a < rcnt) {
+                            const ts = reg_abs[rb + ins.a].tid;
+                            if (ts.kind == 1) {
+                                if (use_mask) {
+                                    var m = ts.mask;
+                                    while (m != 0) {
+                                        const bit: usize = @ctz(m);
+                                        m &= m - 1;
+                                        if (bit < num_types) disqualified[bit] = true;
+                                    }
+                                } else if (ts.one < num_types) {
+                                    disqualified[ts.one] = true;
+                                }
+                            } else {
+                                has_unknown_mark_uninit = true;
+                            }
+                        } else {
+                            has_unknown_mark_uninit = true;
+                        }
+                    },
+                    .field_set => if (ins.a < rcnt and ins.dst < rcnt) {
+                        const obj_v = reg_abs[rb + ins.a];
+                        const val_v = reg_abs[rb + ins.dst];
+                        const fidx: usize = ins.b;
+                        if (obj_v.tid.kind == 1) {
+                            if (use_mask) {
+                                var m = obj_v.tid.mask;
+                                while (m != 0) {
+                                    const ti: usize = @ctz(m);
+                                    m &= m - 1;
+                                    if (ti < num_types and !disqualified[ti]) {
+                                        const foff = field_offsets[ti];
+                                        const fcnt = field_offsets[ti + 1] - foff;
+                                        if (fidx < fcnt) {
+                                            joinReg(&field_abs[foff + fidx], val_v, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                                        } else {
+                                            disqualified[ti] = true;
+                                        }
+                                    }
+                                }
+                            } else {
+                                const ti: usize = obj_v.tid.one;
+                                if (ti < num_types and !disqualified[ti]) {
+                                    const foff = field_offsets[ti];
+                                    const fcnt = field_offsets[ti + 1] - foff;
+                                    if (fidx < fcnt) {
+                                        joinReg(&field_abs[foff + fidx], val_v, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                                    } else {
+                                        disqualified[ti] = true;
+                                    }
+                                }
+                            }
+                        } else if (obj_v.tid.kind == 2 or obj_v.tag == .conflict) {
+                            if (fidx < wildcard_writes.len) {
+                                const prev = wildcard_writes[fidx];
+                                const next = prev.join(val_v, use_mask);
+                                if (!next.eql(prev)) {
+                                    wildcard_writes[fidx] = next;
+                                    changed = true;
+                                }
+                            } else {
+                                wildcard_overflow = true;
+                            }
+                        }
+                    },
+                    .field_get => if (ins.a < rcnt and ins.dst < rcnt) {
+                        const obj_v = reg_abs[rb + ins.a];
+                        const fidx: usize = ins.b;
+                        if (obj_v.tid.kind == 1) {
+                            if (use_mask) {
+                                var m = obj_v.tid.mask;
+                                while (m != 0) {
+                                    const ti: usize = @ctz(m);
+                                    m &= m - 1;
+                                    if (ti < num_types and !disqualified[ti]) {
+                                        const foff = field_offsets[ti];
+                                        const fcnt = field_offsets[ti + 1] - foff;
+                                        if (fidx < fcnt) {
+                                            joinReg(&reg_abs[rb + ins.dst], field_abs[foff + fidx], escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                                        }
+                                    }
+                                }
+                            } else {
+                                const ti: usize = obj_v.tid.one;
+                                if (ti < num_types and !disqualified[ti]) {
+                                    const foff = field_offsets[ti];
+                                    const fcnt = field_offsets[ti + 1] - foff;
+                                    if (fidx < fcnt) {
+                                        joinReg(&reg_abs[rb + ins.dst], field_abs[foff + fidx], escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                                    }
+                                }
+                            }
+                        } else if (obj_v.tid.kind == 2 or obj_v.tag == .conflict) {
+                            joinReg(&reg_abs[rb + ins.dst], AbsVal.unknownAll(), escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                        }
+                    },
+                    .call_direct, .call_method, .call_hot => if (ins.imm32 >= 0 and @as(usize, @intCast(ins.imm32)) < fn_count) {
+                        const cf: usize = @intCast(ins.imm32);
+                        const cbase = fn_reg_base[cf];
+                        const n_arg = @min(@as(usize, ins.b), functions[cf].param_count);
+                        for (0..n_arg) |k| {
+                            if (ins.a + k < rcnt) {
+                                joinReg(&reg_abs[cbase + k], reg_abs[rb + ins.a + k], escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                            }
+                        }
+                        if (ins.dst < rcnt) {
+                            joinReg(&reg_abs[rb + ins.dst], fn_ret_abs[cf], escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                        }
+                    },
+                    .call_vtable => {
+                        const vslot: u32 = @intCast(ins.imm32);
+                        const recv_v = if (ins.a < rcnt) reg_abs[rb + ins.a] else AbsVal.unknownAll();
+                        var matched_any = false;
+                        for (type_table, 0..) |te, ti| {
+                            if (recv_v.tid.kind == 1) {
+                                const in_set = if (use_mask) ((recv_v.tid.mask & (@as(u64, 1) << @intCast(ti))) != 0) else (recv_v.tid.one == ti);
+                                if (!in_set) continue;
+                            }
+                            if (vslot >= te.vtable_fn_indices.len) continue;
+                            const target = te.vtable_fn_indices[vslot];
+                            if (target == 0xFFFF_FFFF or target >= fn_count) continue;
+                            matched_any = true;
+                            const cbase = fn_reg_base[target];
+                            const n_arg = @min(@as(usize, ins.b), functions[target].param_count);
+                            for (0..n_arg) |k| {
+                                if (ins.a + k < rcnt) {
+                                    const av = if (k == 0 and recv_v.tid.kind != 1)
+                                        AbsVal{ .tag = .ref, .tid = TidSet.single(ti, use_mask) }
+                                    else
+                                        reg_abs[rb + ins.a + k];
+                                    joinReg(&reg_abs[cbase + k], av, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                                }
+                            }
+                            if (ins.dst < rcnt) {
+                                joinReg(&reg_abs[rb + ins.dst], fn_ret_abs[target], escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                            }
+                        }
+                        if (!matched_any and ins.dst < rcnt) {
+                            joinReg(&reg_abs[rb + ins.dst], AbsVal.unknownAll(), escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                        }
+                    },
+                    .call_indirect, .call_host, .host_call => {
+                        if (op_e == .call_indirect) {
+                            for (0..ins.b) |k| {
+                                if (ins.a + 1 + k < rcnt and markTidSetEscaped(reg_abs[rb + ins.a + 1 + k].tid, escaped_to_many, num_types, use_mask)) changed = true;
+                            }
+                        } else {
+                            for (0..ins.b) |k| {
+                                if (ins.a + k < rcnt and markTidSetEscaped(reg_abs[rb + ins.a + k].tid, escaped_to_many, num_types, use_mask)) changed = true;
+                            }
+                        }
+                        if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], AbsVal.unknownAll(), escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                    },
+                    .env_set => {
+                        if (ins.dst < rcnt and markTidSetEscaped(reg_abs[rb + ins.dst].tid, escaped_to_many, num_types, use_mask)) changed = true;
+                    },
+                    .env_get, .catch_take, .add_dyn, .sub_dyn, .mul_dyn, .div_dyn, .rem_dyn, .neg_dyn, .byte_op, .ecs_col_get, .scratch_span_get, .macro_field_ic, .macro_array_span, .macro_soa_ecs => {
+                        if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], AbsVal.unknownAll(), escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                    },
+                    .ret => {
+                        const rv = if (ins.a == 0xFFFF) AbsVal{ .has_undef = true } else if (ins.a < rcnt) reg_abs[rb + ins.a] else AbsVal{};
+                        joinReg(&fn_ret_abs[fi], rv, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                        if (f.is_exported and markTidSetEscaped(rv.tid, escaped_to_many, num_types, use_mask)) changed = true;
+                    },
+                    .throw_exc => {
+                        if (ins.a < rcnt and markTidSetEscaped(reg_abs[rb + ins.a].tid, escaped_to_many, num_types, use_mask)) changed = true;
+                    },
+                    else => {},
+                }
+            }
+        }
+        if (!changed) break;
+    }
+
+    // Apply escape-gated wildcard writes & unknown mark_uninit / new_obj_dyn checks.
+    for (type_table, 0..) |_, ti| {
+        if (has_unknown_new_obj_dyn) {
+            disqualified[ti] = true;
+            continue;
+        }
+        if (disqualified[ti]) continue;
+        if (escaped_to_many[ti]) {
+            if (has_unknown_mark_uninit or wildcard_overflow) {
+                disqualified[ti] = true;
+                continue;
+            }
+            const foff = field_offsets[ti];
+            const fcnt = field_offsets[ti + 1] - foff;
+            for (0..fcnt) |fidx| {
+                if (fidx < wildcard_writes.len) {
+                    field_abs[foff + fidx] = field_abs[foff + fidx].join(wildcard_writes[fidx], use_mask);
+                }
+            }
+        }
+    }
+
+    // Must-init check for `new_obj` + constructors + struct literals so fields can never be read as `.undefined` prior to init!
+    const computeCtorMustInit = struct {
+        fn run(
+            alloc: std.mem.Allocator,
+            fns: []const bc.VerifiedFunction,
+            ctor_fi: usize,
+            ti: usize,
+            foff: usize,
+            fcnt: usize,
+            maybe_uninit: []bool,
+            depth: u8,
+        ) bc.VerifyError!u32 {
+            if (depth > 4 or ctor_fi >= fns.len or fcnt == 0) return 0;
+            const ops = fns[ctor_fi].unfused_ops;
+            const n = ops.len;
+            if (n == 0 or n > 512) return 0;
+            const all_bits: u32 = if (fcnt >= 32) ~@as(u32, 0) else (@as(u32, 1) << @intCast(fcnt)) - 1;
+            const in_mask = alloc.alloc(u32, n) catch return error.OutOfMemory;
+            defer alloc.free(in_mask);
+            const vis = alloc.alloc(bool, n) catch return error.OutOfMemory;
+            defer alloc.free(vis);
+            @memset(in_mask, all_bits);
+            @memset(vis, false);
+            in_mask[0] = 0;
+            vis[0] = true;
+
+            var ret_mask: u32 = all_bits;
+            var saw_ret = false;
+            var changed_any = true;
+            while (changed_any) {
+                changed_any = false;
+                for (0..n) |pc| {
+                    if (!vis[pc]) continue;
+                    var cur = in_mask[pc];
+                    const ins = ops[pc];
+                    const op_e: bc.Op = @enumFromInt(ins.op);
+                    if (op_e == .field_set and ins.a == 0 and ins.b < fcnt) {
+                        cur |= (@as(u32, 1) << @intCast(ins.b));
+                    } else if (op_e == .field_get and ins.a == 0 and ins.b < fcnt) {
+                        if ((cur & (@as(u32, 1) << @intCast(ins.b))) == 0) {
+                            maybe_uninit[foff + ins.b] = true;
+                        }
+                    } else if ((op_e == .call_direct or op_e == .call_hot) and ins.b > 0 and ins.a == 0 and ins.imm32 >= 0) {
+                        const sub_fi: usize = @intCast(ins.imm32);
+                        if (sub_fi != ctor_fi) {
+                            cur |= try run(alloc, fns, sub_fi, ti, foff, fcnt, maybe_uninit, depth + 1);
+                        }
+                    }
+                    const propSucc = struct {
+                        fn p(s: usize, m: u32, im: []u32, v: []bool, ch: *bool) void {
+                            if (s >= im.len) return;
+                            if (!v[s]) {
+                                v[s] = true;
+                                im[s] = m;
+                                ch.* = true;
+                            } else {
+                                const nm = im[s] & m;
+                                if (nm != im[s]) {
+                                    im[s] = nm;
+                                    ch.* = true;
+                                }
+                            }
+                        }
+                    }.p;
+                    switch (op_e) {
+                        .ret => {
+                            saw_ret = true;
+                            ret_mask &= cur;
+                        },
+                        .br => propSucc(@intCast(ins.imm32), cur, in_mask, vis, &changed_any),
+                        .cond_br => {
+                            propSucc(@intCast(ins.imm32), cur, in_mask, vis, &changed_any);
+                            propSucc(pc + 1, cur, in_mask, vis, &changed_any);
+                        },
+                        .throw_exc, .unreachable_trap => {},
+                        else => propSucc(pc + 1, cur, in_mask, vis, &changed_any),
+                    }
+                }
+            }
+            return if (saw_ret) ret_mask else 0;
+        }
+    }.run;
+
+    for (functions) |f| {
+        const ops = f.unfused_ops;
+        for (ops, 0..) |ins, pc| {
+            if (ins.op != @intFromEnum(bc.Op.new_obj) or ins.imm32 <= 0 or ins.imm32 > max_tid) continue;
+            const ti = tid_to_tidx[@intCast(ins.imm32)];
+            if (ti == NO_COMPACT_DESC or disqualified[ti]) continue;
+            const foff = field_offsets[ti];
+            const fcnt = field_offsets[ti + 1] - foff;
+            if (fcnt == 0) continue;
+            const all_bits: u32 = if (fcnt >= 32) ~@as(u32, 0) else (@as(u32, 1) << @intCast(fcnt)) - 1;
+            var aliases: [8]u16 = undefined;
+            var alias_len: usize = 1;
+            aliases[0] = ins.dst;
+            var inited: u32 = 0;
+            var p = pc + 1;
+            while (p < ops.len and inited != all_bits) : (p += 1) {
+                const s = ops[p];
+                const sop: bc.Op = @enumFromInt(s.op);
+                var is_a_alias = false;
+                for (aliases[0..alias_len]) |ar| {
+                    if (ar == s.a) {
+                        is_a_alias = true;
+                        break;
+                    }
+                }
+                if (sop == .mov and is_a_alias) {
+                    if (s.dst != s.a and alias_len < aliases.len) {
+                        var exists = false;
+                        for (aliases[0..alias_len]) |ar| {
+                            if (ar == s.dst) exists = true;
+                        }
+                        if (!exists) {
+                            aliases[alias_len] = s.dst;
+                            alias_len += 1;
+                        }
+                    }
+                    continue;
+                }
+                if (sop == .field_set and is_a_alias and s.b < fcnt) {
+                    inited |= (@as(u32, 1) << @intCast(s.b));
+                    continue;
+                }
+                if (sop == .field_get and is_a_alias and s.b < fcnt) {
+                    if ((inited & (@as(u32, 1) << @intCast(s.b))) == 0) {
+                        field_maybe_uninit[foff + s.b] = true;
+                    }
+                    continue;
+                }
+                if (sop == .mark_init and is_a_alias) break;
+                if ((sop == .call_direct or sop == .call_hot) and s.b > 0 and is_a_alias and s.imm32 >= 0) {
+                    const ctor_fi: usize = @intCast(s.imm32);
+                    inited |= try computeCtorMustInit(allocator, functions, ctor_fi, ti, foff, fcnt, field_maybe_uninit, 0);
+                    break;
+                }
+                if (sop == .br or sop == .cond_br or sop == .ret or sop == .throw_exc or sop == .unreachable_trap) break;
+                if (sop == .call_direct or sop == .call_hot or sop == .call_method) {
+                    var arg_hit = false;
+                    var ai: usize = 0;
+                    while (ai < s.b) : (ai += 1) {
+                        const areg: u16 = s.a +| @as(u16, @intCast(ai));
+                        for (aliases[0..alias_len]) |ar| {
+                            if (ar == areg) arg_hit = true;
+                        }
+                    }
+                    if (arg_hit) break;
+                    var k: usize = 0;
+                    while (k < alias_len) {
+                        if (opKillsRegOnNormalFlow(s, aliases[k])) {
+                            alias_len -= 1;
+                            aliases[k] = aliases[alias_len];
+                        } else {
+                            k += 1;
+                        }
+                    }
+                    if (alias_len == 0) break;
+                    continue;
+                }
+                var read_hit = false;
+                for (aliases[0..alias_len]) |ar| {
+                    if (opReadsReg(s, ar)) {
+                        read_hit = true;
+                        break;
+                    }
+                }
+                if (read_hit) break;
+                var k: usize = 0;
+                while (k < alias_len) {
+                    if (opKillsRegOnNormalFlow(s, aliases[k])) {
+                        alias_len -= 1;
+                        aliases[k] = aliases[alias_len];
+                    } else {
+                        k += 1;
+                    }
+                }
+                if (alias_len == 0) break;
+            }
+            if (inited != all_bits) {
+                for (0..fcnt) |fidx| {
+                    if ((inited & (@as(u32, 1) << @intCast(fidx))) == 0) {
+                        field_maybe_uninit[foff + fidx] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Build final `VmCompactClassDesc` entries.
+    var desc_list: std.ArrayListUnmanaged(VmCompactClassDesc) = .empty;
+    errdefer {
+        for (desc_list.items) |d| {
+            if (d.fields.len > 0) allocator.free(d.fields);
+        }
+        desc_list.deinit(allocator);
+    }
+
+    const idx_by_tid = allocator.alloc(u32, max_tid + 1) catch return error.OutOfMemory;
+    errdefer allocator.free(idx_by_tid);
+    @memset(idx_by_tid, NO_COMPACT_DESC);
+
+    for (type_table, 0..) |te, ti| {
+        if (disqualified[ti]) continue;
+        const foff = field_offsets[ti];
+        const fcnt = field_offsets[ti + 1] - foff;
+        var num_scalars: u8 = 0;
+        var num_edges: u8 = 0;
+        var ok = true;
+
+        const fmaps: []VmFieldSlotMap = if (fcnt > 0) (allocator.alloc(VmFieldSlotMap, fcnt) catch return error.OutOfMemory) else &.{};
+        errdefer if (fmaps.len > 0) allocator.free(fmaps);
+
+        for (0..fcnt) |fidx| {
+            const fa = field_abs[foff + fidx];
+            if (fa.has_undef or field_maybe_uninit[foff + fidx]) {
+                ok = false;
+                break;
+            }
+            if (fa.tag.isScalar() and !fa.has_null) {
+                fmaps[fidx] = .{
+                    .word_offset = 0,
+                    .is_edge = 0,
+                    .static_tag = fa.tag.toValTag(),
+                };
+                num_scalars += 1;
+            } else if (fa.tag.isManagedRef()) {
+                fmaps[fidx] = .{
+                    .word_offset = 0,
+                    .is_edge = 1,
+                    .static_tag = fa.tag.toValTag(),
+                };
+                num_edges += 1;
+            } else if (fa.tag == .bottom and fa.has_null) {
+                fmaps[fidx] = .{
+                    .word_offset = 0,
+                    .is_edge = 1,
+                    .static_tag = .ref,
+                };
+                num_edges += 1;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok or num_scalars > 15 or num_edges > 15) {
+            if (fmaps.len > 0) allocator.free(fmaps);
+            continue;
+        }
+        var s_cur: u8 = 0;
+        for (fmaps) |*fm| {
+            if (fm.is_edge == 0) {
+                fm.word_offset = 1 + s_cur;
+                s_cur += 1;
+            }
+        }
+        var e_cur: u8 = 0;
+        for (fmaps) |*fm| {
+            if (fm.is_edge == 1) {
+                fm.word_offset = 1 + num_scalars + e_cur;
+                e_cur += 1;
+            }
+        }
+        const tid16: u16 = @intCast(te.numeric_type_id);
+        const shape = gc_mod.CompactObj8.packShape(num_scalars, num_edges);
+        const words: u16 = @max(@as(u16, 1), @as(u16, num_scalars) + @as(u16, num_edges));
+        const alloc_bytes: u8 = @intCast(8 + words * 8);
+        const is_vbox = (te.kind == .value or te.kind == .struct_lit or te.kind == .tuple);
+        const flags: u8 = if (is_vbox) 0x20 else 0x00;
+        const header_word: u64 = @as(u64, tid16) |
+            (@as(u64, flags) << 16) |
+            (@as(u64, shape) << 24) |
+            (@as(u64, gc_mod.CompactObj8.HI32_TAG_BITS) << 32);
+
+        const didx: u32 = @intCast(desc_list.items.len);
+        desc_list.append(allocator, .{
+            .eligible = true,
+            .is_value_box = is_vbox,
+            .type_id16 = tid16,
+            .num_scalars = num_scalars,
+            .num_edges = num_edges,
+            .shape = shape,
+            .alloc_bytes = alloc_bytes,
+            .header_word = header_word,
+            .fields = fmaps,
+        }) catch {
+            if (fmaps.len > 0) allocator.free(fmaps);
+            return error.OutOfMemory;
+        };
+        idx_by_tid[tid16] = didx;
+    }
+
+    const descs = desc_list.toOwnedSlice(allocator) catch return error.OutOfMemory;
+    errdefer {
+        for (descs) |d| {
+            if (d.fields.len > 0) allocator.free(d.fields);
+        }
+        allocator.free(descs);
+    }
+
+    if (descs.len == 0) {
+        allocator.free(idx_by_tid);
+        allocator.free(descs);
+        return .{};
+    }
+
+    const site_tids = allocator.alloc([]u16, fn_count) catch return error.OutOfMemory;
+    var filled_sites: usize = 0;
+    errdefer {
+        for (site_tids[0..filled_sites]) |st| {
+            if (st.len > 0) allocator.free(st);
+        }
+        allocator.free(site_tids);
+    }
+
+    for (functions, 0..) |f, fi| {
+        const rb = fn_reg_base[fi];
+        const rcnt = f.reg_count;
+        const st = allocator.alloc(u16, f.unfused_ops.len) catch return error.OutOfMemory;
+        @memset(st, 0);
+        for (f.unfused_ops, 0..) |ins, pc| {
+            const op_e: bc.Op = @enumFromInt(ins.op);
+            if (op_e == .field_get or op_e == .field_set or op_e == .clone_obj) {
+                if (ins.a < rcnt) {
+                    if (reg_abs[rb + ins.a].tid.exactOne(use_mask)) |ti| {
+                        const tid_u = type_table[ti].numeric_type_id;
+                        if (tid_u > 0 and tid_u < idx_by_tid.len and idx_by_tid[tid_u] != NO_COMPACT_DESC) {
+                            st[pc] = @intCast(tid_u);
+                        }
+                    }
+                }
+            }
+        }
+        site_tids[fi] = st;
+        filled_sites += 1;
+    }
+
+    return .{
+        .descs = descs,
+        .idx_by_tid = idx_by_tid,
+        .site_tids = site_tids,
+    };
+}
+
+fn fnHasByteViewNew(ops: []const bc.DecodedOp) bool {
+    for (ops) |ins| {
+        if (ins.op == @intFromEnum(bc.Op.byte_view_new)) return true;
+    }
+    return false;
+}
+
+/// Cross-function `Inst8` finalization (runs once all functions have built `predecoded`):
+///   1. Pre-biases `call_vtable` `Inst8.imm32` to the global `vtable_ic_idx` (zero `side16` load).
+///   2. Rewrites eligible intra-module pure-scalar `call_direct`/`call_method`/`call_hot` sites to
+///      `OP_CALL_INTRA_SCALAR_FAST` (keeping `CALL_IMM_OVERLAP_BIT` in bit 30 and `side16` intact).
+pub fn finalizeInst8CrossFnHints(functions: []bc.VerifiedFunction) void {
+    var running_ic_base: u32 = 0;
+    for (functions) |*f| {
+        const fn_ic_base = running_ic_base;
+        running_ic_base +|= f.predecoded.vtable_ic_count;
+        if (!f.predecoded.has_inst8) continue;
+        const inst8_mut = @constCast(f.predecoded.inst8_stream);
+        const s16_slice = f.predecoded.fused_stream;
+        for (inst8_mut, 0..) |*inst8_p, pc| {
+            const s16 = s16_slice[pc];
+            switch (s16.op) {
+                @intFromEnum(bc.Op.call_vtable) => {
+                    const g_idx: u32 = fn_ic_base +| s16.extra;
+                    if (g_idx <= 0x7FFF_FFFF) {
+                        inst8_p.imm32 = @bitCast(g_idx);
+                    }
+                },
+                @intFromEnum(bc.Op.call_direct),
+                @intFromEnum(bc.Op.call_method),
+                @intFromEnum(bc.Op.call_hot),
+                => {
+                    if (s16.imm32 >= 0 and @as(usize, @intCast(s16.imm32)) < functions.len) {
+                        const callee = &functions[@intCast(s16.imm32)];
+                        if (callee.predecoded.is_pure_scalar_frame and
+                            callee.predecoded.has_inst8 and
+                            s16.b == callee.param_count and
+                            !fnHasByteViewNew(callee.unfused_ops))
+                        {
+                            inst8_p.op = regtypes.OP_CALL_INTRA_SCALAR_FAST;
+                        }
+                    }
+                },
+                else => {},
+            }
+        }
+    }
 }
 
 /// Sound proof that `reg` is dead along all reachable paths from BOTH `pc_a` and `pc_b`.

@@ -308,7 +308,7 @@ pub fn execNumericOp(
                 .ref, .closure, .array, .span, .map, .set => blk: {
                     const lo = frame.getManagedObj(ins.a);
                     const ro = frame.getManagedObj(ins.b);
-                    break :blk if (lo != null and ro != null) lo.?.id == ro.?.id else lo == ro;
+                    break :blk lo == ro;
                 },
                 else => frame.readRaw(ins.a) == frame.readRaw(ins.b),
             };

@@ -22,6 +22,7 @@ const numeric_ops = @import("../core/numeric-ops.zig");
 const predecode = @import("predecode.zig");
 const reg_file_mod = @import("reg-file.zig");
 const dispatch_fast = @import("dispatch-fast.zig");
+const dispatch_objects = @import("dispatch-objects.zig");
 const types = @import("types.zig");
 const interp = @import("interpreter.zig");
 
@@ -83,7 +84,9 @@ inline fn guardMissOutcome(ins: predecode.PredecodedInst, tctx: TrapCtx) StepOut
     return .{ .jump = ins.dst };
 }
 
-inline fn loadObjFieldScalar(obj: *gc_mod.GcObject, fidx: usize) TypedVal {
+inline fn loadObjFieldScalar(mod: *const bc.VerifiedModule, obj: *gc_mod.GcObject, fidx: usize) TypedVal {
+    if (obj.isCompact8()) return dispatch_objects.readCompact8Field(mod, obj, fidx);
+    if (obj.isCompact()) return TypedVal.undef();
     if (1 + 2 * fidx + 1 >= obj.scalars.len) {
         return TypedVal.undef();
     }
@@ -133,14 +136,14 @@ inline fn loadContainerElem(
         return null;
     }
     const idx: u32 = @intCast(idx_i);
-    if (tag == .array and obj.kind == .array_backing) {
+    if (!obj.isCompact() and tag == .array and obj.kind == .array_backing) {
         const elem = rt_mod.R06Runtime.arrayGet(obj, idx) catch {
             self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-vector");
             return null;
         };
         return TypedVal.fromTsfgVal(elem);
     }
-    if (tag == .span and obj.kind == .span_obj) {
+    if (!obj.isCompact() and tag == .span and obj.kind == .span_obj) {
         const elem = rt_mod.R06Runtime.spanGet(obj, idx) catch |err| {
             if (err == error.SpanExpired) {
                 self.trapAt(tctx, 0, 1, "r01-t-span-expired", "r01-span");
@@ -362,7 +365,7 @@ pub fn execGuardOrMacroOp(
                     const expected_fn: u32 = @bitCast(ins.imm32);
                     if (self.hot_dispatch_hook != null) return guardMissOutcome(ins, tctx);
                     const cl = frame.getManagedObjWithTag(ins.a, .closure) orelse return guardMissOutcome(ins, tctx);
-                    if (cl.kind != .closure_obj or cl.aux_u32 != expected_fn) return guardMissOutcome(ins, tctx);
+                    if (cl.isCompact() or cl.kind != .closure_obj or cl.aux_u32 != expected_fn) return guardMissOutcome(ins, tctx);
                     if (cl.scalars.len < 2 or cl.scalars[1] != @intFromPtr(active_mod)) return guardMissOutcome(ins, tctx);
                     if (self.resolveLiveCellId(active_mod, expected_fn)) |base_idx| {
                         if (base_idx < self.hot_slots.len and self.hot_slots[base_idx].current.code_version > 1) {
@@ -380,7 +383,7 @@ pub fn execGuardOrMacroOp(
                     const expected_tid: u32 = @bitCast(ins.imm32);
                     if (self.hot_dispatch_hook != null) return guardMissOutcome(ins, tctx);
                     const obj = frame.getManagedObj(ins.a) orelse return guardMissOutcome(ins, tctx);
-                    if (obj.type_id != @as(u64, expected_tid)) return guardMissOutcome(ins, tctx);
+                    if (obj.getTypeId() != @as(u64, expected_tid)) return guardMissOutcome(ins, tctx);
                     if (self.code_version_epoch > 1) {
                         if (active_mod.findTypeEntry(expected_tid)) |te| {
                             for (te.vtable_fn_indices) |vfn_idx| {
@@ -412,10 +415,16 @@ pub fn execGuardOrMacroOp(
         .guard_shape => {
             const expected_tid: u64 = @as(u32, @bitCast(ins.imm32));
             const obj = frame.getManagedObj(ins.a) orelse return guardMissOutcome(ins, tctx);
-            if (obj.type_id != expected_tid) return guardMissOutcome(ins, tctx);
+            if (obj.getTypeId() != expected_tid) return guardMissOutcome(ins, tctx);
             if (ins.b > 0) {
                 const need: usize = ins.b;
-                if (1 + 2 * need > obj.scalars.len) return guardMissOutcome(ins, tctx);
+                if (obj.isCompact8()) {
+                    const c8 = obj.asCompact8Const();
+                    if (need > @as(usize, c8.getNumScalars()) + @as(usize, c8.getNumEdges())) return guardMissOutcome(ins, tctx);
+                } else if (obj.isCompact16()) {
+                    const c16 = obj.asCompactConst();
+                    if (need > @as(usize, c16.num_scalars) + @as(usize, c16.num_edges)) return guardMissOutcome(ins, tctx);
+                } else if (1 + 2 * need > obj.scalars.len) return guardMissOutcome(ins, tctx);
             }
             return .next;
         },
@@ -613,67 +622,91 @@ pub fn execGuardOrMacroOp(
             const sub: bc.MacroFieldIc = @enumFromInt(bc.unpackMacroSub(ins.imm32));
             switch (sub) {
                 .field_get_i32_add => {
-                    const f0 = loadObjFieldScalar(obj, bc.unpackMacroRegC(ins.imm32));
+                    const f0 = loadObjFieldScalar(self.mod, obj, bc.unpackMacroRegC(ins.imm32));
                     frame.writeI32(ins.dst, f0.asI32() +% frame.readI32(ins.b));
                 },
                 .field_get_f32_add => {
-                    const f0 = loadObjFieldScalar(obj, bc.unpackMacroRegC(ins.imm32));
+                    const f0 = loadObjFieldScalar(self.mod, obj, bc.unpackMacroRegC(ins.imm32));
                     frame.writeF32Bits(ins.dst, numeric_ops.strictAddF32(f0.asF32(), frame.readF32(ins.b)));
                 },
                 .field_get_f64_add => {
-                    const f0 = loadObjFieldScalar(obj, bc.unpackMacroRegC(ins.imm32));
+                    const f0 = loadObjFieldScalar(self.mod, obj, bc.unpackMacroRegC(ins.imm32));
                     frame.writeF64Bits(ins.dst, numeric_ops.strictAddF64(f0.asF64(), frame.readF64(ins.b)));
                 },
                 .field_add_i32_store => {
                     const fidx: usize = bc.unpackMacroRegC(ins.imm32);
-                    if (1 + 2 * fidx + 1 >= obj.scalars.len) {
-                        self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-references");
-                        return .{ .ret = TypedVal.undef() };
-                    }
-                    const old_v = loadObjFieldScalar(obj, fidx);
+                    const old_v = loadObjFieldScalar(self.mod, obj, fidx);
                     const next_v = old_v.asI32() +% frame.readI32(ins.b);
-                    obj.scalars[1 + 2 * fidx] = @intFromEnum(ValTag.i32);
-                    obj.scalars[1 + 2 * fidx + 1] = @as(u32, @bitCast(next_v));
-                    if (fidx < obj.edges.len and obj.edges[fidx] != null) {
-                        self.rt.gc.writeEdge(obj, fidx, null) catch {
+                    if (obj.isCompact8()) {
+                        const ok = dispatch_objects.writeCompact8Field(&self.rt.gc, self.mod, obj, fidx, .i32, @as(u32, @bitCast(next_v))) catch {
                             self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
                             return .{ .ret = TypedVal.undef() };
                         };
+                        if (!ok) {
+                            self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-references");
+                            return .{ .ret = TypedVal.undef() };
+                        }
+                        if (ins.dst != 0xFFFF) frame.writeI32(ins.dst, next_v);
+                    } else {
+                        if (obj.isCompact() or 1 + 2 * fidx + 1 >= obj.scalars.len) {
+                            self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-references");
+                            return .{ .ret = TypedVal.undef() };
+                        }
+                        obj.scalars[1 + 2 * fidx] = @intFromEnum(ValTag.i32);
+                        obj.scalars[1 + 2 * fidx + 1] = @as(u32, @bitCast(next_v));
+                        if (fidx < obj.edges.len and obj.edges[fidx] != null) {
+                            self.rt.gc.writeEdge(obj, fidx, null) catch {
+                                self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
+                                return .{ .ret = TypedVal.undef() };
+                            };
+                        }
+                        if (ins.dst != 0xFFFF) frame.writeI32(ins.dst, next_v);
                     }
-                    if (ins.dst != 0xFFFF) frame.writeI32(ins.dst, next_v);
                 },
                 .field_add_f32_store => {
                     const fidx: usize = bc.unpackMacroRegC(ins.imm32);
-                    if (1 + 2 * fidx + 1 >= obj.scalars.len) {
-                        self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-references");
-                        return .{ .ret = TypedVal.undef() };
-                    }
-                    const old_v = loadObjFieldScalar(obj, fidx);
+                    const old_v = loadObjFieldScalar(self.mod, obj, fidx);
                     const next_bits = numeric_ops.strictAddF32(old_v.asF32(), frame.readF32(ins.b));
-                    obj.scalars[1 + 2 * fidx] = @intFromEnum(ValTag.f32);
-                    obj.scalars[1 + 2 * fidx + 1] = next_bits;
-                    if (fidx < obj.edges.len and obj.edges[fidx] != null) {
-                        self.rt.gc.writeEdge(obj, fidx, null) catch {
+                    if (obj.isCompact8()) {
+                        const ok = dispatch_objects.writeCompact8Field(&self.rt.gc, self.mod, obj, fidx, .f32, next_bits) catch {
                             self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
                             return .{ .ret = TypedVal.undef() };
                         };
+                        if (!ok) {
+                            self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-references");
+                            return .{ .ret = TypedVal.undef() };
+                        }
+                        if (ins.dst != 0xFFFF) frame.writeF32Bits(ins.dst, next_bits);
+                    } else {
+                        if (obj.isCompact() or 1 + 2 * fidx + 1 >= obj.scalars.len) {
+                            self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-references");
+                            return .{ .ret = TypedVal.undef() };
+                        }
+                        obj.scalars[1 + 2 * fidx] = @intFromEnum(ValTag.f32);
+                        obj.scalars[1 + 2 * fidx + 1] = next_bits;
+                        if (fidx < obj.edges.len and obj.edges[fidx] != null) {
+                            self.rt.gc.writeEdge(obj, fidx, null) catch {
+                                self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
+                                return .{ .ret = TypedVal.undef() };
+                            };
+                        }
+                        if (ins.dst != 0xFFFF) frame.writeF32Bits(ins.dst, next_bits);
                     }
-                    if (ins.dst != 0xFFFF) frame.writeF32Bits(ins.dst, next_bits);
                 },
                 .field_get2_add_i32 => {
-                    const f0 = loadObjFieldScalar(obj, ins.b);
-                    const f1 = loadObjFieldScalar(obj, bc.unpackMacroRegC(ins.imm32));
+                    const f0 = loadObjFieldScalar(self.mod, obj, ins.b);
+                    const f1 = loadObjFieldScalar(self.mod, obj, bc.unpackMacroRegC(ins.imm32));
                     frame.writeI32(ins.dst, f0.asI32() +% f1.asI32());
                 },
                 .field_get2_madd_f32 => {
-                    const f0 = loadObjFieldScalar(obj, ins.b);
-                    const f1 = loadObjFieldScalar(obj, bc.unpackMacroRegC(ins.imm32));
+                    const f0 = loadObjFieldScalar(self.mod, obj, ins.b);
+                    const f1 = loadObjFieldScalar(self.mod, obj, bc.unpackMacroRegC(ins.imm32));
                     const mul_v = frame.readF32(bc.unpackMacroRegD(ins.imm32));
                     frame.writeF32Bits(ins.dst, numeric_ops.strictAddF32(strictMulF32Val(f0.asF32(), mul_v), f1.asF32()));
                 },
                 .field_get_mul_add_i32 => {
-                    const f0 = loadObjFieldScalar(obj, bc.unpackMacroRegC(ins.imm32));
-                    const f1 = loadObjFieldScalar(obj, bc.unpackMacroRegD(ins.imm32));
+                    const f0 = loadObjFieldScalar(self.mod, obj, bc.unpackMacroRegC(ins.imm32));
+                    const f1 = loadObjFieldScalar(self.mod, obj, bc.unpackMacroRegD(ins.imm32));
                     frame.writeI32(ins.dst, (f0.asI32() *% frame.readI32(ins.b)) +% f1.asI32());
                 },
             }
@@ -739,7 +772,7 @@ pub fn execGuardOrMacroOp(
                             self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-span");
                             return .{ .ret = TypedVal.undef() };
                         };
-                        if (sp_obj.kind != .span_obj) {
+                        if (sp_obj.isCompact() or sp_obj.kind != .span_obj) {
                             self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-span");
                             return .{ .ret = TypedVal.undef() };
                         }

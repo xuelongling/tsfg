@@ -158,10 +158,10 @@ pub fn isPatchModReferenced(self: *const VmInstance, mod_ptr: *const bc.Verified
     }
     const raw_ptr = @intFromPtr(mod_ptr);
     for (self.rt.gc.young.items) |o| {
-        if (o.kind == .closure_obj and o.scalars.len >= 2 and o.scalars[1] == raw_ptr) return true;
+        if (!o.isCompact() and o.kind == .closure_obj and o.scalars.len >= 2 and o.scalars[1] == raw_ptr) return true;
     }
     for (self.rt.gc.old.items) |o| {
-        if (o.kind == .closure_obj and o.scalars.len >= 2 and o.scalars[1] == raw_ptr) return true;
+        if (!o.isCompact() and o.kind == .closure_obj and o.scalars.len >= 2 and o.scalars[1] == raw_ptr) return true;
     }
     return false;
 }
@@ -783,7 +783,7 @@ pub fn execFunctionArgs(self: *VmInstance, fn_idx: u32, call_args: @import("reg-
                             mat_buf[out_i + k] = if (tag.isManagedRef()) blk2: {
                                 const raw_ptr = fs.scalars[k];
                                 const p: ?*gc_mod.GcObject = if (raw_ptr == 0) null else @ptrFromInt(@as(usize, @intCast(raw_ptr)));
-                                break :blk2 .{ .tag = tag, .payload = if (p) |o| o.id else 0, .obj_ptr = p };
+                                break :blk2 .{ .tag = tag, .payload = if (p) |o| o.getExistingStableId() else 0, .obj_ptr = p };
                             } else .{ .tag = tag, .payload = fs.scalars[k], .obj_ptr = null };
                         }
                         break :blk mat_buf[0..argc];

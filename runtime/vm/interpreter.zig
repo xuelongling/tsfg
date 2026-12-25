@@ -410,7 +410,7 @@ pub const VmInstance = struct {
     pub fn getStringObj(v: TypedVal) ?*gc_mod.GcObject {
         if (v.tag != .string) return null;
         const obj = v.obj_ptr orelse return null;
-        if (obj.kind != .string_obj) return null;
+        if (obj.isCompact() or obj.kind != .string_obj) return null;
         return obj;
     }
 
