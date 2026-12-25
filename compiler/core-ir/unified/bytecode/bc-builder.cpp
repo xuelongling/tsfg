@@ -249,6 +249,26 @@ uint16_t FnCompiler::allocReg() {
 
 uint16_t FnCompiler::allocContig(uint16_t count) {
   if (count == 0) return nextReg;
+  // Avoid reusing previously typed/ref-capable temp windows while keeping ample headroom
+  // under Inst8's <= 255 ceiling for VM splitPolymorphicScalarWebs.
+  if (nextReg < 160 && nextReg + count <= 160) {
+    uint16_t cand = nextReg;
+    while (cand + count <= 160) {
+      bool clean = true;
+      for (uint16_t k = 0; k < count; ++k) {
+        if (regBankUsed[cand + k] != 0) {
+          cand = static_cast<uint16_t>(cand + k + 1);
+          clean = false;
+          break;
+        }
+      }
+      if (clean) {
+        nextReg = static_cast<uint16_t>(cand + count);
+        if (nextReg > maxReg) maxReg = nextReg;
+        return cand;
+      }
+    }
+  }
   if (nextReg + count >= 510) {
     error = "[unified-bc-regs] register limit (512) exceeded in function '" + fn.name + "'";
     return 0;

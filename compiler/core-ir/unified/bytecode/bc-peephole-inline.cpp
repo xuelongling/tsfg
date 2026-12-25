@@ -21,28 +21,64 @@ static bool isTrivialLeafExprKind(llvm::StringRef k) {
          k == "bool_lit" || k == "str_lit" || k == "undef" || k == "null";
 }
 
-static void scanInlineExpr(const HirExpr *e, InlineBodyMetrics &m) {
+static std::string stripGenericTypeKey(llvm::StringRef raw) {
+  std::string s = stripNullish(raw);
+  size_t lt = s.find('<');
+  if (lt != std::string::npos) s = llvm::StringRef(s).slice(0, lt).trim().str();
+  return s;
+}
+
+static bool isNonFloatTypeRef(llvm::StringRef ty) {
+  return ty != "f64" && ty != "number" && ty != "f32" && ty != "f16";
+}
+
+static void scanInlineExpr(const HirExpr *e, const HirProgram &prog, InlineBodyMetrics &m) {
   if (!e || !m.eligible) return;
   if (++m.totalNodes > 64 || (!isTrivialLeafExprKind(e->kind) && ++m.nonLeafExprs > 28) ||
       e->kind == "call" || e->kind == "method_call" || e->kind == "call_indirect" ||
-      e->kind == "opt_call" || e->kind == "super_ctor" || e->kind == "super_method" ||
+      e->kind == "opt_call" || e->kind == "opt_prop" || e->kind == "opt_elem" ||
+      e->kind == "super_ctor" || e->kind == "super_method" ||
       e->kind == "new" || e->kind == "closure" || e->kind == "fn_ref" ||
       e->kind == "env_var" || e->kind == "read_span" || e->kind == "mut_span" ||
       e->kind == "ecs_cmd" || e->kind == "byte_op" || e->kind == "non_null" ||
       e->kind == "scratch_op" || (e->kind == "seq" && e->op.rfind("console.", 0) == 0) ||
-      (e->kind == "binary" && (e->op == "/" || e->op == "%") &&
-       e->type != "f64" && e->type != "number" && e->type != "f32" && e->type != "f16")) {
+      (e->kind == "binary" && (e->op == "/" || e->op == "%") && isNonFloatTypeRef(e->type))) {
     m.eligible = false;
     return;
   }
-  scanInlineExpr(e->left.get(), m); scanInlineExpr(e->right.get(), m);
-  scanInlineExpr(e->cond.get(), m); scanInlineExpr(e->thenExpr.get(), m);
-  scanInlineExpr(e->elseExpr.get(), m); scanInlineExpr(e->receiver.get(), m);
-  for (const auto &a : e->args) scanInlineExpr(a.get(), m);
-  for (const auto &p : e->props) scanInlineExpr(p.value.get(), m);
+  if (e->kind == "prop_get") {
+    if (e->optional || (!e->target.empty() && prog.fnIndexById.count(e->target))) {
+      m.eligible = false;
+      return;
+    }
+  } else if (e->kind == "prop_set") {
+    const bool isLogicalAssign = (e->op == "||=" || e->op == "&&=" || e->op == "??" "=");
+    const bool isSetterCall = (!e->target.empty() && prog.fnIndexById.count(e->target));
+    const bool isIntDivAssign = (e->op == "/=" || e->op == "%=") && isNonFloatTypeRef(e->type);
+    const bool isArrayLenSet =
+        (e->name == "length" && e->receiver && isArrayType(stripNullish(e->receiver->type)));
+    if (e->optional || isLogicalAssign || isSetterCall || isIntDivAssign ||
+        (!isArrayLenSet && e->fieldIndex < 0)) {
+      m.eligible = false;
+      return;
+    }
+  } else if (e->kind == "assign" && e->left && e->left->kind == "prop_get" &&
+             (e->left->fieldIndex < 0 ||
+              (!e->left->target.empty() && prog.fnIndexById.count(e->left->target)))) {
+    m.eligible = false;
+    return;
+  } else if (e->kind == "assign" && (e->op == "/=" || e->op == "%=") && isNonFloatTypeRef(e->type)) {
+    m.eligible = false;
+    return;
+  }
+  scanInlineExpr(e->left.get(), prog, m); scanInlineExpr(e->right.get(), prog, m);
+  scanInlineExpr(e->cond.get(), prog, m); scanInlineExpr(e->thenExpr.get(), prog, m);
+  scanInlineExpr(e->elseExpr.get(), prog, m); scanInlineExpr(e->receiver.get(), prog, m);
+  for (const auto &a : e->args) scanInlineExpr(a.get(), prog, m);
+  for (const auto &p : e->props) scanInlineExpr(p.value.get(), prog, m);
 }
 
-static void scanInlineStmt(const HirStmt &s, InlineBodyMetrics &m) {
+static void scanInlineStmt(const HirStmt &s, const HirProgram &prog, InlineBodyMetrics &m) {
   if (!m.eligible) return;
   if (++m.stmts > 8 || ++m.totalNodes > 64 || s.captured ||
       s.kind == "try" || s.kind == "throw" || s.kind == "while" || s.kind == "do_while" ||
@@ -51,24 +87,165 @@ static void scanInlineStmt(const HirStmt &s, InlineBodyMetrics &m) {
     m.eligible = false;
     return;
   }
-  scanInlineExpr(s.expr.get(), m); if (s.init) scanInlineStmt(*s.init, m);
-  scanInlineExpr(s.cond.get(), m); scanInlineExpr(s.update.get(), m);
-  for (const auto &st : s.thenStmts) scanInlineStmt(st, m);
-  for (const auto &st : s.elseStmts) scanInlineStmt(st, m);
-  for (const auto &st : s.body) scanInlineStmt(st, m);
+  scanInlineExpr(s.expr.get(), prog, m); if (s.init) scanInlineStmt(*s.init, prog, m);
+  scanInlineExpr(s.cond.get(), prog, m); scanInlineExpr(s.update.get(), prog, m);
+  for (const auto &st : s.thenStmts) scanInlineStmt(st, prog, m);
+  for (const auto &st : s.elseStmts) scanInlineStmt(st, prog, m);
+  for (const auto &st : s.body) scanInlineStmt(st, prog, m);
   for (const auto &cs : s.cases) {
-    scanInlineExpr(cs.test.get(), m);
-    for (const auto &st : cs.body) scanInlineStmt(st, m);
+    scanInlineExpr(cs.test.get(), prog, m);
+    for (const auto &st : cs.body) scanInlineStmt(st, prog, m);
   }
 }
 
+static bool hasUniqueClosedWorldMethodTarget(const FnCompiler &fc, const HirExpr *e,
+                                             const HirFunction &callee) {
+  if (!e->receiver || e->optional || callee.kind != "method") return false;
+  if (e->receiver->type.empty() || e->receiver->type.find('|') != std::string::npos) return false;
+  std::string recvKey = stripGenericTypeKey(e->receiver->type);
+  const HirTypeDecl *rootTd = recvKey.empty() ? nullptr : fc.mc.prog.findType(recvKey);
+  if (!rootTd || rootTd->isAbi) return false;
+
+  std::set<std::string> visited;
+  std::vector<const HirTypeDecl *> queue;
+  auto enqueue = [&](const HirTypeDecl *td) {
+    if (!td) return;
+    const std::string &key = td->id.empty() ? td->name : td->id;
+    if (visited.insert(key).second) queue.push_back(td);
+  };
+  enqueue(rootTd);
+  bool sawCallee = false;
+  for (size_t qi = 0; qi < queue.size(); ++qi) {
+    const HirTypeDecl *cur = queue[qi];
+    if (cur->isAbi) return false;
+    if (cur->kind == "interface") {
+      for (const auto &m : cur->methods) {
+        if (m.kind != "method") continue;
+        const bool matchesSlot = (e->vtableSlot >= 0 && m.vtableSlot == e->vtableSlot);
+        const bool matchesName = (!e->name.empty() && m.name == e->name);
+        if ((matchesSlot || matchesName) && m.functionId != callee.id) return false;
+      }
+    } else {
+      bool foundEffective = false;
+      const HirTypeDecl *anc = cur;
+      for (int depth = 0; anc != nullptr && depth < 64; ++depth) {
+        for (const auto &m : anc->methods) {
+          if (m.kind != "method") continue;
+          const bool matchesSlot = (e->vtableSlot >= 0 && m.vtableSlot == e->vtableSlot);
+          const bool matchesName = (!e->name.empty() && m.name == e->name);
+          if (matchesSlot || matchesName) {
+            if (m.functionId != callee.id) return false;
+            sawCallee = true;
+            foundEffective = true;
+            break;
+          }
+        }
+        if (foundEffective) break;
+        anc = anc->baseClass.empty() ? nullptr : fc.mc.prog.findType(anc->baseClass);
+      }
+      if (!foundEffective) return false;
+    }
+    for (const auto &implId : cur->implementingClasses) {
+      enqueue(fc.mc.prog.findType(implId));
+    }
+    auto sit = fc.mc.subclassesByBase.find(cur->id);
+    if (sit != fc.mc.subclassesByBase.end()) {
+      for (const auto &subId : sit->second) enqueue(fc.mc.prog.findType(subId));
+    }
+    for (const auto &cand : fc.mc.prog.types) {
+      if (cand.baseClass == cur->id || (!cur->name.empty() && cand.baseClass == cur->name)) {
+        enqueue(&cand);
+        continue;
+      }
+      for (const auto &iface : cand.implements) {
+        if (iface == cur->id || (!cur->name.empty() && iface == cur->name)) {
+          enqueue(&cand);
+          break;
+        }
+      }
+    }
+  }
+  return sawCallee;
+}
+
+static bool isLocalMutatedInExpr(const HirExpr *e, llvm::StringRef name) {
+  if (!e) return false;
+  if (e->kind == "assign" && e->left && e->left->kind == "local" && e->left->name == name)
+    return true;
+  if (e->kind == "unary" && (e->op == "++" || e->op == "--") &&
+      e->left && e->left->kind == "local" && e->left->name == name)
+    return true;
+  if (isLocalMutatedInExpr(e->left.get(), name) || isLocalMutatedInExpr(e->right.get(), name) ||
+      isLocalMutatedInExpr(e->cond.get(), name) || isLocalMutatedInExpr(e->thenExpr.get(), name) ||
+      isLocalMutatedInExpr(e->elseExpr.get(), name) || isLocalMutatedInExpr(e->receiver.get(), name))
+    return true;
+  for (const auto &a : e->args) if (isLocalMutatedInExpr(a.get(), name)) return true;
+  for (const auto &p : e->props) if (isLocalMutatedInExpr(p.value.get(), name)) return true;
+  return false;
+}
+
+static bool isLocalMutatedInStmt(const HirStmt &s, llvm::StringRef name) {
+  if ((s.kind == "var" || s.kind == "for_of") && s.name == name) return true;
+  if (isLocalMutatedInExpr(s.expr.get(), name) || isLocalMutatedInExpr(s.cond.get(), name) ||
+      isLocalMutatedInExpr(s.update.get(), name)) return true;
+  if (s.init && isLocalMutatedInStmt(*s.init, name)) return true;
+  for (const auto &st : s.thenStmts) if (isLocalMutatedInStmt(st, name)) return true;
+  for (const auto &st : s.elseStmts) if (isLocalMutatedInStmt(st, name)) return true;
+  for (const auto &st : s.body) if (isLocalMutatedInStmt(st, name)) return true;
+  for (const auto &cs : s.cases) {
+    if (isLocalMutatedInExpr(cs.test.get(), name)) return true;
+    for (const auto &st : cs.body) if (isLocalMutatedInStmt(st, name)) return true;
+  }
+  return false;
+}
+
+static bool isLocalMutatedInStmts(const std::vector<HirStmt> &stmts, llvm::StringRef name) {
+  for (const auto &st : stmts) if (isLocalMutatedInStmt(st, name)) return true;
+  return false;
+}
+
+static uint32_t countHirStmtsCapped(const std::vector<HirStmt> &stmts, uint32_t cap) {
+  uint32_t total = 0;
+  for (const auto &s : stmts) {
+    if (++total >= cap) return total;
+    if (s.init) total += 1;
+    total += countHirStmtsCapped(s.thenStmts, cap - std::min(total, cap));
+    if (total >= cap) return cap;
+    total += countHirStmtsCapped(s.elseStmts, cap - std::min(total, cap));
+    if (total >= cap) return cap;
+    total += countHirStmtsCapped(s.body, cap - std::min(total, cap));
+    if (total >= cap) return cap;
+    for (const auto &cs : s.cases) {
+      total += countHirStmtsCapped(cs.body, cap - std::min(total, cap));
+      if (total >= cap) return cap;
+    }
+    total += countHirStmtsCapped(s.catchBody, cap - std::min(total, cap));
+    if (total >= cap) return cap;
+    total += countHirStmtsCapped(s.finallyBody, cap - std::min(total, cap));
+    if (total >= cap) return cap;
+  }
+  return total;
+}
+
 static bool isMicroLeafInlineCandidate(const FnCompiler &fc, const HirFunction &callee, const HirExpr *e) {
-  if (!fc.mc.isV3 || e->kind != "call" || callee.exported || callee.isAbi || callee.kind != "function" ||
+  if (!fc.mc.isV3 || callee.exported || callee.isAbi ||
       callee.modulePath != fc.fn.modulePath || callee.id == fc.fn.id ||
       fc.fn.isInterpreted() != callee.isInterpreted() ||
       callee.needsEnv || !callee.captures.empty() || fc.mc.fnExpectsEnvParam(callee) ||
-      fc.inlineFrames.size() >= 2 || fc.out.ops.size() >= 12000 || fc.nextReg >= 380 ||
-      e->args.size() != callee.params.size()) return false;
+      fc.inlineFrames.size() >= 2 || fc.out.ops.size() >= 12000 || fc.nextReg >= 192 ||
+      (e->kind == "method_call" && countHirStmtsCapped(fc.fn.body, 56) >= 56)) return false;
+
+  const bool isMethod = (e->kind == "method_call");
+  if (e->kind == "call") {
+    if (callee.kind != "function" || e->args.size() != callee.params.size()) return false;
+  } else if (isMethod) {
+    const size_t thisOff = (!callee.params.empty() && callee.params[0].name == "this") ? 1 : 0;
+    if (callee.kind != "method" || e->args.size() + thisOff != callee.params.size()) return false;
+    if (!hasUniqueClosedWorldMethodTarget(fc, e, callee)) return false;
+  } else {
+    return false;
+  }
+
   for (const auto &mk : callee.markers) {
     if (mk == "hot" || mk == "interpreted" || mk == "interpreted:allow_hot_loop" ||
         mk == "gpu_kernel" || mk == "ecs_system" || mk == "no_inline") return false;
@@ -76,9 +253,9 @@ static bool isMicroLeafInlineCandidate(const FnCompiler &fc, const HirFunction &
   for (const auto &frame : fc.inlineFrames) { if (frame.calleeId == callee.id) return false; }
   for (const auto &p : callee.params) { if (p.captured || p.defaultVal != nullptr) return false; }
   InlineBodyMetrics m;
-  for (const auto &st : callee.body) { scanInlineStmt(st, m); if (!m.eligible) return false; }
-  return !fc.loopStack.empty() ? (m.stmts <= 8 && m.nonLeafExprs <= 24 && m.totalNodes <= 56)
-                               : (m.stmts <= 3 && m.nonLeafExprs <= 10 && m.totalNodes <= 24);
+  for (const auto &st : callee.body) { scanInlineStmt(st, fc.mc.prog, m); if (!m.eligible) return false; }
+  return !fc.loopStack.empty() ? (m.stmts <= 8 && m.nonLeafExprs <= 28 && m.totalNodes <= 64)
+                               : (m.stmts <= 5 && m.nonLeafExprs <= 16 && m.totalNodes <= 36);
 }
 
 // ============================================================================
@@ -789,22 +966,72 @@ static bool runPassBasicBlockConstReuse(RawFn &fn) {
 // Public Entry Points
 // ============================================================================
 
+static void emitGuardedHotFallback(FnCompiler &fc, uint16_t dst, uint16_t argBase,
+                                   uint16_t callArgc, uint32_t calleeFnIdx,
+                                   llvm::StringRef retType, const HirSpan &callSpan) {
+  llvm::StringRef rt = retType.trim();
+  const bool isI8 = (rt == "i8"), isI16 = (rt == "i16"), isI32 = (rt == "i32");
+  const bool isU8 = (rt == "u8"), isU16 = (rt == "u16"), isU32 = (rt == "u32");
+  const bool isI64 = (rt == "i64" || rt == "isize");
+  const bool isU64 = (rt == "u64" || rt == "usize");
+  const bool isF32 = (rt == "f32"), isF16 = (rt == "f16");
+  const bool isF64 = (rt == "f64" || rt == "number");
+  const bool isBool = (rt == "bool" || rt == "boolean");
+  const bool isScalar = isI8 || isI16 || isI32 || isU8 || isU16 || isU32 ||
+                        isI64 || isU64 || isF32 || isF16 || isF64 || isBool;
+  if (!isScalar) {
+    fc.emit(OP_CALL_HOT, dst, argBase, callArgc, static_cast<int32_t>(calleeFnIdx), callSpan);
+    return;
+  }
+  // Keep cold fallback OP_CALL_HOT off `dst` and re-tag via a fixed-scalar op so
+  // predecode static-scalar inference preserves `_SS` promotion and avoids
+  // VM_POLYMORPHIC_REG_WEB regressions.
+  uint16_t hotRet = fc.allocRefReg();
+  fc.emit(OP_CALL_HOT, hotRet, argBase, callArgc, static_cast<int32_t>(calleeFnIdx), callSpan);
+  if (isI8) fc.emit(OP_INT_WRAP, dst, hotRet, 0, 8, callSpan);
+  else if (isI16) fc.emit(OP_INT_WRAP, dst, hotRet, 0, 16, callSpan);
+  else if (isI32) fc.emit(OP_INT_WRAP, dst, hotRet, 0, 32, callSpan);
+  else if (isU8) fc.emit(OP_INT_WRAP, dst, hotRet, 0, -8, callSpan);
+  else if (isU16) fc.emit(OP_INT_WRAP, dst, hotRet, 0, -16, callSpan);
+  else if (isU32) fc.emit(OP_INT_WRAP, dst, hotRet, 0, -32, callSpan);
+  else if (isI64) fc.emit(OP_INT_WRAP, dst, hotRet, 0, 64, callSpan);
+  else if (isU64) fc.emit(OP_INT_WRAP, dst, hotRet, 0, -64, callSpan);
+  else if (isF16) fc.emit(OP_F16_ROUND, dst, hotRet, 0, 0, callSpan);
+  else if (isF32) fc.emit(OP_F32_ROUND, dst, hotRet, 0, 0, callSpan);
+  else if (isF64) fc.emit(OP_CONV_SCALAR, dst, hotRet, 0, 9, callSpan);
+  else {
+    uint16_t nb = fc.allocScalarReg();
+    fc.emit(OP_BOOL_NOT, nb, hotRet, 0, 0, callSpan);
+    fc.emit(OP_BOOL_NOT, dst, nb, 0, 0, callSpan);
+  }
+}
+
 bool tryInlineMicroLeafCall(FnCompiler &fc, const HirExpr *e, const HirFunction &calleeFn,
                             uint32_t calleeFnIdx, uint16_t dst, const HirSpan &callSpan) {
   if (!isMicroLeafInlineCandidate(fc, calleeFn, e)) return false;
 
-  const uint16_t argc = static_cast<uint16_t>(e->args.size());
+  const bool isMethod = (e->kind == "method_call");
+  const size_t thisOff =
+      (isMethod && !calleeFn.params.empty() && calleeFn.params[0].name == "this") ? 1 : 0;
+  const uint16_t userArgc = static_cast<uint16_t>(e->args.size());
+  const uint16_t callArgc = static_cast<uint16_t>((isMethod ? 1 : 0) + userArgc);
   const bool needGuard = fc.mc.opts.useHotCalls;
   const uint16_t inlineMark = fc.nextReg;
   const size_t spanCnt = fc.spanScopes.back().size();
   const size_t bvCnt = fc.byteViewScopes.back().size();
 
-  uint16_t argBase = needGuard && argc > 0 ? fc.allocContig(argc) : 0;
+  uint16_t argBase = needGuard && callArgc > 0 ? fc.allocContig(callArgc) : 0;
+  uint16_t recvReg = 0xFFFF;
+  if (isMethod) {
+    recvReg = needGuard ? argBase : fc.allocRefReg();
+    fc.compileExpr(e->receiver.get(), recvReg);
+  }
   std::vector<uint16_t> evalArgRegs;
-  evalArgRegs.reserve(argc);
-  for (uint16_t i = 0; i < argc; ++i) {
-    uint16_t target = needGuard ? static_cast<uint16_t>(argBase + i)
-                                : fc.allocTypedReg(calleeFn.params[i].type);
+  evalArgRegs.reserve(userArgc);
+  for (uint16_t i = 0; i < userArgc; ++i) {
+    const auto &cp = calleeFn.params[thisOff + i];
+    uint16_t target = needGuard ? static_cast<uint16_t>(argBase + (isMethod ? 1 : 0) + i)
+                                : fc.allocTypedReg(cp.type);
     uint16_t v = fc.compileExpr(e->args[i].get());
     fc.emitValueCloneIfNeeded(target, v, e->args[i] ? e->args[i]->type : "", e->args[i].get(), callSpan);
     evalArgRegs.push_back(target);
@@ -815,6 +1042,12 @@ bool tryInlineMicroLeafCall(FnCompiler &fc, const HirExpr *e, const HirFunction 
     guardIdx = fc.emit(OP_GUARD_FN_ID, 0, 0xFFFF, GUARD_DIRECT_FN_UNPATCHED,
                        static_cast<int32_t>(calleeFnIdx), callSpan);
   }
+  uint16_t boundThisReg = 0xFFFF;
+  if (isMethod) {
+    // Self-assert in place on `recvReg` to avoid pinning an extra ref slot past `inlineMark`.
+    boundThisReg = recvReg;
+    fc.emit(OP_ASSERT_NON_NULL, recvReg, recvReg, 0, 0, callSpan);
+  }
   fc.emit(OP_FUEL, 0, 1, 0, 0, calleeFn.span);
 
   auto savedScopes = std::move(fc.scopes);
@@ -824,13 +1057,24 @@ bool tryInlineMicroLeafCall(FnCompiler &fc, const HirExpr *e, const HirFunction 
   uint32_t savedDbgLine = fc.lastDebugLine, savedDbgCol = fc.lastDebugCol;
   fc.scopes.clear(); fc.scopes.emplace_back();
   fc.localTypes.clear(); fc.ecsBindings.clear(); fc.thisReg = 0xFFFF;
-  for (uint16_t i = 0; i < argc; ++i) {
+  if (isMethod) {
+    std::string thisTy = (thisOff == 1)
+                             ? calleeFn.params[0].type
+                             : (!e->ownerType.empty() ? e->ownerType : e->receiver->type);
+    fc.thisReg = boundThisReg;
+    fc.defineLocal("this", boundThisReg, thisTy);
+  }
+  for (uint16_t i = 0; i < userArgc; ++i) {
     uint16_t paramReg = evalArgRegs[i];
-    if (needGuard) {
-      paramReg = fc.allocTypedReg(calleeFn.params[i].type);
-      fc.emit(OP_MOV, paramReg, evalArgRegs[i], 0, 0, calleeFn.params[i].span);
+    const auto &cp = calleeFn.params[thisOff + i];
+    // Skip copy when `cp.name` is never mutated inside `calleeFn.body`: `evalArgRegs[i]`
+    // is a dedicated slot past `inlineMark` and the fallback `OP_CALL_HOT` is unreachable
+    // once `OP_GUARD_FN_ID` succeeds.
+    if (needGuard && isLocalMutatedInStmts(calleeFn.body, cp.name)) {
+      paramReg = fc.allocTypedReg(cp.type);
+      fc.emit(OP_MOV, paramReg, evalArgRegs[i], 0, 0, cp.span);
     }
-    fc.defineLocal(calleeFn.params[i].name, paramReg, calleeFn.params[i].type);
+    fc.defineLocal(cp.name, paramReg, cp.type);
   }
   fc.inlineFrames.push_back({calleeFn.id, calleeFn.returnType, dst, {}});
   fc.compileStmts(calleeFn.body);
@@ -845,7 +1089,7 @@ bool tryInlineMicroLeafCall(FnCompiler &fc, const HirExpr *e, const HirFunction 
   if (needGuard) {
     size_t brAfterInline = endedWithRetBr ? SIZE_MAX : fc.emit(OP_BR, 0, 0, 0, 0, callSpan);
     fc.out.ops[guardIdx].dst = static_cast<uint16_t>(fc.curPc());
-    fc.emit(OP_CALL_HOT, dst, argBase, argc, static_cast<int32_t>(calleeFnIdx), callSpan);
+    emitGuardedHotFallback(fc, dst, argBase, callArgc, calleeFnIdx, calleeFn.returnType, callSpan);
     uint32_t joinPc = fc.curPc();
     if (brAfterInline != SIZE_MAX) fc.patchJump(brAfterInline, joinPc);
     for (size_t rp : retPatches) fc.patchJump(rp, joinPc);

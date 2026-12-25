@@ -381,6 +381,14 @@ uint16_t compileCallExpr(FnCompiler &fc, const HirExpr *e, uint16_t dst, const H
 }
 
 uint16_t compileMethodCallExpr(FnCompiler &fc, const HirExpr *e, uint16_t dst, const HirSpan &sp) {
+  if (!e->optional && !e->target.empty()) {
+    auto fitInline = fc.mc.prog.fnIndexById.find(e->target);
+    if (fitInline != fc.mc.prog.fnIndexById.end() &&
+        tryInlineMicroLeafCall(fc, e, fc.mc.prog.functions[fitInline->second],
+                               static_cast<uint32_t>(fitInline->second), dst, sp)) {
+      return dst;
+    }
+  }
   uint16_t argc = static_cast<uint16_t>(1 + e->args.size());
   uint16_t argBase = fc.allocContig(argc);
   fc.compileExpr(e->receiver.get(), argBase);
