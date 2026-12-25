@@ -17,9 +17,41 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
   }
   uint16_t dst = preferredDst;
   if (dst == 0xFFFF) {
-    const bool useTyped = e && !e->type.empty() && e->type != "any" && e->type != "unknown" &&
-                          e->kind != "undef" && e->kind != "null";
-    dst = useTyped ? allocTypedReg(e->type) : allocReg();
+    // Ops whose runtime bytecode result is untyped/dynamic in VM predecode (`call_*`,
+    // `field_get`, `array_get`, `scratch_span_get`, `math_*`, `map_get`, `array_pop`)
+    // must not pool into static scalar slots under reg 192.
+    const bool isDynInPredecode =
+        e && (e->kind == "call" || e->kind == "method_call" ||
+              e->kind == "call_indirect" || e->kind == "opt_call" ||
+              ((e->kind == "prop_get" || e->kind == "opt_prop") && e->name != "length") ||
+              e->kind == "elem_get" || e->kind == "opt_elem" ||
+              e->kind == "math_op" ||
+              (e->kind == "map_op" && e->op == "get") ||
+              (e->kind == "arr_op" && e->op == "pop"));
+    if (isDynInPredecode && nextReg < 192) {
+      const bool pureScalar = isPureScalarHirType(e->type, mc.prog);
+      const uint8_t badBank = pureScalar ? 2 : 1;
+      for (uint16_t r = nextReg; r < 192; ++r) {
+        if (regBankUsed[r] == badBank) continue;
+        if (regTypeTag[r] == 0 || regTypeTag[r] == 10) {
+          dst = r;
+          nextReg = static_cast<uint16_t>(r + 1);
+          if (nextReg > maxReg) maxReg = nextReg;
+          if (pureScalar) { if (regBankUsed[r] == 0) regBankUsed[r] = 1; }
+          else regBankUsed[r] = 2;
+          regTypeTag[r] = 10;
+          break;
+        }
+      }
+      if (dst == 0xFFFF) {
+        dst = pureScalar ? allocScalarReg() : allocRefReg();
+        if (dst < 512) regTypeTag[dst] = 10;
+      }
+    } else {
+      const bool useTyped = e && !e->type.empty() && e->type != "any" && e->type != "unknown" &&
+                            e->kind != "undef" && e->kind != "null";
+      dst = useTyped ? allocTypedReg(e->type) : allocReg();
+    }
   }
   if (!e) {
     emit(OP_CONST_UNDEF, dst, 0, 0, 0, fn.span);
@@ -191,7 +223,7 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
       if (l != dst) emit(OP_MOV, dst, l, 0, 0, sp);
       uint16_t condR = dst;
       if (e->op == "&&") {
-        condR = allocReg();
+        condR = allocTypedReg("bool");
         emit(OP_BOOL_NOT, condR, dst, 0, 0, sp);
       }
       size_t brDone = emit(OP_COND_BR, 0, condR, 0, 0, sp);
@@ -235,7 +267,7 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
   }
   if (e->kind == "ternary") {
     uint16_t c = compileExpr(e->cond.get());
-    uint16_t notC = allocReg();
+    uint16_t notC = allocTypedReg("bool");
     emit(OP_BOOL_NOT, notC, c, 0, 0, sp);
     size_t brElse = emit(OP_COND_BR, 0, notC, 0, 0, sp);
     uint16_t tv = compileExpr(e->thenExpr.get(), dst);
