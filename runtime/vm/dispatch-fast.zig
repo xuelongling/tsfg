@@ -6326,7 +6326,10 @@ fn stencilEmitInst(
             try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .field_set_miss);
             if (tag_byte == @intFromEnum(ValTag.f64)) {
                 cb.sseSdMem(0x10, 0, R_RSI, ddst);
-                cb.sseSdRR(0x2E, 0, 0); // ucomisd %xmm0, %xmm0
+                cb.b(0x66);
+                cb.b(0x0F);
+                cb.b(0x2E);
+                cb.b(0xC0); // ucomisd %xmm0, %xmm0
                 const not_nan = cb.jccRel32(0x8B); // jnp
                 cb.movImm64(R_RAX, types.CANON_NAN_F64);
                 const nan_done = cb.jmpRel32();

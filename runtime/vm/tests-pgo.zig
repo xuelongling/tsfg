@@ -1522,3 +1522,69 @@ test "V4 Fix: Stencil resume phys_ops parity across mark_init, branch target, an
         }
     }
 }
+
+test "V4 Fix: Stencil OP_FIELD_SET_COMPACT_SCALAR f64/f32 encoding and NaN canonicalization" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    const call_f64 = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .cond_br, .a = 0, .imm32 = 4 },
+        .{ .op = .const_f64, .dst = 2, .imm32 = 0 },
+        .{ .op = .br, .imm32 = 5 },
+        .{ .op = .const_f64, .dst = 2, .imm32 = 1 },
+        .{ .op = .new_obj, .dst = 1, .a = 1, .b = 0, .imm32 = 1 },
+        .{ .op = .field_set, .dst = 2, .a = 1, .b = 0 },
+        .{ .op = .field_get, .dst = 3, .a = 1, .b = 0 },
+        .{ .op = .ret, .a = 3 },
+    };
+    const call_f32 = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .cond_br, .a = 0, .imm32 = 4 },
+        .{ .op = .const_f32, .dst = 2, .imm32 = @bitCast(@as(f32, 3.75)) },
+        .{ .op = .br, .imm32 = 5 },
+        .{ .op = .const_f32, .dst = 2, .imm32 = @bitCast(@as(u32, 0xFFC0_1234)) },
+        .{ .op = .new_obj, .dst = 1, .a = 1, .b = 0, .imm32 = 2 },
+        .{ .op = .field_set, .dst = 2, .a = 1, .b = 0 },
+        .{ .op = .field_get, .dst = 3, .a = 1, .b = 0 },
+        .{ .op = .ret, .a = 3 },
+    };
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = [_]u8{0xF2} ** 32,
+        .abi_hash = [_]u8{0xD2} ** 32,
+        .static_schema_hash = [_]u8{0xD3} ** 32,
+        .const_pool_f64 = &.{ @bitCast(@as(f64, 42.25)), 0xFFF8_0000_0000_1234 },
+        .type_table = &.{
+            .{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 1, .ref_fields = 0 },
+            .{ .numeric_type_id = 2, .kind = .class, .scalar_fields = 1, .ref_fields = 0 },
+        },
+        .functions = &.{
+            .{ .function_id = fnId(94), .param_count = 1, .reg_count = 5, .ops = &call_f64 },
+            .{ .function_id = fnId(95), .param_count = 1, .reg_count = 5, .ops = &call_f32 },
+        },
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, null);
+    defer mod.deinit();
+    try std.testing.expect(mod.findCompactClassDesc(1) != null);
+    try std.testing.expect(mod.findCompactClassDesc(2) != null);
+
+    const lims = types.RequestLimits{ .use_superinstructions = true, .enable_stencil = true };
+    const inst = try VmInstance.create(rt, &mod, &rt.capabilities, lims);
+    defer inst.destroy();
+    const r_fin64 = inst.callFunction(fnId(94), &.{TypedVal.fromBool(false)}, lims, null);
+    try std.testing.expectEqual(OutcomeStatus.ok, r_fin64.status);
+    try std.testing.expect(inst.stencil_cache.slabs.items.len >= 1);
+    try std.testing.expectEqual(@as(u64, @bitCast(@as(f64, 42.25))), r_fin64.value.payload);
+    const r_nan64 = inst.callFunction(fnId(94), &.{TypedVal.fromBool(true)}, lims, null);
+    try std.testing.expectEqual(OutcomeStatus.ok, r_nan64.status);
+    try std.testing.expectEqual(types.CANON_NAN_F64, r_nan64.value.payload);
+    const r_fin32 = inst.callFunction(fnId(95), &.{TypedVal.fromBool(false)}, lims, null);
+    try std.testing.expectEqual(OutcomeStatus.ok, r_fin32.status);
+    try std.testing.expectEqual(@as(u64, @as(u32, @bitCast(@as(f32, 3.75)))), r_fin32.value.payload);
+    const r_nan32 = inst.callFunction(fnId(95), &.{TypedVal.fromBool(true)}, lims, null);
+    try std.testing.expectEqual(OutcomeStatus.ok, r_nan32.status);
+    try std.testing.expectEqual(@as(u64, types.CANON_NAN_F32), r_nan32.value.payload);
+}
