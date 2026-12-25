@@ -786,7 +786,9 @@ pub inline fn resolveScratchLeafHit(self: *const VmInstance, sc_epoch: u64, hand
     return null;
 }
 
-pub inline fn resolveScratchMruOrCache(fs: *dispatch_fast.LoopFrameState, handle: u64) ?rt_mod.values.ValueArena.FastScratchView {
+/// Direct 32-way lookup into `VmInstance.scratch_cache` (avoids inline MRU branch overhead and
+/// keeps `LoopFrameState` hot fields in cachelines 0-2 for 7-span `awfy-nbody` & `awfy-bounce`).
+pub inline fn resolveScratchMruOrCache(fs: *const dispatch_fast.LoopFrameState, handle: u64) ?rt_mod.values.ValueArena.FastScratchView {
     @setRuntimeSafety(false);
     return resolveScratchLeafHit(fs.vm, fs.sc_epoch, handle);
 }
@@ -848,7 +850,7 @@ pub inline fn execScratchSpanSetLeafMru(fs: *dispatch_fast.LoopFrameState, vals:
     const idx_i = rI32(vals, s16.b);
     if (itag == .i32 and idx_i < 0) return false;
     const idx: u32 = @bitCast(idx_i);
-    const view = resolveScratchLeafHit(fs.vm, fs.sc_epoch, vals[s16.a]) orelse return false;
+    const view = resolveScratchMruOrCache(fs, vals[s16.a]) orelse return false;
     if (view.is_mut == 0 or idx >= view.len) return false;
     const i: usize = idx;
     const values = rt_mod.values;
@@ -3675,7 +3677,98 @@ pub noinline fn handleStateDeoptCold(
         return .{ .goto_unwind = cf.call_pc };
     }
     fstate.ret_val = rv;
+    fstate.ret_tag = rv.tag;
+    fstate.ret_raw = if (rv.tag.isManagedRef()) (if (rv.obj_ptr) |o| @intFromPtr(o) else 0) else rv.payload;
     return .goto_return;
+}
+
+pub noinline fn execCallHostInLoopCold(
+    self: *VmInstance,
+    fstate: *dispatch_fast.LoopFrameState,
+    fuel_rem_ptr: *u64,
+    phys_ops_ptr: *u64,
+    phys_limit: u64,
+    blk_cost: u64,
+    cur_pc: usize,
+    s16: PredecodedInst,
+) ColdStateOutcome {
+    syncFuel(self, &fstate.fuel_snap, fuel_rem_ptr.*);
+    call_frames_mod.syncVmCallStackForCold(self, fstate.entry_cf_sp, fstate.entry_cs_len, fstate.cur_mod, fstate.cur_func, fstate.cur_fn_idx, cur_pc);
+    const tctx = TrapCtx{ .func = fstate.cur_func, .use_fused = true, .blk_start = fstate.blk_start, .blk_base_phys = phys_ops_ptr.*, .cur_pc = cur_pc };
+    self.phys_ops = phys_ops_ptr.* + blk_cost;
+    self.cur_pc = fstate.cur_func.predecoded.origPcAt(true, cur_pc, 0);
+
+    const str_idx: usize = @intCast(s16.imm32);
+    const name_u16 = fstate.cur_mod.const_pool_str[str_idx];
+    var dummy_mask: RefBitSet = undefined;
+    var tmp_fctx = FrameExecCtx{
+        .frame = .{
+            .scalars = fstate.scalars,
+            .tags = fstate.tags,
+            .len = fstate.cur_reg_count,
+            .may_hold_ref = fstate.cur_mask,
+            .is_pure_scalar = fstate.cur_pure,
+        },
+        .frame_idx = fstate.cur_frame_idx,
+        .eff_mask = &dummy_mask,
+        .base_sp = fstate.cur_base_sp,
+    };
+
+    var handled = false;
+    if (self.host_fn_hook) |hook| {
+        var stack_buf: [16]TypedVal = undefined;
+        var mat = tmp_fctx.frame.materializeTypedArgs(s16.a, s16.b, &stack_buf, self.rt.allocator) catch {
+            self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
+            self.call_stack_len = fstate.entry_cs_len;
+            call_frames_mod.unwindAllInLoopFrames(self, fstate.entry_cf_sp, fstate.entry_cs_len, fstate.cur_frame_idx, fstate.scalars, fstate.tags, fstate.cur_reg_count, fstate.cur_pure);
+            return .{ .exit = TypedVal.undef() };
+        };
+        defer mat.deinit(self.rt.allocator);
+        const hr = hook.call_fn(hook.ctx, self, name_u16, mat.slice);
+        if (hr.handled) {
+            handled = true;
+            const rv = self.applyHotDispatchResult(hr, tctx.span(0));
+            if (!self.failed and !self.exc_active) {
+                if (rv.tag.isManagedRef() and rv.obj_ptr != null and fstate.cur_frame_idx == call_frames_mod.NO_ACTIVE_FRAME) {
+                    self.abortAt(tctx, 0, 1, "r05-execution-abort-invalid-frame");
+                } else {
+                    self.storeCallResult(fstate.cur_func, &tmp_fctx, s16.dst, rv);
+                }
+            }
+        }
+    }
+    if (!handled and !self.failed and !self.exc_active) {
+        self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r05-host-call");
+    }
+
+    self.call_stack_len = fstate.entry_cs_len;
+    fuel_rem_ptr.* = self.fuel;
+    fstate.fuel_snap = self.fuel;
+    if (fstate.cur_frame_idx == call_frames_mod.NO_ACTIVE_FRAME) {
+        fstate.cur_mask = &fstate.cur_func.predecoded.may_hold_ref;
+        fstate.cur_pure = true;
+    } else {
+        const af = &self.reg_file.frames.items[fstate.cur_frame_idx];
+        fstate.cur_mask = self.reg_file.maskPtrFor(af);
+        fstate.cur_pure = af.is_pure_scalar_frame;
+    }
+    fstate.active_arena = self.rt.activeArena();
+    fstate.sc_epoch = fstate.active_arena.rewind_epoch ^ @intFromPtr(fstate.active_arena);
+    if (self.failed) {
+        call_frames_mod.unwindAllInLoopFrames(self, fstate.entry_cf_sp, fstate.entry_cs_len, fstate.cur_frame_idx, fstate.scalars, fstate.tags, fstate.cur_reg_count, fstate.cur_pure);
+        return .{ .exit = TypedVal.undef() };
+    }
+    if (self.exc_active) {
+        return .{ .goto_unwind = cur_pc };
+    }
+    phys_ops_ptr.* = self.phys_ops;
+    const next_pc = cur_pc + 1;
+    const next_blk = fstate.cur_func.predecoded.fused_blocks.ptr[next_pc];
+    if (phys_ops_ptr.* + next_blk.phys_cost > phys_limit) {
+        fstate.deopt_orig_pc = fstate.cur_func.predecoded.cold.origPcAt(next_pc);
+        return .goto_deopt;
+    }
+    return .{ .jump_tgt = next_pc };
 }
 
 pub noinline fn handleStateSlowOpCold(
@@ -3753,6 +3846,8 @@ pub noinline fn handleStateSlowOpCold(
             phys_ops_ptr.* = self.phys_ops;
             if (self.exc_active) return .{ .goto_unwind = cur_pc };
             fstate.ret_val = rv;
+            fstate.ret_tag = rv.tag;
+            fstate.ret_raw = if (rv.tag.isManagedRef()) (if (rv.obj_ptr) |o| @intFromPtr(o) else 0) else rv.payload;
             return .goto_return;
         },
     }

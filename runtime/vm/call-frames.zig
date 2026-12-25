@@ -74,7 +74,11 @@ pub const VtableCallSiteIc = struct {
                 return self.resolved_fn_idx;
             }
             const cnt: usize = self.alt_count;
-            var i: usize = 0;
+            if (cnt > 0 and self.alt_type_ids[0] == type_id) {
+                if (@import("builtin").is_test) self.hits += 1;
+                return self.alt_fn_idxs[0];
+            }
+            var i: usize = 1;
             while (i < cnt) : (i += 1) {
                 if (self.alt_type_ids[i] == type_id) {
                     if (@import("builtin").is_test) self.hits += 1;
