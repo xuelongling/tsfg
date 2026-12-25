@@ -21,13 +21,6 @@ static bool isTrivialLeafExprKind(llvm::StringRef k) {
          k == "bool_lit" || k == "str_lit" || k == "undef" || k == "null";
 }
 
-static std::string stripGenericTypeKey(llvm::StringRef raw) {
-  std::string s = stripNullish(raw);
-  size_t lt = s.find('<');
-  if (lt != std::string::npos) s = llvm::StringRef(s).slice(0, lt).trim().str();
-  return s;
-}
-
 static bool isNonFloatTypeRef(llvm::StringRef ty) {
   return ty != "f64" && ty != "number" && ty != "f32" && ty != "f16";
 }
@@ -141,7 +134,16 @@ static bool hasUniqueClosedWorldMethodTarget(const FnCompiler &fc, const HirExpr
           }
         }
         if (foundEffective) break;
-        anc = anc->baseClass.empty() ? nullptr : fc.mc.prog.findType(anc->baseClass);
+        if (anc->baseClass.empty()) {
+          anc = nullptr;
+        } else {
+          const std::string baseRaw = anc->baseClass;
+          anc = fc.mc.prog.findType(baseRaw);
+          if (!anc) {
+            std::string baseKey = stripGenericTypeKey(baseRaw);
+            if (!baseKey.empty() && baseKey != baseRaw) anc = fc.mc.prog.findType(baseKey);
+          }
+        }
       }
       if (!foundEffective) return false;
     }
@@ -153,12 +155,16 @@ static bool hasUniqueClosedWorldMethodTarget(const FnCompiler &fc, const HirExpr
       for (const auto &subId : sit->second) enqueue(fc.mc.prog.findType(subId));
     }
     for (const auto &cand : fc.mc.prog.types) {
-      if (cand.baseClass == cur->id || (!cur->name.empty() && cand.baseClass == cur->name)) {
+      std::string candBase = stripGenericTypeKey(cand.baseClass);
+      if (cand.baseClass == cur->id || candBase == cur->id ||
+          (!cur->name.empty() && (cand.baseClass == cur->name || candBase == cur->name))) {
         enqueue(&cand);
         continue;
       }
       for (const auto &iface : cand.implements) {
-        if (iface == cur->id || (!cur->name.empty() && iface == cur->name)) {
+        std::string ifaceKey = stripGenericTypeKey(iface);
+        if (iface == cur->id || ifaceKey == cur->id ||
+            (!cur->name.empty() && (iface == cur->name || ifaceKey == cur->name))) {
           enqueue(&cand);
           break;
         }
@@ -227,24 +233,14 @@ static uint32_t countHirStmtsCapped(const std::vector<HirStmt> &stmts, uint32_t 
   return total;
 }
 
-static bool isMicroLeafInlineCandidate(const FnCompiler &fc, const HirFunction &callee, const HirExpr *e) {
+static bool isCommonMicroLeafCalleeEligible(const FnCompiler &fc, const HirFunction &callee,
+                                            bool enforceCallerStmtCap) {
   if (!fc.mc.isV3 || callee.exported || callee.isAbi ||
       callee.modulePath != fc.fn.modulePath || callee.id == fc.fn.id ||
       fc.fn.isInterpreted() != callee.isInterpreted() ||
       callee.needsEnv || !callee.captures.empty() || fc.mc.fnExpectsEnvParam(callee) ||
       fc.inlineFrames.size() >= 2 || fc.out.ops.size() >= 12000 || fc.nextReg >= 192 ||
-      (e->kind == "method_call" && countHirStmtsCapped(fc.fn.body, 56) >= 56)) return false;
-
-  const bool isMethod = (e->kind == "method_call");
-  if (e->kind == "call") {
-    if (callee.kind != "function" || e->args.size() != callee.params.size()) return false;
-  } else if (isMethod) {
-    const size_t thisOff = (!callee.params.empty() && callee.params[0].name == "this") ? 1 : 0;
-    if (callee.kind != "method" || e->args.size() + thisOff != callee.params.size()) return false;
-    if (!hasUniqueClosedWorldMethodTarget(fc, e, callee)) return false;
-  } else {
-    return false;
-  }
+      (enforceCallerStmtCap && countHirStmtsCapped(fc.fn.body, 56) >= 56)) return false;
 
   for (const auto &mk : callee.markers) {
     if (mk == "hot" || mk == "interpreted" || mk == "interpreted:allow_hot_loop" ||
@@ -256,6 +252,20 @@ static bool isMicroLeafInlineCandidate(const FnCompiler &fc, const HirFunction &
   for (const auto &st : callee.body) { scanInlineStmt(st, fc.mc.prog, m); if (!m.eligible) return false; }
   return !fc.loopStack.empty() ? (m.stmts <= 8 && m.nonLeafExprs <= 28 && m.totalNodes <= 64)
                                : (m.stmts <= 5 && m.nonLeafExprs <= 16 && m.totalNodes <= 36);
+}
+
+static bool isMicroLeafInlineCandidate(const FnCompiler &fc, const HirFunction &callee, const HirExpr *e) {
+  const bool isMethod = (e->kind == "method_call");
+  if (e->kind == "call") {
+    if (callee.kind != "function" || e->args.size() != callee.params.size()) return false;
+  } else if (isMethod) {
+    const size_t thisOff = (!callee.params.empty() && callee.params[0].name == "this") ? 1 : 0;
+    if (callee.kind != "method" || e->args.size() + thisOff != callee.params.size()) return false;
+    if (!hasUniqueClosedWorldMethodTarget(fc, e, callee)) return false;
+  } else {
+    return false;
+  }
+  return isCommonMicroLeafCalleeEligible(fc, callee, isMethod);
 }
 
 // ============================================================================
@@ -577,10 +587,13 @@ static bool runPassDeadMovAndCleanup(RawFn &fn) {
     const RawOp &o0 = fn.ops[pc];
 
     // 1. Delete fallthrough `OP_BR(pc + 1)`, self-`OP_MOV`, or dead-store `OP_MOV`/`OP_CONST_*`.
+    // Preserve `OP_CONST_*` writes to named locals so debuggers can inspect unread locals.
     if (pc + 1 < n && !wouldEmptyAnyHandler(fn.handlers, pc) &&
         ((o0.op == OP_BR && o0.imm32 == static_cast<int32_t>(pc + 1)) ||
          (o0.op == OP_MOV && o0.dst == o0.a) ||
-         ((o0.op == OP_MOV || isReusableScalarConstOp(o0.op)) &&
+         ((o0.op == OP_MOV ||
+           (isReusableScalarConstOp(o0.op) &&
+            !(o0.dst < 512 && fn.isNamedLocal[o0.dst]))) &&
           isRegDeadAfter(fn.ops, fn.handlers, pc + 1, o0.dst)))) {
       oldToNew[pc++] = newPc;
       changed = true;
@@ -1028,7 +1041,10 @@ static bool runPassBasicBlockConstReuse(RawFn &fn) {
 
 static void emitGuardedHotFallback(FnCompiler &fc, uint16_t dst, uint16_t argBase,
                                    uint16_t callArgc, uint32_t calleeFnIdx,
-                                   llvm::StringRef retType, const HirSpan &callSpan) {
+                                   int32_t vtableSlot, llvm::StringRef retType,
+                                   const HirSpan &callSpan) {
+  const uint8_t fallbackOp = (vtableSlot >= 0) ? OP_CALL_VTABLE : OP_CALL_HOT;
+  const int32_t fallbackImm = (vtableSlot >= 0) ? vtableSlot : static_cast<int32_t>(calleeFnIdx);
   llvm::StringRef rt = retType.trim();
   const bool isI8 = (rt == "i8"), isI16 = (rt == "i16"), isI32 = (rt == "i32");
   const bool isU8 = (rt == "u8"), isU16 = (rt == "u16"), isU32 = (rt == "u32");
@@ -1040,14 +1056,14 @@ static void emitGuardedHotFallback(FnCompiler &fc, uint16_t dst, uint16_t argBas
   const bool isScalar = isI8 || isI16 || isI32 || isU8 || isU16 || isU32 ||
                         isI64 || isU64 || isF32 || isF16 || isF64 || isBool;
   if (!isScalar) {
-    fc.emit(OP_CALL_HOT, dst, argBase, callArgc, static_cast<int32_t>(calleeFnIdx), callSpan);
+    fc.emit(fallbackOp, dst, argBase, callArgc, fallbackImm, callSpan);
     return;
   }
-  // Keep cold fallback OP_CALL_HOT off `dst` and re-tag via a fixed-scalar op so
-  // predecode static-scalar inference preserves `_SS` promotion and avoids
-  // VM_POLYMORPHIC_REG_WEB regressions.
+  // Keep cold fallback OP_CALL_HOT / OP_CALL_VTABLE off `dst` and re-tag via a fixed-scalar
+  // op so predecode static-scalar inference preserves `_SS` promotion and avoids
+  // VM_POLYMORPHIC_REG_WEB regressions (relies on tag-checked OP_INT_WRAP on the VM side).
   uint16_t hotRet = fc.allocRefReg();
-  fc.emit(OP_CALL_HOT, hotRet, argBase, callArgc, static_cast<int32_t>(calleeFnIdx), callSpan);
+  fc.emit(fallbackOp, hotRet, argBase, callArgc, fallbackImm, callSpan);
   if (isI8) fc.emit(OP_INT_WRAP, dst, hotRet, 0, 8, callSpan);
   else if (isI16) fc.emit(OP_INT_WRAP, dst, hotRet, 0, 16, callSpan);
   else if (isI32) fc.emit(OP_INT_WRAP, dst, hotRet, 0, 32, callSpan);
@@ -1066,6 +1082,213 @@ static void emitGuardedHotFallback(FnCompiler &fc, uint16_t dst, uint16_t argBas
   }
 }
 
+enum ThisDerefStatus : uint8_t {
+  TDS_NONE = 0,
+  TDS_DEREFED = 1,
+  TDS_BLOCKED = 2,
+};
+
+static ThisDerefStatus checkThisDerefExpr(const HirExpr *e) {
+  if (!e) return TDS_NONE;
+  if (isTrivialLeafExprKind(e->kind)) return TDS_NONE;
+  if (e->kind == "prop_get") {
+    ThisDerefStatus rs = checkThisDerefExpr(e->receiver.get());
+    if (rs != TDS_NONE) return rs;
+    if (e->receiver && e->receiver->kind == "this" && !e->optional) return TDS_DEREFED;
+    return TDS_BLOCKED;
+  }
+  if (e->kind == "prop_set") {
+    ThisDerefStatus rs = checkThisDerefExpr(e->receiver.get());
+    if (rs != TDS_NONE) return rs;
+    ThisDerefStatus vs = checkThisDerefExpr(e->right.get());
+    if (vs == TDS_DEREFED) return TDS_DEREFED;
+    if (vs == TDS_BLOCKED) return TDS_BLOCKED;
+    if (e->receiver && e->receiver->kind == "this" && !e->optional) return TDS_DEREFED;
+    return TDS_BLOCKED;
+  }
+  if (e->kind == "assign") {
+    if (e->left && e->left->kind == "local") return checkThisDerefExpr(e->right.get());
+    if (e->left && e->left->kind == "prop_get" && e->op == "=") {
+      ThisDerefStatus rs = checkThisDerefExpr(e->left->receiver.get());
+      if (rs != TDS_NONE) return rs;
+      ThisDerefStatus vs = checkThisDerefExpr(e->right.get());
+      if (vs == TDS_DEREFED) return TDS_DEREFED;
+      if (vs == TDS_BLOCKED) return TDS_BLOCKED;
+      if (e->left->receiver && e->left->receiver->kind == "this" && !e->left->optional) return TDS_DEREFED;
+    }
+    return TDS_BLOCKED;
+  }
+  if (e->kind == "binary" || e->kind == "compare") {
+    ThisDerefStatus ls = checkThisDerefExpr(e->left.get());
+    if (ls != TDS_NONE) return ls;
+    if (e->op == "&&" || e->op == "||" || e->op == "<<" || e->op == ">>" || e->op == ">>>") {
+      return TDS_BLOCKED;
+    }
+    return checkThisDerefExpr(e->right.get());
+  }
+  if (e->kind == "unary") {
+    ThisDerefStatus ls = checkThisDerefExpr(e->left.get());
+    if (ls != TDS_NONE) return ls;
+    return (e->op == "++" || e->op == "--") ? TDS_BLOCKED : TDS_NONE;
+  }
+  if (e->kind == "ternary") {
+    ThisDerefStatus cs = checkThisDerefExpr(e->cond.get());
+    if (cs != TDS_NONE) return cs;
+    return (checkThisDerefExpr(e->thenExpr.get()) == TDS_DEREFED &&
+            checkThisDerefExpr(e->elseExpr.get()) == TDS_DEREFED)
+               ? TDS_DEREFED
+               : TDS_BLOCKED;
+  }
+  return TDS_BLOCKED;
+}
+
+static ThisDerefStatus checkThisDerefStmts(const std::vector<HirStmt> &stmts);
+
+static ThisDerefStatus checkThisDerefStmt(const HirStmt &s) {
+  if (s.kind == "var") return s.expr ? checkThisDerefExpr(s.expr.get()) : TDS_NONE;
+  if (s.kind == "expr") return checkThisDerefExpr(s.expr.get());
+  if (s.kind == "return") {
+    return (s.expr && checkThisDerefExpr(s.expr.get()) == TDS_DEREFED) ? TDS_DEREFED : TDS_BLOCKED;
+  }
+  if (s.kind == "if") {
+    ThisDerefStatus cs = checkThisDerefExpr(s.cond.get());
+    if (cs != TDS_NONE) return cs;
+    return (checkThisDerefStmts(s.thenStmts) == TDS_DEREFED &&
+            checkThisDerefStmts(s.elseStmts) == TDS_DEREFED)
+               ? TDS_DEREFED
+               : TDS_BLOCKED;
+  }
+  if (s.kind == "block") return checkThisDerefStmts(s.body);
+  return TDS_BLOCKED;
+}
+
+static ThisDerefStatus checkThisDerefStmts(const std::vector<HirStmt> &stmts) {
+  for (const auto &s : stmts) {
+    ThisDerefStatus st = checkThisDerefStmt(s);
+    if (st != TDS_NONE) return st;
+  }
+  return TDS_NONE;
+}
+
+struct InlineFcStateSnapshot {
+  std::vector<std::map<std::string, uint16_t>> scopes;
+  std::map<std::string, std::string> localTypes;
+  std::set<std::string> dynInitLocals;
+  std::map<std::string, FnCompiler::EcsVarBinding> ecsBindings;
+  uint16_t thisReg = 0xFFFF;
+  uint16_t lastDebugFileId = 0xFFFF;
+  uint32_t lastDebugLine = 0;
+  uint32_t lastDebugCol = 0;
+
+  explicit InlineFcStateSnapshot(FnCompiler &fc)
+      : scopes(std::move(fc.scopes)),
+        localTypes(std::move(fc.localTypes)),
+        dynInitLocals(std::move(fc.dynInitLocals)),
+        ecsBindings(std::move(fc.ecsBindings)),
+        thisReg(fc.thisReg),
+        lastDebugFileId(fc.lastDebugFileId),
+        lastDebugLine(fc.lastDebugLine),
+        lastDebugCol(fc.lastDebugCol) {
+    fc.scopes.clear();
+    fc.scopes.emplace_back();
+    fc.localTypes.clear();
+    fc.dynInitLocals.clear();
+    fc.ecsBindings.clear();
+    fc.thisReg = 0xFFFF;
+  }
+
+  void restore(FnCompiler &fc) {
+    fc.scopes = std::move(scopes);
+    fc.localTypes = std::move(localTypes);
+    fc.dynInitLocals = std::move(dynInitLocals);
+    fc.ecsBindings = std::move(ecsBindings);
+    fc.thisReg = thisReg;
+    fc.lastDebugFileId = lastDebugFileId;
+    fc.lastDebugLine = lastDebugLine;
+    fc.lastDebugCol = lastDebugCol;
+  }
+};
+
+static std::vector<uint16_t> emitInlinedArgs(FnCompiler &fc, const HirExpr *e,
+                                             const HirFunction &calleeFn, size_t thisOff,
+                                             uint16_t argBase, bool needGuard,
+                                             const HirSpan &callSpan) {
+  const uint16_t userArgc = static_cast<uint16_t>(e->args.size());
+  const uint16_t argSlotOff = static_cast<uint16_t>(thisOff > 0 || e->kind == "method_call" || e->kind == "new" ? 1 : 0);
+  std::vector<uint16_t> evalArgRegs;
+  evalArgRegs.reserve(userArgc);
+  for (uint16_t i = 0; i < userArgc; ++i) {
+    const auto &cp = calleeFn.params[thisOff + i];
+    uint16_t target = needGuard ? static_cast<uint16_t>(argBase + argSlotOff + i)
+                                : fc.allocTypedReg(cp.type);
+    uint16_t v = fc.compileExpr(e->args[i].get());
+    fc.emitValueCloneIfNeeded(target, v, e->args[i] ? e->args[i]->type : "", e->args[i].get(), callSpan);
+    evalArgRegs.push_back(target);
+  }
+  return evalArgRegs;
+}
+
+static bool emitInlinedBodyAndFinish(FnCompiler &fc, const HirFunction &calleeFn,
+                                     uint32_t calleeFnIdx, size_t thisOff,
+                                     const std::vector<uint16_t> &evalArgRegs,
+                                     uint16_t boundThisReg, const std::string &thisTy,
+                                     uint16_t frameDstReg, const std::string &frameRetTy,
+                                     bool emitFallbackUndef, bool needGuard,
+                                     size_t guardIdx, uint16_t argBase, uint16_t callArgc,
+                                     int32_t fallbackVtableSlot, uint16_t callDst,
+                                     uint16_t inlineMark, size_t spanCnt, size_t bvCnt,
+                                     const HirSpan &callSpan) {
+  InlineFcStateSnapshot snap(fc);
+  if (boundThisReg != 0xFFFF) {
+    fc.thisReg = boundThisReg;
+    fc.defineLocal("this", boundThisReg, thisTy);
+  }
+  const uint16_t userArgc = static_cast<uint16_t>(evalArgRegs.size());
+  for (uint16_t i = 0; i < userArgc; ++i) {
+    uint16_t paramReg = evalArgRegs[i];
+    const auto &cp = calleeFn.params[thisOff + i];
+    // Skip copy when `cp.name` is never mutated inside `calleeFn.body`: `evalArgRegs[i]`
+    // is a dedicated slot past `inlineMark` and the guarded fallback is unreachable once
+    // `OP_GUARD_FN_ID` succeeds.
+    if (needGuard && isLocalMutatedInStmts(calleeFn.body, cp.name)) {
+      paramReg = fc.allocTypedReg(cp.type);
+      fc.emit(OP_MOV, paramReg, evalArgRegs[i], 0, 0, cp.span);
+    }
+    fc.defineLocal(cp.name, paramReg, cp.type);
+  }
+  fc.inlineFrames.push_back({calleeFn.id, frameRetTy, frameDstReg, {}});
+  fc.compileStmts(calleeFn.body);
+  auto retPatches = std::move(fc.inlineFrames.back().returnPatches);
+  fc.inlineFrames.pop_back();
+  const bool endedWithRetBr = !retPatches.empty() && retPatches.back() + 1 == fc.out.ops.size();
+  if (emitFallbackUndef && !endedWithRetBr) {
+    fc.emit(OP_CONST_UNDEF, callDst, 0, 0, 0, callSpan);
+  }
+  snap.restore(fc);
+
+  if (needGuard) {
+    size_t brAfterInline = endedWithRetBr ? SIZE_MAX : fc.emit(OP_BR, 0, 0, 0, 0, callSpan);
+    fc.out.ops[guardIdx].dst = static_cast<uint16_t>(fc.curPc());
+    if (frameDstReg == 0xFFFF) {
+      uint16_t tmpRet = fc.allocRefReg();
+      fc.emit(OP_CALL_HOT, tmpRet, argBase, callArgc, static_cast<int32_t>(calleeFnIdx), callSpan);
+    } else {
+      emitGuardedHotFallback(fc, callDst, argBase, callArgc, calleeFnIdx,
+                             fallbackVtableSlot, calleeFn.returnType, callSpan);
+    }
+    uint32_t joinPc = fc.curPc();
+    if (brAfterInline != SIZE_MAX) fc.patchJump(brAfterInline, joinPc);
+    for (size_t rp : retPatches) fc.patchJump(rp, joinPc);
+  } else {
+    uint32_t joinPc = fc.curPc();
+    for (size_t rp : retPatches) fc.patchJump(rp, joinPc);
+  }
+  if (fc.spanScopes.back().size() == spanCnt && fc.byteViewScopes.back().size() == bvCnt) {
+    fc.rewindTempRegs(inlineMark);
+  }
+  return true;
+}
+
 static bool hasValueReturnStmt(const std::vector<HirStmt> &stmts) {
   for (const auto &s : stmts) {
     if (s.kind == "return" && s.expr != nullptr && s.expr->kind != "this") return true;
@@ -1080,34 +1303,16 @@ static bool hasValueReturnStmt(const std::vector<HirStmt> &stmts) {
 bool tryInlineMicroLeafCtor(FnCompiler &fc, const HirExpr *e, const HirTypeDecl *td,
                             const HirFunction &ctorFn, uint32_t ctorFnIdx,
                             uint16_t objDst, const HirSpan &newSpan) {
-  if (!fc.mc.isV3 || !td || td->isAbi || !td->baseClass.empty() ||
-      ctorFn.kind != "constructor" || ctorFn.exported || ctorFn.isAbi ||
-      ctorFn.modulePath != fc.fn.modulePath || ctorFn.id == fc.fn.id ||
-      fc.fn.isInterpreted() != ctorFn.isInterpreted() ||
-      ctorFn.needsEnv || !ctorFn.captures.empty() || fc.mc.fnExpectsEnvParam(ctorFn) ||
-      fc.inlineFrames.size() >= 2 || fc.out.ops.size() >= 12000 || fc.nextReg >= 192 ||
-      countHirStmtsCapped(fc.fn.body, 56) >= 56) return false;
-
+  if (!td || td->isAbi || !td->baseClass.empty() || ctorFn.kind != "constructor") return false;
   const size_t thisOff =
       (!ctorFn.params.empty() && ctorFn.params[0].name == "this") ? 1 : 0;
-  if (e->args.size() + thisOff != ctorFn.params.size()) return false;
-  for (const auto &mk : ctorFn.markers) {
-    if (mk == "hot" || mk == "interpreted" || mk == "interpreted:allow_hot_loop" ||
-        mk == "gpu_kernel" || mk == "ecs_system" || mk == "no_inline") return false;
+  if (e->args.size() + thisOff != ctorFn.params.size() ||
+      hasValueReturnStmt(ctorFn.body) ||
+      !isCommonMicroLeafCalleeEligible(fc, ctorFn, /*enforceCallerStmtCap=*/true)) {
+    return false;
   }
-  for (const auto &frame : fc.inlineFrames) { if (frame.calleeId == ctorFn.id) return false; }
-  for (const auto &p : ctorFn.params) { if (p.captured || p.defaultVal != nullptr) return false; }
-  if (hasValueReturnStmt(ctorFn.body)) return false;
 
-  InlineBodyMetrics m;
-  for (const auto &st : ctorFn.body) { scanInlineStmt(st, fc.mc.prog, m); if (!m.eligible) return false; }
-  const bool fits = !fc.loopStack.empty()
-                        ? (m.stmts <= 8 && m.nonLeafExprs <= 28 && m.totalNodes <= 64)
-                        : (m.stmts <= 5 && m.nonLeafExprs <= 16 && m.totalNodes <= 36);
-  if (!fits) return false;
-
-  const uint16_t userArgc = static_cast<uint16_t>(e->args.size());
-  const uint16_t callArgc = static_cast<uint16_t>(1 + userArgc);
+  const uint16_t callArgc = static_cast<uint16_t>(1 + e->args.size());
   const bool needGuard = fc.mc.opts.useHotCalls;
   const uint16_t inlineMark = fc.nextReg;
   const size_t spanCnt = fc.spanScopes.back().size();
@@ -1115,16 +1320,7 @@ bool tryInlineMicroLeafCtor(FnCompiler &fc, const HirExpr *e, const HirTypeDecl 
 
   uint16_t argBase = needGuard ? fc.allocContig(callArgc) : 0;
   if (needGuard) fc.emit(OP_MOV, argBase, objDst, 0, 0, newSpan);
-  std::vector<uint16_t> evalArgRegs;
-  evalArgRegs.reserve(userArgc);
-  for (uint16_t i = 0; i < userArgc; ++i) {
-    const auto &cp = ctorFn.params[thisOff + i];
-    uint16_t target = needGuard ? static_cast<uint16_t>(argBase + 1 + i)
-                                : fc.allocTypedReg(cp.type);
-    uint16_t v = fc.compileExpr(e->args[i].get());
-    fc.emitValueCloneIfNeeded(target, v, e->args[i] ? e->args[i]->type : "", e->args[i].get(), newSpan);
-    evalArgRegs.push_back(target);
-  }
+  auto evalArgRegs = emitInlinedArgs(fc, e, ctorFn, thisOff, argBase, needGuard, newSpan);
 
   size_t guardIdx = SIZE_MAX;
   if (needGuard) {
@@ -1132,53 +1328,12 @@ bool tryInlineMicroLeafCtor(FnCompiler &fc, const HirExpr *e, const HirTypeDecl 
                        static_cast<int32_t>(ctorFnIdx), newSpan);
   }
   fc.emit(OP_FUEL, 0, 1, 0, 0, ctorFn.span);
-
-  auto savedScopes = std::move(fc.scopes);
-  auto savedLocalTypes = std::move(fc.localTypes);
-  auto savedDynInit = std::move(fc.dynInitLocals);
-  auto savedEcs = std::move(fc.ecsBindings);
-  uint16_t savedThis = fc.thisReg, savedDbgFile = fc.lastDebugFileId;
-  uint32_t savedDbgLine = fc.lastDebugLine, savedDbgCol = fc.lastDebugCol;
-  fc.scopes.clear(); fc.scopes.emplace_back();
-  fc.localTypes.clear(); fc.dynInitLocals.clear(); fc.ecsBindings.clear();
   std::string thisTy = (thisOff == 1) ? ctorFn.params[0].type : td->id;
-  fc.thisReg = objDst;
-  fc.defineLocal("this", objDst, thisTy);
-  for (uint16_t i = 0; i < userArgc; ++i) {
-    uint16_t paramReg = evalArgRegs[i];
-    const auto &cp = ctorFn.params[thisOff + i];
-    if (needGuard && isLocalMutatedInStmts(ctorFn.body, cp.name)) {
-      paramReg = fc.allocTypedReg(cp.type);
-      fc.emit(OP_MOV, paramReg, evalArgRegs[i], 0, 0, cp.span);
-    }
-    fc.defineLocal(cp.name, paramReg, cp.type);
-  }
-  fc.inlineFrames.push_back({ctorFn.id, "void", objDst, {}});
-  fc.compileStmts(ctorFn.body);
-  auto retPatches = std::move(fc.inlineFrames.back().returnPatches);
-  fc.inlineFrames.pop_back();
-  const bool endedWithRetBr = !retPatches.empty() && retPatches.back() + 1 == fc.out.ops.size();
-
-  fc.scopes = std::move(savedScopes); fc.localTypes = std::move(savedLocalTypes);
-  fc.dynInitLocals = std::move(savedDynInit);
-  fc.ecsBindings = std::move(savedEcs); fc.thisReg = savedThis;
-  fc.lastDebugFileId = savedDbgFile; fc.lastDebugLine = savedDbgLine; fc.lastDebugCol = savedDbgCol;
-  if (needGuard) {
-    size_t brAfterInline = endedWithRetBr ? SIZE_MAX : fc.emit(OP_BR, 0, 0, 0, 0, newSpan);
-    fc.out.ops[guardIdx].dst = static_cast<uint16_t>(fc.curPc());
-    uint16_t tmpRet = fc.allocRefReg();
-    fc.emit(OP_CALL_HOT, tmpRet, argBase, callArgc, static_cast<int32_t>(ctorFnIdx), newSpan);
-    uint32_t joinPc = fc.curPc();
-    if (brAfterInline != SIZE_MAX) fc.patchJump(brAfterInline, joinPc);
-    for (size_t rp : retPatches) fc.patchJump(rp, joinPc);
-  } else {
-    uint32_t joinPc = fc.curPc();
-    for (size_t rp : retPatches) fc.patchJump(rp, joinPc);
-  }
-  if (fc.spanScopes.back().size() == spanCnt && fc.byteViewScopes.back().size() == bvCnt) {
-    fc.rewindTempRegs(inlineMark);
-  }
-  return true;
+  // Pass 0xFFFF as dstReg so bare `return;` / `return this;` never overwrites `objDst`.
+  return emitInlinedBodyAndFinish(fc, ctorFn, ctorFnIdx, thisOff, evalArgRegs,
+                                  objDst, thisTy, 0xFFFF, "void", /*emitFallbackUndef=*/false,
+                                  needGuard, guardIdx, argBase, callArgc, -1, objDst,
+                                  inlineMark, spanCnt, bvCnt, newSpan);
 }
 
 bool tryInlineMicroLeafCall(FnCompiler &fc, const HirExpr *e, const HirFunction &calleeFn,
@@ -1186,11 +1341,23 @@ bool tryInlineMicroLeafCall(FnCompiler &fc, const HirExpr *e, const HirFunction 
   if (!isMicroLeafInlineCandidate(fc, calleeFn, e)) return false;
 
   const bool isMethod = (e->kind == "method_call");
+  const bool isVirtual = (isMethod && e->vtableSlot >= 0);
+  const bool needGuard = fc.mc.opts.useHotCalls;
+  int32_t concreteTypeId = -1;
+  if (isVirtual) {
+    if (checkThisDerefStmts(calleeFn.body) != TDS_DEREFED) return false;
+    std::string recvKey = stripGenericTypeKey(e->receiver->type);
+    const HirTypeDecl *recvTd = recvKey.empty() ? nullptr : fc.mc.prog.findType(recvKey);
+    if (recvTd && recvTd->kind != "interface" && !recvTd->isAbi && recvTd->numericTypeId >= 0) {
+      concreteTypeId = recvTd->numericTypeId;
+    } else if (needGuard) {
+      return false;
+    }
+  }
+
   const size_t thisOff =
       (isMethod && !calleeFn.params.empty() && calleeFn.params[0].name == "this") ? 1 : 0;
-  const uint16_t userArgc = static_cast<uint16_t>(e->args.size());
-  const uint16_t callArgc = static_cast<uint16_t>((isMethod ? 1 : 0) + userArgc);
-  const bool needGuard = fc.mc.opts.useHotCalls;
+  const uint16_t callArgc = static_cast<uint16_t>((isMethod ? 1 : 0) + e->args.size());
   const uint16_t inlineMark = fc.nextReg;
   const size_t spanCnt = fc.spanScopes.back().size();
   const size_t bvCnt = fc.byteViewScopes.back().size();
@@ -1201,81 +1368,33 @@ bool tryInlineMicroLeafCall(FnCompiler &fc, const HirExpr *e, const HirFunction 
     recvReg = needGuard ? argBase : fc.allocRefReg();
     fc.compileExpr(e->receiver.get(), recvReg);
   }
-  std::vector<uint16_t> evalArgRegs;
-  evalArgRegs.reserve(userArgc);
-  for (uint16_t i = 0; i < userArgc; ++i) {
-    const auto &cp = calleeFn.params[thisOff + i];
-    uint16_t target = needGuard ? static_cast<uint16_t>(argBase + (isMethod ? 1 : 0) + i)
-                                : fc.allocTypedReg(cp.type);
-    uint16_t v = fc.compileExpr(e->args[i].get());
-    fc.emitValueCloneIfNeeded(target, v, e->args[i] ? e->args[i]->type : "", e->args[i].get(), callSpan);
-    evalArgRegs.push_back(target);
-  }
+  auto evalArgRegs = emitInlinedArgs(fc, e, calleeFn, thisOff, argBase, needGuard, callSpan);
 
   size_t guardIdx = SIZE_MAX;
   if (needGuard) {
-    guardIdx = fc.emit(OP_GUARD_FN_ID, 0, 0xFFFF, GUARD_DIRECT_FN_UNPATCHED,
-                       static_cast<int32_t>(calleeFnIdx), callSpan);
-  }
-  uint16_t boundThisReg = 0xFFFF;
-  if (isMethod) {
-    // Self-assert in place on `recvReg` to avoid pinning an extra ref slot past `inlineMark`.
-    boundThisReg = recvReg;
-    fc.emit(OP_ASSERT_NON_NULL, recvReg, recvReg, 0, 0, callSpan);
-  }
-  fc.emit(OP_FUEL, 0, 1, 0, 0, calleeFn.span);
-
-  auto savedScopes = std::move(fc.scopes);
-  auto savedLocalTypes = std::move(fc.localTypes);
-  auto savedDynInit = std::move(fc.dynInitLocals);
-  auto savedEcs = std::move(fc.ecsBindings);
-  uint16_t savedThis = fc.thisReg, savedDbgFile = fc.lastDebugFileId;
-  uint32_t savedDbgLine = fc.lastDebugLine, savedDbgCol = fc.lastDebugCol;
-  fc.scopes.clear(); fc.scopes.emplace_back();
-  fc.localTypes.clear(); fc.dynInitLocals.clear(); fc.ecsBindings.clear(); fc.thisReg = 0xFFFF;
-  if (isMethod) {
-    std::string thisTy = (thisOff == 1)
-                             ? calleeFn.params[0].type
-                             : (!e->ownerType.empty() ? e->ownerType : e->receiver->type);
-    fc.thisReg = boundThisReg;
-    fc.defineLocal("this", boundThisReg, thisTy);
-  }
-  for (uint16_t i = 0; i < userArgc; ++i) {
-    uint16_t paramReg = evalArgRegs[i];
-    const auto &cp = calleeFn.params[thisOff + i];
-    // Skip copy when `cp.name` is never mutated inside `calleeFn.body`: `evalArgRegs[i]`
-    // is a dedicated slot past `inlineMark` and the fallback `OP_CALL_HOT` is unreachable
-    // once `OP_GUARD_FN_ID` succeeds.
-    if (needGuard && isLocalMutatedInStmts(calleeFn.body, cp.name)) {
-      paramReg = fc.allocTypedReg(cp.type);
-      fc.emit(OP_MOV, paramReg, evalArgRegs[i], 0, 0, cp.span);
+    if (isVirtual) {
+      guardIdx = fc.emit(OP_GUARD_FN_ID, 0, recvReg, GUARD_VTABLE_TYPE_ID,
+                         concreteTypeId, callSpan);
+    } else {
+      guardIdx = fc.emit(OP_GUARD_FN_ID, 0, 0xFFFF, GUARD_DIRECT_FN_UNPATCHED,
+                         static_cast<int32_t>(calleeFnIdx), callSpan);
     }
-    fc.defineLocal(cp.name, paramReg, cp.type);
   }
-  fc.inlineFrames.push_back({calleeFn.id, calleeFn.returnType, dst, {}});
-  fc.compileStmts(calleeFn.body);
-  auto retPatches = std::move(fc.inlineFrames.back().returnPatches);
-  fc.inlineFrames.pop_back();
-  const bool endedWithRetBr = !retPatches.empty() && retPatches.back() + 1 == fc.out.ops.size();
-  if (!endedWithRetBr) fc.emit(OP_CONST_UNDEF, dst, 0, 0, 0, callSpan);
-
-  fc.scopes = std::move(savedScopes); fc.localTypes = std::move(savedLocalTypes);
-  fc.dynInitLocals = std::move(savedDynInit);
-  fc.ecsBindings = std::move(savedEcs); fc.thisReg = savedThis;
-  fc.lastDebugFileId = savedDbgFile; fc.lastDebugLine = savedDbgLine; fc.lastDebugCol = savedDbgCol;
-  if (needGuard) {
-    size_t brAfterInline = endedWithRetBr ? SIZE_MAX : fc.emit(OP_BR, 0, 0, 0, 0, callSpan);
-    fc.out.ops[guardIdx].dst = static_cast<uint16_t>(fc.curPc());
-    emitGuardedHotFallback(fc, dst, argBase, callArgc, calleeFnIdx, calleeFn.returnType, callSpan);
-    uint32_t joinPc = fc.curPc();
-    if (brAfterInline != SIZE_MAX) fc.patchJump(brAfterInline, joinPc);
-    for (size_t rp : retPatches) fc.patchJump(rp, joinPc);
-  } else {
-    uint32_t joinPc = fc.curPc();
-    for (size_t rp : retPatches) fc.patchJump(rp, joinPc);
+  // Omit synthetic pre-fuel OP_ASSERT_NON_NULL so OP_FUEL(1) runs first and `this`
+  // dereference traps naturally (virtual calls already guard via GUARD_VTABLE_TYPE_ID).
+  fc.emit(OP_FUEL, 0, 1, 0, 0, calleeFn.span);
+  std::string thisTy;
+  if (isMethod) {
+    thisTy = (thisOff == 1)
+                 ? calleeFn.params[0].type
+                 : (!e->ownerType.empty() ? e->ownerType : e->receiver->type);
   }
-  if (fc.spanScopes.back().size() == spanCnt && fc.byteViewScopes.back().size() == bvCnt) fc.rewindTempRegs(inlineMark);
-  return true;
+  return emitInlinedBodyAndFinish(fc, calleeFn, calleeFnIdx, thisOff, evalArgRegs,
+                                  isMethod ? recvReg : 0xFFFF, thisTy,
+                                  dst, calleeFn.returnType, /*emitFallbackUndef=*/true,
+                                  needGuard, guardIdx, argBase, callArgc,
+                                  isVirtual ? e->vtableSlot : -1, dst,
+                                  inlineMark, spanCnt, bvCnt, callSpan);
 }
 
 static void shrinkRegCount(RawFn &fn) {
@@ -1340,27 +1459,49 @@ static bool runPassScalarizeVec2f(RawFn &fn, const HirFunction &hirFn, bool isV3
   const uint16_t R = fn.regCount;
   constexpr uint16_t kScalarVecRegCap = 240;
 
-  // Build forward DAG predecessors and loop headers (any target <= src).
+  // Compute full CFG reachability (forward + backward edges) before building
+  // forward DAG predecessors and loop headers (any target <= src).
+  auto forEachCfgSucc = [&](size_t u, auto &&fnSucc) {
+    const RawOp &ins = fn.ops[u];
+    if (ins.op == OP_BR) {
+      fnSucc(static_cast<int64_t>(ins.imm32));
+    } else if (ins.op == OP_COND_BR) {
+      fnSucc(static_cast<int64_t>(ins.imm32));
+      fnSucc(static_cast<int64_t>(u + 1));
+    } else if (ins.op == OP_GUARD_FN_ID || ins.op == OP_GUARD_SHAPE || ins.op == OP_MACRO_BRANCH_LOOP) {
+      fnSucc(static_cast<int64_t>(ins.dst));
+      fnSucc(static_cast<int64_t>(u + 1));
+    } else if (ins.op != OP_RET && ins.op != OP_THROW_EXC && ins.op != OP_UNREACHABLE_TRAP) {
+      fnSucc(static_cast<int64_t>(u + 1));
+    }
+  };
   std::vector<uint8_t> reachable(n, 0);
-  std::vector<uint8_t> isLoopHeader(n, 0);
-  std::vector<std::vector<uint32_t>> fwdPreds(n);
-  reachable[0] = 1;
-  auto addEdge = [&](size_t u, int64_t v) {
+  std::vector<size_t> reachWork;
+  reachWork.reserve(n);
+  auto enqueueReach = [&](int64_t v) {
     if (v < 0 || static_cast<size_t>(v) >= n) return;
     size_t vs = static_cast<size_t>(v);
-    if (vs <= u) isLoopHeader[vs] = 1;
-    else { reachable[vs] = 1; fwdPreds[vs].push_back(static_cast<uint32_t>(u)); }
+    if (!reachable[vs]) {
+      reachable[vs] = 1;
+      reachWork.push_back(vs);
+    }
   };
+  enqueueReach(0);
+  while (!reachWork.empty()) {
+    size_t u = reachWork.back();
+    reachWork.pop_back();
+    forEachCfgSucc(u, enqueueReach);
+  }
+  std::vector<uint8_t> isLoopHeader(n, 0);
+  std::vector<std::vector<uint32_t>> fwdPreds(n);
   for (size_t pc = 0; pc < n; ++pc) {
     if (!reachable[pc]) continue;
-    const RawOp &ins = fn.ops[pc];
-    if (ins.op == OP_BR) addEdge(pc, ins.imm32);
-    else if (ins.op == OP_COND_BR) { addEdge(pc, ins.imm32); addEdge(pc, static_cast<int64_t>(pc + 1)); }
-    else if (ins.op == OP_GUARD_FN_ID || ins.op == OP_GUARD_SHAPE || ins.op == OP_MACRO_BRANCH_LOOP) {
-      addEdge(pc, ins.dst); addEdge(pc, static_cast<int64_t>(pc + 1));
-    } else if (ins.op != OP_RET && ins.op != OP_THROW_EXC && ins.op != OP_UNREACHABLE_TRAP) {
-      addEdge(pc, static_cast<int64_t>(pc + 1));
-    }
+    forEachCfgSucc(pc, [&](int64_t v) {
+      if (v < 0 || static_cast<size_t>(v) >= n) return;
+      size_t vs = static_cast<size_t>(v);
+      if (vs <= pc) isLoopHeader[vs] = 1;
+      else fwdPreds[vs].push_back(static_cast<uint32_t>(pc));
+    });
   }
 
   // Identify immutable Vec2f / f32 / ReadScratchSpan<f32> / ScratchSpan<f32> params
@@ -1392,6 +1533,39 @@ static bool runPassScalarizeVec2f(RawFn &fn, const HirFunction &hirFn, bool isV3
           else isF32ScratchSpan[pReg] = 1;
         }
       }
+    }
+    // Only hoist entry OP_VEC_FIELD_GET for a Vec2f param when block 0 unconditionally
+    // reads it via OP_VEC_FIELD_GET or OP_VEC_OP before any branch, return, or throw.
+    auto isTarget = buildTargetFlags(fn.ops, fn.handlers);
+    std::vector<int32_t> entryAlias(R, -1);
+    std::vector<uint8_t> paramReadInBlock0(R, 0);
+    for (uint16_t r = 0; r < R; ++r) {
+      if (paramVecSrc[r] <= -2) entryAlias[r] = static_cast<int32_t>(r);
+    }
+    for (size_t pc = 0; pc < n; ++pc) {
+      if (pc > 0 && isTarget[pc]) break;
+      const RawOp &ins = fn.ops[pc];
+      if (ins.op == OP_VEC_FIELD_GET && ins.imm32 == 0 && ins.a < R && entryAlias[ins.a] >= 0) {
+        paramReadInBlock0[static_cast<size_t>(entryAlias[ins.a])] = 1;
+      } else if (ins.op == OP_VEC_OP) {
+        for (uint16_t k = 0; k < ins.b && static_cast<uint32_t>(ins.a) + k < R; ++k) {
+          int32_t p = entryAlias[static_cast<uint16_t>(ins.a + k)];
+          if (p >= 0) paramReadInBlock0[static_cast<size_t>(p)] = 1;
+        }
+      }
+      if (isBlockTerminator(ins.op) || opCanThrow(ins.op)) break;
+      if (ins.op == OP_MOV && ins.dst < R && ins.a < R) {
+        entryAlias[ins.dst] = entryAlias[ins.a];
+      } else if (opKillsRegOnNormalFlow(ins, ins.dst) && ins.dst < R) {
+        entryAlias[ins.dst] = -1;
+      } else if (opMayWriteMacroDst(ins) && ins.dst < R) {
+        entryAlias[ins.dst] = -1;
+      } else if (ins.op == OP_MACRO_VEC_MATH) {
+        for (uint16_t k = 0; k < 3 && ins.dst + k < R; ++k) entryAlias[ins.dst + k] = -1;
+      }
+    }
+    for (uint16_t r = 0; r < R; ++r) {
+      if (paramVecSrc[r] <= -2 && !paramReadInBlock0[r]) paramVecSrc[r] = -1;
     }
   }
   auto opProducesF32 = [&](const RawOp &ins) -> bool {
@@ -1587,13 +1761,23 @@ static bool runPassScalarizeVec2f(RawFn &fn, const HirFunction &hirFn, bool isV3
       vecInfo[pc].packedEscaped = true;
     }
   }
-  // Backward fixpoint: if a consumer escapes as packed, its Vec2f inputs must stay packed too.
+  // Bidirectional fixpoint: if a consumer escapes as packed, its Vec2f inputs must stay
+  // packed; if an input is packed/non-eligible, consumers cannot scalarize from missing pairs.
+  auto isPackedOrIneligible = [&](int32_t src) -> bool {
+    return src >= 0 && (!vecInfo[static_cast<size_t>(src)].eligible ||
+                        vecInfo[static_cast<size_t>(src)].packedEscaped);
+  };
   bool escChanged = true;
   while (escChanged) {
     escChanged = false;
     for (size_t pc = 0; pc < n; ++pc) {
-      const auto &vi = vecInfo[pc];
-      if (!vi.eligible || !vi.packedEscaped) continue;
+      auto &vi = vecInfo[pc];
+      if (!vi.eligible) continue;
+      if (!vi.packedEscaped && (isPackedOrIneligible(vi.lp) || isPackedOrIneligible(vi.rp))) {
+        vi.packedEscaped = true;
+        escChanged = true;
+      }
+      if (!vi.packedEscaped) continue;
       if (vi.lp >= 0 && !vecInfo[static_cast<size_t>(vi.lp)].packedEscaped) {
         vecInfo[static_cast<size_t>(vi.lp)].packedEscaped = true;
         escChanged = true;
@@ -1940,6 +2124,9 @@ static bool runPassRedundantAssertAndWrap(RawFn &fn) {
   return changed;
 }
 
+// Kept enabled on exported functions (e.g., `main(inner: i32)`) to preserve 22/22
+// opt-goals (0/0/0/0); relies on paired VM-side tag-checked `OP_INT_WRAP` so
+// non-integer runtime inputs never leak raw pointer bits.
 static bool runPassNarrowParamTernaryMov(RawFn &fn, const HirFunction &hirFn) {
   if (fn.paramCount == 0 || fn.ops.empty()) return false;
   uint16_t envOff = (fn.paramCount > hirFn.params.size())
@@ -2099,7 +2286,10 @@ static bool runPassBasicBlockFieldGetCse(RawFn &fn) {
         continue;
       }
       invReg(ins.dst);
-      cache.push_back({ins.a, ins.b, ins.dst});
+      // Do not cache self-overwriting `r = r.f`: `ins.a` no longer holds the base object.
+      if (ins.dst != ins.a) {
+        cache.push_back({ins.a, ins.b, ins.dst});
+      }
       continue;
     }
     if (ins.op == OP_FIELD_SET) {
@@ -2215,6 +2405,11 @@ static bool compactUnusedHighRegs(RawFn &fn) {
     }
   }
   if (!changed) return false;
+  std::array<uint8_t, 512> newNamed{};
+  for (uint16_t r = 0; r < 512; ++r) {
+    if (fn.isNamedLocal[r]) newNamed[remap[r]] = 1;
+  }
+  fn.isNamedLocal = newNamed;
   for (auto &ins : fn.ops) {
     if (opKillsRegOnNormalFlow(ins, ins.dst) && ins.dst < 512) ins.dst = remap[ins.dst];
     RegReadKind k = classifyOpRegReads(ins.op);

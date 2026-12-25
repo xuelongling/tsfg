@@ -22,7 +22,10 @@ import {
   tvU64,
   tvUndef,
 } from './vm-values.mjs';
+import { R05_VAL_TAG_NAMES } from './tbc-disasm.mjs';
 import { stepNumericOp } from './vm-numeric-ops.mjs';
+
+const VAL_TAG_ORDINAL = new Map(Object.entries(R05_VAL_TAG_NAMES).map(([k, v]) => [v, Number(k)]));
 
 /**
  * Execute exactly ONE live bytecode instruction on the top call frame of `session`.
@@ -734,6 +737,37 @@ export function stepVmInstruction(session) {
       session.excVal = tvUndef();
       frame.pc += 1;
       return { status: 'ok' };
+    case 'guard_fn_id': {
+      const mode = ins.b;
+      let ok = true;
+      if (mode === 0) {
+        const clTv = regs[ins.a];
+        const cl = clTv?.tag === 'closure' ? session.heap.closures.get(clTv.val) : null;
+        ok = Boolean(cl && cl.fnIdx === ins.imm32);
+      } else if (mode === 1) {
+        const expectedTag = ins.imm32 & 0xff;
+        ok = (VAL_TAG_ORDINAL.get(regs[ins.a]?.tag) ?? -1) === expectedTag;
+      } else if (mode === 2) {
+        const recv = regs[ins.a];
+        const obj = recv?.tag === 'ref' ? session.heap.objects.get(recv.val) : null;
+        ok = Boolean(obj && (obj.typeId >>> 0) === (ins.imm32 >>> 0));
+      }
+      frame.pc = ok ? frame.pc + 1 : ins.dst;
+      return { status: 'ok' };
+    }
+    case 'guard_shape': {
+      const expectedTid = ins.imm32 >>> 0;
+      const recv = regs[ins.a];
+      const obj = recv?.tag === 'ref' ? session.heap.objects.get(recv.val) : null;
+      let ok = Boolean(obj && (obj.typeId >>> 0) === expectedTid);
+      if (ok && ins.b > 0) {
+        const te = session.typeTableById.get(obj.typeId);
+        const totalFields = te ? te.scalarFields + te.refFields : obj.fields.size;
+        ok = ins.b <= totalFields;
+      }
+      frame.pc = ok ? frame.pc + 1 : ins.dst;
+      return { status: 'ok' };
+    }
     case 'unreachable_trap':
       return session._trap('r01-t-invalid-handle');
     default:

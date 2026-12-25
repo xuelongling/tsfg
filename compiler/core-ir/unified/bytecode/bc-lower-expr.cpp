@@ -5,6 +5,25 @@
 
 namespace tsfg::unified::bc {
 
+namespace {
+bool isStrictInt32OrU32Expr(const FnCompiler &fc, const HirExpr *ex, llvm::StringRef expected,
+                            bool allowNullish = false) {
+  if (!ex || (expected != "i32" && expected != "u32")) return false;
+  auto matches = [&](const std::string &raw) {
+    return allowNullish ? (stripNullish(raw) == expected) : (llvm::StringRef(raw) == expected);
+  };
+  if (!matches(ex->type)) return false;
+  if (ex->kind == "local") {
+    auto it = fc.localTypes.find(ex->name);
+    if (it != fc.localTypes.end() && !matches(it->second)) return false;
+  } else if (ex->kind == "binary" && (ex->op == "&&" || ex->op == "||")) {
+    return isStrictInt32OrU32Expr(fc, ex->left.get(), expected) &&
+           isStrictInt32OrU32Expr(fc, ex->right.get(), expected);
+  }
+  return true;
+}
+} // namespace
+
 uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
   if (e && preferredDst == 0xFFFF) {
     if (e->kind == "this") {
@@ -220,8 +239,8 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
   if (e->kind == "nullish") {
     const bool i32Nullish =
         (e->type == "i32" || e->type == "u32") && e->left && isExprDynInPredecode(e->left.get()) &&
-        stripNullish(e->left->type) == e->type && e->right && e->right->kind == "int_lit" &&
-        e->right->type == e->type;
+        isStrictInt32OrU32Expr(*this, e->left.get(), e->type, /*allowNullish=*/true) &&
+        e->right && e->right->kind == "int_lit" && e->right->type == e->type;
     uint16_t l = i32Nullish ? compileExpr(e->left.get()) : compileExpr(e->left.get(), dst);
     if (!i32Nullish && l != dst) emit(OP_MOV, dst, l, 0, 0, sp);
     uint16_t chkReg = i32Nullish ? l : dst;
@@ -251,8 +270,10 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
     emit(OP_BOOL_NOT, notC, c, 0, 0, sp);
     size_t brElse = emit(OP_COND_BR, 0, notC, 0, 0, sp);
     const bool i32Tern = (e->type == "i32" || e->type == "u32");
-    const bool dynT = i32Tern && isExprDynInPredecode(e->thenExpr.get()) && e->thenExpr->type == e->type;
-    const bool dynE = i32Tern && isExprDynInPredecode(e->elseExpr.get()) && e->elseExpr->type == e->type;
+    const bool dynT = i32Tern && isExprDynInPredecode(e->thenExpr.get()) &&
+                      isStrictInt32OrU32Expr(*this, e->thenExpr.get(), e->type);
+    const bool dynE = i32Tern && isExprDynInPredecode(e->elseExpr.get()) &&
+                      isStrictInt32OrU32Expr(*this, e->elseExpr.get(), e->type);
     const bool mixIntLit = (dynT && e->elseExpr && e->elseExpr->kind == "int_lit" && e->elseExpr->type == e->type) ||
                            (dynE && e->thenExpr && e->thenExpr->kind == "int_lit" && e->thenExpr->type == e->type);
     const int32_t wrapImm = (e->type == "i32") ? 32 : -32;
@@ -286,7 +307,8 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
                                (e->right->op == "&&" || e->right->op == "||") &&
                                (isExprDynInPredecode(e->right->left.get()) ||
                                 isExprDynInPredecode(e->right->right.get())));
-          if (dynRhs && (lt == "i32" || lt == "u32") && e->right->type == lt) {
+          if (dynRhs && (lt == "i32" || lt == "u32") &&
+              isStrictInt32OrU32Expr(*this, e->right.get(), lt)) {
             emit(OP_INT_WRAP, dst, r, 0, (lt == "i32") ? 32 : -32, sp);
             emittedTyped = true;
           } else if (dynRhs && (lt == "bool" || lt == "boolean") &&
