@@ -28,6 +28,7 @@ docs/plans/
 | 专项 | 周期 | 当前阶段 | 入口 |
 | :--- | :--- | :--- | :--- |
 | tsfg `v1.0.0` 生产化收口与零拷贝 FFI（P2 + P3） | 2026-12 | Linux x64 全量验收与 Review & Fix 已同步 `origin/dev`（待异构补验归档） | [plan.md](active/2026-12-v1-p2-p3-roadmap/plan.md) / [progress.md](active/2026-12-v1-p2-p3-roadmap/progress.md) |
+| `tsfg-vm` 解释执行引擎深度优化与超越 LuaJIT `-joff`（Wave V1–V4） | 2026-12 | Wave V1 已验收合入 `dev`（22 项 `fast` `27.441 -> 21.402 ms` `1.282x`，21 项 LuaJIT 差距 `1.65x -> 1.29x`），待启动 Wave V2 | [plan.md](active/2026-12-vm-surpass-luajit-interp/plan.md) / [progress.md](active/2026-12-vm-surpass-luajit-interp/progress.md) |
 
 ## 已归档专项（Archive）
 
