@@ -1452,3 +1452,73 @@ test "V4 Fix: OP_NEW_COMPACT8_FAST supports >64B (80B and 248B) under fast and s
         try std.testing.expectEqual(@as(i32, 9), r2.value.asI32());
     }
 }
+
+test "V4 Fix: Stencil resume phys_ops parity across mark_init, branch target, and vtable_type_id guard" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    const ops_hit = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 2, .imm32 = 10 },
+        .{ .op = .const_i32, .dst = 3, .imm32 = 1 },
+        .{ .op = .new_obj, .dst = 1, .a = 1, .b = 0, .imm32 = 1 },
+        .{ .op = .cond_br, .a = 0, .imm32 = 6 },
+        .{ .op = .mark_init, .a = 1 },
+        .{ .op = .mark_init, .a = 1 }, // branch target L=6 crossed on fallthrough from mark_init!
+        .{ .op = .guard_fn_id, .dst = 10, .a = 1, .b = @intFromEnum(bc.GuardFnMode.vtable_type_id), .imm32 = 1 },
+        .{ .op = .add_i32, .dst = 2, .a = 2, .b = 3 },
+        .{ .op = .ret, .a = 2 },
+        .{ .op = .const_i32, .dst = 2, .imm32 = 99 },
+        .{ .op = .ret, .a = 2 },
+    };
+    const ops_miss = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .new_obj, .dst = 1, .a = 1, .b = 0, .imm32 = 1 },
+        .{ .op = .guard_fn_id, .dst = 4, .a = 1, .b = @intFromEnum(bc.GuardFnMode.vtable_type_id), .imm32 = 2 },
+        .{ .op = .ret, .a = 0 },
+        .{ .op = .const_i32, .dst = 2, .imm32 = 77 },
+        .{ .op = .ret, .a = 2 },
+    };
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = [_]u8{0xE9} ** 32,
+        .abi_hash = [_]u8{0xD2} ** 32,
+        .static_schema_hash = [_]u8{0xD3} ** 32,
+        .type_table = &.{
+            .{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 1, .ref_fields = 0 },
+            .{ .numeric_type_id = 2, .kind = .class, .scalar_fields = 1, .ref_fields = 0 },
+        },
+        .functions = &.{
+            .{ .function_id = fnId(90), .param_count = 1, .reg_count = 5, .ops = &ops_hit },
+            .{ .function_id = fnId(91), .param_count = 1, .reg_count = 4, .ops = &ops_miss },
+        },
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, null);
+    defer mod.deinit();
+
+    var ref_hit: u64 = 0;
+    var ref_miss: u64 = 0;
+    inline for ([_]types.RequestLimits{
+        .{ .use_superinstructions = false, .enable_stencil = false },
+        .{ .use_superinstructions = true, .enable_stencil = false },
+        .{ .use_superinstructions = true, .enable_stencil = true },
+    }, 0..) |lims, idx| {
+        const inst = try VmInstance.create(rt, &mod, &rt.capabilities, lims);
+        defer inst.destroy();
+        const rh = inst.callFunction(fnId(90), &.{TypedVal.fromBool(false)}, lims, null);
+        try std.testing.expectEqual(OutcomeStatus.ok, rh.status);
+        try std.testing.expectEqual(@as(i32, 11), rh.value.asI32());
+        const rm = inst.callFunction(fnId(91), &.{TypedVal.fromI32(5)}, lims, null);
+        try std.testing.expectEqual(OutcomeStatus.ok, rm.status);
+        try std.testing.expectEqual(@as(i32, 77), rm.value.asI32());
+        if (idx == 0) {
+            ref_hit = rh.instructions_executed;
+            ref_miss = rm.instructions_executed;
+        } else {
+            try std.testing.expectEqual(ref_hit, rh.instructions_executed);
+            try std.testing.expectEqual(ref_miss, rm.instructions_executed);
+        }
+    }
+}

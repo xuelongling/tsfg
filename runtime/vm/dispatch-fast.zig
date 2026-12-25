@@ -469,11 +469,7 @@ fn execAllocCompactSlow(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_
     }
     helpers.refreshVmNurseryCursor(self, fs);
     const next_ip = ip + 1;
-    if (stencilResumeFn(fs, pcFromIp8(next_ip, fs.ops_base))) |sfn| {
-        @call(TAIL_MOD, sfn, .{ next_ip, vals, tags, fuel_rem, fs });
-        return;
-    }
-    @call(TAIL_MOD, DISPATCH_TABLE[next_ip[0].op], .{ next_ip, vals, tags, fuel_rem, fs });
+    stencilOrTableFallthrough(next_ip, vals, tags, fuel_rem, fs);
 }
 
 fn execCompactFieldGetMissCold(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_rem: u64, fs: *LoopFrameState) callconv(TAIL_CC) void {
@@ -638,11 +634,7 @@ fn execCompactWriteBarrierSlow(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag
     };
     helpers.refreshVmNurseryCursor(self, fs);
     const next_ip = ip + 1;
-    if (stencilResumeFn(fs, pcFromIp8(next_ip, fs.ops_base))) |sfn| {
-        @call(TAIL_MOD, sfn, .{ next_ip, vals, tags, fuel_rem, fs });
-        return;
-    }
-    @call(TAIL_MOD, DISPATCH_TABLE[next_ip[0].op], .{ next_ip, vals, tags, fuel_rem, fs });
+    stencilOrTableFallthrough(next_ip, vals, tags, fuel_rem, fs);
 }
 
 fn execStateCallPush(ip_in: [*]const Inst8, vals_in: [*]u64, tags_in: [*]ValTag, fuel_rem: u64, fs: *LoopFrameState) callconv(TAIL_CC) void {
@@ -1002,7 +994,7 @@ fn execMacroArithF32SlowTail(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, 
     @setRuntimeSafety(false);
     helpers.execMacroArithF32Fast(vals, tags, fs.side16_base[pcFromIp8(ip, fs.ops_base)]);
     const next_ip = ip + 1;
-    @call(TAIL_MOD, DISPATCH_TABLE[next_ip[0].op], .{ next_ip, vals, tags, fuel_rem, fs });
+    stencilOrTableFallthrough(next_ip, vals, tags, fuel_rem, fs);
 }
 
 fn execMacroArithF64SlowTail(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_rem: u64, fs: *LoopFrameState) callconv(TAIL_CC) void {
@@ -1011,7 +1003,7 @@ fn execMacroArithF64SlowTail(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, 
     @setRuntimeSafety(false);
     helpers.execMacroArithF64Fast(vals, tags, fs.side16_base[pcFromIp8(ip, fs.ops_base)]);
     const next_ip = ip + 1;
-    @call(TAIL_MOD, DISPATCH_TABLE[next_ip[0].op], .{ next_ip, vals, tags, fuel_rem, fs });
+    stencilOrTableFallthrough(next_ip, vals, tags, fuel_rem, fs);
 }
 
 fn execMathUnarySlowTail(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_rem: u64, fs: *LoopFrameState) callconv(TAIL_CC) void {
@@ -1020,7 +1012,7 @@ fn execMathUnarySlowTail(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel
     @setRuntimeSafety(false);
     if (helpers.execMathUnaryFast(vals, tags, fs.side16_base[pcFromIp8(ip, fs.ops_base)])) {
         const next_ip = ip + 1;
-        @call(TAIL_MOD, DISPATCH_TABLE[next_ip[0].op], .{ next_ip, vals, tags, fuel_rem, fs });
+        stencilOrTableFallthrough(next_ip, vals, tags, fuel_rem, fs);
         return;
     }
     @call(TAIL_MOD, &execColdDispatchArm, .{ ip, vals, tags, fuel_rem, fs });
@@ -1032,7 +1024,7 @@ fn execMacroArraySpanTail(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fue
     @setRuntimeSafety(false);
     if (helpers.execMacroArraySpanFast(fs.vm, vals, tags, fs.side16_base[pcFromIp8(ip, fs.ops_base)])) {
         const next_ip = ip + 1;
-        @call(TAIL_MOD, DISPATCH_TABLE[next_ip[0].op], .{ next_ip, vals, tags, fuel_rem, fs });
+        stencilOrTableFallthrough(next_ip, vals, tags, fuel_rem, fs);
         return;
     }
     @call(TAIL_MOD, &execColdDispatchArm, .{ ip, vals, tags, fuel_rem, fs });
@@ -1056,7 +1048,7 @@ fn execMacroVecMathTail(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_
     @setRuntimeSafety(false);
     if (helpers.execMacroVecMathFast(vals, tags, fs.side16_base[pcFromIp8(ip, fs.ops_base)])) {
         const next_ip = ip + 1;
-        @call(TAIL_MOD, DISPATCH_TABLE[next_ip[0].op], .{ next_ip, vals, tags, fuel_rem, fs });
+        stencilOrTableFallthrough(next_ip, vals, tags, fuel_rem, fs);
         return;
     }
     @call(TAIL_MOD, &execColdDispatchArm, .{ ip, vals, tags, fuel_rem, fs });
@@ -1068,7 +1060,7 @@ fn execByteOpTail(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_rem: u
     @setRuntimeSafety(false);
     if (helpers.execByteOpFast(fs.vm, vals, tags, fs.side16_base[pcFromIp8(ip, fs.ops_base)])) {
         const next_ip = ip + 1;
-        @call(TAIL_MOD, DISPATCH_TABLE[next_ip[0].op], .{ next_ip, vals, tags, fuel_rem, fs });
+        stencilOrTableFallthrough(next_ip, vals, tags, fuel_rem, fs);
         return;
     }
     @call(TAIL_MOD, &execColdDispatchArm, .{ ip, vals, tags, fuel_rem, fs });
@@ -1084,13 +1076,19 @@ inline fn stencilOrTable(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel
 
 inline fn stencilOrTableFallthrough(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_rem: u64, fs: *LoopFrameState) void {
     const next_pc = pcFromIp8(ip, fs.ops_base);
-    const next_blk = fs.blocks[next_pc];
-    if ((next_blk.end_pc & 0x8000) != 0 and next_pc != fs.blk_start and fs.blk_cost > next_blk.phys_cost) {
-        fs.phys_ops += fs.blk_cost - next_blk.phys_cost;
-        fs.blk_start = next_pc;
-        fs.blk_cost = next_blk.phys_cost;
+    if (stencilResumeEntry(fs, next_pc)) |re| {
+        if (re.blk_start != fs.blk_start and
+            (fs.blocks[fs.blk_start].end_pc & 0x7FFF) == (fs.blocks[next_pc].end_pc & 0x7FFF) and
+            fs.blk_cost > re.blk_cost)
+        {
+            fs.phys_ops += fs.blk_cost - re.blk_cost;
+            fs.blk_start = re.blk_start;
+            fs.blk_cost = re.blk_cost;
+        }
+        @call(TAIL_MOD, re.sfn, .{ ip, vals, tags, fuel_rem, fs });
+        return;
     }
-    stencilOrTable(ip, vals, tags, fuel_rem, fs);
+    @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
 }
 
 fn execSuperLocalArithMovTail(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_rem: u64, fs: *LoopFrameState) callconv(TAIL_CC) void {
@@ -1099,7 +1097,7 @@ fn execSuperLocalArithMovTail(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag,
     @setRuntimeSafety(false);
     if (helpers.execSuperLocalArithMovLeaf(vals, tags, fs.side16_base[pcFromIp8(ip, fs.ops_base)])) {
         const next_ip = ip + 1;
-        stencilOrTable(next_ip, vals, tags, fuel_rem, fs);
+        stencilOrTableFallthrough(next_ip, vals, tags, fuel_rem, fs);
         return;
     }
     @call(TAIL_MOD, &execStateDeoptMidBlock, .{ ip, vals, tags, fuel_rem, fs });
@@ -1112,7 +1110,7 @@ fn execScratchSpanSetExtraTail(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag
     const s16 = fs.side16_base[pcFromIp8(ip, fs.ops_base)];
     if (s16.extra != 0 and helpers.execScratchSpanSetExtraMru(fs, vals, tags, s16)) {
         const next_ip = ip + 1;
-        stencilOrTable(next_ip, vals, tags, fuel_rem, fs);
+        stencilOrTableFallthrough(next_ip, vals, tags, fuel_rem, fs);
         return;
     }
     @call(TAIL_MOD, &execColdPureArm, .{ ip, vals, tags, fuel_rem, fs });
@@ -1159,7 +1157,7 @@ fn execColdPureArm(
             if (s16.imm32 == @intFromEnum(bc.MathBinaryOp.imul)) {
                 writeDyn(vals, tags, s16.dst, .i32, @as(u32, @bitCast(rI32(vals, s16.a) *% rI32(vals, s16.b))));
                 const ip = ip_in + 1;
-                stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
             @call(TAIL_MOD, &execStateSlowOp, .{ ip_in, vals, tags, fuel_rem, fs });
@@ -1229,7 +1227,7 @@ fn execColdPureArm(
         @intFromEnum(Op.scratch_span_get) => {
             if (helpers.execScratchSpanGetEpochFull(self, fs.active_arena, fs.sc_epoch, vals, tags, s16)) {
                 const ip = ip_in + 1;
-                stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
             if ((s16.extra & (super_mod.SCRATCH_GET_EXTRA_CONST_IDX | super_mod.SCRATCH_GET_EXTRA_FUSED_IDX)) != 0) {
@@ -1242,7 +1240,7 @@ fn execColdPureArm(
         @intFromEnum(Op.scratch_span_set) => {
             if (helpers.execScratchSpanSetEpochFull(self, fs.active_arena, fs.sc_epoch, vals, tags, s16)) {
                 const ip = ip_in + 1;
-                stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
             if (s16.extra != 0) {
@@ -1273,7 +1271,7 @@ fn execColdPureArm(
         regtypes.OP_SUPER_SPAN_GET_CONST_IC => {
             if (helpers.execArrayGetFull(self, fs.array_ics, s16.extra, vals, tags, s16.a, s16.imm32, null, s16.dst)) {
                 const ip = ip_in + 1;
-                stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
             @call(TAIL_MOD, &execStateSlowOp, .{ ip_in, vals, tags, fuel_rem, fs });
@@ -1282,7 +1280,7 @@ fn execColdPureArm(
         regtypes.OP_SUPER_SPAN_GET_ADD_IC => {
             if (helpers.execSuperSpanGetAddFull(fs.array_ics, vals, tags, s16)) {
                 const ip = ip_in + 1;
-                stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
             @call(TAIL_MOD, &execStateSlowOp, .{ ip_in, vals, tags, fuel_rem, fs });
@@ -1295,7 +1293,7 @@ fn execColdPureArm(
             }
             if (helpers.execArraySetFull(self, null, 0, vals, tags, s16)) {
                 const ip = ip_in + 1;
-                stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
             @call(TAIL_MOD, &execStateSlowOp, .{ ip_in, vals, tags, fuel_rem, fs });
@@ -1304,7 +1302,7 @@ fn execColdPureArm(
         @intFromEnum(Op.map_get) => {
             if (helpers.execMapGetFast(&self.rt.gc, vals, tags, s16)) {
                 const ip = ip_in + 1;
-                stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
             @call(TAIL_MOD, &execStateSlowOp, .{ ip_in, vals, tags, fuel_rem, fs });
@@ -1313,7 +1311,7 @@ fn execColdPureArm(
         @intFromEnum(Op.set_has) => {
             if (helpers.execSetHasFast(&self.rt.gc, vals, tags, s16)) {
                 const ip = ip_in + 1;
-                stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
             @call(TAIL_MOD, &execStateSlowOp, .{ ip_in, vals, tags, fuel_rem, fs });
@@ -1368,21 +1366,21 @@ fn execColdDispatchArm(
         regtypes.OP_SUPER_SPAN_GET_ADD_IC => {
             if (helpers.execSuperSpanGetAddFull(fs.array_ics, vals, tags, s16)) {
                 ip += 1;
-                helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
         },
         @intFromEnum(Op.array_get) => {
             if (helpers.execArrayGetFull(self, null, 0, vals, tags, s16.a, rI32(vals, s16.b), s16.b, s16.dst)) {
                 ip += 1;
-                helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
         },
         @intFromEnum(Op.super_span_get_const) => {
             if (helpers.execArrayGetFull(self, null, 0, vals, tags, s16.a, s16.imm32, null, s16.dst)) {
                 ip += 1;
-                helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
         },
@@ -1393,14 +1391,14 @@ fn execColdDispatchArm(
             }
             if (helpers.execArraySetFull(self, null, 0, vals, tags, s16)) {
                 ip += 1;
-                helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
         },
         @intFromEnum(Op.super_span_get_add) => {
             if (helpers.execSuperSpanGetAddFull(null, vals, tags, s16)) {
                 ip += 1;
-                helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
         },
@@ -1421,14 +1419,14 @@ fn execColdDispatchArm(
         @intFromEnum(Op.super_ecs_col_get_arith) => {
             if (helpers.execSuperEcsColGetArithFast(self, vals, tags, s16)) {
                 ip += 1;
-                helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
         },
         @intFromEnum(Op.strict_eq) => {
             writeDyn(vals, tags, s16.dst, .bool, if (helpers.evalStrictEqRegs(vals, tags, s16.a, s16.b, s16.imm32 != 0)) 1 else 0);
             ip += 1;
-            helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+            helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
             return;
         },
         @intFromEnum(Op.super_br_if_cmp_i32), @intFromEnum(Op.super_fuel_br_if_cmp) => {
@@ -1453,7 +1451,7 @@ fn execColdDispatchArm(
             fs.blk_start = tgt;
             fs.blk_cost = next_blk.phys_cost;
             ip = fs.ops_base + tgt;
-            helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+            helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
             return;
         },
         @intFromEnum(Op.call_vtable) => {
@@ -1567,7 +1565,7 @@ fn execColdDispatchArm(
         @intFromEnum(Op.const_f32) => {
             writeDyn(vals, tags, s16.dst, .f32, @as(u32, @bitCast(s16.imm32)));
             ip += 1;
-            helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+            helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
             return;
         },
         @intFromEnum(Op.div_i32) => {
@@ -1577,7 +1575,7 @@ fn execColdDispatchArm(
                 const res: i32 = if (a == std.math.minInt(i32) and b == -1) std.math.minInt(i32) else @divTrunc(a, b);
                 writeDyn(vals, tags, s16.dst, .i32, @as(u32, @bitCast(res)));
                 ip += 1;
-                helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
         },
@@ -1588,7 +1586,7 @@ fn execColdDispatchArm(
                 const res: i32 = if (a == std.math.minInt(i32) and b == -1) 0 else @rem(a, b);
                 writeDyn(vals, tags, s16.dst, .i32, @as(u32, @bitCast(res)));
                 ip += 1;
-                helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
         },
@@ -1597,7 +1595,7 @@ fn execColdDispatchArm(
             if (b != 0) {
                 writeDyn(vals, tags, s16.dst, .u32, rU32(vals, s16.a) / b);
                 ip += 1;
-                helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
         },
@@ -1606,25 +1604,25 @@ fn execColdDispatchArm(
             if (b != 0) {
                 writeDyn(vals, tags, s16.dst, .u32, rU32(vals, s16.a) % b);
                 ip += 1;
-                helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
         },
-        @intFromEnum(Op.neg_i32) => { writeDyn(vals, tags, s16.dst, .i32, @as(u32, @bitCast(0 -% rI32(vals, s16.a)))); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
-        @intFromEnum(Op.lt_u32) => { writeDyn(vals, tags, s16.dst, .bool, if (rU32(vals, s16.a) < rU32(vals, s16.b)) 1 else 0); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
-        @intFromEnum(Op.le_u32) => { writeDyn(vals, tags, s16.dst, .bool, if (rU32(vals, s16.a) <= rU32(vals, s16.b)) 1 else 0); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
-        @intFromEnum(Op.gt_u32) => { writeDyn(vals, tags, s16.dst, .bool, if (rU32(vals, s16.a) > rU32(vals, s16.b)) 1 else 0); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
-        @intFromEnum(Op.ge_u32) => { writeDyn(vals, tags, s16.dst, .bool, if (rU32(vals, s16.a) >= rU32(vals, s16.b)) 1 else 0); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
-        @intFromEnum(Op.bit_and) => { helpers.execBitOpFast(0, vals, tags, s16); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
-        @intFromEnum(Op.bit_or) => { helpers.execBitOpFast(1, vals, tags, s16); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
-        @intFromEnum(Op.bit_xor) => { helpers.execBitOpFast(2, vals, tags, s16); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
-        @intFromEnum(Op.bit_not) => { helpers.execBitNotFast(vals, tags, s16); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.neg_i32) => { writeDyn(vals, tags, s16.dst, .i32, @as(u32, @bitCast(0 -% rI32(vals, s16.a)))); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.lt_u32) => { writeDyn(vals, tags, s16.dst, .bool, if (rU32(vals, s16.a) < rU32(vals, s16.b)) 1 else 0); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.le_u32) => { writeDyn(vals, tags, s16.dst, .bool, if (rU32(vals, s16.a) <= rU32(vals, s16.b)) 1 else 0); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.gt_u32) => { writeDyn(vals, tags, s16.dst, .bool, if (rU32(vals, s16.a) > rU32(vals, s16.b)) 1 else 0); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.ge_u32) => { writeDyn(vals, tags, s16.dst, .bool, if (rU32(vals, s16.a) >= rU32(vals, s16.b)) 1 else 0); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.bit_and) => { helpers.execBitOpFast(0, vals, tags, s16); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.bit_or) => { helpers.execBitOpFast(1, vals, tags, s16); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.bit_xor) => { helpers.execBitOpFast(2, vals, tags, s16); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.bit_not) => { helpers.execBitNotFast(vals, tags, s16); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
         @intFromEnum(Op.shl_i32) => {
             const cnt = rI32(vals, s16.b);
             if (cnt >= 0 and cnt < (if (s16.imm32 > 0) s16.imm32 else 32)) {
                 writeDyn(vals, tags, s16.dst, .i32, @as(u32, @bitCast(rI32(vals, s16.a) << @as(u5, @intCast(cnt)))));
                 ip += 1;
-                helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
         },
@@ -1633,7 +1631,7 @@ fn execColdDispatchArm(
             if (cnt >= 0 and cnt < (if (s16.imm32 > 0) s16.imm32 else 32)) {
                 writeDyn(vals, tags, s16.dst, .i32, @as(u32, @bitCast(rI32(vals, s16.a) >> @as(u5, @intCast(cnt)))));
                 ip += 1;
-                helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
         },
@@ -1642,80 +1640,80 @@ fn execColdDispatchArm(
             if (cnt >= 0 and cnt < (if (s16.imm32 > 0) s16.imm32 else 32)) {
                 writeDyn(vals, tags, s16.dst, .i32, @as(u32, @truncate(vals[s16.a])) >> @as(u5, @intCast(cnt)));
                 ip += 1;
-                helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
         },
-        @intFromEnum(Op.int_wrap) => { helpers.execIntWrapFast(vals, tags, s16); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
-        @intFromEnum(Op.conv_scalar) => { if (helpers.execConvScalarFast(vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; } },
+        @intFromEnum(Op.int_wrap) => { helpers.execIntWrapFast(vals, tags, s16); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.conv_scalar) => { if (helpers.execConvScalarFast(vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; } },
         @intFromEnum(Op.f32_round) => {
             @setFloatMode(.strict);
             const f: f32 = @floatCast(rF64(vals, tags, s16.a));
             writeDyn(vals, tags, s16.dst, .f32, if (std.math.isNan(f)) types.CANON_NAN_F32 else @as(u32, @bitCast(f)));
             ip += 1;
-            helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+            helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
             return;
         },
         @intFromEnum(Op.math_binary) => {
             if (s16.imm32 == @intFromEnum(bc.MathBinaryOp.imul)) {
                 writeDyn(vals, tags, s16.dst, .i32, @as(u32, @bitCast(rI32(vals, s16.a) *% rI32(vals, s16.b))));
                 ip += 1;
-                helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
         },
-        @intFromEnum(Op.math_unary) => { if (helpers.execMathUnaryFast(vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; } },
-        @intFromEnum(Op.add_dyn) => { if (helpers.execDynArithFast(0, vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; } },
-        @intFromEnum(Op.sub_dyn) => { if (helpers.execDynArithFast(1, vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; } },
-        @intFromEnum(Op.mul_dyn) => { if (helpers.execDynArithFast(2, vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; } },
-        @intFromEnum(Op.div_dyn) => { if (helpers.execDynDivRemFast(false, vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; } },
-        @intFromEnum(Op.rem_dyn) => { if (helpers.execDynDivRemFast(true, vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; } },
-        @intFromEnum(Op.lt_dyn) => { if (helpers.execDynCmpFast(0, vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; } },
-        @intFromEnum(Op.le_dyn) => { if (helpers.execDynCmpFast(1, vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; } },
-        @intFromEnum(Op.gt_dyn) => { if (helpers.execDynCmpFast(2, vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; } },
-        @intFromEnum(Op.ge_dyn) => { if (helpers.execDynCmpFast(3, vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; } },
-        @intFromEnum(Op.neg_f32) => { writeDyn(vals, tags, s16.dst, .f32, numeric_ops.strictNegF32(rF32(vals, s16.a))); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
-        @intFromEnum(Op.add_f32) => { writeDyn(vals, tags, s16.dst, .f32, numeric_ops.strictAddF32(rF32(vals, s16.a), rF32(vals, s16.b))); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
-        @intFromEnum(Op.sub_f32) => { writeDyn(vals, tags, s16.dst, .f32, numeric_ops.strictSubF32(rF32(vals, s16.a), rF32(vals, s16.b))); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
-        @intFromEnum(Op.mul_f32) => { writeDyn(vals, tags, s16.dst, .f32, numeric_ops.strictMulF32(rF32(vals, s16.a), rF32(vals, s16.b))); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
-        @intFromEnum(Op.div_f32) => { writeDyn(vals, tags, s16.dst, .f32, numeric_ops.strictDivF32(rF32(vals, s16.a), rF32(vals, s16.b))); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
-        @intFromEnum(Op.lt_f32) => { writeDyn(vals, tags, s16.dst, .bool, if (rF32(vals, s16.a) < rF32(vals, s16.b)) 1 else 0); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
-        @intFromEnum(Op.le_f32) => { writeDyn(vals, tags, s16.dst, .bool, if (rF32(vals, s16.a) <= rF32(vals, s16.b)) 1 else 0); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
-        @intFromEnum(Op.gt_f32) => { writeDyn(vals, tags, s16.dst, .bool, if (rF32(vals, s16.a) > rF32(vals, s16.b)) 1 else 0); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
-        @intFromEnum(Op.ge_f32) => { writeDyn(vals, tags, s16.dst, .bool, if (rF32(vals, s16.a) >= rF32(vals, s16.b)) 1 else 0); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
-        @intFromEnum(Op.add_f64) => { @setFloatMode(.strict); tags[s16.dst] = .f64; helpers.storeStrictF64(vals, s16.dst, rF64(vals, tags, s16.a) + rF64(vals, tags, s16.b)); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
-        @intFromEnum(Op.sub_f64) => { @setFloatMode(.strict); tags[s16.dst] = .f64; helpers.storeStrictF64(vals, s16.dst, rF64(vals, tags, s16.a) - rF64(vals, tags, s16.b)); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
-        @intFromEnum(Op.mul_f64) => { @setFloatMode(.strict); tags[s16.dst] = .f64; helpers.storeStrictF64(vals, s16.dst, rF64(vals, tags, s16.a) * rF64(vals, tags, s16.b)); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
-        @intFromEnum(Op.div_f64) => { @setFloatMode(.strict); tags[s16.dst] = .f64; helpers.storeStrictF64(vals, s16.dst, rF64(vals, tags, s16.a) / rF64(vals, tags, s16.b)); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
-        @intFromEnum(Op.neg_f64) => { writeDyn(vals, tags, s16.dst, .f64, numeric_ops.strictNegF64(rF64(vals, tags, s16.a))); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
-        @intFromEnum(Op.lt_f64) => { writeDyn(vals, tags, s16.dst, .bool, if (rF64(vals, tags, s16.a) < rF64(vals, tags, s16.b)) 1 else 0); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
-        @intFromEnum(Op.le_f64) => { writeDyn(vals, tags, s16.dst, .bool, if (rF64(vals, tags, s16.a) <= rF64(vals, tags, s16.b)) 1 else 0); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
-        @intFromEnum(Op.gt_f64) => { writeDyn(vals, tags, s16.dst, .bool, if (rF64(vals, tags, s16.a) > rF64(vals, tags, s16.b)) 1 else 0); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
-        @intFromEnum(Op.ge_f64) => { writeDyn(vals, tags, s16.dst, .bool, if (rF64(vals, tags, s16.a) >= rF64(vals, tags, s16.b)) 1 else 0); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
-        @intFromEnum(Op.new_obj) => { if (helpers.execNewObjFast(self, fs.cur_mod, vals, tags, fs.cur_pure, fs.cur_mask, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; } },
-        @intFromEnum(Op.array_new) => { if (helpers.execArrayNewFast(self, vals, tags, fs.cur_pure, fs.cur_mask, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; } },
-        @intFromEnum(Op.array_push) => { if (helpers.execArrayPushFast(self, vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; } },
-        @intFromEnum(Op.array_pop) => { if (helpers.execArrayPopFast(self, vals, tags, fs.cur_pure, fs.cur_mask, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; } },
-        @intFromEnum(Op.span_set) => { if (helpers.execSpanSetFast(self, vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; } },
+        @intFromEnum(Op.math_unary) => { if (helpers.execMathUnaryFast(vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; } },
+        @intFromEnum(Op.add_dyn) => { if (helpers.execDynArithFast(0, vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; } },
+        @intFromEnum(Op.sub_dyn) => { if (helpers.execDynArithFast(1, vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; } },
+        @intFromEnum(Op.mul_dyn) => { if (helpers.execDynArithFast(2, vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; } },
+        @intFromEnum(Op.div_dyn) => { if (helpers.execDynDivRemFast(false, vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; } },
+        @intFromEnum(Op.rem_dyn) => { if (helpers.execDynDivRemFast(true, vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; } },
+        @intFromEnum(Op.lt_dyn) => { if (helpers.execDynCmpFast(0, vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; } },
+        @intFromEnum(Op.le_dyn) => { if (helpers.execDynCmpFast(1, vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; } },
+        @intFromEnum(Op.gt_dyn) => { if (helpers.execDynCmpFast(2, vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; } },
+        @intFromEnum(Op.ge_dyn) => { if (helpers.execDynCmpFast(3, vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; } },
+        @intFromEnum(Op.neg_f32) => { writeDyn(vals, tags, s16.dst, .f32, numeric_ops.strictNegF32(rF32(vals, s16.a))); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.add_f32) => { writeDyn(vals, tags, s16.dst, .f32, numeric_ops.strictAddF32(rF32(vals, s16.a), rF32(vals, s16.b))); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.sub_f32) => { writeDyn(vals, tags, s16.dst, .f32, numeric_ops.strictSubF32(rF32(vals, s16.a), rF32(vals, s16.b))); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.mul_f32) => { writeDyn(vals, tags, s16.dst, .f32, numeric_ops.strictMulF32(rF32(vals, s16.a), rF32(vals, s16.b))); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.div_f32) => { writeDyn(vals, tags, s16.dst, .f32, numeric_ops.strictDivF32(rF32(vals, s16.a), rF32(vals, s16.b))); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.lt_f32) => { writeDyn(vals, tags, s16.dst, .bool, if (rF32(vals, s16.a) < rF32(vals, s16.b)) 1 else 0); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.le_f32) => { writeDyn(vals, tags, s16.dst, .bool, if (rF32(vals, s16.a) <= rF32(vals, s16.b)) 1 else 0); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.gt_f32) => { writeDyn(vals, tags, s16.dst, .bool, if (rF32(vals, s16.a) > rF32(vals, s16.b)) 1 else 0); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.ge_f32) => { writeDyn(vals, tags, s16.dst, .bool, if (rF32(vals, s16.a) >= rF32(vals, s16.b)) 1 else 0); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.add_f64) => { @setFloatMode(.strict); tags[s16.dst] = .f64; helpers.storeStrictF64(vals, s16.dst, rF64(vals, tags, s16.a) + rF64(vals, tags, s16.b)); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.sub_f64) => { @setFloatMode(.strict); tags[s16.dst] = .f64; helpers.storeStrictF64(vals, s16.dst, rF64(vals, tags, s16.a) - rF64(vals, tags, s16.b)); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.mul_f64) => { @setFloatMode(.strict); tags[s16.dst] = .f64; helpers.storeStrictF64(vals, s16.dst, rF64(vals, tags, s16.a) * rF64(vals, tags, s16.b)); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.div_f64) => { @setFloatMode(.strict); tags[s16.dst] = .f64; helpers.storeStrictF64(vals, s16.dst, rF64(vals, tags, s16.a) / rF64(vals, tags, s16.b)); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.neg_f64) => { writeDyn(vals, tags, s16.dst, .f64, numeric_ops.strictNegF64(rF64(vals, tags, s16.a))); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.lt_f64) => { writeDyn(vals, tags, s16.dst, .bool, if (rF64(vals, tags, s16.a) < rF64(vals, tags, s16.b)) 1 else 0); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.le_f64) => { writeDyn(vals, tags, s16.dst, .bool, if (rF64(vals, tags, s16.a) <= rF64(vals, tags, s16.b)) 1 else 0); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.gt_f64) => { writeDyn(vals, tags, s16.dst, .bool, if (rF64(vals, tags, s16.a) > rF64(vals, tags, s16.b)) 1 else 0); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.ge_f64) => { writeDyn(vals, tags, s16.dst, .bool, if (rF64(vals, tags, s16.a) >= rF64(vals, tags, s16.b)) 1 else 0); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.new_obj) => { if (helpers.execNewObjFast(self, fs.cur_mod, vals, tags, fs.cur_pure, fs.cur_mask, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; } },
+        @intFromEnum(Op.array_new) => { if (helpers.execArrayNewFast(self, vals, tags, fs.cur_pure, fs.cur_mask, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; } },
+        @intFromEnum(Op.array_push) => { if (helpers.execArrayPushFast(self, vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; } },
+        @intFromEnum(Op.array_pop) => { if (helpers.execArrayPopFast(self, vals, tags, fs.cur_pure, fs.cur_mask, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; } },
+        @intFromEnum(Op.span_set) => { if (helpers.execSpanSetFast(self, vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; } },
         @intFromEnum(Op.mark_uninit) => {
             if (tags[s16.a].isManagedRef()) if (ptrFromRaw(vals[s16.a])) |obj| if (!obj.isCompact() and obj.scalars.len > 0) { obj.scalars[0] |= 1; };
             helpers.refreshVmNurseryCursor(self, fs);
             ip += 1;
-            @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+            stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
             return;
         },
         @intFromEnum(Op.mark_init) => {
             if (tags[s16.a].isManagedRef()) if (ptrFromRaw(vals[s16.a])) |obj| if (!obj.isCompact() and obj.scalars.len > 0) { obj.scalars[0] &= ~@as(u64, 1); };
             helpers.refreshVmNurseryCursor(self, fs);
             ip += 1;
-            @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+            stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
             return;
         },
         @intFromEnum(Op.check_init) => {
             if (tags[s16.a].isManagedRef()) if (ptrFromRaw(vals[s16.a])) |obj| if (obj.isCompact() or obj.scalars.len == 0 or (obj.scalars[0] & 1) == 0) {
                 helpers.refreshVmNurseryCursor(self, fs);
                 ip += 1;
-                @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+                stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             };
         },
@@ -1724,7 +1722,7 @@ fn execColdDispatchArm(
                 writeDyn(vals, tags, s16.dst, .i32, @as(u32, @truncate(helpers.readObjTypeIdFast(obj))));
                 helpers.refreshVmNurseryCursor(self, fs);
                 ip += 1;
-                @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+                stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             };
         },
@@ -1738,13 +1736,13 @@ fn execColdDispatchArm(
             writeDyn(vals, tags, s16.dst, .bool, if (is_inst) 1 else 0);
             helpers.refreshVmNurseryCursor(self, fs);
             ip += 1;
-            @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+            stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
             return;
         },
         @intFromEnum(Op.array_len) => {
             if (helpers.execScratchSpanLenFast(self, fs.active_arena, fs.sc_epoch, vals, tags, s16.a, s16.dst)) {
                 ip += 1;
-                helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
         },
@@ -1752,7 +1750,7 @@ fn execColdDispatchArm(
             if (fs.active_arena.markGen()) |gen| {
                 writeDyn(vals, tags, s16.dst, .u64, gen);
                 ip += 1;
-                helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             } else |_| {}
         },
@@ -1767,7 +1765,7 @@ fn execColdDispatchArm(
                 if (fs.active_arena.rewindToMarkGen(gen)) |_| {
                     fs.sc_epoch = fs.active_arena.rewind_epoch ^ @intFromPtr(fs.active_arena);
                     ip += 1;
-                    helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                    helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                     return;
                 } else |_| {}
             }
@@ -1780,7 +1778,7 @@ fn execColdDispatchArm(
                     if (fs.active_arena.allocScratchHandle(@truncate(s16.b), @bitCast(li), s16.imm32 != 0)) |handle| {
                         writeDyn(vals, tags, s16.dst, .scratch_span, handle);
                         ip += 1;
-                        helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                        helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                         return;
                     } else |_| {}
                 }
@@ -1789,14 +1787,14 @@ fn execColdDispatchArm(
         @intFromEnum(Op.scratch_span_len) => {
             if (helpers.execScratchSpanLenFast(self, fs.active_arena, fs.sc_epoch, vals, tags, s16.a, s16.dst)) {
                 ip += 1;
-                helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
         },
         @intFromEnum(Op.scratch_span_get) => {
             if (helpers.execScratchSpanGetEpochFull(self, fs.active_arena, fs.sc_epoch, vals, tags, s16)) {
                 ip += 1;
-                helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
             if ((s16.extra & (super_mod.SCRATCH_GET_EXTRA_CONST_IDX | super_mod.SCRATCH_GET_EXTRA_FUSED_IDX)) != 0) {
@@ -1807,7 +1805,7 @@ fn execColdDispatchArm(
         @intFromEnum(Op.scratch_span_set) => {
             if (helpers.execScratchSpanSetEpochFull(self, fs.active_arena, fs.sc_epoch, vals, tags, s16)) {
                 ip += 1;
-                helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
             if (s16.extra != 0) {
@@ -1905,7 +1903,7 @@ fn execColdDispatchArm(
                 writeDyn(vals, tags, s16.dst, .i32, sobj.aux_u32);
                 helpers.refreshVmNurseryCursor(self, fs);
                 ip += 1;
-                @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+                stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             };
         },
@@ -1913,7 +1911,7 @@ fn execColdDispatchArm(
             if (helpers.execStrConcatFast(self, vals, tags, fs.cur_pure, fs.cur_mask, s16)) {
                 helpers.refreshVmNurseryCursor(self, fs);
                 ip += 1;
-                @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+                stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
         },
@@ -1921,7 +1919,7 @@ fn execColdDispatchArm(
             if (helpers.execStrSliceFast(self, vals, tags, fs.cur_pure, fs.cur_mask, s16)) {
                 helpers.refreshVmNurseryCursor(self, fs);
                 ip += 1;
-                @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+                stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
         },
@@ -1933,7 +1931,7 @@ fn execColdDispatchArm(
                         tags[s16.dst] = .string;
                         helpers.refreshVmNurseryCursor(self, fs);
                         ip += 1;
-                        @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+                        stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                         return;
                     }
                 }
@@ -1944,19 +1942,19 @@ fn execColdDispatchArm(
                 writeDyn(vals, tags, s16.dst, .u32, @intCast(sobj.bytes.len));
                 helpers.refreshVmNurseryCursor(self, fs);
                 ip += 1;
-                @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+                stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             };
         },
         @intFromEnum(Op.env_new) => {
             if (helpers.execEnvNewFast(self, vals, tags, fs.cur_pure, fs.cur_mask, s16)) {
                 ip += 1;
-                helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
         },
-        @intFromEnum(Op.env_get) => { if (helpers.execEnvGetFast(vals, tags, fs.cur_pure, fs.cur_mask, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; } },
-        @intFromEnum(Op.env_set) => { if (helpers.execEnvSetFast(self, vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; } },
+        @intFromEnum(Op.env_get) => { if (helpers.execEnvGetFast(vals, tags, fs.cur_pure, fs.cur_mask, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; } },
+        @intFromEnum(Op.env_set) => { if (helpers.execEnvSetFast(self, vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; } },
         @intFromEnum(Op.const_str) => {
             if (self.limits.gc_stress_interval == 0 and !self.rt.gc.gc_stress_mode and !fs.cur_pure and fs.cur_mask.isSet(s16.dst)) {
                 const units = fs.cur_mod.const_pool_str[@intCast(s16.imm32)];
@@ -1965,7 +1963,7 @@ fn execColdDispatchArm(
                     vals[s16.dst] = @intFromPtr(sobj);
                     tags[s16.dst] = .string;
                     ip += 1;
-                    helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                    helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                     return;
                 } else |_| {}
             }
@@ -1977,7 +1975,7 @@ fn execColdDispatchArm(
                     vals[s16.dst] = @intFromPtr(mobj);
                     tags[s16.dst] = .map;
                     ip += 1;
-                    helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                    helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                     return;
                 } else |_| {}
             }
@@ -1989,7 +1987,7 @@ fn execColdDispatchArm(
                     vals[s16.dst] = @intFromPtr(sobj);
                     tags[s16.dst] = .set;
                     ip += 1;
-                    helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                    helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                     return;
                 } else |_| {}
             }
@@ -2068,7 +2066,7 @@ fn execColdDispatchArm(
                             rf.writeRef(s16.dst, .array, arr_obj);
                             helpers.refreshVmNurseryCursor(self, fs);
                             ip += 1;
-                            @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+                            stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                             return;
                         }
                     }
@@ -2091,7 +2089,7 @@ fn execColdDispatchArm(
                                     rf.writeRef(s16.dst, .span, sp_obj);
                                     helpers.refreshVmNurseryCursor(self, fs);
                                     ip += 1;
-                                    @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+                                    stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                                     return;
                                 } else |_| {
                                     rt_mod.R06Runtime.spanRelease(sp_obj);
@@ -2105,7 +2103,7 @@ fn execColdDispatchArm(
         @intFromEnum(Op.span_release) => {
             if (tags[s16.a] == .span) if (ptrFromRaw(vals[s16.a])) |sp_obj| rt_mod.R06Runtime.spanRelease(sp_obj);
             ip += 1;
-            @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+            stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
             return;
         },
         @intFromEnum(Op.byte_view_new) => {
@@ -2158,10 +2156,10 @@ fn execColdDispatchArm(
             self.exc_active = false;
             self.exc_val = TypedVal.undef();
             ip += 1;
-            helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+            helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
             return;
         },
-        @intFromEnum(Op.super_arith2) => { helpers.execSuperArith2Dyn(vals, tags, s16); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.super_arith2) => { helpers.execSuperArith2Dyn(vals, tags, s16); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
         @intFromEnum(Op.super_br_if_eq_imm) => {
             const eq = if ((s16.extra & 1) != 0)
                 (tags[s16.a] == .@"null")
@@ -2181,7 +2179,7 @@ fn execColdDispatchArm(
             fs.blk_start = tgt;
             fs.blk_cost = next_blk.phys_cost;
             ip = fs.ops_base + tgt;
-            helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+            helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
             return;
         },
         @intFromEnum(Op.super_for_inc_imm_backedge) => {
@@ -2222,7 +2220,7 @@ fn execColdDispatchArm(
             fs.blk_start = tgt;
             fs.blk_cost = next_blk.phys_cost;
             ip = fs.ops_base + tgt;
-            helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+            helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
             return;
         },
         @intFromEnum(Op.super_for_inc_lt_backedge) => {
@@ -2274,7 +2272,7 @@ fn execColdDispatchArm(
                 fs.blk_start = tgt;
                 fs.blk_cost = next_blk.phys_cost;
                 ip = fs.ops_base + tgt;
-                helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
         },
@@ -2282,15 +2280,15 @@ fn execColdDispatchArm(
             if (helpers.evalMacroArithI32Fast(vals, ip[0])) |res| {
                 writeDyn(vals, tags, s16.dst, .i32, @as(u32, @bitCast(res)));
                 ip += 1;
-                helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
         },
-        @intFromEnum(Op.macro_arith_f32) => { helpers.execMacroArithF32Fast(vals, tags, s16); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
-        @intFromEnum(Op.macro_arith_f64) => { helpers.execMacroArithF64Fast(vals, tags, s16); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
-        @intFromEnum(Op.macro_vec_math) => { if (helpers.execMacroVecMathFast(vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; } },
+        @intFromEnum(Op.macro_arith_f32) => { helpers.execMacroArithF32Fast(vals, tags, s16); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.macro_arith_f64) => { helpers.execMacroArithF64Fast(vals, tags, s16); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.macro_vec_math) => { if (helpers.execMacroVecMathFast(vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; } },
         @intFromEnum(Op.macro_field_ic) => { if (helpers.execMacroFieldIcFast(self, fs.cur_mod, vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; } },
-        @intFromEnum(Op.macro_array_span) => { if (helpers.execMacroArraySpanFast(self, vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; } },
+        @intFromEnum(Op.macro_array_span) => { if (helpers.execMacroArraySpanFast(self, vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; } },
         @intFromEnum(Op.macro_branch_loop) => {
             const take = switch (@as(bc.MacroBranchLoop, @enumFromInt(bc.unpackMacroSub(s16.imm32)))) {
                 .br_if_lt_i32 => rI32(vals, s16.a) < rI32(vals, s16.b),
@@ -2324,20 +2322,20 @@ fn execColdDispatchArm(
             fs.blk_start = tgt;
             fs.blk_cost = next_blk.phys_cost;
             ip = fs.ops_base + tgt;
-            helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+            helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
             return;
         },
         @intFromEnum(Op.ecs_col_get) => {
             if (helpers.execEcsColGetFast(self, vals, tags, s16)) {
                 ip += 1;
-                helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
         },
         @intFromEnum(Op.ecs_col_set) => {
             if (helpers.execEcsColSetFast(self, vals, s16)) {
                 ip += 1;
-                helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
         },
@@ -2348,7 +2346,7 @@ fn execColdDispatchArm(
                 if (count <= std.math.maxInt(i32)) {
                     writeDyn(vals, tags, s16.dst, .i32, @as(u32, @bitCast(@as(i32, @intCast(count)))));
                     ip += 1;
-                    helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                    helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                     return;
                 }
             }
@@ -2368,7 +2366,7 @@ fn execColdDispatchArm(
             const op_e: Op = @enumFromInt(s16.op);
             if (dispatch_simd.tryExecVcolFast(self, fs.cur_func, vals, tags, s16, op_e, &fuel_rem)) {
                 ip += 1;
-                helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
         },
@@ -4566,7 +4564,13 @@ pub const StencilFn = *const fn (
     *LoopFrameState,
 ) callconv(TAIL_CC) void;
 
-inline fn stencilResumeFn(fs: *LoopFrameState, pc: usize) ?StencilFn {
+pub const StencilResumeEntry = struct {
+    sfn: StencilFn,
+    blk_start: u16,
+    blk_cost: u16,
+};
+
+inline fn stencilResumeEntry(fs: *LoopFrameState, pc: usize) ?StencilResumeEntry {
     const self = fs.vm;
     if (self.active_stencil_fs == null or
         self.hot_dispatch_hook != null or
@@ -4576,7 +4580,11 @@ inline fn stencilResumeFn(fs: *LoopFrameState, pc: usize) ?StencilFn {
     {
         return null;
     }
-    return self.stencil_cache.getPcFn(fs.cur_fn_idx, pc);
+    return self.stencil_cache.getPcEntry(fs.cur_fn_idx, pc);
+}
+
+inline fn stencilResumeFn(fs: *LoopFrameState, pc: usize) ?StencilFn {
+    return if (stencilResumeEntry(fs, pc)) |re| re.sfn else null;
 }
 
 fn execDispatchBridge(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_rem: u64, fs: *LoopFrameState) callconv(TAIL_CC) void {
@@ -4589,7 +4597,7 @@ const STENCIL_ENABLED_PLATFORM = @import("builtin").cpu.arch == .x86_64 and
 
 pub const StencilFnEntry = struct {
     slab_base: ?[*]const u8 = null,
-    pc_offsets: []u32 = &.{},
+    pc_offsets: []u64 = &.{},
 };
 
 pub const StencilSlab = struct {
@@ -4664,7 +4672,7 @@ pub const StencilCache = struct {
     slabs: std.ArrayListUnmanaged(StencilSlab) = .empty,
     retired_slabs: std.ArrayListUnmanaged(StencilSlab) = .empty,
     entries: []StencilFnEntry = &.{},
-    retired_offset_lists: std.ArrayListUnmanaged([]u32) = .empty,
+    retired_offset_lists: std.ArrayListUnmanaged([]u64) = .empty,
 
     pub fn deinit(self: *StencilCache, allocator: std.mem.Allocator) void {
         self.releaseActiveEntries(allocator, true);
@@ -4726,15 +4734,24 @@ pub const StencilCache = struct {
         return count;
     }
 
-    pub inline fn getPcFn(self: *const StencilCache, fn_idx: u32, pc: usize) ?StencilFn {
+    pub inline fn getPcEntry(self: *const StencilCache, fn_idx: u32, pc: usize) ?StencilResumeEntry {
         if (!STENCIL_ENABLED_PLATFORM) return null;
         if (fn_idx >= self.entries.len) return null;
         const e = &self.entries[fn_idx];
         const base = e.slab_base orelse return null;
         if (pc >= e.pc_offsets.len) return null;
-        const off = e.pc_offsets[pc];
+        const packed_v = e.pc_offsets[pc];
+        const off: u32 = @truncate(packed_v);
         if (off == std.math.maxInt(u32)) return null;
-        return @ptrCast(@alignCast(base + off));
+        return .{
+            .sfn = @ptrCast(@alignCast(base + off)),
+            .blk_start = @truncate(packed_v >> 48),
+            .blk_cost = @truncate(packed_v >> 32),
+        };
+    }
+
+    pub inline fn getPcFn(self: *const StencilCache, fn_idx: u32, pc: usize) ?StencilFn {
+        return if (self.getPcEntry(fn_idx, pc)) |re| re.sfn else null;
     }
 
     pub fn ensureModulePcFn(
@@ -5767,7 +5784,7 @@ fn stencilEmitInst(
     bs: u16,
     bc_cost: u16,
     ins: Inst8,
-    all_pc_offsets: []const []u32,
+    all_pc_offsets: []const []u64,
     fn_eligible: []const bool,
 ) !bool {
     const blocks = func.predecoded.fused_blocks;
@@ -7793,6 +7810,35 @@ fn stencilEmitInst(
                 try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .dispatch_bridge);
                 return false;
             }
+            if (ins.b == @intFromEnum(bc.GuardFnMode.vtable_type_id)) {
+                const want_tid: u32 = @bitCast(ins.imm32);
+                cb.loadR64(R_R10, R_R8, OFF_FS_VM);
+                cb.cmpMem8Imm8(R_R10, hook_info.off, hook_info.null_val);
+                try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .dispatch_bridge);
+                cb.cmpMem64Imm32(R_R10, OFF_VM_CODE_EPOCH, 1);
+                try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .dispatch_bridge);
+                cb.loadU8z(R_RAX, R_RDX, @intCast(ins.a));
+                cb.movImm32z(R_R9, 0xC3E0);
+                cb.btR32R32(R_R9, R_RAX);
+                try cb.emitColdJcc(alloc, CC_AE, pc, bs, bc_cost, .dispatch_bridge);
+                cb.loadR64(R_R10, R_RSI, da);
+                cb.testR64R64(R_R10, R_R10);
+                try cb.emitColdJcc(alloc, CC_E, pc, bs, bc_cost, .dispatch_bridge);
+                cb.cmpMem32Imm32(R_R10, 4, 0xC000_0000);
+                const not_c8 = cb.jccRel32(CC_B);
+                cb.loadR32(R_RAX, R_R10, 0);
+                cb.andR32Imm32(R_RAX, 0xFFFF);
+                const cmp_tid = cb.jmpRel32();
+                cb.patchRel32Here(not_c8);
+                cb.cmpMem32Imm32(R_R10, 4, 0x8000_0000);
+                try cb.emitColdJcc(alloc, CC_AE, pc, bs, bc_cost, .dispatch_bridge);
+                cb.loadR64(R_RAX, R_R10, OFF_OBJ_TYPE_ID);
+                cb.patchRel32Here(cmp_tid);
+                cb.movImm32z(R_R9, want_tid);
+                cb.cmpR64R64(R_RAX, R_R9);
+                try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .dispatch_bridge);
+                return false;
+            }
             if (ins.b == @intFromEnum(bc.GuardFnMode.val_tag)) {
                 cb.cmpMem8Imm8(R_RDX, @intCast(ins.a), @truncate(@as(u32, @bitCast(ins.imm32))));
                 try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .dispatch_bridge);
@@ -8599,6 +8645,9 @@ fn inst8BranchTarget(f: *const bc.VerifiedFunction, pc: usize, ins: Inst8) ?stru
                     .exit_pc = null,
                     .is_terminator = true,
                 },
+                @intFromEnum(Op.guard_fn_id),
+                @intFromEnum(Op.guard_shape),
+                => .{ .tgt = s16.dst, .exit_pc = null, .is_terminator = false },
                 @intFromEnum(Op.call_host),
                 @intFromEnum(Op.call_direct),
                 @intFromEnum(Op.call_method),
@@ -8616,6 +8665,13 @@ fn inst8BranchTarget(f: *const bc.VerifiedFunction, pc: usize, ins: Inst8) ?stru
             .tgt = f.predecoded.fused_stream[pc].dst,
             .exit_pc = null,
             .is_terminator = true,
+        },
+        @intFromEnum(Op.guard_fn_id),
+        @intFromEnum(Op.guard_shape),
+        => return .{
+            .tgt = f.predecoded.fused_stream[pc].dst,
+            .exit_pc = null,
+            .is_terminator = false,
         },
         @intFromEnum(Op.call_direct),
         @intFromEnum(Op.call_method),
@@ -8691,14 +8747,14 @@ fn stencilCompileModule(
     errdefer alloc.free(entries);
     for (entries) |*e| e.* = .{};
 
-    // Allocate per-function pc_offsets filled with maxInt(u32).
-    const all_pc_offsets = try alloc.alloc([]u32, fn_count);
+    // Allocate per-function packed pc_offsets: (blk_start << 48) | (blk_cost << 32) | off_u32.
+    const all_pc_offsets = try alloc.alloc([]u64, fn_count);
     defer alloc.free(all_pc_offsets);
     var total_inst_est: usize = 0;
     for (mod.functions, 0..) |f, i| {
         if (fn_eligible[i]) {
-            const po = try alloc.alloc(u32, f.predecoded.inst8_stream.len);
-            @memset(po, std.math.maxInt(u32));
+            const po = try alloc.alloc(u64, f.predecoded.inst8_stream.len);
+            @memset(po, std.math.maxInt(u64));
             all_pc_offsets[i] = po;
             entries[i].pc_offsets = po;
             total_inst_est += f.predecoded.inst8_stream.len;
@@ -8784,7 +8840,7 @@ fn stencilCompileModule(
                 cur_blk_start = @intCast(pc);
                 cur_blk_cost = blocks[pc].phys_cost;
             }
-            pc_offs[pc] = @intCast(cb.pos);
+            pc_offs[pc] = (@as(u64, cur_blk_start) << 48) | (@as(u64, cur_blk_cost) << 32) | @as(u64, @as(u32, @intCast(cb.pos)));
             prev_ended = try stencilEmitInst(&cb, alloc, mod, epoch, hook_info, @intCast(fi), f, pc, cur_blk_start, cur_blk_cost, ins, all_pc_offsets, fn_eligible);
             if (cb.overflow) return error.OutOfMemory;
         }
@@ -8803,7 +8859,7 @@ fn stencilCompileModule(
 
     // Patch all direct bytecode branch rel32 jumps
     for (cb.bc_fixups.items) |bf| {
-        const tgt_off = all_pc_offsets[bf.tgt_fn_idx][bf.tgt_pc];
+        const tgt_off: u32 = @truncate(all_pc_offsets[bf.tgt_fn_idx][bf.tgt_pc]);
         if (tgt_off == std.math.maxInt(u32)) return error.OutOfMemory;
         const rel: i64 = @as(i64, tgt_off) - (@as(i64, bf.patch_off) + 4);
         std.mem.writeInt(i32, cb.buf[bf.patch_off..][0..4], @intCast(rel), .little);
