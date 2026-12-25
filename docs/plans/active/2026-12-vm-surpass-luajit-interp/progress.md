@@ -2,7 +2,7 @@
 
 # Progress — `2026-12-vm-surpass-luajit-interp`
 
-- **状态**：Wave V1 规划、8 项门禁校验脚本、干净 CPU-0 基线（22 项 + 21 项 LuaJIT 子集）与全量 22 基准 VM `opt-goals` 快照已就绪；Wave V1 代码轨道推进中。
+- **状态**：Wave V1 已通过全量 8 门禁验证（`vm-plan` + `vm-bc` + `vm-core` 合入 `dev` 推进中）；Overall (22) `tsfg-vm-fast` 从 `27.442 ms` 降至 **`21.402 ms`（`1.282x`）**，21 项 LuaJIT 子集差距从 `1.648x` 收窄至 **`1.286x`**，VM `opt-goals` 从 `80` 降至 **`68`**（`VM_POLYMORPHIC_REG_WEB: 65 -> 53`）。
 - **基线提交**：`dev` `8ecdff3c46cf28438114a0a60bdb8ca48206b794`（受管红线锚点 `f864b3fdd2579b908a31e6238bfc18129a369c8e`）
 - **实测平台**：Windows x64（MSVC ABI, CPU-0 绑核，3 repeats × warmup 2 × iters 9，`min-ms=120`, `max-sample-ms=2500`）
 
@@ -38,18 +38,40 @@
 | Gate 7（`tests/hot-reload/*`） | FAIL | 基线预存失败：`ts-live-hot-reload-regressions-b.test.mjs:520` 在 `clearTest`（`tsfg_hot_fn_3`）的 `patch_native` DLL 链接阶段被拒 |
 | Gate 8（`opt-goals` & L1i） | BASELINE_CAPTURED | 22 基准全量快照已留档（`poly=65, cold=15, total=80`）；`HotHandler.run` 为 `37,728 B` |
 
+## Wave V1 实测几何均值对比（ms，越低越快）
+
+| 分类 | 项数 | Base `fast` | **V1 `fast`** | V1 / Base | Base `norm` | V1 `norm` | `quickjs` (Orig) | `v8-jitless` (Orig) | `luajit-interp` | V1 `fast / luajit` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Game | 5 | 30.730 | **23.581** | `1.303x` | 30.708 | 25.965 | 133.789 | 80.465 | 70.339 | `0.34x` |
+| CLBG | 3 | 36.476 | **26.925** | `1.355x` | 36.381 | 29.822 | 65.115 | 35.834 | 13.888 | `1.94x` |
+| AWFY Micro | 9 | 23.322 | **17.975** | `1.297x` | 23.293 | 19.986 | 45.123 | 23.343 | 12.388 | `1.45x` |
+| AWFY Macro | 5 | 27.686 | **23.169** | `1.195x` | 27.344 | 25.628 | 48.682 | 18.554 | 14.468 | `1.60x` |
+| **Overall (22)** | **22** | **27.441** | **21.402** | **`1.282x`** | **27.336** | **23.703** | **61.786** | **31.119** | — | — |
+| **LuaJIT Subset (21)** | **21** | **29.982** | **23.394** | **`1.282x`** | **29.842** | **25.927** | **66.054** | **33.109** | **18.189** | **`1.29x`** |
+
+- **Wave V1 验证结果（`vm-bc` `5ae0c0b3` + `vm-core` `07945f58`）**：
+  - **Gate 1**：PASS（0 受管文件 diff、0 未登记源文件、策略与红线 5/5 通过）。
+  - **Gate 2**：PASS（`runtime` **1,194/1,194** + `tooling/tsfgc` **51/51** = **1,245/1,245**，0 泄漏）。
+  - **Gate 3**：PASS（22/22 跨档 Checksum 与 `unfused == norm` 燃料一致；堆占用显著下降：`clbg-binary-trees` `7.00x`、`awfy-list` `7.00x`、`awfy-cd` `1.94x`、`awfy-storage` `1.62x`、`awfy-deltablue` `1.19x`）。
+  - **Gate 4**：6/6 非上限基准 PASS（`SourceSpan` 完全一致）；`game-aabb-raycast` 仍受限于 `runtime/tsfg-vm-cli.zig` `fuel *| 64` 物理上限。
+  - **Gate 5**：PASS（`runtime-fast` 与 `runtime-safe` 均为 `0` 条 FMA）。
+  - **Gate 6**：单元测试覆盖 `gc_stress_interval = 1` 与 `gc_stress_mode = true`；CLI `--gc-stress` 待后续波次接线。
+  - **Gate 7**：VM `patch_bytecode`/批次/类方法/闭包/`.tpak` 全过（仅预存 `patch_native` 测试桩 SDK 导入库不匹配）。
+  - **Gate 8**：`--assert-opt-goals` 22/22 PASS（0 债务增加），`totalUnmet: 80 -> 68`（`VM_POLYMORPHIC_REG_WEB: 65 -> 53`，`VM_COLD_DISPATCH_FALLBACK: 15`，`DYNAMIC_ARRAY_KIND_SWITCH: 0`）；`HotHandler.run` 为 `131` 个、`38,400 B`（`37.50 KiB`，待 Wave V2/V3 压至 `<= 32,768 B`）。
+
 ## 波次推进台账
 
 | 波次 | 分支 / 提交 | 状态 | 备注 |
 | :--- | :--- | :--- | :--- |
-| Wave V1（规划/门禁/基线） | `swarm/vm-plan` | Done（待审合入） | `plan.md` / `progress.md` / `phase-1-vm-wave-v1-v4.md` + `verify-vm-gates.mjs` + 基线台账与 22 基准 `opt-goals` 快照 |
-| Wave V1（`vm-bc` 等轨道） | `swarm/vm-bc` 等 | 进行中 | 独立工作树推进并经 `vm-verifier` 验收后逐波合入 |
-| Wave V2（P2 + P3） | 待立项 | Pending | `side16` 解耦、严格零 FMA 浮点融合、清零 `VM_POLYMORPHIC_REG_WEB` |
-| Wave V3（P4 + L1i + GC CLI） | 待立项 | Pending | 定型数组 `_SS`、集合 `id29` 首桶探测、热叶 `<= 32 KiB`、`--gc-stress` CLI 接线 |
+| Wave V1（规划/门禁/基线） | `swarm/vm-plan` (`88f5aae1`+) | Merged (`dev`) | `plan.md` / `progress.md` / `phase-1-vm-wave-v1-v4.md` + `verify-vm-gates.mjs`（含 `--baseline-goals`）+ 基线与 V1 榜单 |
+| Wave V1（`vm-bc`） | `swarm/vm-bc` (`5ae0c0b3`) | Merged (`dev`) | 4 文件，`50` 个封闭类微方法内联 + 标量回退拆箱 |
+| Wave V1（`vm-core`） | `swarm/vm-core` (`07945f58`) | Merged (`dev`) | 18 文件，`TAIL_CC`、`OP_COLD_SIDECAR = 212`、`CompactObj8` + 内联 Nursery、`OP_CALL_INTRA_SCALAR_FAST` |
+| Wave V2（P2 + P3） | 待立项 | Pending | `super_field_*` `CompactObj8` 快路径、零 `pushq` `OP_FIELD_*_COMPACT_*`、`side16` 解耦、严格零 FMA 浮点融合、清零 `VM_POLYMORPHIC_REG_WEB` |
+| Wave V3（P4 + L1i + GC CLI） | 待立项 | Pending | 定型数组 `_SS`、集合 `id29` 首桶探测、热叶 `<= 32 KiB`、`--gc-stress` CLI 接线与 `fuel *| >= 256` |
 | Wave V4（可选 `--stencil`） | 待立项 | Pending | 第九章 Tier-0.5 Stencil，严格显式 opt-in |
 
 ## 下一会话接力点
 
-1. 修复 `runtime/tsfg-vm-cli.zig` 中 `physical_instructions` 默认倍乘系数（覆盖 `game-aabb-raycast` `~87x` 物理/燃料比）并接线 `--gc-stress` / `--gc-stress-interval`。
-2. 排查 `ts-live-hot-reload-regressions-b.test.mjs:520` 的 `patch_native` 链接失败，使 Gate 7 恢复全绿。
-3. 完成 Wave V1 各实现轨道（`OP_COLD_SIDECAR`、`CompactObj8` 内联分配与字段读写、CHA 微方法内联、`popCalleeFrame` 去清零）并通过全量 8 门禁校验与 CPU-0 复测。
+1. Wave V2 优先修复 `CompactObj8` + `super_field_get_ic_arith` (`210`) / `super_field_inc_ic` (`211`) 慢路径回退陷阱，并将 `OP_FIELD_{GET,SET}_COMPACT_*` 收敛为零 `pushq/popq`（16 位 tag 掩码 + 32 位 `hi32` 检查），同时补充 `.macro_field_ic` 字段写传播。
+2. 推进 Wave V2 自包含 8B 超级指令、6 条严格零 FMA 浮点融合超级指令与 `VM_POLYMORPHIC_REG_WEB` 清零（`53 -> 0`）。
+3. Wave V3 完成定型数组 `_SS`、`Map/Set` `id29` 内联探测、L1i `<= 32,768 B` 收口、`runtime/tsfg-vm-cli.zig` `--gc-stress` 接线与 `physical_instructions` 默认倍乘系数修复（`>= 256`），并修复 `patch_native` 测试桩导入库指向。

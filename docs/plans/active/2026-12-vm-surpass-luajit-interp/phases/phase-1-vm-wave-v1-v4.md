@@ -15,23 +15,25 @@
 - [x] 采集全部 22 基准 VM `opt-goals` 快照（`totalUnmet = 80`，`VM_POLYMORPHIC_REG_WEB = 65`，`VM_COLD_DISPATCH_FALLBACK = 15`，`DYNAMIC_ARRAY_KIND_SWITCH = 0`）及 `tsfg_runtime.lib` 热处理器体积审计（`123` 个，`37,728 B`）。
 
 ### 1.2 前置槽位解耦（`OP_COLD_SIDECAR`）
-- [ ] 在 `runtime/vm/predecode-regtypes.zig` 定义 `OP_COLD_SIDECAR = 212`。
-- [ ] 在 `runtime/vm/predecode.zig` 将非 `isHotDedicatedOpcode` 的低频操作码在 `inst8_stream[pc].op` 统一折叠为 `212`，同时保留 `side16_base[pc].op` 原始枚举值，释放 60+ `u8` 热槽位。
+- [x] 在 `runtime/vm/predecode-regtypes.zig` 定义 `OP_COLD_SIDECAR = 212`。
+- [x] 在 `runtime/vm/predecode.zig` 将非 `isHotDedicatedOpcode` 的低频操作码在 `inst8_stream[pc].op` 统一折叠为 `212`，同时保留 `side16_base[pc].op` 原始枚举值，释放 60+ `u8` 热槽位。
 
 ### 1.3 P0：VM 接入 `CompactObj8` 与内联 Nursery
-- [ ] 在 `predecode.zig` 为封闭/单继承且全字段静态定型的类生成 `VmCompactClassDesc`（`alloc_bytes = @max(16, 8 + (num_scalars + num_edges) * 8)`）。
-- [ ] 在 `dispatch-fast.zig` / `dispatch-fast-helpers.zig` 全量将直读 `obj.type_id` / `obj.kind` 的路径切换至 `readObjTypeIdFast` 双态辅助函数。
-- [ ] 在 `patch-manager.zig` 会话未启用热更新（`hot_slots.len == 0 && hot_dispatch_hook == null && code_version_epoch == 1`）时门控开启 `OP_NEW_COMPACT8_FAST`。
-- [ ] 新增 `OP_NEW_COMPACT8_FAST`、`OP_FIELD_{GET,SET}_COMPACT_{SCALAR,REF}` 5-GPR 零栈帧叶处理器与 `LoopFrameState` 内联 Nursery 游标（`nursery_cur` / `eff_nursery_limit` + 慢路径回刷）。
+- [x] 在 `predecode.zig` 为封闭/单继承且全字段静态定型的类生成 `VmCompactClassDesc`（`alloc_bytes = @max(16, 8 + (num_scalars + num_edges) * 8)`）。
+- [x] 在 `dispatch-fast.zig` / `dispatch-fast-helpers.zig` 全量将直读 `obj.type_id` / `obj.kind` 的路径切换至 `readObjTypeIdFast` 双态辅助函数。
+- [x] 在 `patch-manager.zig` 会话未启用热更新（`hot_dispatch_hook == null and code_version_epoch == 1 and total_hot_patches == 0`）时门控开启 `OP_NEW_COMPACT8_FAST`。
+- [x] 新增 `OP_NEW_COMPACT8_FAST`、`OP_FIELD_{GET,SET}_COMPACT_{SCALAR,REF}` 5-GPR 零栈帧叶处理器与 `LoopFrameState` 内联 Nursery 游标（`nursery_cur` / `eff_nursery_limit` + 慢路径回刷）。
 
 ### 1.4 P1：CHA 微方法内联与极简调用帧
-- [ ] 扩展 `compiler/core-ir/unified/bytecode/bc-peephole-inline.cpp` 支持封闭世界单态 `method_call` 内联（循环内 `stmts <= 8, nonLeafExprs <= 28, totalNodes <= 64`，循环外 `stmts <= 5, nonLeafExprs <= 16, totalNodes <= 36`），严格校验非联合接收者与具体后代继承解析，保留 `OP_ASSERT_NON_NULL` 与入口 `OP_FUEL(1)`，避免 `OP_GUARD_FN_ID` 回退污染目标寄存器静态标量类型。
-- [ ] 将 `CALL_FLAG_OVERLAP_OK` 编入 `call_direct`/`call_method` 的 `Inst8.imm32` bit 30；在预解码期将 `global_ic_idx` 预写入 `call_vtable` 的 `Inst8.imm32`，消除热路径 `side16_base` 访问。
-- [ ] 在 `VmCallFrame` 增加 `was_overlapped` 标记；`popCalleeFrame` 对非重叠帧跳过 `clearFrameRefsOnExit`。
-- [ ] 新增纯标量叶函数超轻量帧处理器 `OP_CALL_INTRA_SCALAR_FAST`。
+- [x] 扩展 `compiler/core-ir/unified/bytecode/bc-peephole-inline.cpp` 支持封闭世界单态 `method_call` 内联（循环内 `stmts <= 8, nonLeafExprs <= 28, totalNodes <= 64`，循环外 `stmts <= 5, nonLeafExprs <= 16, totalNodes <= 36`），严格校验非联合接收者与具体后代继承解析，保留 `OP_ASSERT_NON_NULL` 与入口 `OP_FUEL(1)`，避免 `OP_GUARD_FN_ID` 回退污染目标寄存器静态标量类型。
+- [x] 将 `CALL_FLAG_OVERLAP_OK` 编入 `call_direct`/`call_method` 的 `Inst8.imm32` bit 30；在预解码期将 `global_ic_idx` 预写入 `call_vtable` 的 `Inst8.imm32`，消除热路径 `side16_base` 访问。
+- [x] 在 `VmCallFrame` 增加 `was_overlapped` 标记；`popCalleeFrame` 对非重叠帧跳过 `clearFrameRefsOnExit`。
+- [x] 新增纯标量叶函数超轻量帧处理器 `OP_CALL_INTRA_SCALAR_FAST`。
 
 ## 2. Wave V2：P2 自包含超级指令 & 严格零 FMA 浮点融合 + P3 清零多态债务
 
+- [ ] 修复 `CompactObj8` + `super_field_get_ic_arith` (`210`) / `super_field_inc_ic` (`211`) 慢路径回退陷阱（在 `superinstructions.zig` 跳过或于 `execSuperField*Leaf` 原生支持 `CompactObj8`），并将 `OP_FIELD_{GET,SET}_COMPACT_*` 改为 16 位 tag 位掩码 + 32 位 `hi32` 检查以消除 `pushq/popq`。
+- [ ] 在 `inferAndBuildCompactClasses` 中补充传播 `.macro_field_ic`（`.field_add_{i32,f32}_store`）字段写入。
 - [ ] 拆分高频整数/分支/变步长循环超级指令消除 `side16_base` 访问：`OP_{ADD,SUB,MUL}_I32_IMM_SS`、`OP_BR_IF_{LT,LE,EQ,NE}_I32_FAST`、`OP_FOR_INC_STRIDE_LT_I32_SS`。
 - [ ] 新增 6 条严格零 FMA 浮点融合超级指令（`@setFloatMode(.strict)` + 末端单次 `storeStrictF64/F32` `+qNaN` 规范化）：`OP_FMUL_{FADD,FSUB}_{F64,F32}_SS`、`OP_FUEL_BR_IF_{LT,GT}_F64_SS`。
 - [ ] 在 `bc-peephole-inline.cpp` 与 `predecode-regtypes.zig` 实施支配性 `const_undef` 消除、未打补丁 `direct_fn_unpatched` 标量返回类型传播与 SSA Web Fission，将全量 22 基准 `VM_POLYMORPHIC_REG_WEB` 清零（`65 -> 0`）。
