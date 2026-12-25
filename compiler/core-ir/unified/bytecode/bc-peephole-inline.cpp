@@ -557,6 +557,12 @@ static void emitFusedOp(std::vector<RawOp> &out, std::vector<uint32_t> &oldToNew
   for (size_t k = 0; k < consumed; ++k) oldToNew[pc + k] = newPc;
 }
 
+static bool isBlockTerminator(uint8_t op) {
+  return op == OP_BR || op == OP_COND_BR || op == OP_RET || op == OP_THROW_EXC ||
+         op == OP_UNREACHABLE_TRAP || op == OP_MACRO_BRANCH_LOOP ||
+         op == OP_GUARD_FN_ID || op == OP_GUARD_SHAPE;
+}
+
 static bool runPassDeadMovAndCleanup(RawFn &fn) {
   const size_t n = fn.ops.size();
   if (n <= 2) return false;
@@ -601,6 +607,20 @@ static bool runPassDeadMovAndCleanup(RawFn &fn) {
            fn.handlers.empty() && isRegDeadAfter(fn.ops, fn.handlers, pc + 2, o0.dst))) {
         RawOp merged = o1;
         merged.dst = o0.a;
+        emitFusedOp(out, oldToNew, pc, 2, merged);
+        changed = true;
+        pc += 2;
+        continue;
+      }
+      if (o1.op != OP_MOV && !isBlockTerminator(o1.op) &&
+          o1.op != OP_ASSERT_NON_NULL && o1.op != OP_MARK_INIT &&
+          o1.op != OP_MARK_UNINIT && o1.op != OP_CHECK_INIT &&
+          o1.op != OP_MACRO_VEC_MATH && o0.dst != o0.a &&
+          (fn.handlers.empty() || !opCanThrow(o1.op)) &&
+          opReadsReg(o1, o0.dst) && canRewriteSingleRegReads(o1, o0.dst) &&
+          isRegDeadAfter(fn.ops, fn.handlers, pc + 2, o0.dst)) {
+        RawOp merged = o1;
+        rewriteSingleRegReads(merged, o0.dst, o0.a);
         emitFusedOp(out, oldToNew, pc, 2, merged);
         changed = true;
         pc += 2;
@@ -911,12 +931,6 @@ static bool isLoopBackedgeIncConst(const std::vector<RawOp> &ops, const std::vec
   return pc + 4 <= n && !isTarget[pc + 2] && !isTarget[pc + 3] && ops[pc + 2].op == OP_MOV && ops[pc + 3].op == OP_BR;
 }
 
-static bool isBlockTerminator(uint8_t op) {
-  return op == OP_BR || op == OP_COND_BR || op == OP_RET || op == OP_THROW_EXC ||
-         op == OP_UNREACHABLE_TRAP || op == OP_MACRO_BRANCH_LOOP ||
-         op == OP_GUARD_FN_ID || op == OP_GUARD_SHAPE;
-}
-
 static bool runPassBasicBlockConstReuse(RawFn &fn) {
   const size_t n = fn.ops.size();
   if (n <= 3) return false;
@@ -1171,12 +1185,534 @@ static void shrinkRegCount(RawFn &fn) {
   fn.regCount = std::min(fn.regCount, maxReg);
 }
 
+// ============================================================================
+// Part 3b: Sound Forward-DAG Vec2f Scalarization (Exact IEEE-754 f32, Zero FMA)
+// ============================================================================
+
+static bool isScalarizableVec2Op(const RawOp &ins) {
+  return ins.op == OP_VEC_OP && ins.b == 2 &&
+         (ins.imm32 == 0 || ins.imm32 == 8 || ins.imm32 == 9 ||
+          ins.imm32 == 10 || ins.imm32 == 11);
+}
+
+static bool runPassScalarizeVec2f(RawFn &fn, const HirFunction &hirFn, bool isV3) {
+  if (!isV3 || !fn.handlers.empty() || fn.ops.size() < 3 || fn.regCount >= 230) return false;
+  bool anyVec2 = false;
+  for (const auto &ins : fn.ops) {
+    if (isScalarizableVec2Op(ins)) { anyVec2 = true; break; }
+  }
+  if (!anyVec2) return false;
+
+  const size_t n = fn.ops.size();
+  const uint16_t R = fn.regCount;
+  constexpr uint16_t kScalarVecRegCap = 240;
+
+  // Build forward DAG predecessors and loop headers (any target <= src).
+  std::vector<uint8_t> reachable(n, 0);
+  std::vector<uint8_t> isLoopHeader(n, 0);
+  std::vector<std::vector<uint32_t>> fwdPreds(n);
+  reachable[0] = 1;
+  auto addEdge = [&](size_t u, int64_t v) {
+    if (v < 0 || static_cast<size_t>(v) >= n) return;
+    size_t vs = static_cast<size_t>(v);
+    if (vs <= u) isLoopHeader[vs] = 1;
+    else { reachable[vs] = 1; fwdPreds[vs].push_back(static_cast<uint32_t>(u)); }
+  };
+  for (size_t pc = 0; pc < n; ++pc) {
+    if (!reachable[pc]) continue;
+    const RawOp &ins = fn.ops[pc];
+    if (ins.op == OP_BR) addEdge(pc, ins.imm32);
+    else if (ins.op == OP_COND_BR) { addEdge(pc, ins.imm32); addEdge(pc, static_cast<int64_t>(pc + 1)); }
+    else if (ins.op == OP_GUARD_FN_ID || ins.op == OP_GUARD_SHAPE || ins.op == OP_MACRO_BRANCH_LOOP) {
+      addEdge(pc, ins.dst); addEdge(pc, static_cast<int64_t>(pc + 1));
+    } else if (ins.op != OP_RET && ins.op != OP_THROW_EXC && ins.op != OP_UNREACHABLE_TRAP) {
+      addEdge(pc, static_cast<int64_t>(pc + 1));
+    }
+  }
+
+  // Identify immutable Vec2f parameters eligible for component hoisting at entry.
+  std::vector<int32_t> paramVecSrc(R, -1);
+  uint16_t envOff = (fn.paramCount > hirFn.params.size())
+                        ? static_cast<uint16_t>(fn.paramCount - hirFn.params.size()) : 0;
+  for (size_t i = 0; i < hirFn.params.size() && envOff + i < R; ++i) {
+    if (hirFn.params[i].type != "Vec2f") continue;
+    uint16_t pReg = static_cast<uint16_t>(envOff + i);
+    bool mutated = false;
+    for (const auto &ins : fn.ops) {
+      if (opKillsRegOnNormalFlow(ins, pReg) ||
+          (ins.op == OP_MACRO_VEC_MATH && pReg >= ins.dst && pReg < ins.dst + 3) ||
+          (ins.op == OP_MACRO_BRANCH_LOOP && unpackMacroSub(ins.imm32) == MACRO_FUEL_INC_LT_BR_I32 && ins.a == pReg)) {
+        mutated = true;
+        break;
+      }
+    }
+    if (!mutated) paramVecSrc[pReg] = -static_cast<int32_t>(pReg) - 2;
+  }
+
+  struct State {
+    std::vector<int32_t> vec;   // -1 none; >=0 defPc; <=-2 immutable param pReg=(-v-2)
+    std::vector<uint16_t> copy; // 0xFFFF none; else scalar source reg
+  };
+  auto seedEntryState = [&](State &s) {
+    s.vec.assign(R, -1);
+    s.copy.assign(R, 0xFFFF);
+    for (uint16_t r = 0; r < R; ++r) {
+      if (paramVecSrc[r] <= -2) s.vec[r] = paramVecSrc[r];
+    }
+  };
+  auto invalidateStateReg = [&](State &s, uint16_t r) {
+    if (r >= R) return;
+    s.vec[r] = -1;
+    s.copy[r] = 0xFFFF;
+    for (uint16_t k = 0; k < R; ++k) {
+      if (s.copy[k] == r) s.copy[k] = 0xFFFF;
+    }
+  };
+  auto resolveCopy = [&](const State &s, uint16_t r) -> uint16_t {
+    uint16_t cur = r;
+    for (int hop = 0; hop < 8 && cur < R && s.copy[cur] != 0xFFFF; ++hop) cur = s.copy[cur];
+    return cur;
+  };
+
+  struct VecInfo {
+    bool eligible = false;
+    bool packedEscaped = false;
+    bool directFieldRead = false;
+    bool scalarUseful = false;
+    bool rewrite = false;
+    int32_t kind = -1;
+    uint16_t sx = 0xFFFF, sy = 0xFFFF; // scalar regs for kind==0 (sx,sy) or kind==11 (sy=scale)
+    int32_t lp = -1, rp = -1;          // VecSrc ids for kind==8/9/10/11
+    uint16_t nx = 0xFFFF, ny = 0xFFFF;
+  };
+  std::vector<VecInfo> vecInfo(n);
+  std::vector<int32_t> fieldReadSrc(n, -1);
+  std::vector<uint8_t> skipMov(n, 0);
+  std::vector<State> outStates(n);
+  std::vector<uint8_t> hasOut(n, 0);
+
+  auto escapeIfVec = [&](int32_t src) {
+    if (src >= 0 && static_cast<size_t>(src) < n) vecInfo[static_cast<size_t>(src)].packedEscaped = true;
+  };
+  auto markAllReadsEscaped = [&](const State &s, const RawOp &ins) {
+    for (uint16_t r = 0; r < R; ++r) {
+      if (s.vec[r] >= 0 && opReadsReg(ins, r)) escapeIfVec(s.vec[r]);
+    }
+  };
+
+  // Pass 1: Forward DAG must-dataflow + demand/escape tracking.
+  for (size_t pc = 0; pc < n; ++pc) {
+    if (!reachable[pc]) continue;
+    State st;
+    if (pc == 0 || isLoopHeader[pc]) {
+      if (isLoopHeader[pc]) {
+        for (uint32_t p : fwdPreds[pc]) {
+          if (!hasOut[p]) continue;
+          for (uint16_t r = 0; r < R; ++r) {
+            if (outStates[p].vec[r] >= 0 && !isRegDeadAfter(fn.ops, fn.handlers, pc, r)) {
+              escapeIfVec(outStates[p].vec[r]);
+            }
+          }
+        }
+      }
+      seedEntryState(st);
+    } else if (fwdPreds[pc].empty()) {
+      seedEntryState(st);
+    } else {
+      bool first = true;
+      for (uint32_t p : fwdPreds[pc]) {
+        if (!hasOut[p]) continue;
+        if (first) { st = outStates[p]; first = false; continue; }
+        for (uint16_t r = 0; r < R; ++r) {
+          if (st.vec[r] != outStates[p].vec[r]) {
+            if ((st.vec[r] >= 0 || outStates[p].vec[r] >= 0) &&
+                !isRegDeadAfter(fn.ops, fn.handlers, pc, r)) {
+              escapeIfVec(st.vec[r]);
+              escapeIfVec(outStates[p].vec[r]);
+            }
+            st.vec[r] = -1;
+          }
+          if (st.copy[r] != outStates[p].copy[r]) st.copy[r] = 0xFFFF;
+        }
+      }
+      if (first) seedEntryState(st);
+    }
+
+    const RawOp &ins = fn.ops[pc];
+    // Any live non-param Vec2f carried across a backedge escapes.
+    int64_t backTgt = -1;
+    if (ins.op == OP_BR || ins.op == OP_COND_BR) backTgt = ins.imm32;
+    else if (ins.op == OP_GUARD_FN_ID || ins.op == OP_GUARD_SHAPE || ins.op == OP_MACRO_BRANCH_LOOP)
+      backTgt = ins.dst;
+    if (backTgt >= 0 && static_cast<size_t>(backTgt) <= pc) {
+      size_t bt = static_cast<size_t>(backTgt);
+      for (uint16_t r = 0; r < R; ++r) {
+        if (st.vec[r] >= 0 && !isRegDeadAfter(fn.ops, fn.handlers, bt, r)) {
+          escapeIfVec(st.vec[r]);
+        }
+      }
+    }
+
+    if (ins.op == OP_MOV && ins.dst < R && ins.a < R) {
+      int32_t srcV = st.vec[ins.a];
+      uint16_t srcC = resolveCopy(st, ins.a);
+      invalidateStateReg(st, ins.dst);
+      st.vec[ins.dst] = srcV;
+      if (srcC != ins.dst) st.copy[ins.dst] = srcC;
+      // Record candidate mov skip when srcV is a scalarizable OP_VEC_OP def.
+      if (srcV >= 0) fieldReadSrc[pc] = srcV;
+    } else if (ins.op == OP_VEC_FIELD_GET && ins.imm32 == 0 &&
+               (ins.b == 0 || ins.b == 1) && ins.dst < R && ins.a < R &&
+               st.vec[ins.a] != -1) {
+      int32_t srcV = st.vec[ins.a];
+      fieldReadSrc[pc] = srcV;
+      if (srcV >= 0) vecInfo[static_cast<size_t>(srcV)].directFieldRead = true;
+      invalidateStateReg(st, ins.dst);
+    } else if (isScalarizableVec2Op(ins) && ins.dst < R && ins.a + 1 < R) {
+      VecInfo vi;
+      if (ins.imm32 == 0 && st.vec[ins.a] < 0 && st.vec[ins.a + 1] < 0) {
+        vi.eligible = true;
+        vi.kind = 0;
+        vi.sx = resolveCopy(st, ins.a);
+        vi.sy = resolveCopy(st, static_cast<uint16_t>(ins.a + 1));
+      } else if ((ins.imm32 == 8 || ins.imm32 == 9 || ins.imm32 == 10) &&
+                 st.vec[ins.a] != -1 && st.vec[ins.a + 1] != -1) {
+        vi.eligible = true;
+        vi.kind = ins.imm32;
+        vi.lp = st.vec[ins.a];
+        vi.rp = st.vec[ins.a + 1];
+      } else if (ins.imm32 == 11 && st.vec[ins.a] != -1 && st.vec[ins.a + 1] < 0) {
+        vi.eligible = true;
+        vi.kind = 11;
+        vi.lp = st.vec[ins.a];
+        vi.sy = resolveCopy(st, static_cast<uint16_t>(ins.a + 1));
+      }
+      if (vi.eligible) {
+        vecInfo[pc] = vi;
+        invalidateStateReg(st, ins.dst);
+        st.vec[ins.dst] = static_cast<int32_t>(pc);
+      } else {
+        markAllReadsEscaped(st, ins);
+        invalidateStateReg(st, ins.dst);
+      }
+    } else {
+      markAllReadsEscaped(st, ins);
+      if (ins.op == OP_MACRO_VEC_MATH) {
+        for (uint16_t k = 0; k < 3; ++k) invalidateStateReg(st, static_cast<uint16_t>(ins.dst + k));
+      } else if (ins.op == OP_MACRO_BRANCH_LOOP &&
+                 unpackMacroSub(ins.imm32) == MACRO_FUEL_INC_LT_BR_I32) {
+        invalidateStateReg(st, ins.a);
+      } else if (opKillsRegOnNormalFlow(ins, ins.dst)) {
+        invalidateStateReg(st, ins.dst);
+      }
+    }
+
+    outStates[pc] = std::move(st);
+    hasOut[pc] = 1;
+  }
+
+  // Keep makeVec2f(x, y) packed when read directly by vec_field_get (preserves canonF32).
+  for (size_t pc = 0; pc < n; ++pc) {
+    if (vecInfo[pc].eligible && vecInfo[pc].kind == 0 && vecInfo[pc].directFieldRead) {
+      vecInfo[pc].packedEscaped = true;
+    }
+  }
+  // Backward fixpoint: if a consumer escapes as packed, its Vec2f inputs must stay packed too.
+  bool escChanged = true;
+  while (escChanged) {
+    escChanged = false;
+    for (size_t pc = 0; pc < n; ++pc) {
+      const auto &vi = vecInfo[pc];
+      if (!vi.eligible || !vi.packedEscaped) continue;
+      if (vi.lp >= 0 && !vecInfo[static_cast<size_t>(vi.lp)].packedEscaped) {
+        vecInfo[static_cast<size_t>(vi.lp)].packedEscaped = true;
+        escChanged = true;
+      }
+      if (vi.rp >= 0 && !vecInfo[static_cast<size_t>(vi.rp)].packedEscaped) {
+        vecInfo[static_cast<size_t>(vi.rp)].packedEscaped = true;
+        escChanged = true;
+      }
+    }
+  }
+
+  // Demand propagation: scalarize only defs feeding at least one rewritten vec_field_get.
+  std::vector<uint8_t> paramScalarUsed(R, 0);
+  for (size_t pc = 0; pc < n; ++pc) {
+    if (fn.ops[pc].op != OP_VEC_FIELD_GET || fieldReadSrc[pc] == -1) continue;
+    int32_t src = fieldReadSrc[pc];
+    if (src <= -2) {
+      paramScalarUsed[static_cast<size_t>(-src - 2)] = 1;
+    } else if (vecInfo[static_cast<size_t>(src)].eligible &&
+               !vecInfo[static_cast<size_t>(src)].packedEscaped) {
+      vecInfo[static_cast<size_t>(src)].scalarUseful = true;
+    }
+  }
+  bool useChanged = true;
+  while (useChanged) {
+    useChanged = false;
+    for (size_t pc = 0; pc < n; ++pc) {
+      const auto &vi = vecInfo[pc];
+      if (!vi.eligible || vi.packedEscaped || !vi.scalarUseful) continue;
+      auto markSrc = [&](int32_t src) {
+        if (src <= -2) {
+          paramScalarUsed[static_cast<size_t>(-src - 2)] = 1;
+        } else if (src >= 0 && !vecInfo[static_cast<size_t>(src)].scalarUseful) {
+          vecInfo[static_cast<size_t>(src)].scalarUseful = true;
+          useChanged = true;
+        }
+      };
+      markSrc(vi.lp);
+      markSrc(vi.rp);
+    }
+  }
+
+  // Reserve dedicated scalar register pairs under kScalarVecRegCap (all-or-nothing).
+  uint16_t neededRegs = 0;
+  for (uint16_t p = 0; p < R; ++p) if (paramScalarUsed[p]) neededRegs += 2;
+  for (size_t pc = 0; pc < n; ++pc) {
+    if (vecInfo[pc].eligible && !vecInfo[pc].packedEscaped && vecInfo[pc].scalarUseful) neededRegs += 2;
+  }
+  if (neededRegs == 0 || static_cast<uint32_t>(fn.regCount) + neededRegs > kScalarVecRegCap) return false;
+
+  uint16_t nextNewReg = fn.regCount;
+  struct RegPair { uint16_t x = 0xFFFF, y = 0xFFFF; bool valid = false; };
+  std::vector<RegPair> paramParts(R);
+  std::vector<RawOp> hoistedOps;
+  for (uint16_t p = 0; p < R; ++p) {
+    if (!paramScalarUsed[p]) continue;
+    uint16_t px = nextNewReg++, py = nextNewReg++;
+    paramParts[p] = {px, py, true};
+    RawOp gx = fn.ops[0]; gx.op = OP_VEC_FIELD_GET; gx.dst = px; gx.a = p; gx.b = 0; gx.imm32 = 0;
+    RawOp gy = fn.ops[0]; gy.op = OP_VEC_FIELD_GET; gy.dst = py; gy.a = p; gy.b = 1; gy.imm32 = 0;
+    hoistedOps.push_back(gx);
+    hoistedOps.push_back(gy);
+  }
+  for (size_t pc = 0; pc < n; ++pc) {
+    auto &vi = vecInfo[pc];
+    if (vi.eligible && !vi.packedEscaped && vi.scalarUseful) {
+      vi.rewrite = true;
+      vi.nx = nextNewReg++;
+      vi.ny = nextNewReg++;
+    }
+  }
+  auto lookupPair = [&](int32_t src) -> RegPair {
+    if (src <= -2) return paramParts[static_cast<size_t>(-src - 2)];
+    if (src >= 0 && vecInfo[static_cast<size_t>(src)].rewrite) {
+      return {vecInfo[static_cast<size_t>(src)].nx, vecInfo[static_cast<size_t>(src)].ny, true};
+    }
+    return {};
+  };
+
+  for (size_t pc = 0; pc < n; ++pc) {
+    if (fn.ops[pc].op == OP_MOV && fieldReadSrc[pc] >= 0 &&
+        vecInfo[static_cast<size_t>(fieldReadSrc[pc])].rewrite) {
+      skipMov[pc] = 1;
+    }
+  }
+
+  // Pass 2: Emit rewritten bytecode.
+  std::vector<RawOp> out;
+  out.reserve(n + hoistedOps.size() + neededRegs);
+  std::vector<uint32_t> oldToNew(n + 1, 0);
+  for (size_t pc = 0; pc < n; ++pc) {
+    oldToNew[pc] = static_cast<uint32_t>(out.size());
+    const RawOp &ins = fn.ops[pc];
+    if (pc == 0 && !hoistedOps.empty()) {
+      out.push_back(ins);
+      for (const auto &h : hoistedOps) out.push_back(h);
+      continue;
+    }
+    if (skipMov[pc]) continue;
+    if (vecInfo[pc].rewrite) {
+      const auto &vi = vecInfo[pc];
+      if (vi.kind == 0) {
+        RawOp mx = ins; mx.op = OP_MOV; mx.dst = vi.nx; mx.a = vi.sx; mx.b = 0; mx.imm32 = 0;
+        RawOp my = ins; my.op = OP_MOV; my.dst = vi.ny; my.a = vi.sy; my.b = 0; my.imm32 = 0;
+        out.push_back(mx);
+        out.push_back(my);
+      } else {
+        uint8_t sOp = (vi.kind == 8) ? OP_ADD_F32 : (vi.kind == 9) ? OP_SUB_F32 : OP_MUL_F32;
+        RegPair lp = lookupPair(vi.lp);
+        RegPair rp = (vi.kind == 11) ? RegPair{vi.sy, vi.sy, true} : lookupPair(vi.rp);
+        RawOp ox = ins; ox.op = sOp; ox.dst = vi.nx; ox.a = lp.x; ox.b = rp.x; ox.imm32 = 0;
+        RawOp oy = ins; oy.op = sOp; oy.dst = vi.ny; oy.a = lp.y; oy.b = rp.y; oy.imm32 = 0;
+        out.push_back(ox);
+        out.push_back(oy);
+      }
+      continue;
+    }
+    if (ins.op == OP_VEC_FIELD_GET && fieldReadSrc[pc] != -1) {
+      RegPair vp = lookupPair(fieldReadSrc[pc]);
+      if (vp.valid) {
+        RawOp mv = ins;
+        mv.op = OP_MOV;
+        mv.a = (ins.b == 0) ? vp.x : vp.y;
+        mv.b = 0;
+        mv.imm32 = 0;
+        out.push_back(mv);
+        continue;
+      }
+    }
+    out.push_back(ins);
+  }
+  oldToNew[n] = static_cast<uint32_t>(out.size());
+  remapTargetsAndHandlers(out, fn.handlers, oldToNew);
+  fn.ops = std::move(out);
+  fn.regCount = std::max(fn.regCount, nextNewReg);
+
+  for (int iter = 0; iter < 6; ++iter) {
+    if (!runPassDeadMovAndCleanup(fn)) break;
+  }
+  return true;
+}
+
+static bool runPassTernaryJoinCoalesce(RawFn &fn) {
+  const size_t n = fn.ops.size();
+  if (!fn.handlers.empty() || n < 5) return false;
+  auto isTarget = buildTargetFlags(fn.ops, fn.handlers);
+  std::vector<uint32_t> targetCount(n, 0);
+  for (const auto &ins : fn.ops) {
+    if ((ins.op == OP_BR || ins.op == OP_COND_BR) && ins.imm32 >= 0 &&
+        static_cast<size_t>(ins.imm32) < n) {
+      targetCount[static_cast<size_t>(ins.imm32)]++;
+    } else if ((ins.op == OP_GUARD_FN_ID || ins.op == OP_GUARD_SHAPE ||
+                ins.op == OP_MACRO_BRANCH_LOOP) && ins.dst < n) {
+      targetCount[ins.dst]++;
+    }
+  }
+  std::vector<uint8_t> del(n, 0);
+  bool changed = false;
+  for (size_t pc = 0; pc + 4 < n; ++pc) {
+    const RawOp &brCond = fn.ops[pc];
+    const RawOp &opT = fn.ops[pc + 1];
+    const RawOp &brJoin = fn.ops[pc + 2];
+    const RawOp &opE = fn.ops[pc + 3];
+    const RawOp &mvJoin = fn.ops[pc + 4];
+    if (brCond.op != OP_COND_BR || static_cast<size_t>(brCond.imm32) != pc + 3 ||
+        brJoin.op != OP_BR || static_cast<size_t>(brJoin.imm32) != pc + 4 ||
+        mvJoin.op != OP_MOV || isTarget[pc + 1] || isTarget[pc + 2] ||
+        targetCount[pc + 3] != 1 || targetCount[pc + 4] != 1) {
+      continue;
+    }
+    const uint16_t tmp = mvJoin.a;
+    const uint16_t real = mvJoin.dst;
+    if (tmp == real || !isCoalesceableSingleDstProducer(opT) ||
+        !isCoalesceableSingleDstProducer(opE) || opT.dst != tmp || opE.dst != tmp ||
+        !isRegDeadAfter(fn.ops, fn.handlers, pc + 5, tmp)) {
+      continue;
+    }
+    fn.ops[pc + 1].dst = real;
+    fn.ops[pc + 3].dst = real;
+    del[pc + 4] = 1;
+    changed = true;
+    pc += 4;
+  }
+  if (!changed) return false;
+  std::vector<RawOp> out;
+  out.reserve(n);
+  std::vector<uint32_t> oldToNew(n + 1, 0);
+  for (size_t pc = 0; pc < n; ++pc) {
+    oldToNew[pc] = static_cast<uint32_t>(out.size());
+    if (!del[pc]) out.push_back(fn.ops[pc]);
+  }
+  oldToNew[n] = static_cast<uint32_t>(out.size());
+  remapTargetsAndHandlers(out, fn.handlers, oldToNew);
+  fn.ops = std::move(out);
+  return true;
+}
+
+static bool runPassBasicBlockCopyProp(RawFn &fn) {
+  const size_t n = fn.ops.size();
+  if (!fn.handlers.empty() || n < 3) return false;
+  auto isTarget = buildTargetFlags(fn.ops, fn.handlers);
+  std::array<uint16_t, 512> copySrc;
+  copySrc.fill(0xFFFF);
+  auto invalidateReg = [&](uint16_t r) {
+    if (r >= 512) return;
+    copySrc[r] = 0xFFFF;
+    for (size_t k = 0; k < 512; ++k) {
+      if (copySrc[k] == r) copySrc[k] = 0xFFFF;
+    }
+  };
+  auto resolveCopy = [&](uint16_t r) -> uint16_t {
+    uint16_t cur = r;
+    for (int hop = 0; hop < 8 && cur < 512 && copySrc[cur] != 0xFFFF; ++hop) cur = copySrc[cur];
+    return cur;
+  };
+  bool changed = false;
+  for (size_t pc = 0; pc < n; ++pc) {
+    if (isTarget[pc]) copySrc.fill(0xFFFF);
+    RawOp &ins = fn.ops[pc];
+    if (ins.op == OP_MOV && ins.dst < 512 && ins.a < 512) {
+      uint16_t src = resolveCopy(ins.a);
+      invalidateReg(ins.dst);
+      if (src != ins.dst) {
+        if (src != ins.a) { ins.a = src; changed = true; }
+        copySrc[ins.dst] = src;
+      }
+      continue;
+    }
+    if (ins.op != OP_ASSERT_NON_NULL && ins.op != OP_MARK_INIT &&
+        ins.op != OP_MARK_UNINIT && ins.op != OP_CHECK_INIT &&
+        ins.op != OP_MACRO_VEC_MATH && !isBlockTerminator(ins.op)) {
+      // Rewrite reads using cached copy sources (only for single-reg-read opcodes).
+      auto tryRep = [&](uint16_t r) {
+        if (r < 512 && copySrc[r] != 0xFFFF && opReadsReg(ins, r) && canRewriteSingleRegReads(ins, r)) {
+          uint16_t src = resolveCopy(r);
+          if (src != r) { rewriteSingleRegReads(ins, r, src); changed = true; }
+        }
+      };
+      switch (classifyOpRegReads(ins.op)) {
+        case RR_A: case RR_A_OPT: tryRep(ins.a); break;
+        case RR_AB: case RR_A_BOPT: tryRep(ins.a); tryRep(ins.b); break;
+        case RR_A_DST: tryRep(ins.a); tryRep(ins.dst); break;
+        case RR_AB_DST: case RR_AB_DSTOPT: tryRep(ins.a); tryRep(ins.b); tryRep(ins.dst); break;
+        case RR_AB_IMM:
+          tryRep(ins.a); tryRep(ins.b);
+          if (ins.imm32 >= 0 && ins.imm32 < 512) tryRep(static_cast<uint16_t>(ins.imm32));
+          break;
+        case RR_MACRO_I32: {
+          tryRep(ins.a); tryRep(ins.b);
+          uint8_t sub = unpackMacroSub(ins.imm32);
+          if (sub == MACRO_MADD_I32 || sub == MACRO_MSUB_I32 ||
+              sub == MACRO_SHL_ADD_I32 || sub == MACRO_CLAMP_I32) {
+            tryRep(unpackMacroRegC(ins.imm32));
+          }
+          break;
+        }
+        default: break;
+      }
+    }
+    if (ins.op == OP_MACRO_VEC_MATH) {
+      for (uint16_t k = 0; k < 3; ++k) invalidateReg(static_cast<uint16_t>(ins.dst + k));
+    } else if (ins.op == OP_MACRO_BRANCH_LOOP &&
+               unpackMacroSub(ins.imm32) == MACRO_FUEL_INC_LT_BR_I32) {
+      invalidateReg(ins.a);
+    } else if (opKillsRegOnNormalFlow(ins, ins.dst)) {
+      invalidateReg(ins.dst);
+    }
+    if (isBlockTerminator(ins.op)) copySrc.fill(0xFFFF);
+  }
+  return changed;
+}
+
 void optimizeBytecodeFn(RawFn &fn, const HirFunction &hirFn, const HirProgram &prog, bool isV3) {
   (void)prog;
   if (fn.ops.size() > 2) {
-    for (int iter = 0; iter < 3; ++iter) { if (!runPassDeadMovAndCleanup(fn)) break; }
-    if (runPassDeterministicMacrosAndBranches(fn, hirFn, isV3)) runPassDeadMovAndCleanup(fn);
-    if (runPassBasicBlockConstReuse(fn)) runPassDeadMovAndCleanup(fn);
+    for (int iter = 0; iter < 4; ++iter) { if (!runPassDeadMovAndCleanup(fn)) break; }
+    runPassScalarizeVec2f(fn, hirFn, isV3);
+    if (runPassBasicBlockCopyProp(fn)) {
+      for (int iter = 0; iter < 4; ++iter) { if (!runPassDeadMovAndCleanup(fn)) break; }
+    }
+    if (runPassTernaryJoinCoalesce(fn)) {
+      for (int iter = 0; iter < 3; ++iter) { if (!runPassDeadMovAndCleanup(fn)) break; }
+    }
+    if (runPassDeterministicMacrosAndBranches(fn, hirFn, isV3)) {
+      for (int iter = 0; iter < 3; ++iter) { if (!runPassDeadMovAndCleanup(fn)) break; }
+    }
+    if (runPassBasicBlockConstReuse(fn)) {
+      for (int iter = 0; iter < 3; ++iter) { if (!runPassDeadMovAndCleanup(fn)) break; }
+    }
   }
   shrinkRegCount(fn);
 }
