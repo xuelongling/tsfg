@@ -84,8 +84,8 @@ inline fn guardMissOutcome(ins: predecode.PredecodedInst, tctx: TrapCtx) StepOut
     return .{ .jump = ins.dst };
 }
 
-inline fn loadObjFieldScalar(mod: *const bc.VerifiedModule, obj: *gc_mod.GcObject, fidx: usize) TypedVal {
-    if (obj.isCompact8()) return dispatch_objects.readCompact8Field(mod, obj, fidx);
+inline fn loadObjFieldScalar(active_mod: *const bc.VerifiedModule, base_mod: *const bc.VerifiedModule, obj: *gc_mod.GcObject, fidx: usize) TypedVal {
+    if (obj.isCompact8()) return dispatch_objects.readCompact8Field(active_mod, base_mod, obj, fidx);
     if (obj.isCompact()) return TypedVal.undef();
     if (1 + 2 * fidx + 1 >= obj.scalars.len) {
         return TypedVal.undef();
@@ -622,23 +622,23 @@ pub fn execGuardOrMacroOp(
             const sub: bc.MacroFieldIc = @enumFromInt(bc.unpackMacroSub(ins.imm32));
             switch (sub) {
                 .field_get_i32_add => {
-                    const f0 = loadObjFieldScalar(self.mod, obj, bc.unpackMacroRegC(ins.imm32));
+                    const f0 = loadObjFieldScalar(active_mod, self.mod, obj, bc.unpackMacroRegC(ins.imm32));
                     frame.writeI32(ins.dst, f0.asI32() +% frame.readI32(ins.b));
                 },
                 .field_get_f32_add => {
-                    const f0 = loadObjFieldScalar(self.mod, obj, bc.unpackMacroRegC(ins.imm32));
+                    const f0 = loadObjFieldScalar(active_mod, self.mod, obj, bc.unpackMacroRegC(ins.imm32));
                     frame.writeF32Bits(ins.dst, numeric_ops.strictAddF32(f0.asF32(), frame.readF32(ins.b)));
                 },
                 .field_get_f64_add => {
-                    const f0 = loadObjFieldScalar(self.mod, obj, bc.unpackMacroRegC(ins.imm32));
+                    const f0 = loadObjFieldScalar(active_mod, self.mod, obj, bc.unpackMacroRegC(ins.imm32));
                     frame.writeF64Bits(ins.dst, numeric_ops.strictAddF64(f0.asF64(), frame.readF64(ins.b)));
                 },
                 .field_add_i32_store => {
                     const fidx: usize = bc.unpackMacroRegC(ins.imm32);
-                    const old_v = loadObjFieldScalar(self.mod, obj, fidx);
+                    const old_v = loadObjFieldScalar(active_mod, self.mod, obj, fidx);
                     const next_v = old_v.asI32() +% frame.readI32(ins.b);
                     if (obj.isCompact8()) {
-                        const ok = dispatch_objects.writeCompact8Field(&self.rt.gc, self.mod, obj, fidx, .i32, @as(u32, @bitCast(next_v))) catch {
+                        const ok = dispatch_objects.writeCompact8Field(&self.rt.gc, active_mod, self.mod, obj, fidx, .i32, @as(u32, @bitCast(next_v))) catch {
                             self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
                             return .{ .ret = TypedVal.undef() };
                         };
@@ -665,10 +665,10 @@ pub fn execGuardOrMacroOp(
                 },
                 .field_add_f32_store => {
                     const fidx: usize = bc.unpackMacroRegC(ins.imm32);
-                    const old_v = loadObjFieldScalar(self.mod, obj, fidx);
+                    const old_v = loadObjFieldScalar(active_mod, self.mod, obj, fidx);
                     const next_bits = numeric_ops.strictAddF32(old_v.asF32(), frame.readF32(ins.b));
                     if (obj.isCompact8()) {
-                        const ok = dispatch_objects.writeCompact8Field(&self.rt.gc, self.mod, obj, fidx, .f32, next_bits) catch {
+                        const ok = dispatch_objects.writeCompact8Field(&self.rt.gc, active_mod, self.mod, obj, fidx, .f32, next_bits) catch {
                             self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
                             return .{ .ret = TypedVal.undef() };
                         };
@@ -694,19 +694,19 @@ pub fn execGuardOrMacroOp(
                     }
                 },
                 .field_get2_add_i32 => {
-                    const f0 = loadObjFieldScalar(self.mod, obj, ins.b);
-                    const f1 = loadObjFieldScalar(self.mod, obj, bc.unpackMacroRegC(ins.imm32));
+                    const f0 = loadObjFieldScalar(active_mod, self.mod, obj, ins.b);
+                    const f1 = loadObjFieldScalar(active_mod, self.mod, obj, bc.unpackMacroRegC(ins.imm32));
                     frame.writeI32(ins.dst, f0.asI32() +% f1.asI32());
                 },
                 .field_get2_madd_f32 => {
-                    const f0 = loadObjFieldScalar(self.mod, obj, ins.b);
-                    const f1 = loadObjFieldScalar(self.mod, obj, bc.unpackMacroRegC(ins.imm32));
+                    const f0 = loadObjFieldScalar(active_mod, self.mod, obj, ins.b);
+                    const f1 = loadObjFieldScalar(active_mod, self.mod, obj, bc.unpackMacroRegC(ins.imm32));
                     const mul_v = frame.readF32(bc.unpackMacroRegD(ins.imm32));
                     frame.writeF32Bits(ins.dst, numeric_ops.strictAddF32(strictMulF32Val(f0.asF32(), mul_v), f1.asF32()));
                 },
                 .field_get_mul_add_i32 => {
-                    const f0 = loadObjFieldScalar(self.mod, obj, bc.unpackMacroRegC(ins.imm32));
-                    const f1 = loadObjFieldScalar(self.mod, obj, bc.unpackMacroRegD(ins.imm32));
+                    const f0 = loadObjFieldScalar(active_mod, self.mod, obj, bc.unpackMacroRegC(ins.imm32));
+                    const f1 = loadObjFieldScalar(active_mod, self.mod, obj, bc.unpackMacroRegD(ins.imm32));
                     frame.writeI32(ins.dst, (f0.asI32() *% frame.readI32(ins.b)) +% f1.asI32());
                 },
             }

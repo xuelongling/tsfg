@@ -120,8 +120,8 @@ inline fn loadArrayOrSpanElem(
     return null;
 }
 
-inline fn loadFieldVal(mod: *const bc.VerifiedModule, obj: *gc_mod.GcObject, fidx: usize) TypedVal {
-    if (obj.isCompact8()) return dispatch_objects.readCompact8Field(mod, obj, fidx);
+inline fn loadFieldVal(active_mod: *const bc.VerifiedModule, base_mod: *const bc.VerifiedModule, obj: *gc_mod.GcObject, fidx: usize) TypedVal {
+    if (obj.isCompact8()) return dispatch_objects.readCompact8Field(active_mod, base_mod, obj, fidx);
     if (obj.isCompact()) return TypedVal.undef();
     if (1 + 2 * fidx + 1 >= obj.scalars.len) {
         return TypedVal.undef();
@@ -347,13 +347,12 @@ pub fn execSuperOp(
             return .next;
         },
         .super_field_get_ic_arith => {
-            _ = active_mod;
             const obj = frame.getManagedObj(ins.a) orelse {
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-references");
                 return .{ .ret = TypedVal.undef() };
             };
             const fidx_u16: u16 = @intCast(ins.imm32);
-            const fval = loadFieldVal(self.mod, obj, fidx_u16);
+            const fval = loadFieldVal(active_mod, self.mod, obj, fidx_u16);
             const ak: ArithKind = @enumFromInt(@as(u8, @truncate((ins.extra >> 8) & 0xFF)));
             const lhs_is_field = ((ins.extra >> 16) & 1) != 0;
             const has_imm = ((ins.extra >> 24) & 1) != 0;
@@ -369,7 +368,7 @@ pub fn execSuperOp(
             };
             const fidx_u16: u16 = @intCast(ins.imm32);
             const fidx: usize = fidx_u16;
-            const old_val = loadFieldVal(self.mod, obj, fidx);
+            const old_val = loadFieldVal(active_mod, self.mod, obj, fidx);
             const ak: ArithKind = @enumFromInt(@as(u8, @truncate((ins.extra >> 16) & 0xFF)));
             const has_imm = ((ins.extra >> 24) & 1) != 0;
             const rhs_val = if (has_imm) TypedVal.fromI32(@as(i16, @bitCast(ins.b))) else frame.toTypedVal(ins.b);
@@ -378,7 +377,7 @@ pub fn execSuperOp(
             const fs_sub: usize = if (has_imm) 3 else 2;
             const fs_cost: u64 = if (has_imm) 4 else 3;
             if (obj.isCompact8()) {
-                const ok = dispatch_objects.writeCompact8Field(&self.rt.gc, self.mod, obj, fidx, new_val.tag, new_val.payload) catch {
+                const ok = dispatch_objects.writeCompact8Field(&self.rt.gc, active_mod, self.mod, obj, fidx, new_val.tag, new_val.payload) catch {
                     self.abortAt(tctx, fs_sub, fs_cost, "r05-execution-abort-oom");
                     return .{ .ret = TypedVal.undef() };
                 };

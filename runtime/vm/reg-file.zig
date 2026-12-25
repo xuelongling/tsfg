@@ -392,7 +392,11 @@ pub const RegFrame = struct {
             }
             return;
         }
-        self.writeScalar(dst, val.tag, val.payload);
+        const bits: u64 = switch (val.tag) {
+            .i32, .u32, .f32 => @as(u32, @truncate(val.payload)),
+            else => val.payload,
+        };
+        self.writeScalar(dst, val.tag, bits);
     }
 
     /// Convert register `slot` directly to `rt_mod.TsfgVal` without intermediate `TypedVal`.
@@ -428,7 +432,11 @@ pub const RegFrame = struct {
             }
             return;
         }
-        self.writeScalar(dst, tag, val.payload);
+        const bits: u64 = switch (tag) {
+            .i32, .u32, .f32 => @as(u32, @truncate(val.payload)),
+            else => val.payload,
+        };
+        self.writeScalar(dst, tag, bits);
     }
 
     /// Build a zero-copy VM-to-VM `CallArgs` view referencing `[start .. start + count)`.

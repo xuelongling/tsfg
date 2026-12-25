@@ -4,9 +4,9 @@
 //! Architecture:
 //!   - 5-GPR register-pinned signature `(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_rem: u64, fs: *LoopFrameState)`
 //!     mapped to SysV AMD64 `%rdi, %rsi, %rdx, %rcx, %r8`, leaving `%r9, %rax, %r10, %r11` (4 scratch GPRs) + 16 XMMs free.
-//!   - ~75 hot opcodes instantiate dedicated zero-frame leaf handlers (~6 KB `.text` total, < 1/4 of 32 KB L1i,
+//!   - ~180 hot opcodes instantiate dedicated zero-frame leaf handlers (`<= 32,768 B` `.text` L1i budget,
 //!     ZERO `callq`, ZERO `push`/`pop` stack frames on every bytecode step) while all remaining medium/cold
-//!     opcodes share a single `noinline fn execColdDispatchArm` (~16 KB `.text`).
+//!     opcodes share `noinline fn execColdDispatchArm` / `execColdPureArm`.
 //!   - 8-byte `Inst8` hot stream packs 8 instructions per 64-byte L1d cache line; multi-operand/IC metadata
 //!     lives in 1:1 sidecar `fs.side16_base` and dense `fs.array_ics`.
 
@@ -20,6 +20,7 @@ const predecode = @import("predecode.zig");
 const regtypes = @import("predecode-regtypes.zig");
 const super_mod = @import("superinstructions.zig");
 const dispatch_simd = @import("dispatch-simd.zig");
+const dispatch_objects = @import("dispatch-objects.zig");
 const reg_file_mod = @import("reg-file.zig");
 const call_frames_mod = @import("call-frames.zig");
 const helpers = @import("dispatch-fast-helpers.zig");
@@ -124,6 +125,8 @@ pub const LoopFrameState = struct {
     nursery_active: bool = false,
     major_marking_active: bool = false,
     env_obj: ?*gc_mod.GcObject = null,
+    prev_stencil_fs: ?*LoopFrameState = null,
+    stencil_interrupt_armed: bool = false,
     ret_val: TypedVal = TypedVal.undef(),
     ret_nb64: NanBox64 = NanBox64.undef(),
     deopt_orig_pc: usize = 0,
@@ -206,11 +209,21 @@ fn execUnexpectedRefInPureFrameCold(ip: [*]const Inst8, vals: [*]u64, tags: [*]V
     fs.ret_nb64 = NanBox64.fromTypedVal(rv);
 }
 
+inline fn disarmStencilInterrupt(fs: *LoopFrameState) bool {
+    if (fs.stencil_interrupt_armed) {
+        fs.stencil_interrupt_armed = false;
+        fs.phys_limit = fs.vm.limits.physical_instructions;
+        return true;
+    }
+    return false;
+}
+
 fn execStateDeoptCore(ip: [*]const Inst8, vals_in: [*]u64, tags_in: [*]ValTag, fuel_in: u64, fs: *LoopFrameState) callconv(TAIL_CC) void {
     @branchHint(.cold);
     @setEvalBranchQuota(50_000);
     @setRuntimeSafety(false);
     const self = fs.vm;
+    _ = disarmStencilInterrupt(fs);
     helpers.flushVmNurseryCursor(self, fs);
     fs.scalars = vals_in;
     fs.tags = tags_in;
@@ -249,10 +262,7 @@ fn execStateDeoptTgt(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_rem
     @setEvalBranchQuota(50_000);
     @setRuntimeSafety(false);
     // Gate C: armed loop-backedge interrupt (`phys_limit = 0`) resumes cleanly in `DISPATCH_TABLE`.
-    const self = fs.vm;
-    if (self.stencil_interrupt_armed) {
-        self.stencil_interrupt_armed = false;
-        fs.phys_limit = self.limits.physical_instructions;
+    if (disarmStencilInterrupt(fs)) {
         const tgt = fs.deopt_tgt_pc;
         if (tgt < fs.cur_func.predecoded.fused_stream.len) {
             const next_blk = fs.blocks[tgt];
@@ -273,6 +283,7 @@ fn execStateDeoptMidBlock(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fue
     @branchHint(.cold);
     @setEvalBranchQuota(50_000);
     @setRuntimeSafety(false);
+    _ = disarmStencilInterrupt(fs);
     const cur_pc = pcFromIp8(ip, fs.ops_base);
     fs.phys_ops += predecode.prefixPhysCost(fs.cur_func.predecoded.fused_stream, fs.blk_start, cur_pc, 0);
     fs.deopt_orig_pc = fs.cur_func.predecoded.cold.origPcAt(cur_pc);
@@ -284,6 +295,7 @@ fn execStateDeoptGuard(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_r
     @setEvalBranchQuota(50_000);
     @setRuntimeSafety(false);
     const self = fs.vm;
+    _ = disarmStencilInterrupt(fs);
     const cur_pc = pcFromIp8(ip, fs.ops_base);
     const s16 = fs.side16_base[cur_pc];
     fs.phys_ops += predecode.prefixPhysCost(fs.cur_func.predecoded.fused_stream, fs.blk_start, cur_pc, s16.phys_cost);
@@ -297,6 +309,7 @@ fn execStateUnwind(ip_in: [*]const Inst8, vals_in: [*]u64, tags_in: [*]ValTag, f
     @setEvalBranchQuota(50_000);
     @setRuntimeSafety(false);
     const self = fs.vm;
+    _ = disarmStencilInterrupt(fs);
     helpers.flushVmNurseryCursor(self, fs);
     fs.scalars = vals_in;
     fs.tags = tags_in;
@@ -332,6 +345,7 @@ fn execStateSlowOp(ip_in: [*]const Inst8, vals_in: [*]u64, tags_in: [*]ValTag, f
     @setEvalBranchQuota(50_000);
     @setRuntimeSafety(false);
     const self = fs.vm;
+    _ = disarmStencilInterrupt(fs);
     helpers.flushVmNurseryCursor(self, fs);
     fs.scalars = vals_in;
     fs.tags = tags_in;
@@ -353,11 +367,7 @@ fn execStateSlowOp(ip_in: [*]const Inst8, vals_in: [*]u64, tags_in: [*]ValTag, f
         .next_ip => {
             helpers.refreshVmNurseryCursor(self, fs);
             const ip = ip_in + 1;
-            if (stencilResumeFn(fs, cur_pc + 1)) |sfn| {
-                @call(TAIL_MOD, sfn, .{ ip, vals, tags, fuel_rem, fs });
-                return;
-            }
-            @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+            stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
             return;
         },
         .jump_tgt => |tgt| {
@@ -405,6 +415,24 @@ fn execAllocCompactSlow(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_
         return;
     }
     const desc = &fs.compact_descs[@intCast(ins.imm32)];
+    const ab: usize = desc.alloc_bytes;
+    if (ab <= 248 and fs.nursery_cur + ab <= fs.eff_nursery_limit) {
+        const cur_addr = fs.nursery_cur;
+        const p: [*]u64 = @ptrFromInt(cur_addr);
+        p[0] = desc.header_word;
+        @memset(p[1 .. ab >> 3], 0);
+        fs.nursery_cur = cur_addr + ab;
+        const ylen = fs.young_len;
+        fs.young_ptr[ylen] = @ptrFromInt(cur_addr);
+        fs.young_len = ylen + 1;
+        fs.fast_alloc_count +%= 1;
+        vals[ins.dst] = cur_addr;
+        tags[ins.dst] = .ref;
+        helpers.refreshVmNurseryCursor(self, fs);
+        const next_ip = ip + 1;
+        stencilOrTableFallthrough(next_ip, vals, tags, fuel_rem, fs);
+        return;
+    }
     const obj = self.rt.gc.allocCompact8(desc.type_id16, desc.is_value_box, desc.num_scalars, desc.num_edges) catch {
         const cur_pc = pcFromIp8(ip, fs.ops_base);
         syncFuel(self, &fs.fuel_snap, fuel_rem);
@@ -458,7 +486,7 @@ fn execCompactFieldGetMissCold(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag
     if (tags[s16.a].isManagedRef()) {
         if (ptrFromRaw(vals[s16.a])) |obj| {
             if (obj.isCompact8()) {
-                const desc = self.mod.findCompactClassDesc(obj.asCompact8Const().type_id) orelse {
+                const desc = dispatch_objects.findCompactClassDescWithFallback(fs.cur_mod, self.mod, obj) orelse {
                     @call(TAIL_MOD, &execStateSlowOp, .{ ip, vals, tags, fuel_rem, fs });
                     return;
                 };
@@ -479,10 +507,10 @@ fn execCompactFieldGetMissCold(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag
                     }
                 }
                 const next_ip = ip + 1;
-                stencilOrTable(next_ip, vals, tags, fuel_rem, fs);
+                stencilOrTableFallthrough(next_ip, vals, tags, fuel_rem, fs);
                 return;
             }
-            if (helpers.execFieldGetLeafFast(vals, tags, .{
+            if (helpers.execFieldGetLeafFast(fs.cur_mod, self.mod, vals, tags, .{
                 .op = @intFromEnum(Op.field_get),
                 .dst = @intCast(s16.dst),
                 .a = @intCast(s16.a),
@@ -490,7 +518,7 @@ fn execCompactFieldGetMissCold(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag
                 .imm32 = s16.imm32,
             })) {
                 const next_ip = ip + 1;
-                stencilOrTable(next_ip, vals, tags, fuel_rem, fs);
+                stencilOrTableFallthrough(next_ip, vals, tags, fuel_rem, fs);
                 return;
             }
         }
@@ -508,7 +536,7 @@ fn execCompactFieldSetMissCold(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag
     if (tags[s16.a].isManagedRef()) {
         if (ptrFromRaw(vals[s16.a])) |obj| {
             if (obj.isCompact8()) {
-                const desc = self.mod.findCompactClassDesc(obj.asCompact8Const().type_id) orelse {
+                const desc = dispatch_objects.findCompactClassDescWithFallback(fs.cur_mod, self.mod, obj) orelse {
                     @call(TAIL_MOD, &execStateSlowOp, .{ ip, vals, tags, fuel_rem, fs });
                     return;
                 };
@@ -520,14 +548,14 @@ fn execCompactFieldSetMissCold(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag
                 if (fm.is_edge != 0) {
                     const child_raw = vals[s16.dst];
                     const child_tag = tags[s16.dst];
-                    const child: ?*gc_mod.GcObject = if (child_tag == .@"null" or child_raw == 0)
-                        null
-                    else if (child_tag.isManagedRef())
-                        ptrFromRaw(child_raw)
-                    else {
+                    if (child_tag != .@"null" and child_tag != fm.static_tag) {
                         @call(TAIL_MOD, &execStateSlowOp, .{ ip, vals, tags, fuel_rem, fs });
                         return;
-                    };
+                    }
+                    const child: ?*gc_mod.GcObject = if (child_tag == .@"null" or child_raw == 0)
+                        null
+                    else
+                        ptrFromRaw(child_raw);
                     const edge_idx: usize = @as(usize, fm.word_offset) - 1 - desc.num_scalars;
                     helpers.flushVmNurseryCursor(self, fs);
                     self.rt.gc.writeEdge(obj, edge_idx, child) catch {
@@ -536,14 +564,30 @@ fn execCompactFieldSetMissCold(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag
                     };
                     helpers.refreshVmNurseryCursor(self, fs);
                 } else {
+                    const val_tag = tags[s16.dst];
+                    if (val_tag != fm.static_tag) {
+                        @call(TAIL_MOD, &execStateSlowOp, .{ ip, vals, tags, fuel_rem, fs });
+                        return;
+                    }
+                    var store_val = vals[s16.dst];
+                    if (fm.static_tag == .f64) {
+                        const d: f64 = @bitCast(store_val);
+                        if (d != d) store_val = types.CANON_NAN_F64;
+                    } else if (fm.static_tag == .f32) {
+                        const raw32: u32 = @truncate(store_val);
+                        const f: f32 = @bitCast(raw32);
+                        store_val = if (f != f) types.CANON_NAN_F32 else raw32;
+                    } else if (fm.static_tag == .i32 or fm.static_tag == .u32) {
+                        store_val = @as(u32, @truncate(store_val));
+                    }
                     const p: [*]align(8) u64 = @ptrCast(@alignCast(obj));
-                    p[fm.word_offset] = vals[s16.dst];
+                    p[fm.word_offset] = store_val;
                 }
                 const next_ip = ip + 1;
-                stencilOrTable(next_ip, vals, tags, fuel_rem, fs);
+                stencilOrTableFallthrough(next_ip, vals, tags, fuel_rem, fs);
                 return;
             }
-            if (helpers.execFieldSetLeafFast(&self.rt.gc, vals, tags, .{
+            if (helpers.execFieldSetLeafFast(&self.rt.gc, fs.cur_mod, self.mod, vals, tags, .{
                 .op = @intFromEnum(Op.field_set),
                 .dst = @intCast(s16.dst),
                 .a = @intCast(s16.a),
@@ -551,7 +595,7 @@ fn execCompactFieldSetMissCold(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag
                 .imm32 = s16.imm32,
             })) {
                 const next_ip = ip + 1;
-                stencilOrTable(next_ip, vals, tags, fuel_rem, fs);
+                stencilOrTableFallthrough(next_ip, vals, tags, fuel_rem, fs);
                 return;
             }
         }
@@ -566,18 +610,27 @@ fn execCompactWriteBarrierSlow(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag
     const self = fs.vm;
     const ins = ip[0];
     const obj = ptrFromRaw(vals[ins.a]).?;
-    const child_raw = vals[ins.dst];
-    const child_tag = tags[ins.dst];
-    const child: ?*gc_mod.GcObject = if (child_tag == .@"null" or child_raw == 0)
-        null
-    else if (child_tag.isManagedRef())
-        ptrFromRaw(child_raw)
-    else {
+    const desc = dispatch_objects.findCompactClassDescWithFallback(fs.cur_mod, self.mod, obj) orelse {
         @call(TAIL_MOD, &execStateSlowOp, .{ ip, vals, tags, fuel_rem, fs });
         return;
     };
-    const num_scalars: usize = obj.asCompact8Const().getNumScalars();
-    const edge_idx: usize = @as(usize, ins.b) - 1 - num_scalars;
+    const s16 = fs.side16_base[pcFromIp8(ip, fs.ops_base)];
+    if (s16.b >= desc.fields.len or desc.fields[s16.b].is_edge == 0) {
+        @call(TAIL_MOD, &execStateSlowOp, .{ ip, vals, tags, fuel_rem, fs });
+        return;
+    }
+    const fm = desc.fields[s16.b];
+    const child_raw = vals[ins.dst];
+    const child_tag = tags[ins.dst];
+    if (child_tag != .@"null" and child_tag != fm.static_tag) {
+        @call(TAIL_MOD, &execStateSlowOp, .{ ip, vals, tags, fuel_rem, fs });
+        return;
+    }
+    const child: ?*gc_mod.GcObject = if (child_tag == .@"null" or child_raw == 0)
+        null
+    else
+        ptrFromRaw(child_raw);
+    const edge_idx: usize = @as(usize, fm.word_offset) - 1 - desc.num_scalars;
     helpers.flushVmNurseryCursor(self, fs);
     self.rt.gc.writeEdge(obj, edge_idx, child) catch {
         @call(TAIL_MOD, &execStateSlowOp, .{ ip, vals, tags, fuel_rem, fs });
@@ -595,6 +648,7 @@ fn execCompactWriteBarrierSlow(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag
 fn execStateCallPush(ip_in: [*]const Inst8, vals_in: [*]u64, tags_in: [*]ValTag, fuel_rem: u64, fs: *LoopFrameState) callconv(TAIL_CC) void {
     @setRuntimeSafety(false);
     const self = fs.vm;
+    _ = disarmStencilInterrupt(fs);
     fs.scalars = vals_in;
     fs.tags = tags_in;
     const call_pc = pcFromIp8(ip_in, fs.ops_base);
@@ -727,6 +781,7 @@ fn execStateCallPush(ip_in: [*]const Inst8, vals_in: [*]u64, tags_in: [*]ValTag,
 
     const skip_active_frame = c_pure and
         callee_func.predecoded.can_elide_active_frame and
+        (!can_overlap or fs.cur_pure) and
         self.code_version_epoch == 1 and
         self.total_hot_patches == 0 and
         fs.hot_slot == 0xFFFF_FFFF and
@@ -790,6 +845,7 @@ fn execStateCallPush(ip_in: [*]const Inst8, vals_in: [*]u64, tags_in: [*]ValTag,
             helpers.flushVmNurseryCursor(self, fs);
             fs.cur_mod = fs.callee_mod;
             fs.const_f64 = fs.cur_mod.const_pool_f64.ptr;
+            fs.compact_descs = fs.cur_mod.compact_descs.ptr;
             helpers.refreshVmNurseryCursor(self, fs);
         }
         fs.cur_func = callee_func;
@@ -828,6 +884,7 @@ fn execStateCallPush(ip_in: [*]const Inst8, vals_in: [*]u64, tags_in: [*]ValTag,
 fn execStateReturn(ip_in: [*]const Inst8, vals_in: [*]u64, tags_in: [*]ValTag, fuel_rem: u64, fs: *LoopFrameState) callconv(TAIL_CC) void {
     @setRuntimeSafety(false);
     const self = fs.vm;
+    _ = disarmStencilInterrupt(fs);
     const rtag = fs.ret_tag;
     const rraw = fs.ret_raw;
     if (self.call_frames.sp == fs.entry_cf_sp) {
@@ -987,7 +1044,7 @@ fn execMacroFieldIcTail(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_
     @setRuntimeSafety(false);
     if (helpers.execMacroFieldIcFast(fs.vm, fs.cur_mod, vals, tags, fs.side16_base[pcFromIp8(ip, fs.ops_base)])) {
         const next_ip = ip + 1;
-        @call(TAIL_MOD, DISPATCH_TABLE[next_ip[0].op], .{ next_ip, vals, tags, fuel_rem, fs });
+        stencilOrTableFallthrough(next_ip, vals, tags, fuel_rem, fs);
         return;
     }
     @call(TAIL_MOD, &execColdDispatchArm, .{ ip, vals, tags, fuel_rem, fs });
@@ -1023,6 +1080,17 @@ inline fn stencilOrTable(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel
         return;
     }
     @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+}
+
+inline fn stencilOrTableFallthrough(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_rem: u64, fs: *LoopFrameState) void {
+    const next_pc = pcFromIp8(ip, fs.ops_base);
+    const next_blk = fs.blocks[next_pc];
+    if ((next_blk.end_pc & 0x8000) != 0 and next_pc != fs.blk_start and fs.blk_cost > next_blk.phys_cost) {
+        fs.phys_ops += fs.blk_cost - next_blk.phys_cost;
+        fs.blk_start = next_pc;
+        fs.blk_cost = next_blk.phys_cost;
+    }
+    stencilOrTable(ip, vals, tags, fuel_rem, fs);
 }
 
 fn execSuperLocalArithMovTail(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_rem: u64, fs: *LoopFrameState) callconv(TAIL_CC) void {
@@ -1097,19 +1165,20 @@ fn execColdPureArm(
             @call(TAIL_MOD, &execStateSlowOp, .{ ip_in, vals, tags, fuel_rem, fs });
             return;
         },
+        @intFromEnum(Op.int_wrap) => { helpers.execIntWrapFast(vals, tags, s16); const ip = ip_in + 1; stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
         @intFromEnum(Op.conv_scalar) => {
             if (helpers.execConvScalarFast(vals, tags, s16)) {
                 const ip = ip_in + 1;
-                stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
             @call(TAIL_MOD, &execStateSlowOp, .{ ip_in, vals, tags, fuel_rem, fs });
             return;
         },
-        @intFromEnum(Op.bit_and) => { helpers.execBitOpFast(0, vals, tags, s16); const ip = ip_in + 1; stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
-        @intFromEnum(Op.bit_or) => { helpers.execBitOpFast(1, vals, tags, s16); const ip = ip_in + 1; stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
-        @intFromEnum(Op.bit_xor) => { helpers.execBitOpFast(2, vals, tags, s16); const ip = ip_in + 1; stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
-        @intFromEnum(Op.bit_not) => { helpers.execBitNotFast(vals, tags, s16); const ip = ip_in + 1; stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.bit_and) => { helpers.execBitOpFast(0, vals, tags, s16); const ip = ip_in + 1; stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.bit_or) => { helpers.execBitOpFast(1, vals, tags, s16); const ip = ip_in + 1; stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.bit_xor) => { helpers.execBitOpFast(2, vals, tags, s16); const ip = ip_in + 1; stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.bit_not) => { helpers.execBitNotFast(vals, tags, s16); const ip = ip_in + 1; stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
         @intFromEnum(Op.shl_i32), @intFromEnum(Op.shr_i32), @intFromEnum(Op.ushr_i32) => {
             const cnt = rI32(vals, s16.b);
             if (cnt >= 0 and cnt < (if (s16.imm32 > 0) s16.imm32 else 32)) {
@@ -1122,7 +1191,7 @@ fn execColdPureArm(
                     @as(u32, @truncate(vals[s16.a])) >> sh;
                 writeDyn(vals, tags, s16.dst, .i32, r);
                 const ip = ip_in + 1;
-                stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
             @call(TAIL_MOD, &execStateSlowOp, .{ ip_in, vals, tags, fuel_rem, fs });
@@ -1131,7 +1200,7 @@ fn execColdPureArm(
         @intFromEnum(Op.vec_op) => {
             if (helpers.execVec2fOpFast(vals, tags, s16)) {
                 const ip = ip_in + 1;
-                stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
             @call(TAIL_MOD, &execStateSlowOp, .{ ip_in, vals, tags, fuel_rem, fs });
@@ -1140,7 +1209,18 @@ fn execColdPureArm(
         @intFromEnum(Op.vec_field_get) => {
             if (helpers.execVec2fFieldGetFast(vals, tags, s16)) {
                 const ip = ip_in + 1;
-                stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
+                return;
+            }
+            @call(TAIL_MOD, &execStateSlowOp, .{ ip_in, vals, tags, fuel_rem, fs });
+            return;
+        },
+        @intFromEnum(Op.macro_arith_f32) => { helpers.execMacroArithF32Fast(vals, tags, s16); const ip = ip_in + 1; stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.macro_arith_f64) => { helpers.execMacroArithF64Fast(vals, tags, s16); const ip = ip_in + 1; stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; },
+        @intFromEnum(Op.macro_vec_math) => {
+            if (helpers.execMacroVecMathFast(vals, tags, s16)) {
+                const ip = ip_in + 1;
+                stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
             @call(TAIL_MOD, &execStateSlowOp, .{ ip_in, vals, tags, fuel_rem, fs });
@@ -1175,7 +1255,7 @@ fn execColdPureArm(
         regtypes.OP_ARRAY_GET_IC => {
             if (helpers.execArrayGetFull(self, fs.array_ics, s16.extra, vals, tags, s16.a, rI32(vals, s16.b), s16.b, s16.dst)) {
                 const ip = ip_in + 1;
-                stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
             @call(TAIL_MOD, &execStateSlowOp, .{ ip_in, vals, tags, fuel_rem, fs });
@@ -1184,7 +1264,7 @@ fn execColdPureArm(
         regtypes.OP_ARRAY_SET_IC => {
             if (helpers.execArraySetFull(self, fs.array_ics, s16.extra, vals, tags, s16)) {
                 const ip = ip_in + 1;
-                stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
             @call(TAIL_MOD, &execStateSlowOp, .{ ip_in, vals, tags, fuel_rem, fs });
@@ -1267,21 +1347,21 @@ fn execColdDispatchArm(
         regtypes.OP_ARRAY_GET_IC => {
             if (helpers.execArrayGetFull(self, fs.array_ics, s16.extra, vals, tags, s16.a, rI32(vals, s16.b), s16.b, s16.dst)) {
                 ip += 1;
-                helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
         },
         regtypes.OP_SUPER_SPAN_GET_CONST_IC => {
             if (helpers.execArrayGetFull(self, fs.array_ics, s16.extra, vals, tags, s16.a, s16.imm32, null, s16.dst)) {
                 ip += 1;
-                helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
         },
         regtypes.OP_ARRAY_SET_IC => {
             if (helpers.execArraySetFull(self, fs.array_ics, s16.extra, vals, tags, s16)) {
                 ip += 1;
-                helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
         },
@@ -1325,16 +1405,16 @@ fn execColdDispatchArm(
             }
         },
         @intFromEnum(Op.super_field_get_ic_arith) => {
-            if (helpers.execSuperFieldGetIcArithLeaf(fs.cur_mod, vals, tags, s16)) {
+            if (helpers.execSuperFieldGetIcArithLeaf(fs.cur_mod, self.mod, vals, tags, s16)) {
                 ip += 1;
-                helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
         },
         @intFromEnum(Op.super_field_inc_ic) => {
-            if (helpers.execSuperFieldIncIcLeaf(fs.cur_mod, vals, tags, s16)) {
+            if (helpers.execSuperFieldIncIcLeaf(fs.cur_mod, self.mod, vals, tags, s16)) {
                 ip += 1;
-                helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs);
+                helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             }
         },
@@ -1735,9 +1815,91 @@ fn execColdDispatchArm(
                 return;
             }
         },
-        @intFromEnum(Op.vec_op) => { if (helpers.execVec2fOpFast(vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; } },
-        @intFromEnum(Op.vec_field_get) => { if (helpers.execVec2fFieldGetFast(vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; } },
-        @intFromEnum(Op.byte_op) => { if (helpers.execByteOpFast(self, vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; } },
+        @intFromEnum(Op.vec_op) => { if (helpers.execVec2fOpFast(vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; } },
+        @intFromEnum(Op.vec_field_get) => { if (helpers.execVec2fFieldGetFast(vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; } },
+        @intFromEnum(Op.byte_op) => { if (helpers.execByteOpFast(self, vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; } },
+        @intFromEnum(Op.field_get) => {
+            if (helpers.execFieldGetLeafFast(fs.cur_mod, self.mod, vals, tags, .{
+                .op = @intFromEnum(Op.field_get),
+                .dst = @intCast(s16.dst),
+                .a = @intCast(s16.a),
+                .b = @intCast(s16.b),
+                .imm32 = s16.imm32,
+            })) {
+                ip += 1;
+                helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
+                return;
+            }
+        },
+        @intFromEnum(Op.field_set) => {
+            if (helpers.execFieldSetLeafFast(&self.rt.gc, fs.cur_mod, self.mod, vals, tags, .{
+                .op = @intFromEnum(Op.field_set),
+                .dst = @intCast(s16.dst),
+                .a = @intCast(s16.a),
+                .b = @intCast(s16.b),
+                .imm32 = s16.imm32,
+            })) {
+                ip += 1;
+                helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
+                return;
+            }
+        },
+        @intFromEnum(Op.global_get) => {
+            const slot: usize = @intCast(s16.imm32);
+            if (self.shared_globals == null and self.global_init[slot]) {
+                const gv = self.globals[slot];
+                if (gv.tag.isManagedRef()) {
+                    writeRefKeepTag(vals, tags, s16.dst, gv.tag, gv.obj_ptr);
+                } else {
+                    writeDyn(vals, tags, s16.dst, gv.tag, gv.payload);
+                }
+                ip += 1;
+                helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
+                return;
+            }
+        },
+        @intFromEnum(Op.global_set) => {
+            if (self.shared_globals == null) {
+                const slot: usize = @intCast(s16.imm32);
+                const tg = tags[s16.a];
+                if (tg.isManagedRef()) {
+                    const p = ptrFromRaw(vals[s16.a]);
+                    self.globals[slot].tag = tg;
+                    self.globals[slot].payload = if (p) |o| o.getExistingStableId() else 0;
+                    self.globals[slot].obj_ptr = p;
+                } else {
+                    self.globals[slot].tag = tg;
+                    self.globals[slot].payload = vals[s16.a];
+                    self.globals[slot].obj_ptr = null;
+                }
+                self.global_init[slot] = true;
+                ip += 1;
+                helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
+                return;
+            }
+        },
+        @intFromEnum(Op.str_char_code_at) => {
+            if (tags[s16.a] == .string) if (ptrFromRaw(vals[s16.a])) |sobj| if (!sobj.isCompact() and sobj.kind == .string_obj and sobj.bytes.len == sobj.aux_u32) {
+                const idx_i = rI32(vals, s16.b);
+                if (idx_i >= 0 and @as(usize, @intCast(idx_i)) < sobj.bytes.len) {
+                    writeDyn(vals, tags, s16.dst, .i32, sobj.bytes[@intCast(idx_i)]);
+                    ip += 1;
+                    helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
+                    return;
+                }
+            };
+        },
+        @intFromEnum(Op.str_view_byte_at) => {
+            if (tags[s16.a] == .string) if (ptrFromRaw(vals[s16.a])) |sobj| if (!sobj.isCompact() and sobj.kind == .string_obj) {
+                const idx_i = rI32(vals, s16.b);
+                if (idx_i >= 0 and @as(usize, @intCast(idx_i)) < sobj.bytes.len) {
+                    writeDyn(vals, tags, s16.dst, .u32, sobj.bytes[@intCast(idx_i)]);
+                    ip += 1;
+                    helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
+                    return;
+                }
+            };
+        },
         @intFromEnum(Op.str_len) => {
             if (tags[s16.a] == .string) if (ptrFromRaw(vals[s16.a])) |sobj| if (!sobj.isCompact() and sobj.kind == .string_obj) {
                 writeDyn(vals, tags, s16.dst, .i32, sobj.aux_u32);
@@ -1832,14 +1994,14 @@ fn execColdDispatchArm(
                 } else |_| {}
             }
         },
-        @intFromEnum(Op.map_get) => { if (helpers.execMapGetFast(&self.rt.gc, vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; } },
-        @intFromEnum(Op.map_has) => { if (helpers.execMapHasFast(&self.rt.gc, vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; } },
+        @intFromEnum(Op.map_get) => { if (helpers.execMapGetFast(&self.rt.gc, vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; } },
+        @intFromEnum(Op.map_has) => { if (helpers.execMapHasFast(&self.rt.gc, vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; } },
         @intFromEnum(Op.map_size) => {
             if (s16.imm32 == 0 and tags[s16.a] == .map) if (ptrFromRaw(vals[s16.a])) |m| if (!m.isCompact() and m.kind == .map_obj) {
-                writeDyn(vals, tags, s16.dst, .i32, m.aux_u32);
+                writeDyn(vals, tags, s16.dst, .u32, m.aux_u32);
                 helpers.refreshVmNurseryCursor(self, fs);
                 ip += 1;
-                @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+                stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             };
         },
@@ -1853,20 +2015,20 @@ fn execColdDispatchArm(
                             rf.updateRefPtr(s16.a, m_slot);
                             helpers.refreshVmNurseryCursor(self, fs);
                             ip += 1;
-                            @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+                            stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                             return;
                         } else |_| {}
                     }
                 }
             }
         },
-        @intFromEnum(Op.set_has) => { if (helpers.execSetHasFast(&self.rt.gc, vals, tags, s16)) { helpers.refreshVmNurseryCursor(self, fs); ip += 1; @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs }); return; } },
+        @intFromEnum(Op.set_has) => { if (helpers.execSetHasFast(&self.rt.gc, vals, tags, s16)) { helpers.refreshVmNurseryCursor(self, fs); ip += 1; stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; } },
         @intFromEnum(Op.set_size) => {
             if (s16.imm32 == 0 and tags[s16.a] == .set) if (ptrFromRaw(vals[s16.a])) |s| if (!s.isCompact() and s.kind == .set_obj) {
-                writeDyn(vals, tags, s16.dst, .i32, s.aux_u32);
+                writeDyn(vals, tags, s16.dst, .u32, s.aux_u32);
                 helpers.refreshVmNurseryCursor(self, fs);
                 ip += 1;
-                @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+                stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                 return;
             };
         },
@@ -1880,7 +2042,7 @@ fn execColdDispatchArm(
                             rf.updateRefPtr(s16.a, s_slot);
                             helpers.refreshVmNurseryCursor(self, fs);
                             ip += 1;
-                            @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+                            stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                             return;
                         } else |_| {}
                     }
@@ -1953,7 +2115,7 @@ fn execColdDispatchArm(
                     rf.fromTsfgVal(s16.dst, res);
                     helpers.refreshVmNurseryCursor(self, fs);
                     ip += 1;
-                    @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+                    stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
                     return;
                 } else |_| {
                     rt_mod.binary_codec.byteViewRelease(self.rt, res);
@@ -1976,7 +2138,7 @@ fn execColdDispatchArm(
                 }
             }
             ip += 1;
-            @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+            stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
             return;
         },
         @intFromEnum(Op.throw_exc) => {
@@ -2127,7 +2289,7 @@ fn execColdDispatchArm(
         @intFromEnum(Op.macro_arith_f32) => { helpers.execMacroArithF32Fast(vals, tags, s16); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
         @intFromEnum(Op.macro_arith_f64) => { helpers.execMacroArithF64Fast(vals, tags, s16); ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; },
         @intFromEnum(Op.macro_vec_math) => { if (helpers.execMacroVecMathFast(vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; } },
-        @intFromEnum(Op.macro_field_ic) => { if (helpers.execMacroFieldIcFast(self, fs.cur_mod, vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; } },
+        @intFromEnum(Op.macro_field_ic) => { if (helpers.execMacroFieldIcFast(self, fs.cur_mod, vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs); return; } },
         @intFromEnum(Op.macro_array_span) => { if (helpers.execMacroArraySpanFast(self, vals, tags, s16)) { ip += 1; helpers.refreshVmNurseryCursor(self, fs); stencilOrTable(ip, vals, tags, fuel_rem, fs); return; } },
         @intFromEnum(Op.macro_branch_loop) => {
             const take = switch (@as(bc.MacroBranchLoop, @enumFromInt(bc.unpackMacroSub(s16.imm32)))) {
@@ -2228,7 +2390,7 @@ fn execColdDispatchArm(
                     fs.blk_cost = fs.blocks[tgt].phys_cost;
                     helpers.refreshVmNurseryCursor(self, fs);
                     const next_ip = fs.ops_base + tgt;
-                    @call(TAIL_MOD, DISPATCH_TABLE[next_ip[0].op], .{ next_ip, fs.scalars, fs.tags, fuel_rem, fs });
+                    stencilOrTable(next_ip, fs.scalars, fs.tags, fuel_rem, fs);
                     return;
                 },
                 .goto_deopt => {
@@ -2515,7 +2677,9 @@ inline fn execHotLeafArm(
                 if (ptrFromRaw(vals[ins.a])) |arr| {
                     const idx_u: u32 = @bitCast(rI32(vals, ins.b));
                     if (!arr.isCompact() and arr.kind == .array_backing and arr.aux_u64 == 6 and idx_u < arr.aux_u32) {
-                        writeDyn(vals, tags, ins.dst, .i32, std.mem.readInt(u32, (arr.bytes.ptr + @as(usize, idx_u) * 4)[0..4], .little));
+                        const v = std.mem.readInt(u32, (arr.bytes.ptr + @as(usize, idx_u) * 4)[0..4], .little);
+                        vals[ins.dst] = v;
+                        if (ins.imm32 == 0) tags[ins.dst] = .i32;
                         ip += 1;
                         @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
                         return;
@@ -2547,7 +2711,9 @@ inline fn execHotLeafArm(
                 if (ptrFromRaw(vals[ins.a])) |arr| {
                     const idx_u: u32 = @bitCast(rI32(vals, ins.b));
                     if (!arr.isCompact() and arr.kind == .array_backing and arr.aux_u64 == 11 and idx_u < arr.aux_u32) {
-                        writeDyn(vals, tags, ins.dst, .f64, std.mem.readInt(u64, (arr.bytes.ptr + @as(usize, idx_u) * 8)[0..8], .little));
+                        const v = std.mem.readInt(u64, (arr.bytes.ptr + @as(usize, idx_u) * 8)[0..8], .little);
+                        vals[ins.dst] = v;
+                        if (ins.imm32 == 0) tags[ins.dst] = .f64;
                         ip += 1;
                         @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
                         return;
@@ -2690,7 +2856,8 @@ inline fn execHotLeafArm(
                 if (ptrFromRaw(vals[ins.a])) |arr| {
                     const idx_u: u32 = @bitCast(rI32(vals, ins.b));
                     if (!arr.isCompact() and arr.kind == .array_backing and arr.aux_u64 == 3 and idx_u < arr.aux_u32) {
-                        writeDyn(vals, tags, ins.dst, .bool, if (arr.bytes.ptr[idx_u] != 0) 1 else 0);
+                        vals[ins.dst] = if (arr.bytes.ptr[idx_u] != 0) 1 else 0;
+                        if (ins.imm32 == 0) tags[ins.dst] = .bool;
                         ip += 1;
                         @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
                         return;
@@ -2963,11 +3130,11 @@ inline fn execHotLeafArm(
                 if (addr != 0) {
                     const p32: [*]const u32 = @ptrFromInt(addr);
                     const imm_u: u32 = @bitCast(ins.imm32);
-                    if (p32[1] >= 0xC000_0000 and @as(u16, @truncate(p32[0])) == @as(u16, @truncate(imm_u))) {
+                    if (p32[1] >= 0xC000_0000 and (p32[0] & 0xFF00_FFFF) == (imm_u & 0xFF00_FFFF)) {
                         const p: [*]const u64 = @ptrFromInt(addr);
                         vals[ins.dst] = p[ins.b];
-                        if ((imm_u & (1 << 24)) == 0) {
-                            tags[ins.dst] = @enumFromInt(@as(u8, @truncate(imm_u >> 16)));
+                        if ((imm_u & (1 << 23)) == 0) {
+                            tags[ins.dst] = @enumFromInt(@as(u8, @truncate((imm_u >> 16) & 0x7F)));
                         }
                         ip += 1;
                         @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
@@ -2985,11 +3152,11 @@ inline fn execHotLeafArm(
                 if (addr != 0) {
                     const p32: [*]const u32 = @ptrFromInt(addr);
                     const imm_u: u32 = @bitCast(ins.imm32);
-                    if (p32[1] >= 0xC000_0000 and @as(u16, @truncate(p32[0])) == @as(u16, @truncate(imm_u))) {
+                    if (p32[1] >= 0xC000_0000 and (p32[0] & 0xFF00_FFFF) == (imm_u & 0xFF00_FFFF)) {
                         const p: [*]const u64 = @ptrFromInt(addr);
                         const word = p[ins.b];
                         vals[ins.dst] = word;
-                        tags[ins.dst] = if (word == 0) .@"null" else @enumFromInt(@as(u8, @truncate(imm_u >> 16)));
+                        tags[ins.dst] = if (word == 0) .@"null" else @enumFromInt(@as(u8, @truncate((imm_u >> 16) & 0x7F)));
                         ip += 1;
                         @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
                         return;
@@ -3006,9 +3173,19 @@ inline fn execHotLeafArm(
                 if (addr != 0) {
                     const p32: [*]const u32 = @ptrFromInt(addr);
                     const imm_u: u32 = @bitCast(ins.imm32);
-                    if (p32[1] >= 0xC000_0000 and @as(u16, @truncate(p32[0])) == @as(u16, @truncate(imm_u))) {
+                    const want_tag: ValTag = @enumFromInt(@as(u8, @truncate((imm_u >> 16) & 0x7F)));
+                    if (p32[1] >= 0xC000_0000 and (p32[0] & 0xFF00_FFFF) == (imm_u & 0xFF00_FFFF) and tags[ins.dst] == want_tag) {
                         const p: [*]u64 = @ptrFromInt(addr);
-                        p[ins.b] = vals[ins.dst];
+                        var store_val = vals[ins.dst];
+                        if (want_tag == .f64) {
+                            const d: f64 = @bitCast(store_val);
+                            if (d != d) store_val = types.CANON_NAN_F64;
+                        } else if (want_tag == .f32) {
+                            const raw32: u32 = @truncate(store_val);
+                            const f: f32 = @bitCast(raw32);
+                            store_val = if (f != f) types.CANON_NAN_F32 else raw32;
+                        }
+                        p[ins.b] = store_val;
                         ip += 1;
                         @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
                         return;
@@ -3026,9 +3203,10 @@ inline fn execHotLeafArm(
                     const p32: [*]const u32 = @ptrFromInt(addr);
                     const imm_u: u32 = @bitCast(ins.imm32);
                     const w0_lo = p32[0];
-                    if (p32[1] >= 0xC000_0000 and @as(u16, @truncate(w0_lo)) == @as(u16, @truncate(imm_u))) {
+                    if (p32[1] >= 0xC000_0000 and (w0_lo & 0xFF00_FFFF) == (imm_u & 0xFF00_FFFF)) {
                         const child_tag = tags[ins.dst];
-                        if (child_tag == .@"null" or helpers.isManagedRefTagFast(child_tag)) {
+                        const want_tag: ValTag = @enumFromInt(@as(u8, @truncate((imm_u >> 16) & 0x7F)));
+                        if (child_tag == .@"null" or child_tag == want_tag) {
                             if ((w0_lo & 0x0001_0000) == 0 and !fs.major_marking_active) {
                                 const p: [*]u64 = @ptrFromInt(addr);
                                 p[ins.b] = if (child_tag == .@"null") 0 else vals[ins.dst];
@@ -3151,7 +3329,7 @@ inline fn execHotLeafArm(
             return;
         },
         @intFromEnum(Op.field_get) => {
-            if (helpers.execFieldGetLeafFast(vals, tags, ip[0])) {
+            if (helpers.execFieldGetLeafFast(fs.cur_mod, fs.vm.mod, vals, tags, ip[0])) {
                 ip += 1;
                 @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
                 return;
@@ -3160,7 +3338,7 @@ inline fn execHotLeafArm(
             return;
         },
         @intFromEnum(Op.field_set) => {
-            if (helpers.execFieldSetLeafFast(&fs.vm.rt.gc, vals, tags, ip[0])) {
+            if (helpers.execFieldSetLeafFast(&fs.vm.rt.gc, fs.cur_mod, fs.vm.mod, vals, tags, ip[0])) {
                 ip += 1;
                 @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
                 return;
@@ -3450,7 +3628,7 @@ inline fn execHotLeafArm(
             return;
         },
         @intFromEnum(Op.super_field_get_ic_arith) => {
-            if (helpers.execSuperFieldGetIcArithLeaf(fs.cur_mod, vals, tags, fs.side16_base[pcFromIp8(ip, fs.ops_base)])) {
+            if (helpers.execSuperFieldGetIcArithLeaf(fs.cur_mod, fs.vm.mod, vals, tags, fs.side16_base[pcFromIp8(ip, fs.ops_base)])) {
                 ip += 1;
                 @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
                 return;
@@ -3459,7 +3637,7 @@ inline fn execHotLeafArm(
             return;
         },
         @intFromEnum(Op.super_field_inc_ic) => {
-            if (helpers.execSuperFieldIncIcLeaf(fs.cur_mod, vals, tags, fs.side16_base[pcFromIp8(ip, fs.ops_base)])) {
+            if (helpers.execSuperFieldIncIcLeaf(fs.cur_mod, fs.vm.mod, vals, tags, fs.side16_base[pcFromIp8(ip, fs.ops_base)])) {
                 ip += 1;
                 @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
                 return;
@@ -4087,6 +4265,7 @@ fn execCallIntraScalarFast(
     @setRuntimeSafety(false);
     const ins = ip_in[0];
     const self = fs.vm;
+    _ = disarmStencilInterrupt(fs);
     const imm_u: u32 = @bitCast(ins.imm32);
     const target_idx: u32 = imm_u & regtypes.CALL_IMM_TARGET_MASK;
     if (self.hot_dispatch_hook == null and
@@ -4101,13 +4280,26 @@ fn execCallIntraScalarFast(
         const callee_reg_count: usize = callee_func.reg_count;
         const aligned_count: usize = (callee_reg_count + 1) & ~@as(usize, 1);
         const sp_before = self.reg_file.sp;
+        const ac_u: usize = ins.b;
+        const ab: usize = ins.a;
+        var has_ref_arg = false;
+        if (!fs.cur_pure and ac_u > 0) {
+            var rk: usize = 0;
+            while (rk < ac_u) : (rk += 1) {
+                if (tags[ab + rk].isManagedRef()) {
+                    has_ref_arg = true;
+                    break;
+                }
+            }
+        }
         const can_overlap = fs.cur_pure and
             ((imm_u & regtypes.CALL_IMM_OVERLAP_BIT) != 0) and
             fs.cur_base_sp != OVERFLOW_SP and
             (fs.cur_base_sp + ins.a + aligned_count <= self.reg_file.scalars.len);
         const callee_base_sp: usize = if (can_overlap) fs.cur_base_sp + ins.a else sp_before;
         const u64_src = callee_func.predecoded.entry_tags_u64;
-        if (callee_func.predecoded.has_inst8 and
+        if (!has_ref_arg and
+            callee_func.predecoded.has_inst8 and
             callee_func.predecoded.can_elide_active_frame and
             !callee_func.predecoded.has_uninit_nonparam_scalars and
             u64_src.len * 8 >= callee_reg_count and
@@ -4117,9 +4309,7 @@ fn execCallIntraScalarFast(
             self.reg_file.sp = if (can_overlap) @max(sp_before, (callee_base_sp + callee_reg_count + 1) & ~@as(usize, 1)) else callee_base_sp + aligned_count;
             const c_vals: [*]u64 = self.reg_file.scalars.ptr + callee_base_sp;
             const c_tags: [*]ValTag = self.reg_file.tags.ptr + callee_base_sp;
-            const ac_u: usize = ins.b;
             if (!can_overlap) {
-                const ab: usize = ins.a;
                 var k: usize = 0;
                 while (k < ac_u) : (k += 1) {
                     c_vals[k] = vals[ab + k];
@@ -4283,7 +4473,7 @@ pub fn execFusedThreaded(
         .fuel_snap = fuel_rem,
         .active_arena = active_arena,
         .callee_mod = entry_mod,
-        .compact_descs = self.mod.compact_descs.ptr,
+        .compact_descs = entry_mod.compact_descs.ptr,
     };
     helpers.refreshVmNurseryCursor(self, &fstate_storage);
     const ip: [*]const Inst8 = ops_base + start_pc;
@@ -4293,19 +4483,23 @@ pub fn execFusedThreaded(
         entry_mod == self.mod and
         !self.pgo_deopt.isPinnedUnfused(entry_mod, self.mod, entry_fn_idx))
     {
-        const entry_sfn = self.stencil_cache.ensureModulePcFn(self.rt.allocator, self.mod, self.code_version_epoch, entry_fn_idx, start_pc);
+        const can_free_now = (self.stencil_depth == 0 and self.call_frames.sp == 0);
+        const entry_sfn = self.stencil_cache.ensureModulePcFn(self.rt.allocator, self.mod, self.code_version_epoch, entry_fn_idx, start_pc, can_free_now);
         if (entry_sfn != null or self.stencil_cache.slabs.items.len > 0) {
-            const saved_afs = self.active_stencil_fs;
+            fstate_storage.prev_stencil_fs = self.active_stencil_fs;
             self.active_stencil_fs = &fstate_storage;
+            self.stencil_depth += 1;
             if (entry_sfn) |sfn| {
                 sfn(ip, vals, tags, fuel_rem, &fstate_storage);
             } else {
                 DISPATCH_TABLE[ip[0].op](ip, vals, tags, fuel_rem, &fstate_storage);
             }
-            self.active_stencil_fs = saved_afs;
-            self.stencil_interrupt_armed = false;
+            self.stencil_depth -= 1;
+            self.active_stencil_fs = fstate_storage.prev_stencil_fs;
+            fstate_storage.prev_stencil_fs = null;
+            fstate_storage.stencil_interrupt_armed = false;
             helpers.flushVmNurseryCursor(self, &fstate_storage);
-            if (saved_afs == null and self.call_frames.sp == 0) _ = self.stencil_cache.reclaimRetired(self.rt.allocator, true);
+            if (self.stencil_depth == 0 and self.call_frames.sp == 0) _ = self.stencil_cache.reclaimRetired(self.rt.allocator, true);
             return fstate_storage.ret_val;
         }
     }
@@ -4438,9 +4632,14 @@ pub const StencilSlab = struct {
             _ = Win.FlushInstructionCache(Win.GetCurrentProcess(), self.ptr, self.size);
             return true;
         } else {
-            const slice: []align(4096) u8 = self.ptr[0..self.size];
-            std.posix.mprotect(slice, .{ .READ = true, .EXEC = true }) catch return false;
-            return true;
+            const builtin = @import("builtin");
+            if (builtin.link_libc) {
+                return std.c.mprotect(@ptrCast(self.ptr), self.size, .{ .READ = true, .EXEC = true }) == 0;
+            } else if (builtin.os.tag == .linux) {
+                return std.posix.errno(std.os.linux.mprotect(self.ptr, self.size, .{ .READ = true, .EXEC = true })) == .SUCCESS;
+            } else {
+                return false;
+            }
         }
     }
 
@@ -4545,19 +4744,20 @@ pub const StencilCache = struct {
         epoch: u64,
         fn_idx: u32,
         pc: usize,
+        can_free_now: bool,
     ) ?StencilFn {
         if (!STENCIL_ENABLED_PLATFORM) return null;
         if (self.compiled_mod == mod and self.compiled_epoch == epoch and self.attempted) {
             return self.getPcFn(fn_idx, pc);
         }
         if (self.entries.len > 0 or self.slabs.items.len > 0) {
-            self.retireAll(allocator, true);
+            self.retireAll(allocator, can_free_now);
         }
         self.attempted = true;
         self.compiled_mod = mod;
         self.compiled_epoch = epoch;
         stencilCompileModule(self, allocator, mod, epoch) catch {
-            self.releaseActiveEntries(allocator, true);
+            self.releaseActiveEntries(allocator, can_free_now);
             self.attempted = true;
             self.compiled_mod = mod;
             self.compiled_epoch = epoch;
@@ -4696,11 +4896,6 @@ fn probeHotHookLayout() HotHookCheckInfo {
     }.d;
     var null_v: ?types.HotDispatchHook = undefined;
     var nonnull_v: ?types.HotDispatchHook = undefined;
-    @memset(std.mem.asBytes(&null_v), 0xAA);
-    @memset(std.mem.asBytes(&nonnull_v), 0x55);
-    null_v = null;
-    nonnull_v = .{ .ctx = @ptrFromInt(8), .dispatch_fn = &dummy_fn };
-    // Check with identical background fill so only the tag byte differs cleanly!
     @memset(std.mem.asBytes(&null_v), 0);
     @memset(std.mem.asBytes(&nonnull_v), 0);
     null_v = null;
@@ -4764,6 +4959,27 @@ const OFF_FN_FUSED_PTR: i32 = OFF_FN_PRE + @offsetOf(predecode.PredecodedFunctio
 const OFF_FN_AIC_PTR: i32 = OFF_FN_PRE + @offsetOf(predecode.PredecodedFunction, "array_ics");
 const OFF_FN_BLK_PTR: i32 = OFF_FN_PRE + @offsetOf(predecode.PredecodedFunction, "fused_blocks");
 const OFF_FN_MAY_HOLD_REF: i32 = OFF_FN_PRE + @offsetOf(predecode.PredecodedFunction, "may_hold_ref");
+
+comptime {
+    const assertSliceLayout = struct {
+        fn check(comptime SliceT: type) void {
+            if (@typeInfo(SliceT).pointer.size != .slice or @sizeOf(SliceT) != 2 * @sizeOf(usize) or @sizeOf(usize) != 8) {
+                @compileError("Slice layout assumption violated (expected 16B { ptr, len } slice)");
+            }
+        }
+    }.check;
+    assertSliceLayout([]align(16) u64);
+    assertSliceLayout([]call_frames_mod.VmCallFrame);
+    assertSliceLayout([]call_frames_mod.VtableCallSiteIc);
+    assertSliceLayout(std.ArrayListUnmanaged(?*gc_mod.GcObject).Slice);
+    assertSliceLayout(std.ArrayListUnmanaged(rt_mod.TsfgVal).Slice);
+    if (@sizeOf(@TypeOf((@as(gc_mod.GcObject, undefined)).id)) != 8 or @import("builtin").cpu.arch.endian() != .little) {
+        @compileError("OFF_OBJ_ID + 4 requires little-endian u64 GcObject.id");
+    }
+    if (@sizeOf(predecode.PredecodedInst) != 16) {
+        @compileError("side16 stride assumption violated");
+    }
+}
 
 inline fn next_pc_u16(next_pc: usize) u16 {
     return @intCast(next_pc);
@@ -5450,14 +5666,15 @@ const StencilCodeBuf = struct {
         try self.emitColdJcc(alloc, CC_AE, bc_pc, bs, bc_cost, miss_slot); // jnc (CF==0) -> miss!
     }
 
-    fn emitCheckCompactHeader(self: *StencilCodeBuf, alloc: std.mem.Allocator, obj_reg: u8, tid16: u16, bc_pc: usize, bs: u16, bc_cost: u16, miss_slot: IslandSlot) !void {
+    fn emitCheckCompactHeader(self: *StencilCodeBuf, alloc: std.mem.Allocator, obj_reg: u8, tid_and_shape: u32, bc_pc: usize, bs: u16, bc_cost: u16, miss_slot: IslandSlot) !void {
         self.loadR64(R_R10, R_RSI, @as(i32, obj_reg) * 8);
         self.testR64R64(R_R10, R_R10);
         try self.emitColdJcc(alloc, CC_E, bc_pc, bs, bc_cost, miss_slot);
         self.cmpMem32Imm32(R_R10, 4, 0xC000_0000);
         try self.emitColdJcc(alloc, CC_B, bc_pc, bs, bc_cost, miss_slot);
-        self.loadU16z(R_RAX, R_R10, 0);
-        self.aluR32Imm(7, R_RAX, tid16);
+        self.loadR32(R_RAX, R_R10, 0);
+        self.andR32Imm32(R_RAX, 0xFF00_FFFF);
+        self.aluR32Imm(7, R_RAX, @bitCast(tid_and_shape));
         try self.emitColdJcc(alloc, CC_NE, bc_pc, bs, bc_cost, miss_slot);
     }
 
@@ -6014,7 +6231,7 @@ fn stencilEmitInst(
         regtypes.OP_NEW_COMPACT8_FAST => {
             const desc = &mod.compact_descs[@intCast(ins.imm32)];
             const ab: i32 = @intCast(desc.alloc_bytes);
-            if (ab <= 64 and ab >= 16) {
+            if (ab <= 248 and ab >= 16) {
                 cb.loadR64(R_RAX, R_R8, OFF_FS_NURSERY_CUR);
                 cb.leaR64(R_R9, R_RAX, ab);
                 cb.cmpR64Mem(R_R9, R_R8, OFF_FS_EFF_NURSERY_LIMIT);
@@ -6022,9 +6239,20 @@ fn stencilEmitInst(
                 cb.movImm64(R_R10, desc.header_word);
                 cb.storeR64(R_RAX, 0, R_R10);
                 cb.xorR32R32(R_R10, R_R10);
-                var off: i32 = 8;
-                while (off < ab) : (off += 8) {
-                    cb.storeR64(R_RAX, off, R_R10);
+                if (ab <= 64) {
+                    var off: i32 = 8;
+                    while (off < ab) : (off += 8) {
+                        cb.storeR64(R_RAX, off, R_R10);
+                    }
+                } else {
+                    cb.leaR64(R_R11, R_RAX, 8);
+                    const lp_top = cb.pos;
+                    cb.storeR64(R_R11, 0, R_R10);
+                    cb.aluR64Imm(0, R_R11, 8);
+                    cb.cmpR64R64(R_R11, R_R9);
+                    cb.b(0x72); // jb rel8
+                    const rel8: i8 = @intCast(@as(isize, @intCast(lp_top)) - @as(isize, @intCast(cb.pos + 1)));
+                    cb.b(@bitCast(rel8));
                 }
                 cb.storeR64(R_R8, OFF_FS_NURSERY_CUR, R_R9);
                 cb.loadR64(R_R9, R_R8, OFF_FS_YOUNG_PTR);
@@ -6044,11 +6272,11 @@ fn stencilEmitInst(
         },
         regtypes.OP_FIELD_GET_COMPACT_SCALAR => {
             const imm_u: u32 = @bitCast(ins.imm32);
-            const tid16: u16 = @truncate(imm_u);
-            const tag_byte: u8 = @truncate(imm_u >> 16);
-            const skip_tag = (imm_u & (1 << 24)) != 0;
+            const tid_and_shape: u32 = imm_u & 0xFF00_FFFF;
+            const tag_byte: u8 = @truncate((imm_u >> 16) & 0x7F);
+            const skip_tag = (imm_u & (1 << 23)) != 0;
             try cb.emitCheckManagedRefTagSafe(alloc, ins.a, pc, bs, bc_cost, .field_get_miss);
-            try cb.emitCheckCompactHeader(alloc, ins.a, tid16, pc, bs, bc_cost, .field_get_miss);
+            try cb.emitCheckCompactHeader(alloc, ins.a, tid_and_shape, pc, bs, bc_cost, .field_get_miss);
             cb.loadR64(R_RAX, R_R10, @as(i32, ins.b) * 8);
             cb.storeR64(R_RSI, ddst, R_RAX);
             if (!skip_tag) {
@@ -6058,10 +6286,10 @@ fn stencilEmitInst(
         },
         regtypes.OP_FIELD_GET_COMPACT_REF => {
             const imm_u: u32 = @bitCast(ins.imm32);
-            const tid16: u16 = @truncate(imm_u);
-            const tag_byte: u8 = @truncate(imm_u >> 16);
+            const tid_and_shape: u32 = imm_u & 0xFF00_FFFF;
+            const tag_byte: u8 = @truncate((imm_u >> 16) & 0x7F);
             try cb.emitCheckManagedRefTagSafe(alloc, ins.a, pc, bs, bc_cost, .field_get_miss);
-            try cb.emitCheckCompactHeader(alloc, ins.a, tid16, pc, bs, bc_cost, .field_get_miss);
+            try cb.emitCheckCompactHeader(alloc, ins.a, tid_and_shape, pc, bs, bc_cost, .field_get_miss);
             cb.loadR64(R_RAX, R_R10, @as(i32, ins.b) * 8);
             cb.storeR64(R_RSI, ddst, R_RAX);
             cb.movImm32z(R_R9, tag_byte);
@@ -6073,27 +6301,50 @@ fn stencilEmitInst(
         },
         regtypes.OP_FIELD_SET_COMPACT_SCALAR => {
             const imm_u: u32 = @bitCast(ins.imm32);
-            const tid16: u16 = @truncate(imm_u);
+            const tid_and_shape: u32 = imm_u & 0xFF00_FFFF;
+            const tag_byte: u8 = @truncate((imm_u >> 16) & 0x7F);
             try cb.emitCheckManagedRefTagSafe(alloc, ins.a, pc, bs, bc_cost, .field_set_miss);
-            try cb.emitCheckCompactHeader(alloc, ins.a, tid16, pc, bs, bc_cost, .field_set_miss);
-            cb.loadR64(R_RAX, R_RSI, ddst);
+            try cb.emitCheckCompactHeader(alloc, ins.a, tid_and_shape, pc, bs, bc_cost, .field_set_miss);
+            cb.cmpMem8Imm8(R_RDX, @intCast(ins.dst), tag_byte);
+            try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .field_set_miss);
+            if (tag_byte == @intFromEnum(ValTag.f64)) {
+                cb.sseSdMem(0x10, 0, R_RSI, ddst);
+                cb.sseSdRR(0x2E, 0, 0); // ucomisd %xmm0, %xmm0
+                const not_nan = cb.jccRel32(0x8B); // jnp
+                cb.movImm64(R_RAX, types.CANON_NAN_F64);
+                const nan_done = cb.jmpRel32();
+                cb.patchRel32Here(not_nan);
+                cb.loadR64(R_RAX, R_RSI, ddst);
+                cb.patchRel32Here(nan_done);
+            } else if (tag_byte == @intFromEnum(ValTag.f32)) {
+                cb.sseSsMem(0x10, 0, R_RSI, ddst);
+                cb.b(0x0F); cb.b(0x2E); cb.b(0xC0); // ucomiss %xmm0, %xmm0
+                const not_nan = cb.jccRel32(0x8B); // jnp
+                cb.movImm32z(R_RAX, types.CANON_NAN_F32);
+                const nan_done = cb.jmpRel32();
+                cb.patchRel32Here(not_nan);
+                cb.loadR32(R_RAX, R_RSI, ddst);
+                cb.patchRel32Here(nan_done);
+            } else if (tag_byte == @intFromEnum(ValTag.i32) or tag_byte == @intFromEnum(ValTag.u32)) {
+                cb.loadR32(R_RAX, R_RSI, ddst);
+            } else {
+                cb.loadR64(R_RAX, R_RSI, ddst);
+            }
             cb.storeR64(R_R10, @as(i32, ins.b) * 8, R_RAX);
             return false;
         },
         regtypes.OP_FIELD_SET_COMPACT_REF => {
             const imm_u: u32 = @bitCast(ins.imm32);
-            const tid16: u16 = @truncate(imm_u);
+            const tid_and_shape: u32 = imm_u & 0xFF00_FFFF;
+            const tag_byte: u8 = @truncate((imm_u >> 16) & 0x7F);
             try cb.emitCheckManagedRefTagSafe(alloc, ins.a, pc, bs, bc_cost, .field_set_miss);
-            try cb.emitCheckCompactHeader(alloc, ins.a, tid16, pc, bs, bc_cost, .field_set_miss);
-            // child_tag == null or isManagedRefTagFast
+            try cb.emitCheckCompactHeader(alloc, ins.a, tid_and_shape, pc, bs, bc_cost, .field_set_miss);
+            // child_tag == null or child_tag == fm.static_tag
             cb.loadU8z(R_RAX, R_RDX, @intCast(ins.dst));
             cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.@"null"));
             const is_null_off = cb.jccRel32(CC_E);
-            cb.aluR32Imm(7, R_RAX, 15);
-            try cb.emitColdJcc(alloc, CC_A, pc, bs, bc_cost, .field_set_miss);
-            cb.movImm32z(R_R9, 0xC3E0);
-            cb.btR32R32(R_R9, R_RAX);
-            try cb.emitColdJcc(alloc, CC_AE, pc, bs, bc_cost, .field_set_miss);
+            cb.aluR32Imm(7, R_RAX, tag_byte);
+            try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .field_set_miss);
             cb.loadR64(R_R11, R_RSI, ddst);
             const have_child_off = cb.jmpRel32();
             cb.patchRel32Here(is_null_off);
@@ -6162,12 +6413,12 @@ fn stencilEmitInst(
                     regtypes.OP_ARRAY_GET_I32_IC_SS => {
                         cb.loadIdxR32(R_RAX, R_R10, R_R9);
                         cb.storeR64(R_RSI, ddst, R_RAX);
-                        cb.storeImm8(R_RDX, @intCast(ins.dst), @intFromEnum(ValTag.i32));
+                        if (ins.imm32 == 0) cb.storeImm8(R_RDX, @intCast(ins.dst), @intFromEnum(ValTag.i32));
                     },
                     regtypes.OP_ARRAY_GET_F64_IC_SS => {
                         cb.loadIdxR64(R_RAX, R_R10, R_R9);
                         cb.storeR64(R_RSI, ddst, R_RAX);
-                        cb.storeImm8(R_RDX, @intCast(ins.dst), @intFromEnum(ValTag.f64));
+                        if (ins.imm32 == 0) cb.storeImm8(R_RDX, @intCast(ins.dst), @intFromEnum(ValTag.f64));
                     },
                     else => {
                         cb.loadIdxU8z(R_R9, R_R10, R_R9);
@@ -6175,7 +6426,7 @@ fn stencilEmitInst(
                         cb.testR32R32(R_R9, R_R9);
                         cb.setccR8(0x95, R_RAX); // setne
                         cb.storeR64(R_RSI, ddst, R_RAX);
-                        cb.storeImm8(R_RDX, @intCast(ins.dst), @intFromEnum(ValTag.bool));
+                        if (ins.imm32 == 0) cb.storeImm8(R_RDX, @intCast(ins.dst), @intFromEnum(ValTag.bool));
                     },
                 }
             }
@@ -6377,6 +6628,22 @@ fn stencilEmitInst(
                     try cb.emitColdJcc(alloc, CC_A, pc, bs, bc_cost, .call_intra_fast);
                     // Non-overlap fast path (or overlap when cur_pure & flag set & fits!)
                     const overlap_flag = (imm_u & regtypes.CALL_IMM_OVERLAP_BIT) != 0;
+                    if (!overlap_flag and ins.b > 0) {
+                        // Moving-GC safety: reject managed-ref args passed into pure/elided frames (e.g. id<T>(x)).
+                        cb.cmpMem8Imm8(R_R8, OFF_FS_CUR_PURE, 0);
+                        const pure_caller_ok = cb.jccRel32(CC_NE);
+                        var ak: i32 = 0;
+                        while (ak < ins.b) : (ak += 1) {
+                            cb.loadU8z(R_RAX, R_RDX, @as(i32, ins.a) + ak);
+                            cb.aluR32Imm(7, R_RAX, 15);
+                            const not_ref = cb.jccRel32(CC_A);
+                            cb.movImm32z(R_R9, 0xC3E0);
+                            cb.btR32R32(R_R9, R_RAX);
+                            try cb.emitColdJcc(alloc, CC_B, pc, bs, bc_cost, .call_intra_fast);
+                            cb.patchRel32Here(not_ref);
+                        }
+                        cb.patchRel32Here(pure_caller_ok);
+                    }
                     if (overlap_flag) {
                         cb.cmpMem8Imm8(R_R8, OFF_FS_CUR_PURE, 0);
                         const no_ov1 = cb.jccRel32(CC_E);
@@ -6479,9 +6746,11 @@ fn stencilEmitInst(
                         }
                     }
                     // Seed callee entry tags[ins.b .. callee_rc - 1] directly as immediate constants!
+                    const et = callee_func.predecoded.entry_tags;
                     var ti: usize = ins.b;
                     while (ti < callee_rc) : (ti += 1) {
-                        cb.storeImm8(R_R9, @intCast(ti), @intFromEnum(callee_func.predecoded.entry_tags[ti]));
+                        const tag_byte: u8 = if (ti < et.len) @intFromEnum(et[ti]) else @intFromEnum(ValTag.@"undefined");
+                        cb.storeImm8(R_R9, @intCast(ti), tag_byte);
                     }
                     // Update fs pointers (skip immutable func fields on self-recursion!)
                     cb.movR64R64(R_RSI, R_RAX);
@@ -7044,20 +7313,97 @@ fn stencilEmitInst(
                 cb.cmpR32Mem(R_R11, R_R10, OFF_SCE_VIEW_LEN);
                 try cb.emitColdJcc(alloc, CC_AE, pc, bs, bc_cost, .deopt_mid);
                 cb.loadR64(R_R10, R_R10, OFF_SCE_VIEW_PTR);
-                // Use %xmm0 as temp to swap without touching %r8 or %rcx!
                 cb.loadIdxR32(R_RAX, R_R10, R_R9);
-                cb.b(0x66);
-                cb.b(0x0F);
-                cb.b(0x6E);
-                cb.b(0xC0); // movd %eax, %xmm0
+                cb.b(0x66); cb.b(0x0F); cb.b(0x6E); cb.b(0xC0); // movd %eax, %xmm0
                 cb.loadIdxR32(R_RAX, R_R10, R_R11);
                 cb.storeIdxR32(R_R10, R_R9, R_RAX);
-                cb.b(0x66);
-                cb.b(0x0F);
-                cb.b(0x7E);
-                cb.b(0xC0); // movd %xmm0, %eax
+                cb.b(0x66); cb.b(0x0F); cb.b(0x7E); cb.b(0xC0); // movd %xmm0, %eax
                 cb.storeIdxR32(R_R10, R_R11, R_RAX);
                 return false;
+            }
+            if (ins.imm32 == 0 or ins.imm32 == 2 or ins.imm32 == 3) {
+                // Verify index tags are i32 or u32
+                cb.loadU8z(R_RAX, R_RDX, @intCast(ins.b));
+                cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.i32));
+                const ti_ok = cb.jccRel32(CC_E);
+                cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.u32));
+                try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .deopt_mid);
+                cb.patchRel32Here(ti_ok);
+                cb.loadU8z(R_RAX, R_RDX, @intCast(ins.dst));
+                cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.i32));
+                const tj_ok = cb.jccRel32(CC_E);
+                cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.u32));
+                try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .deopt_mid);
+                cb.patchRel32Here(tj_ok);
+                // Verify GcArray header
+                cb.cmpMem8Imm8(R_RDX, @intCast(ins.a), @intFromEnum(ValTag.array));
+                try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .deopt_mid);
+                cb.loadR64(R_R10, R_RSI, da);
+                cb.testR64R64(R_R10, R_R10);
+                try cb.emitColdJcc(alloc, CC_E, pc, bs, bc_cost, .deopt_mid);
+                cb.testMem64Imm32(R_R10, OFF_OBJ_ID + 4, 0x8000_0000);
+                try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .deopt_mid);
+                cb.cmpMem8Imm8(R_R10, OFF_OBJ_KIND, @intFromEnum(gc_mod.ObjectKind.array_backing));
+                try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .deopt_mid);
+                // Bounds check indices
+                cb.loadR32(R_R9, R_RSI, db);
+                cb.cmpR32Mem(R_R9, R_R10, OFF_OBJ_AUX_U32);
+                try cb.emitColdJcc(alloc, CC_AE, pc, bs, bc_cost, .deopt_mid);
+                cb.loadR32(R_R11, R_RSI, ddst);
+                cb.cmpR32Mem(R_R11, R_R10, OFF_OBJ_AUX_U32);
+                try cb.emitColdJcc(alloc, CC_AE, pc, bs, bc_cost, .deopt_mid);
+                if (ins.imm32 == 0) {
+                    cb.cmpMem64Imm32(R_R10, OFF_OBJ_AUX_U64, 6);
+                    const k6 = cb.jccRel32(CC_E);
+                    cb.cmpMem64Imm32(R_R10, OFF_OBJ_AUX_U64, 7);
+                    try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .deopt_mid);
+                    cb.patchRel32Here(k6);
+                    cb.loadR64(R_R10, R_R10, OFF_OBJ_BYTES_PTR);
+                    cb.loadIdxR32(R_RAX, R_R10, R_R9);
+                    cb.b(0x66); cb.b(0x0F); cb.b(0x6E); cb.b(0xC0);
+                    cb.loadIdxR32(R_RAX, R_R10, R_R11);
+                    cb.storeIdxR32(R_R10, R_R9, R_RAX);
+                    cb.b(0x66); cb.b(0x0F); cb.b(0x7E); cb.b(0xC0);
+                    cb.storeIdxR32(R_R10, R_R11, R_RAX);
+                    return false;
+                } else if (ins.imm32 == 2) {
+                    cb.cmpMem64Imm32(R_R10, OFF_OBJ_AUX_U64, 11);
+                    try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .deopt_mid);
+                    cb.loadR64(R_R10, R_R10, OFF_OBJ_BYTES_PTR);
+                    cb.loadIdxR64(R_RAX, R_R10, R_R9);
+                    cb.b(0x66); cb.b(0x48); cb.b(0x0F); cb.b(0x6E); cb.b(0xC0);
+                    cb.loadIdxR64(R_RAX, R_R10, R_R11);
+                    cb.storeIdxR64(R_R10, R_R9, R_RAX);
+                    cb.b(0x66); cb.b(0x48); cb.b(0x0F); cb.b(0x7E); cb.b(0xC0);
+                    cb.storeIdxR64(R_R10, R_R11, R_RAX);
+                    return false;
+                } else {
+                    cb.cmpMem64Imm32(R_R10, OFF_OBJ_AUX_U64, 11);
+                    const is_f64 = cb.jccRel32(CC_E);
+                    cb.cmpMem64Imm32(R_R10, OFF_OBJ_AUX_U64, 6);
+                    const k6 = cb.jccRel32(CC_E);
+                    cb.cmpMem64Imm32(R_R10, OFF_OBJ_AUX_U64, 7);
+                    try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .deopt_mid);
+                    cb.patchRel32Here(k6);
+                    cb.loadR64(R_R10, R_R10, OFF_OBJ_BYTES_PTR);
+                    cb.loadIdxR32(R_RAX, R_R10, R_R9);
+                    cb.b(0x66); cb.b(0x0F); cb.b(0x6E); cb.b(0xC0);
+                    cb.loadIdxR32(R_RAX, R_R10, R_R11);
+                    cb.storeIdxR32(R_R10, R_R9, R_RAX);
+                    cb.b(0x66); cb.b(0x0F); cb.b(0x7E); cb.b(0xC0);
+                    cb.storeIdxR32(R_R10, R_R11, R_RAX);
+                    const sw_done = cb.jmpRel32();
+                    cb.patchRel32Here(is_f64);
+                    cb.loadR64(R_R10, R_R10, OFF_OBJ_BYTES_PTR);
+                    cb.loadIdxR64(R_RAX, R_R10, R_R9);
+                    cb.b(0x66); cb.b(0x48); cb.b(0x0F); cb.b(0x6E); cb.b(0xC0);
+                    cb.loadIdxR64(R_RAX, R_R10, R_R11);
+                    cb.storeIdxR64(R_R10, R_R9, R_RAX);
+                    cb.b(0x66); cb.b(0x48); cb.b(0x0F); cb.b(0x7E); cb.b(0xC0);
+                    cb.storeIdxR64(R_R10, R_R11, R_RAX);
+                    cb.patchRel32Here(sw_done);
+                    return false;
+                }
             }
             try cb.emitColdJmp(alloc, pc, bs, bc_cost, .dispatch_bridge);
             return true;
@@ -7259,6 +7605,13 @@ fn stencilEmitInst(
             return false;
         },
         @intFromEnum(Op.int_wrap) => {
+            // Fast tag check for i32/u32; floats, undef/null, refs, and handles route to tag-safe cold_pure.
+            cb.loadU8z(R_RAX, R_RDX, @intCast(ins.a));
+            cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.i32));
+            const iw_ok = cb.jccRel32(CC_E);
+            cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.u32));
+            try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .cold_pure);
+            cb.patchRel32Here(iw_ok);
             switch (ins.imm32) {
                 8 => {
                     cb.rexOpt(0, R_RAX, 0, R_RSI, false);
@@ -7838,10 +8191,11 @@ fn stencilEmitInst(
                     cb.aluR32Imm(7, R_R9, @intFromEnum(ValTag.u32));
                     try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .dispatch_bridge);
                     cb.patchRel32Here(sb_i);
+                    const lim: i32 = if (s16.imm32 > 0) s16.imm32 else 32;
                     cb.loadR32(R_R9, R_RSI, sb);
-                    cb.aluR32Imm(7, R_R9, 32);
+                    cb.aluR32Imm(7, R_R9, lim);
                     try cb.emitColdJcc(alloc, CC_AE, pc, bs, bc_cost, .trap_shift);
-                    cb.storeU8(R_RDX, @intCast(s16.dst), R_RAX);
+                    cb.storeImm8(R_RDX, @intCast(s16.dst), @intFromEnum(ValTag.i32));
                     cb.loadR32(R_RAX, R_RSI, sa);
                     cb.movR64R64(R_R11, R_RCX);
                     cb.movR32R32(R_RCX, R_R9);
@@ -7956,6 +8310,15 @@ fn stencilEmitInst(
                     return true;
                 },
             }
+        },
+        @intFromEnum(Op.vec_op),
+        @intFromEnum(Op.vec_field_get),
+        @intFromEnum(Op.macro_arith_f32),
+        @intFromEnum(Op.macro_arith_f64),
+        @intFromEnum(Op.macro_vec_math),
+        => {
+            try cb.emitColdJmp(alloc, pc, bs, bc_cost, .cold_pure);
+            return true;
         },
         else => {
             try cb.emitColdJmp(alloc, pc, bs, bc_cost, .dispatch_bridge);
@@ -8081,11 +8444,33 @@ fn stencilOpcodeSupported(opc: u8) bool {
         regtypes.OP_FOR_INC_STRIDE_LT_I32_SS,
         regtypes.OP_FUEL_FOR_INC_STRIDE_LT_I32_SS,
         regtypes.OP_NEW_COMPACT8_FAST,
+        regtypes.OP_CLONE_COMPACT8_FAST,
         regtypes.OP_FIELD_GET_COMPACT_SCALAR,
         regtypes.OP_FIELD_GET_COMPACT_REF,
         regtypes.OP_FIELD_SET_COMPACT_SCALAR,
         regtypes.OP_FIELD_SET_COMPACT_REF,
+        @intFromEnum(Op.field_get),
+        @intFromEnum(Op.field_set),
+        @intFromEnum(Op.global_get),
+        @intFromEnum(Op.global_set),
+        @intFromEnum(Op.const_str),
+        @intFromEnum(Op.str_view_byte_at),
+        @intFromEnum(Op.str_char_code_at),
+        @intFromEnum(Op.map_get),
+        @intFromEnum(Op.set_has),
+        @intFromEnum(Op.set_add),
+        @intFromEnum(Op.array_push),
+        @intFromEnum(Op.vec_op),
+        @intFromEnum(Op.vec_field_get),
+        @intFromEnum(Op.macro_arith_f32),
+        @intFromEnum(Op.macro_arith_f64),
+        @intFromEnum(Op.macro_vec_math),
+        @intFromEnum(Op.byte_view_new),
+        @intFromEnum(Op.byte_view_release),
+        @intFromEnum(Op.byte_op),
         @intFromEnum(Op.mark_init),
+        regtypes.OP_ARRAY_GET_IC,
+        regtypes.OP_ARRAY_SET_IC,
         regtypes.OP_ARRAY_GET_I32_IC_SS,
         regtypes.OP_ARRAY_GET_F64_IC_SS,
         regtypes.OP_ARRAY_GET_BOOL_IC_SS,
@@ -8130,72 +8515,132 @@ fn stencilOpcodeSupported(opc: u8) bool {
     };
 }
 
-fn stencilFnShouldCompile(alloc: std.mem.Allocator, f: *const bc.VerifiedFunction) bool {
+fn inst8BranchTarget(f: *const bc.VerifiedFunction, pc: usize, ins: Inst8) ?struct { tgt: ?usize, exit_pc: ?usize, is_terminator: bool } {
+    switch (ins.op) {
+        @intFromEnum(Op.br),
+        @intFromEnum(Op.cond_br),
+        regtypes.OP_BR_IF_NULL_FAST,
+        regtypes.OP_BR_IF_NOT_NULL_FAST,
+        regtypes.OP_BR_IF_LT_I32_FAST,
+        regtypes.OP_BR_IF_LE_I32_FAST,
+        regtypes.OP_BR_IF_EQ_I32_FAST,
+        regtypes.OP_BR_IF_NE_I32_FAST,
+        regtypes.OP_FUEL_BR_IF_LT_I32_FAST,
+        regtypes.OP_FUEL_BR_IF_LE_I32_FAST,
+        regtypes.OP_FUEL_BR_IF_EQ_I32_FAST,
+        regtypes.OP_FUEL_BR_IF_NE_I32_FAST,
+        regtypes.OP_BR_IF_LT_U32_FAST,
+        regtypes.OP_BR_IF_LE_U32_FAST,
+        regtypes.OP_FUEL_BR_IF_LT_U32_FAST,
+        regtypes.OP_FUEL_BR_IF_LE_U32_FAST,
+        regtypes.OP_BR_IF_LT_F64_SS,
+        regtypes.OP_BR_IF_NLT_F64_SS,
+        regtypes.OP_FUEL_BR_IF_LT_F64_SS,
+        regtypes.OP_FUEL_BR_IF_NLT_F64_SS,
+        regtypes.OP_BR_IF_LE_F64_SS,
+        regtypes.OP_BR_IF_NLE_F64_SS,
+        regtypes.OP_FUEL_BR_IF_LE_F64_SS,
+        regtypes.OP_FUEL_BR_IF_NLE_F64_SS,
+        regtypes.OP_BR_IF_LT_F32_SS,
+        regtypes.OP_BR_IF_NLT_F32_SS,
+        regtypes.OP_FUEL_BR_IF_LT_F32_SS,
+        regtypes.OP_FUEL_BR_IF_NLT_F32_SS,
+        regtypes.OP_BR_IF_LE_F32_SS,
+        regtypes.OP_BR_IF_NLE_F32_SS,
+        regtypes.OP_FUEL_BR_IF_LE_F32_SS,
+        regtypes.OP_FUEL_BR_IF_NLE_F32_SS,
+        regtypes.OP_SUPER_FOR_INC1_LT_I32_SS,
+        @intFromEnum(Op.super_br_if_lt_i32),
+        => return .{
+            .tgt = if (ins.imm32 >= 0) @intCast(ins.imm32) else null,
+            .exit_pc = null,
+            .is_terminator = true,
+        },
+        regtypes.OP_FOR_INC_STRIDE_LT_I32_SS,
+        regtypes.OP_FUEL_FOR_INC_STRIDE_LT_I32_SS,
+        => {
+            const s16 = f.predecoded.fused_stream[pc];
+            return .{
+                .tgt = if (ins.imm32 >= 0) @intCast(@as(u32, @bitCast(ins.imm32)) & 0x3FFF) else null,
+                .exit_pc = @intCast((s16.extra >> 16) & 0x3FFF),
+                .is_terminator = true,
+            };
+        },
+        @intFromEnum(Op.super_for_inc_lt_backedge),
+        regtypes.OP_SUPER_FOR_INC_LT_BACKEDGE_SS,
+        regtypes.OP_SUPER_FOR_INC_IMM_BACKEDGE_SS,
+        => {
+            const s16 = f.predecoded.fused_stream[pc];
+            return .{
+                .tgt = if (s16.imm32 >= 0) @intCast(@as(u32, @bitCast(s16.imm32)) & 0x3FFF) else null,
+                .exit_pc = @intCast((s16.extra >> 16) & 0x3FFF),
+                .is_terminator = true,
+            };
+        },
+        @intFromEnum(Op.super_br_if_cmp_i32),
+        @intFromEnum(Op.super_fuel_br_if_cmp),
+        @intFromEnum(Op.super_br_if_eq_imm),
+        => {
+            const s16 = f.predecoded.fused_stream[pc];
+            return .{
+                .tgt = if (s16.imm32 >= 0) @intCast(s16.imm32) else null,
+                .exit_pc = null,
+                .is_terminator = true,
+            };
+        },
+        regtypes.OP_COLD_SIDECAR => {
+            const s16 = f.predecoded.fused_stream[pc];
+            return switch (s16.op) {
+                @intFromEnum(Op.super_br_if_cmp_i32),
+                @intFromEnum(Op.br),
+                @intFromEnum(Op.cond_br),
+                => .{
+                    .tgt = if (s16.imm32 >= 0) @intCast(s16.imm32) else null,
+                    .exit_pc = null,
+                    .is_terminator = true,
+                },
+                @intFromEnum(Op.call_host),
+                @intFromEnum(Op.call_direct),
+                @intFromEnum(Op.call_method),
+                @intFromEnum(Op.call_hot),
+                @intFromEnum(Op.call_vtable),
+                @intFromEnum(Op.call_indirect),
+                @intFromEnum(Op.throw_exc),
+                @intFromEnum(Op.ret),
+                @intFromEnum(Op.unreachable_trap),
+                => .{ .tgt = null, .exit_pc = null, .is_terminator = true },
+                else => null,
+            };
+        },
+        @intFromEnum(Op.macro_branch_loop) => return .{
+            .tgt = f.predecoded.fused_stream[pc].dst,
+            .exit_pc = null,
+            .is_terminator = true,
+        },
+        @intFromEnum(Op.call_direct),
+        @intFromEnum(Op.call_method),
+        @intFromEnum(Op.call_hot),
+        @intFromEnum(Op.call_vtable),
+        @intFromEnum(Op.call_indirect),
+        @intFromEnum(Op.call_host),
+        regtypes.OP_CALL_INTRA_SCALAR_FAST,
+        @intFromEnum(Op.ret),
+        @intFromEnum(Op.throw_exc),
+        => return .{ .tgt = null, .exit_pc = null, .is_terminator = true },
+        else => return null,
+    }
+}
+
+fn stencilFnShouldCompile(f: *const bc.VerifiedFunction) bool {
     if (!f.predecoded.has_inst8 or f.predecoded.inst8_stream.len == 0) return false;
     const ops = f.predecoded.inst8_stream;
-    const in_loop = alloc.alloc(bool, ops.len) catch return false;
-    defer alloc.free(in_loop);
-    @memset(in_loop, false);
-    for (ops, 0..) |ins, pc| {
-        const tgt: ?usize = switch (ins.op) {
-            @intFromEnum(Op.br),
-            @intFromEnum(Op.cond_br),
-            regtypes.OP_BR_IF_NULL_FAST,
-            regtypes.OP_BR_IF_NOT_NULL_FAST,
-            regtypes.OP_BR_IF_LT_I32_FAST,
-            regtypes.OP_BR_IF_LE_I32_FAST,
-            regtypes.OP_BR_IF_EQ_I32_FAST,
-            regtypes.OP_BR_IF_NE_I32_FAST,
-            regtypes.OP_FUEL_BR_IF_LT_I32_FAST,
-            regtypes.OP_FUEL_BR_IF_LE_I32_FAST,
-            regtypes.OP_FUEL_BR_IF_EQ_I32_FAST,
-            regtypes.OP_FUEL_BR_IF_NE_I32_FAST,
-            regtypes.OP_BR_IF_LT_F64_SS,
-            regtypes.OP_BR_IF_NLT_F64_SS,
-            regtypes.OP_FUEL_BR_IF_LT_F64_SS,
-            regtypes.OP_FUEL_BR_IF_NLT_F64_SS,
-            regtypes.OP_BR_IF_LE_F64_SS,
-            regtypes.OP_BR_IF_NLE_F64_SS,
-            regtypes.OP_FUEL_BR_IF_LE_F64_SS,
-            regtypes.OP_FUEL_BR_IF_NLE_F64_SS,
-            regtypes.OP_BR_IF_LT_F32_SS,
-            regtypes.OP_BR_IF_NLT_F32_SS,
-            regtypes.OP_FUEL_BR_IF_LT_F32_SS,
-            regtypes.OP_FUEL_BR_IF_NLT_F32_SS,
-            regtypes.OP_BR_IF_LE_F32_SS,
-            regtypes.OP_BR_IF_NLE_F32_SS,
-            regtypes.OP_FUEL_BR_IF_LE_F32_SS,
-            regtypes.OP_FUEL_BR_IF_NLE_F32_SS,
-            regtypes.OP_SUPER_FOR_INC1_LT_I32_SS,
-            regtypes.OP_FOR_INC_STRIDE_LT_I32_SS,
-            regtypes.OP_FUEL_FOR_INC_STRIDE_LT_I32_SS,
-            @intFromEnum(Op.super_br_if_lt_i32),
-            => if (ins.imm32 >= 0) @intCast(ins.imm32) else null,
-            @intFromEnum(Op.super_for_inc_lt_backedge),
-            regtypes.OP_SUPER_FOR_INC_LT_BACKEDGE_SS,
-            regtypes.OP_SUPER_FOR_INC_IMM_BACKEDGE_SS,
-            @intFromEnum(Op.super_br_if_cmp_i32),
-            @intFromEnum(Op.super_fuel_br_if_cmp),
-            @intFromEnum(Op.super_br_if_eq_imm),
-            => blk: {
-                const s16 = f.predecoded.fused_stream[pc];
-                break :blk if (s16.imm32 >= 0) @intCast(s16.imm32) else null;
-            },
-            @intFromEnum(Op.macro_branch_loop) => f.predecoded.fused_stream[pc].dst,
-            else => null,
-        };
-        if (tgt) |t| {
-            if (t <= pc and pc < ops.len) {
-                for (t..pc + 1) |k| in_loop[k] = true;
-            }
-        }
-    }
     // Reject any function containing uncovered ops that would ping-pong through execColdDispatchArm,
     // while allowing rare cold/setup/unwind ops used by pure scratch/arithmetic benchmarks (and call_host/gc_safepoint).
     for (ops, 0..) |ins, pc| {
         if (stencilOpcodeSupported(ins.op)) continue;
         if (ins.op == regtypes.OP_COLD_SIDECAR) {
             const sop = f.predecoded.fused_stream[pc].op;
+            if (stencilOpcodeSupported(sop)) continue;
             const cold_ok = switch (sop) {
                 @intFromEnum(Op.bit_and),
                 @intFromEnum(Op.bit_or),
@@ -8237,7 +8682,7 @@ fn stencilCompileModule(
     defer alloc.free(fn_eligible);
     var any_eligible = false;
     for (mod.functions, 0..) |*f, i| {
-        fn_eligible[i] = stencilFnShouldCompile(alloc, f);
+        fn_eligible[i] = stencilFnShouldCompile(f);
         if (fn_eligible[i]) any_eligible = true;
     }
     if (!any_eligible) return;
@@ -8292,95 +8737,27 @@ fn stencilCompileModule(
         @memset(is_leader, false);
         is_tgt[0] = true;
         is_leader[0] = true;
+        for (f.predecoded.fused_handlers) |h| {
+            if (h.handler_pc < ops.len) {
+                is_tgt[h.handler_pc] = true;
+                is_leader[h.handler_pc] = true;
+            }
+        }
         for (ops, 0..) |ins, pc_scan| {
-            switch (ins.op) {
-                @intFromEnum(Op.br),
-                @intFromEnum(Op.cond_br),
-                regtypes.OP_BR_IF_NULL_FAST,
-                regtypes.OP_BR_IF_NOT_NULL_FAST,
-                regtypes.OP_BR_IF_LT_I32_FAST,
-                regtypes.OP_BR_IF_LE_I32_FAST,
-                regtypes.OP_BR_IF_EQ_I32_FAST,
-                regtypes.OP_BR_IF_NE_I32_FAST,
-                regtypes.OP_FUEL_BR_IF_LT_I32_FAST,
-                regtypes.OP_FUEL_BR_IF_LE_I32_FAST,
-                regtypes.OP_FUEL_BR_IF_EQ_I32_FAST,
-                regtypes.OP_FUEL_BR_IF_NE_I32_FAST,
-                regtypes.OP_BR_IF_LT_U32_FAST,
-                regtypes.OP_BR_IF_LE_U32_FAST,
-                regtypes.OP_FUEL_BR_IF_LT_U32_FAST,
-                regtypes.OP_FUEL_BR_IF_LE_U32_FAST,
-                regtypes.OP_BR_IF_LT_F64_SS,
-                regtypes.OP_BR_IF_NLT_F64_SS,
-                regtypes.OP_FUEL_BR_IF_LT_F64_SS,
-                regtypes.OP_FUEL_BR_IF_NLT_F64_SS,
-                regtypes.OP_BR_IF_LE_F64_SS,
-                regtypes.OP_BR_IF_NLE_F64_SS,
-                regtypes.OP_FUEL_BR_IF_LE_F64_SS,
-                regtypes.OP_FUEL_BR_IF_NLE_F64_SS,
-                regtypes.OP_BR_IF_LT_F32_SS,
-                regtypes.OP_BR_IF_NLT_F32_SS,
-                regtypes.OP_FUEL_BR_IF_LT_F32_SS,
-                regtypes.OP_FUEL_BR_IF_NLT_F32_SS,
-                regtypes.OP_BR_IF_LE_F32_SS,
-                regtypes.OP_BR_IF_NLE_F32_SS,
-                regtypes.OP_FUEL_BR_IF_LE_F32_SS,
-                regtypes.OP_FUEL_BR_IF_NLE_F32_SS,
-                regtypes.OP_SUPER_FOR_INC1_LT_I32_SS,
-                regtypes.OP_FOR_INC_STRIDE_LT_I32_SS,
-                regtypes.OP_FUEL_FOR_INC_STRIDE_LT_I32_SS,
-                @intFromEnum(Op.super_br_if_lt_i32),
-                => {
-                    if (ins.imm32 >= 0 and @as(usize, @intCast(ins.imm32)) < ops.len) {
-                        is_tgt[@intCast(ins.imm32)] = true;
-                        is_leader[@intCast(ins.imm32)] = true;
+            if (inst8BranchTarget(f, pc_scan, ins)) |info| {
+                if (info.tgt) |t| {
+                    if (t < ops.len) {
+                        is_tgt[t] = true;
+                        is_leader[t] = true;
                     }
-                    if (pc_scan + 1 < ops.len) is_leader[pc_scan + 1] = true;
-                },
-                @intFromEnum(Op.super_for_inc_lt_backedge),
-                regtypes.OP_SUPER_FOR_INC_LT_BACKEDGE_SS,
-                regtypes.OP_SUPER_FOR_INC_IMM_BACKEDGE_SS,
-                @intFromEnum(Op.super_br_if_cmp_i32),
-                @intFromEnum(Op.super_fuel_br_if_cmp),
-                @intFromEnum(Op.super_br_if_eq_imm),
-                regtypes.OP_COLD_SIDECAR,
-                => {
-                    const s16 = f.predecoded.fused_stream[pc_scan];
-                    if (ins.op == regtypes.OP_COLD_SIDECAR and s16.op != @intFromEnum(Op.super_br_if_cmp_i32)) continue;
-                    if (s16.imm32 >= 0 and @as(usize, @intCast(s16.imm32)) < ops.len) {
-                        is_tgt[@intCast(s16.imm32)] = true;
-                        is_leader[@intCast(s16.imm32)] = true;
+                }
+                if (info.exit_pc) |epc| {
+                    if (epc < ops.len) {
+                        is_tgt[epc] = true;
+                        is_leader[epc] = true;
                     }
-                    if (ins.op == regtypes.OP_SUPER_FOR_INC_LT_BACKEDGE_SS or ins.op == regtypes.OP_SUPER_FOR_INC_IMM_BACKEDGE_SS) {
-                        const exit_pc: usize = @intCast((s16.extra >> 16) & 0x3FFF);
-                        if (exit_pc < ops.len) {
-                            is_tgt[exit_pc] = true;
-                            is_leader[exit_pc] = true;
-                        }
-                    }
-                    if (pc_scan + 1 < ops.len) is_leader[pc_scan + 1] = true;
-                },
-                @intFromEnum(Op.macro_branch_loop) => {
-                    const s16 = f.predecoded.fused_stream[pc_scan];
-                    if (s16.dst < ops.len) {
-                        is_tgt[s16.dst] = true;
-                        is_leader[s16.dst] = true;
-                    }
-                    if (pc_scan + 1 < ops.len) is_leader[pc_scan + 1] = true;
-                },
-                @intFromEnum(Op.call_direct),
-                @intFromEnum(Op.call_method),
-                @intFromEnum(Op.call_hot),
-                @intFromEnum(Op.call_vtable),
-                @intFromEnum(Op.call_indirect),
-                @intFromEnum(Op.call_host),
-                regtypes.OP_CALL_INTRA_SCALAR_FAST,
-                @intFromEnum(Op.ret),
-                @intFromEnum(Op.throw_exc),
-                => {
-                    if (pc_scan + 1 < ops.len) is_leader[pc_scan + 1] = true;
-                },
-                else => {},
+                }
+                if (info.is_terminator and pc_scan + 1 < ops.len) is_leader[pc_scan + 1] = true;
             }
         }
 

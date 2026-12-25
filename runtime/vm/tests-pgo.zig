@@ -1143,7 +1143,7 @@ test "V4 Stencil: Gate B (mid-call) and Gate C (mid-loop) hot-reload OSR fallbac
         try std.testing.expectEqual(@as(i32, 30), r.value.asI32()); // 2*(0+1+2+3+4+5) = 30
         try std.testing.expect(tctx.fired);
         try std.testing.expectEqual(@as(usize, 0), inst.stencil_cache.retired_slabs.items.len);
-        try std.testing.expect(!inst.stencil_interrupt_armed);
+        try std.testing.expect(inst.active_stencil_fs == null and inst.stencil_depth == 0);
     }
 
     // Case 2: Gate B (invalidate inside callee frame while caller expects stencil return) -> safe fallback!
@@ -1157,5 +1157,298 @@ test "V4 Stencil: Gate B (mid-call) and Gate C (mid-loop) hot-reload OSR fallbac
         try std.testing.expectEqual(@as(i32, 30), r.value.asI32());
         try std.testing.expect(tctx.fired);
         try std.testing.expectEqual(@as(usize, 0), inst.stencil_cache.retired_slabs.items.len);
+    }
+}
+
+test "V4 Fix: id<T>(x) ref passthrough under moving GC (OP_CALL_INTRA_SCALAR_FAST)" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    const caller_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .new_obj, .dst = 0, .a = 1, .b = 0, .imm32 = 1 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 42 },
+        .{ .op = .field_set, .dst = 1, .a = 0, .b = 0 },
+        .{ .op = .mov, .dst = 2, .a = 0 },
+        .{ .op = .call_direct, .dst = 3, .a = 2, .b = 1, .imm32 = 1 }, // id(obj)
+        .{ .op = .gc_safepoint },
+        .{ .op = .field_get, .dst = 4, .a = 3, .b = 0 },
+        .{ .op = .ret, .a = 4 },
+    };
+    const id_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .ret, .a = 0 },
+    };
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = [_]u8{0xD1} ** 32,
+        .abi_hash = [_]u8{0xD2} ** 32,
+        .static_schema_hash = [_]u8{0xD3} ** 32,
+        .type_table = &.{.{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 1, .ref_fields = 0 }},
+        .functions = &.{
+            .{ .function_id = fnId(80), .param_count = 0, .reg_count = 6, .ops = &caller_ops },
+            .{ .function_id = fnId(81), .param_count = 1, .reg_count = 2, .ops = &id_ops },
+        },
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, null);
+    defer mod.deinit();
+
+    inline for ([_]types.RequestLimits{
+        .{ .use_superinstructions = false, .gc_stress_interval = 1 },
+        .{ .use_superinstructions = true, .enable_stencil = false, .gc_stress_interval = 1 },
+        .{ .use_superinstructions = true, .enable_stencil = true, .gc_stress_interval = 1 },
+    }) |lims| {
+        const inst = try VmInstance.create(rt, &mod, &rt.capabilities, lims);
+        defer inst.destroy();
+        const r = inst.callFunction(fnId(80), &.{}, lims, null);
+        try std.testing.expectEqual(OutcomeStatus.ok, r.status);
+        try std.testing.expectEqual(@as(i32, 42), r.value.asI32());
+    }
+}
+
+test "V4 Fix: OP_CALL_INTRA_SCALAR_FAST handles entry_tags.len < reg_count in Stencil" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    const caller_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 0, .imm32 = 17 },
+        .{ .op = .call_direct, .dst = 1, .a = 0, .b = 1, .imm32 = 1 },
+        .{ .op = .ret, .a = 1 },
+    };
+    const callee_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .add_i32, .dst = 1, .a = 0, .b = 0 },
+        .{ .op = .ret, .a = 1 },
+    };
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = [_]u8{0xD4} ** 32,
+        .abi_hash = [_]u8{0xD2} ** 32,
+        .static_schema_hash = [_]u8{0xD3} ** 32,
+        .functions = &.{
+            .{ .function_id = fnId(82), .param_count = 0, .reg_count = 4, .ops = &caller_ops },
+            .{ .function_id = fnId(83), .param_count = 1, .reg_count = 12, .ops = &callee_ops },
+        },
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, null);
+    defer mod.deinit();
+
+    // Truncate callee entry_tags slice temporarily to force ti >= et.len in stencilEmitInst.
+    const saved_et = mod.functions[1].predecoded.entry_tags;
+    mod.functions[1].predecoded.entry_tags = saved_et[0..@min(@as(usize, 4), saved_et.len)];
+    defer mod.functions[1].predecoded.entry_tags = saved_et;
+
+    const lims = types.RequestLimits{ .use_superinstructions = true, .enable_stencil = true };
+    const inst = try VmInstance.create(rt, &mod, &rt.capabilities, lims);
+    defer inst.destroy();
+    const r = inst.callFunction(fnId(82), &.{}, lims, null);
+    try std.testing.expectEqual(OutcomeStatus.ok, r.status);
+    try std.testing.expectEqual(@as(i32, 34), r.value.asI32());
+}
+
+test "V4 Fix: re-entrant call_host + invalidateInlineCaches preserves stencil_depth and defers slab free" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    const host_name = [_]u16{ 'r', 'e', 'e', 'n', 't' };
+    const outer_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 0 },
+        .{ .op = .const_i32, .dst = 2, .imm32 = 0 },
+        .{ .op = .fuel, .a = 2 },
+        .{ .op = .lt_i32, .dst = 3, .a = 1, .b = 0 },
+        .{ .op = .bool_not, .dst = 4, .a = 3 },
+        .{ .op = .cond_br, .a = 4, .imm32 = 12 },
+        .{ .op = .call_host, .dst = 5, .a = 1, .b = 1, .imm32 = 0 },
+        .{ .op = .add_i32, .dst = 2, .a = 2, .b = 5 },
+        .{ .op = .const_i32, .dst = 6, .imm32 = 1 },
+        .{ .op = .add_i32, .dst = 1, .a = 1, .b = 6 },
+        .{ .op = .br, .imm32 = 3 },
+        .{ .op = .ret, .a = 2 },
+    };
+    const inner_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .call_host, .dst = 1, .a = 0, .b = 1, .imm32 = 0 },
+        .{ .op = .add_i32, .dst = 2, .a = 0, .b = 1 },
+        .{ .op = .ret, .a = 2 },
+    };
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = [_]u8{0xD5} ** 32,
+        .abi_hash = [_]u8{0xD2} ** 32,
+        .static_schema_hash = [_]u8{0xD3} ** 32,
+        .const_pool_str = &.{&host_name},
+        .functions = &.{
+            .{ .function_id = fnId(84), .param_count = 1, .reg_count = 8, .ops = &outer_ops },
+            .{ .function_id = fnId(85), .param_count = 1, .reg_count = 4, .ops = &inner_ops },
+        },
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, null);
+    defer mod.deinit();
+
+    const ReentCtx = struct {
+        in_inner: bool = false,
+        saw_depth2: bool = false,
+        fn hook(ctx_raw: *anyopaque, vm_inst: *VmInstance, _: []const u16, args: []const TypedVal) types.HotDispatchResult {
+            const self_ctx: *@This() = @ptrCast(@alignCast(ctx_raw));
+            const iv = args[0].asI32();
+            if (!self_ctx.in_inner and iv == 1) {
+                self_ctx.in_inner = true;
+                const inner_res = vm_inst.callFunctionReentrant(
+                    fnId(85),
+                    &.{TypedVal.fromI32(10)},
+                    .{ .use_superinstructions = true, .enable_stencil = true },
+                    null,
+                );
+                self_ctx.in_inner = false;
+                return .{ .handled = true, .value = inner_res.value };
+            }
+            if (self_ctx.in_inner) {
+                if (vm_inst.stencil_depth >= 2) self_ctx.saw_depth2 = true;
+                vm_inst.invalidateInlineCaches();
+                return .{ .handled = true, .value = TypedVal.fromI32(5) };
+            }
+            return .{ .handled = true, .value = TypedVal.fromI32(iv) };
+        }
+    };
+
+    var rctx = ReentCtx{};
+    const lims = types.RequestLimits{ .use_superinstructions = true, .enable_stencil = true };
+    const inst = try VmInstance.create(rt, &mod, &rt.capabilities, lims);
+    defer inst.destroy();
+    inst.host_fn_hook = .{ .ctx = &rctx, .call_fn = ReentCtx.hook };
+    const r = inst.callFunction(fnId(84), &.{TypedVal.fromI32(4)}, lims, null);
+    try std.testing.expectEqual(OutcomeStatus.ok, r.status);
+    try std.testing.expectEqual(@as(i32, 0 + 15 + 2 + 3), r.value.asI32());
+    try std.testing.expect(rctx.saw_depth2);
+    try std.testing.expectEqual(@as(u32, 0), inst.stencil_depth);
+    try std.testing.expect(inst.active_stencil_fs == null);
+    try std.testing.expectEqual(@as(usize, 0), inst.stencil_cache.retired_slabs.items.len);
+}
+
+test "V4 Fix: Stencil OP_WARM_PURE_SIDECAR sub-32 shift limit/tag and GcArray swap" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    const shift_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .int_wrap, .dst = 2, .a = 0, .imm32 = -32 }, // u32
+        .{ .op = .shl_i32, .dst = 3, .a = 2, .b = 1, .imm32 = 16 },
+        .{ .op = .ret, .a = 3 },
+    };
+    const swap_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 2 },
+        .{ .op = .array_new, .dst = 0, .a = 1, .imm32 = 6 },
+        .{ .op = .const_i32, .dst = 2, .imm32 = 0 },
+        .{ .op = .const_i32, .dst = 3, .imm32 = 1 },
+        .{ .op = .const_i32, .dst = 4, .imm32 = 13 },
+        .{ .op = .const_i32, .dst = 5, .imm32 = 29 },
+        .{ .op = .array_set, .dst = 4, .a = 0, .b = 2 },
+        .{ .op = .array_set, .dst = 5, .a = 0, .b = 3 },
+        .{ .op = .array_get, .dst = 6, .a = 0, .b = 2 },
+        .{ .op = .array_get, .dst = 7, .a = 0, .b = 3 },
+        .{ .op = .array_set, .dst = 7, .a = 0, .b = 2 },
+        .{ .op = .array_set, .dst = 6, .a = 0, .b = 3 },
+        .{ .op = .array_get, .dst = 8, .a = 0, .b = 2 },
+        .{ .op = .ret, .a = 8 },
+    };
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = [_]u8{0xD6} ** 32,
+        .abi_hash = [_]u8{0xD2} ** 32,
+        .static_schema_hash = [_]u8{0xD3} ** 32,
+        .functions = &.{
+            .{ .function_id = fnId(86), .param_count = 2, .reg_count = 5, .ops = &shift_ops },
+            .{ .function_id = fnId(87), .param_count = 0, .reg_count = 9, .ops = &swap_ops },
+        },
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, null);
+    defer mod.deinit();
+
+    const lims = types.RequestLimits{ .use_superinstructions = true, .enable_stencil = true };
+    const inst = try VmInstance.create(rt, &mod, &rt.capabilities, lims);
+    defer inst.destroy();
+
+    const r_ok = inst.callFunction(fnId(86), &.{ TypedVal.fromI32(3), TypedVal.fromI32(4) }, lims, null);
+    try std.testing.expectEqual(OutcomeStatus.ok, r_ok.status);
+    try std.testing.expectEqual(bc.ValTag.i32, r_ok.value.tag);
+    try std.testing.expectEqual(@as(i32, 48), r_ok.value.asI32());
+
+    const r_trap = inst.callFunction(fnId(86), &.{ TypedVal.fromI32(3), TypedVal.fromI32(16) }, lims, null);
+    try std.testing.expectEqual(OutcomeStatus.trap, r_trap.status);
+    try std.testing.expectEqualStrings("r01-t-shift-count", r_trap.code);
+
+    const r_sw = inst.callFunction(fnId(87), &.{}, lims, null);
+    try std.testing.expectEqual(OutcomeStatus.ok, r_sw.status);
+    try std.testing.expectEqual(@as(i32, 29), r_sw.value.asI32());
+}
+
+test "V4 Fix: OP_NEW_COMPACT8_FAST supports >64B (80B and 248B) under fast and stencil" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 2 * 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    var ops80 = std.ArrayListUnmanaged(bc.RawOpSpec).empty;
+    defer ops80.deinit(alloc);
+    try ops80.append(alloc, .{ .op = .fuel, .a = 1 });
+    try ops80.append(alloc, .{ .op = .new_obj, .dst = 0, .a = 9, .b = 0, .imm32 = 1 });
+    try ops80.append(alloc, .{ .op = .const_i32, .dst = 1, .imm32 = 7 });
+    for (0..9) |fi| try ops80.append(alloc, .{ .op = .field_set, .dst = 1, .a = 0, .b = @intCast(fi) });
+    try ops80.append(alloc, .{ .op = .field_get, .dst = 2, .a = 0, .b = 8 });
+    try ops80.append(alloc, .{ .op = .ret, .a = 2 });
+
+    var ops248 = std.ArrayListUnmanaged(bc.RawOpSpec).empty;
+    defer ops248.deinit(alloc);
+    try ops248.append(alloc, .{ .op = .fuel, .a = 1 });
+    try ops248.append(alloc, .{ .op = .new_obj, .dst = 0, .a = 15, .b = 15, .imm32 = 2 });
+    try ops248.append(alloc, .{ .op = .const_i32, .dst = 1, .imm32 = 9 });
+    try ops248.append(alloc, .{ .op = .const_null, .dst = 2 });
+    for (0..15) |fi| try ops248.append(alloc, .{ .op = .field_set, .dst = 1, .a = 0, .b = @intCast(fi) });
+    for (15..30) |fi| try ops248.append(alloc, .{ .op = .field_set, .dst = 2, .a = 0, .b = @intCast(fi) });
+    try ops248.append(alloc, .{ .op = .field_get, .dst = 3, .a = 0, .b = 14 });
+    try ops248.append(alloc, .{ .op = .ret, .a = 3 });
+
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = [_]u8{0xD7} ** 32,
+        .abi_hash = [_]u8{0xD2} ** 32,
+        .static_schema_hash = [_]u8{0xD3} ** 32,
+        .type_table = &.{
+            .{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 9, .ref_fields = 0 },
+            .{ .numeric_type_id = 2, .kind = .class, .scalar_fields = 15, .ref_fields = 15 },
+        },
+        .functions = &.{
+            .{ .function_id = fnId(88), .param_count = 0, .reg_count = 4, .ops = ops80.items },
+            .{ .function_id = fnId(89), .param_count = 0, .reg_count = 5, .ops = ops248.items },
+        },
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, null);
+    defer mod.deinit();
+    try std.testing.expectEqual(@as(u8, 80), mod.findCompactClassDesc(1).?.alloc_bytes);
+    try std.testing.expectEqual(@as(u8, 248), mod.findCompactClassDesc(2).?.alloc_bytes);
+
+    inline for ([_]types.RequestLimits{
+        .{ .use_superinstructions = true, .enable_stencil = false },
+        .{ .use_superinstructions = true, .enable_stencil = true },
+    }) |lims| {
+        const inst = try VmInstance.create(rt, &mod, &rt.capabilities, lims);
+        defer inst.destroy();
+        const r = inst.callFunction(fnId(88), &.{}, lims, null);
+        try std.testing.expectEqual(OutcomeStatus.ok, r.status);
+        try std.testing.expectEqual(@as(i32, 7), r.value.asI32());
+        const r2 = inst.callFunction(fnId(89), &.{}, lims, null);
+        try std.testing.expectEqual(OutcomeStatus.ok, r2.status);
+        try std.testing.expectEqual(@as(i32, 9), r2.value.asI32());
     }
 }

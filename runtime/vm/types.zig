@@ -118,6 +118,59 @@ pub const Op = bc.Op;
 pub const CANON_NAN_F64: u64 = rt_mod.CANON_NAN_F64_BITS;
 pub const CANON_NAN_F32: u32 = rt_mod.CANON_NAN_F32_BITS;
 
+pub const IntWrapRes = struct {
+    tag: ValTag,
+    bits: u64,
+};
+
+inline fn wrapBitsForWidth(raw_in: u64, width: i32) IntWrapRes {
+    return switch (width) {
+        8 => .{ .tag = .i32, .bits = @as(u32, @bitCast(@as(i32, @as(i8, @bitCast(@as(u8, @truncate(raw_in))))))) },
+        -8 => .{ .tag = .u32, .bits = @as(u8, @truncate(raw_in)) },
+        16 => .{ .tag = .i32, .bits = @as(u32, @bitCast(@as(i32, @as(i16, @bitCast(@as(u16, @truncate(raw_in))))))) },
+        -16 => .{ .tag = .u32, .bits = @as(u16, @truncate(raw_in)) },
+        -32 => .{ .tag = .u32, .bits = @as(u32, @truncate(raw_in)) },
+        -64 => .{ .tag = .u64, .bits = raw_in },
+        64 => .{ .tag = .i64, .bits = raw_in },
+        else => .{ .tag = .i32, .bits = @as(u32, @truncate(raw_in)) },
+    };
+}
+
+inline fn floatToWrapBits(f: f64, width: i32) u64 {
+    @setFloatMode(.strict);
+    if (!std.math.isFinite(f)) return 0;
+    const t = @trunc(f);
+    if (width == 64 or width == -64) {
+        if (width == 64 and t >= -9223372036854775808.0 and t < 9223372036854775808.0) {
+            return @bitCast(@as(i64, @intFromFloat(t)));
+        }
+        var rem = @rem(t, 18446744073709551616.0);
+        if (rem < 0.0) rem += 18446744073709551616.0;
+        if (rem >= 18446744073709551616.0 or rem < 0.0) return 0;
+        return @intFromFloat(rem);
+    }
+    const rem = @rem(t, 4294967296.0);
+    const iw: i64 = @intFromFloat(rem);
+    return @as(u32, @truncate(@as(u64, @bitCast(iw))));
+}
+
+/// Tag-safe `Op.int_wrap`: truncates integer/bool payloads directly, converts floats via
+/// JS-style trunc-mod-2^W (non-finite -> 0), and yields 0 for `undefined`/`null`/refs/handles.
+pub inline fn evalIntWrapVal(tag: ValTag, raw: u64, width: i32) IntWrapRes {
+    if (tag == .i32 or tag == .u32) {
+        @branchHint(.likely);
+        return wrapBitsForWidth(@as(u32, @truncate(raw)), width);
+    }
+    const bits: u64 = switch (tag) {
+        .i64, .u64 => raw,
+        .bool => if (raw != 0) 1 else 0,
+        .f64 => floatToWrapBits(@bitCast(raw), width),
+        .f32 => floatToWrapBits(@floatCast(@as(f32, @bitCast(@as(u32, @truncate(raw))))), width),
+        else => 0,
+    };
+    return wrapBitsForWidth(bits, width);
+}
+
 pub const TypedVal = struct {
     tag: ValTag = .@"undefined",
     payload: u64 = 0,
