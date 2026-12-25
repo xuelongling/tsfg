@@ -137,6 +137,9 @@ pub const VmInstance = struct {
     cur_mod: ?*const bc.VerifiedModule = null,
     pgo_profiler: ?*profiler_pgo.PgoProfiler = null,
     pgo_deopt: profiler_pgo.PgoDeoptState = .{},
+    stencil_cache: dispatch_fast.StencilCache = .{},
+    stencil_interrupt_armed: bool = false,
+    active_stencil_fs: ?*dispatch_fast.LoopFrameState = null,
 
     pub fn create(
         rt: *rt_mod.R06Runtime,
@@ -269,6 +272,7 @@ pub const VmInstance = struct {
         self.active_byte_views.deinit(self.rt.allocator);
         self.ecs_chunks.deinit(self.rt.allocator);
         self.call_frames.deinit(self.rt.allocator);
+        self.stencil_cache.deinit(self.rt.allocator);
         self.reg_file.deinit(self.rt.allocator);
         self.rt.allocator.free(self.globals);
         self.rt.allocator.free(self.global_init);
@@ -280,6 +284,11 @@ pub const VmInstance = struct {
         for (&self.field_caches) |*fc| fc.invalidate();
         for (&self.method_caches) |*mc| mc.invalidate();
         self.call_frames.invalidateVtableIcs();
+        self.stencil_cache.retireAll(self.rt.allocator, self.active_stencil_fs == null and self.call_frames.sp == 0);
+        if (self.active_stencil_fs) |afs| {
+            self.stencil_interrupt_armed = true;
+            afs.phys_limit = 0;
+        }
     }
 
     pub fn isKnownLiveLocalMod(self: *const VmInstance, active_mod: *const bc.VerifiedModule, addr: usize) bool {

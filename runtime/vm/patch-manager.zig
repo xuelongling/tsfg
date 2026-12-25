@@ -187,6 +187,9 @@ pub fn anyActiveHotFrames(self: *const VmInstance) bool {
 pub fn reclaimRetiredPatches(self: *VmInstance) u64 {
     if (anyActiveHotFrames(self)) return 0;
     var reclaimed: u64 = 0;
+    if (self.active_stencil_fs == null and self.call_frames.sp == 0) {
+        reclaimed += self.stencil_cache.reclaimRetired(self.rt.allocator, true);
+    }
 
     var ni: usize = 0;
     while (ni < self.owned_native_patches.items.len) {

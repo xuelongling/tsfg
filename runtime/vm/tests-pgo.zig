@@ -877,3 +877,285 @@ test "S9 Regression: guard_fn_id(.direct_fn_unpatched and .vtable_type_id) deopt
     try std.testing.expectEqual(@as(i32, 105), r2_unfused.value.asI32());
     try std.testing.expect(inst.pgo_deopt.total_deopts >= 1);
 }
+
+test "V4 Stencil: default opt-in zero-slab guarantee, arithmetic/loops/shift-trap, and strict IEEE-754 +qNaN / zero-FMA parity" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    // fn 0: loop summing (i << sh) + (a * b) with fuel & shift trap
+    const loop_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1, .start = 10, .end = 14 },
+        .{ .op = .const_i32, .dst = 3, .imm32 = 0, .start = 14, .end = 18 }, // i = 0
+        .{ .op = .const_i32, .dst = 4, .imm32 = 0, .start = 18, .end = 22 }, // acc = 0
+        .{ .op = .fuel, .a = 2, .start = 22, .end = 26 },
+        .{ .op = .lt_i32, .dst = 5, .a = 3, .b = 0, .start = 26, .end = 30 },
+        .{ .op = .bool_not, .dst = 6, .a = 5, .start = 30, .end = 34 },
+        .{ .op = .cond_br, .a = 6, .imm32 = 12, .start = 34, .end = 38 },
+        .{ .op = .shl_i32, .dst = 7, .a = 3, .b = 1, .start = 38, .end = 42 },
+        .{ .op = .add_i32, .dst = 4, .a = 4, .b = 7, .start = 42, .end = 46 },
+        .{ .op = .const_i32, .dst = 8, .imm32 = 1, .start = 46, .end = 50 },
+        .{ .op = .add_i32, .dst = 3, .a = 3, .b = 8, .start = 50, .end = 54 },
+        .{ .op = .br, .imm32 = 3, .start = 54, .end = 58 },
+        .{ .op = .ret, .a = 4, .start = 58, .end = 62 },
+    };
+    // fn 1: strict f64 (a * b) + c (distinguishes SSE2 mul+add vs FMA and canonicalizes NaN payload!)
+    const fma_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .mul_f64, .dst = 3, .a = 0, .b = 1 },
+        .{ .op = .add_f64, .dst = 4, .a = 3, .b = 2 },
+        .{ .op = .ret, .a = 4 },
+    };
+    // fn 2: strict f64 negation preserving -0.0
+    const neg_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .neg_f64, .dst = 1, .a = 0 },
+        .{ .op = .ret, .a = 1 },
+    };
+
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = [_]u8{0xA1} ** 32,
+        .abi_hash = [_]u8{0xA2} ** 32,
+        .static_schema_hash = [_]u8{0xA3} ** 32,
+        .functions = &.{
+            .{ .function_id = fnId(70), .param_count = 2, .reg_count = 10, .ops = &loop_ops },
+            .{ .function_id = fnId(71), .param_count = 3, .reg_count = 6, .ops = &fma_ops },
+            .{ .function_id = fnId(72), .param_count = 1, .reg_count = 4, .ops = &neg_ops },
+        },
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, null);
+    defer mod.deinit();
+
+    // 1. Default enable_stencil == false -> zero slab allocations!
+    {
+        const inst = try VmInstance.create(rt, &mod, &rt.capabilities, .{ .use_superinstructions = true });
+        defer inst.destroy();
+        try std.testing.expect(!inst.limits.enable_stencil);
+        const r = inst.callFunction(fnId(70), &.{ TypedVal.fromI32(10), TypedVal.fromI32(2) }, .{ .use_superinstructions = true }, null);
+        try std.testing.expectEqual(OutcomeStatus.ok, r.status);
+        try std.testing.expectEqual(@as(i32, 180), r.value.asI32());
+        try std.testing.expectEqual(@as(usize, 0), inst.stencil_cache.slabs.items.len);
+        try std.testing.expectEqual(@as(usize, 0), inst.stencil_cache.entries.len);
+    }
+
+    // 2. Stencil enabled -> exact loop value, shift trap, exactFuel & exactFuel-1 SourceSpan parity
+    const inst = try VmInstance.create(rt, &mod, &rt.capabilities, .{ .use_superinstructions = true, .enable_stencil = true });
+    defer inst.destroy();
+
+    const r_ok_s = inst.callFunction(fnId(70), &.{ TypedVal.fromI32(10), TypedVal.fromI32(2) }, .{ .use_superinstructions = true, .enable_stencil = true, .semantic_fuel = 1000 }, null);
+    const r_ok_u = inst.callFunction(fnId(70), &.{ TypedVal.fromI32(10), TypedVal.fromI32(2) }, .{ .use_superinstructions = false, .enable_stencil = false, .semantic_fuel = 1000 }, null);
+    try std.testing.expectEqual(OutcomeStatus.ok, r_ok_s.status);
+    try std.testing.expectEqual(r_ok_u.value.asI32(), r_ok_s.value.asI32());
+    try std.testing.expectEqual(r_ok_u.fuel_consumed, r_ok_s.fuel_consumed);
+    try std.testing.expectEqual(r_ok_u.instructions_executed, r_ok_s.instructions_executed);
+    try std.testing.expect(inst.stencil_cache.slabs.items.len >= 1);
+
+    // exactFuel succeeds; exactFuel - 1 traps with exact r01-t-fuel + SourceSpan parity
+    const exact_fuel = r_ok_u.fuel_consumed;
+    const r_exact = inst.callFunction(fnId(70), &.{ TypedVal.fromI32(10), TypedVal.fromI32(2) }, .{ .use_superinstructions = true, .enable_stencil = true, .semantic_fuel = exact_fuel }, null);
+    try std.testing.expectEqual(OutcomeStatus.ok, r_exact.status);
+    try std.testing.expectEqual(exact_fuel, r_exact.fuel_consumed);
+
+    const r_m1_s = inst.callFunction(fnId(70), &.{ TypedVal.fromI32(10), TypedVal.fromI32(2) }, .{ .use_superinstructions = true, .enable_stencil = true, .semantic_fuel = exact_fuel - 1 }, null);
+    const r_m1_u = inst.callFunction(fnId(70), &.{ TypedVal.fromI32(10), TypedVal.fromI32(2) }, .{ .use_superinstructions = false, .enable_stencil = false, .semantic_fuel = exact_fuel - 1 }, null);
+    try std.testing.expectEqual(OutcomeStatus.trap, r_m1_s.status);
+    try std.testing.expectEqualStrings("r01-t-fuel", r_m1_s.code);
+    try std.testing.expectEqual(r_m1_u.source_start, r_m1_s.source_start);
+    try std.testing.expectEqual(r_m1_u.source_end, r_m1_s.source_end);
+
+    // Shift trap parity
+    const r_sh_s = inst.callFunction(fnId(70), &.{ TypedVal.fromI32(1), TypedVal.fromI32(32) }, .{ .use_superinstructions = true, .enable_stencil = true }, null);
+    const r_sh_u = inst.callFunction(fnId(70), &.{ TypedVal.fromI32(1), TypedVal.fromI32(32) }, .{ .use_superinstructions = false, .enable_stencil = false }, null);
+    try std.testing.expectEqual(OutcomeStatus.trap, r_sh_s.status);
+    try std.testing.expectEqualStrings("r01-t-shift-count", r_sh_s.code);
+    try std.testing.expectEqual(r_sh_u.source_start, r_sh_s.source_start);
+
+    // 3. Strict zero-FMA (`a = 1 + 2^-27, b = 1 + 2^-27, c = -(1 + 2^-26)` -> mul+add rounds to 2^-54, FMA gives 0!)
+    const a_bits: u64 = 0x3FF0_0000_0200_0000;
+    const c_bits: u64 = 0xBFF0_0000_0400_0000;
+    const r_fma_s = inst.callFunction(fnId(71), &.{
+        .{ .tag = .f64, .payload = a_bits },
+        .{ .tag = .f64, .payload = a_bits },
+        .{ .tag = .f64, .payload = c_bits },
+    }, .{ .use_superinstructions = true, .enable_stencil = true }, null);
+    const r_fma_u = inst.callFunction(fnId(71), &.{
+        .{ .tag = .f64, .payload = a_bits },
+        .{ .tag = .f64, .payload = a_bits },
+        .{ .tag = .f64, .payload = c_bits },
+    }, .{ .use_superinstructions = false, .enable_stencil = false }, null);
+    try std.testing.expectEqual(r_fma_u.value.payload, r_fma_s.value.payload);
+
+    // Non-canonical negative signaling NaN -> canonical +qNaN (0x7ff8_0000_0000_0000)
+    const bad_nan: u64 = 0xFFF8_0000_0000_1234;
+    const r_nan_s = inst.callFunction(fnId(71), &.{
+        .{ .tag = .f64, .payload = bad_nan },
+        .{ .tag = .f64, .payload = @bitCast(@as(f64, 1.0)) },
+        .{ .tag = .f64, .payload = @bitCast(@as(f64, 0.0)) },
+    }, .{ .use_superinstructions = true, .enable_stencil = true }, null);
+    try std.testing.expectEqual(types.CANON_NAN_F64, r_nan_s.value.payload);
+
+    // -0.0 and Inf preservation
+    const r_neg_z = inst.callFunction(fnId(72), &.{.{ .tag = .f64, .payload = @bitCast(@as(f64, 0.0)) }}, .{ .use_superinstructions = true, .enable_stencil = true }, null);
+    try std.testing.expectEqual(@as(u64, 0x8000_0000_0000_0000), r_neg_z.value.payload);
+    const r_inf = inst.callFunction(fnId(72), &.{.{ .tag = .f64, .payload = 0x7FF0_0000_0000_0000 }}, .{ .use_superinstructions = true, .enable_stencil = true }, null);
+    try std.testing.expectEqual(@as(u64, 0xFFF0_0000_0000_0000), r_inf.value.payload);
+}
+
+test "V4 Stencil: CompactObj8 allocation, field get/set, and --gc-stress moving-GC relocation" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    const ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 0 }, // i = 0
+        .{ .op = .const_i32, .dst = 2, .imm32 = 0 }, // sum = 0
+        .{ .op = .const_null, .dst = 3 }, // head = null
+        .{ .op = .fuel, .a = 2 },
+        .{ .op = .lt_i32, .dst = 4, .a = 1, .b = 0 },
+        .{ .op = .bool_not, .dst = 5, .a = 4 },
+        .{ .op = .cond_br, .a = 5, .imm32 = 16 },
+        .{ .op = .new_obj, .dst = 6, .a = 1, .b = 1, .imm32 = 1 },
+        .{ .op = .field_set, .dst = 1, .a = 6, .b = 0 }, // node.val = i
+        .{ .op = .field_set, .dst = 3, .a = 6, .b = 1 }, // node.next = head
+        .{ .op = .mark_init, .a = 6 },
+        .{ .op = .mov, .dst = 3, .a = 6 },
+        .{ .op = .const_i32, .dst = 7, .imm32 = 1 },
+        .{ .op = .add_i32, .dst = 1, .a = 1, .b = 7 },
+        .{ .op = .br, .imm32 = 4 },
+        // Walk linked list summing node.val
+        .{ .op = .const_null, .dst = 8 },
+        .{ .op = .fuel, .a = 2 },
+        .{ .op = .strict_eq, .dst = 9, .a = 3, .b = 8, .imm32 = 0 },
+        .{ .op = .cond_br, .a = 9, .imm32 = 24 },
+        .{ .op = .field_get, .dst = 10, .a = 3, .b = 0 },
+        .{ .op = .add_i32, .dst = 2, .a = 2, .b = 10 },
+        .{ .op = .field_get, .dst = 3, .a = 3, .b = 1 },
+        .{ .op = .br, .imm32 = 17 },
+        .{ .op = .ret, .a = 2 },
+    };
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = [_]u8{0xB1} ** 32,
+        .abi_hash = [_]u8{0xB2} ** 32,
+        .static_schema_hash = [_]u8{0xB3} ** 32,
+        .type_table = &.{
+            .{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 1, .ref_fields = 1, .vtable_fn_indices = &.{} },
+        },
+        .functions = &.{
+            .{ .function_id = fnId(75), .param_count = 1, .reg_count = 12, .ops = &ops },
+        },
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, null);
+    defer mod.deinit();
+    try std.testing.expect(mod.findCompactClassDesc(1).?.eligible);
+
+    rt.gc.gc_stress_mode = true;
+    defer rt.gc.gc_stress_mode = false;
+    const inst = try VmInstance.create(rt, &mod, &rt.capabilities, .{ .use_superinstructions = true, .enable_stencil = true, .gc_stress_interval = 1 });
+    defer inst.destroy();
+    const r = inst.callFunction(fnId(75), &.{TypedVal.fromI32(25)}, .{ .use_superinstructions = true, .enable_stencil = true, .gc_stress_interval = 1 }, null);
+    try std.testing.expectEqual(OutcomeStatus.ok, r.status);
+    try std.testing.expectEqual(@as(i32, 300), r.value.asI32());
+    try std.testing.expectEqual(@as(u32, 25), inst.alloc_counter);
+}
+
+test "V4 Stencil: Gate B (mid-call) and Gate C (mid-loop) hot-reload OSR fallback and leak-free retired_slabs teardown" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    const host_name = [_]u16{ 't', 'r', 'i', 'g' };
+    // fn 0: loops n times calling host `trig(mode)` at i == 2 when mode == 0 (Gate C)
+    // and calling fn 1 (callee) which calls `trig(mode)` when mode == 1 (Gate B)
+    const caller_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 2, .imm32 = 0 }, // i = 0
+        .{ .op = .const_i32, .dst = 3, .imm32 = 0 }, // sum = 0
+        .{ .op = .const_i32, .dst = 4, .imm32 = 2 }, // trigger i = 2
+        .{ .op = .fuel, .a = 2 },
+        .{ .op = .lt_i32, .dst = 5, .a = 2, .b = 0 },
+        .{ .op = .bool_not, .dst = 6, .a = 5 },
+        .{ .op = .cond_br, .a = 6, .imm32 = 20 },
+        .{ .op = .cond_br, .a = 1, .imm32 = 13 }, // mode != 0 -> skip caller trig
+        .{ .op = .strict_eq, .dst = 7, .a = 2, .b = 4, .imm32 = 0 },
+        .{ .op = .bool_not, .dst = 8, .a = 7 },
+        .{ .op = .cond_br, .a = 8, .imm32 = 13 },
+        .{ .op = .call_host, .dst = 9, .a = 2, .b = 1, .imm32 = 0 }, // pc 12 (when mode==0 && i==2? wait, skip!)
+        .{ .op = .mov, .dst = 10, .a = 2 },
+        .{ .op = .mov, .dst = 11, .a = 1 },
+        .{ .op = .call_direct, .dst = 12, .a = 10, .b = 2, .imm32 = 1 },
+        .{ .op = .add_i32, .dst = 3, .a = 3, .b = 12 },
+        .{ .op = .const_i32, .dst = 13, .imm32 = 1 },
+        .{ .op = .add_i32, .dst = 2, .a = 2, .b = 13 },
+        .{ .op = .br, .imm32 = 4 },
+        .{ .op = .ret, .a = 3 },
+    };
+    const callee_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .bool_not, .dst = 2, .a = 1 },
+        .{ .op = .cond_br, .a = 2, .imm32 = 4 },
+        .{ .op = .call_host, .dst = 3, .a = 0, .b = 1, .imm32 = 0 },
+        .{ .op = .add_i32, .dst = 4, .a = 0, .b = 0 },
+        .{ .op = .ret, .a = 4 },
+    };
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = [_]u8{0xC1} ** 32,
+        .abi_hash = [_]u8{0xC2} ** 32,
+        .static_schema_hash = [_]u8{0xC3} ** 32,
+        .const_pool_str = &.{&host_name},
+        .functions = &.{
+            .{ .function_id = fnId(76), .param_count = 2, .reg_count = 16, .ops = &caller_ops },
+            .{ .function_id = fnId(77), .param_count = 2, .reg_count = 6, .ops = &callee_ops },
+        },
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, null);
+    defer mod.deinit();
+
+    const TrigCtx = struct {
+        target_call: u32 = 1,
+        calls: u32 = 0,
+        fired: bool = false,
+        fn hook(ctx_raw: *anyopaque, vm_inst: *VmInstance, _: []const u16, _: []const TypedVal) types.HotDispatchResult {
+            const self_ctx: *@This() = @ptrCast(@alignCast(ctx_raw));
+            self_ctx.calls += 1;
+            if (self_ctx.calls == self_ctx.target_call) {
+                self_ctx.fired = true;
+                vm_inst.invalidateInlineCaches();
+            }
+            return .{ .handled = true, .value = TypedVal.fromI32(0) };
+        }
+    };
+
+    // Case 1: Gate C (invalidate inside caller loop) -> retired_slabs deferred until exit, then reclaimed!
+    {
+        var tctx = TrigCtx{ .target_call = 1 };
+        const inst = try VmInstance.create(rt, &mod, &rt.capabilities, .{ .use_superinstructions = true, .enable_stencil = true });
+        defer inst.destroy();
+        inst.host_fn_hook = .{ .ctx = &tctx, .call_fn = TrigCtx.hook };
+        const r = inst.callFunction(fnId(76), &.{ TypedVal.fromI32(6), TypedVal.fromI32(0) }, .{ .use_superinstructions = true, .enable_stencil = true }, null);
+        try std.testing.expectEqual(OutcomeStatus.ok, r.status);
+        try std.testing.expectEqual(@as(i32, 30), r.value.asI32()); // 2*(0+1+2+3+4+5) = 30
+        try std.testing.expect(tctx.fired);
+        try std.testing.expectEqual(@as(usize, 0), inst.stencil_cache.retired_slabs.items.len);
+        try std.testing.expect(!inst.stencil_interrupt_armed);
+    }
+
+    // Case 2: Gate B (invalidate inside callee frame while caller expects stencil return) -> safe fallback!
+    {
+        var tctx = TrigCtx{ .target_call = 2 };
+        const inst = try VmInstance.create(rt, &mod, &rt.capabilities, .{ .use_superinstructions = true, .enable_stencil = true });
+        defer inst.destroy();
+        inst.host_fn_hook = .{ .ctx = &tctx, .call_fn = TrigCtx.hook };
+        const r = inst.callFunction(fnId(76), &.{ TypedVal.fromI32(6), TypedVal.fromI32(1) }, .{ .use_superinstructions = true, .enable_stencil = true }, null);
+        try std.testing.expectEqual(OutcomeStatus.ok, r.status);
+        try std.testing.expectEqual(@as(i32, 30), r.value.asI32());
+        try std.testing.expect(tctx.fired);
+        try std.testing.expectEqual(@as(usize, 0), inst.stencil_cache.retired_slabs.items.len);
+    }
+}
