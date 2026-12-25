@@ -30,6 +30,7 @@ const StepOutcome = dispatch_fast.StepOutcome;
 
 pub const DEFAULT_CALL_FRAMES_CAP: usize = 128;
 pub const OVERFLOW_SP: usize = std.math.maxInt(usize);
+pub const NO_ACTIVE_FRAME: usize = std.math.maxInt(usize);
 
 /// Saved caller state for a non-recursive VM-to-VM frame pushed inside `dispatch-fast.zig`.
 pub const VmCallFrame = struct {
@@ -50,6 +51,7 @@ pub const VmCallFrame = struct {
     callee_byte_view_mark: usize,
     callee_hot_slot: u32,
     was_overlapped: bool = false,
+    pushed_active_frame: bool = true,
 };
 
 /// 8-way Polymorphic per-call-site vtable dispatch cache (fast monomorphic slot 0 + 7 polymorphic slots).
@@ -302,17 +304,19 @@ pub noinline fn unwindAllInLoopFrames(
     while (self.call_frames.sp > entry_cf_sp) {
         self.call_frames.sp -= 1;
         const cf = self.call_frames.frames[self.call_frames.sp];
-        const active = self.reg_file.frames.pop().?;
-        if (cf.was_overlapped and !cur_is_pure_scalar) {
-            VmRegFile.clearFrameRefsOnExit(.{
-                .scalars = cur_scalars,
-                .tags = cur_tags,
-                .len = cur_reg_count,
-                .may_hold_ref = self.reg_file.maskPtrFor(&active),
-                .is_pure_scalar = false,
-            });
+        if (cf.pushed_active_frame) {
+            const active = self.reg_file.frames.pop().?;
+            if (cf.was_overlapped and !cur_is_pure_scalar) {
+                VmRegFile.clearFrameRefsOnExit(.{
+                    .scalars = cur_scalars,
+                    .tags = cur_tags,
+                    .len = cur_reg_count,
+                    .may_hold_ref = self.reg_file.maskPtrFor(&active),
+                    .is_pure_scalar = false,
+                });
+            }
+            self.reg_file.popInlineMask(active.inline_mask_idx);
         }
-        self.reg_file.popInlineMask(active.inline_mask_idx);
 
         self.reg_file.sp = cf.callee_sp_restore;
         self.releaseFrameByteViews(cf.callee_byte_view_mark);

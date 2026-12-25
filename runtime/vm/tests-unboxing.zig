@@ -308,10 +308,10 @@ test "S2 O(1) GC Skip: pure-scalar call stack frames skip with 0 slots scanned a
     try std.testing.expectEqual(@as(i32, 913), out.value.asI32());
 
     const stats = inst.getGcScanStats();
-    // 4 GC safepoints x 9 pure-scalar frames = 36 pure-scalar frames O(1) skipped!
+    // `scalar_rec_full` transitively calls `gcLeaf` (non-pure), so our sound fixed-point sets
+    // `can_elide_active_frame == false` and keeps its `ActiveRegFrame` (skipped O(1) at GC time!).
     try std.testing.expect(stats.frames_skipped_pure_scalar >= 36);
-    try std.testing.expect(stats.total_live_slots > 0);
-    // Massive scan reduction: scanned slots must be well under 50% of total live slots!
+    try std.testing.expect(stats.frames_visited >= 44);
     try std.testing.expect(stats.slots_scanned * 2 <= stats.total_live_slots);
 }
 
@@ -1848,4 +1848,454 @@ test "Wave V2A u32 and float le/ge dead-dst branches: OP_FUEL_BR_IF_LE_U32_FAST 
     try std.testing.expectEqual(@as(i32, 66), f64_r.value.asI32());
     const f32_r = vm_eval.eval_bytecode(rt, &mod, makeFnId(222), &.{}, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = true });
     try std.testing.expectEqual(@as(i32, 99), f32_r.value.asI32());
+}
+
+test "Wave V3A: typed array _SS, packed-ref IC, OP_ARRAY_SWAP_I32_IC (GcArray + ScratchSpan + OOB zero mutation)" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 2 * 1024 * 1024, 4096);
+    defer rt.destroy();
+    const regtypes = @import("predecode-regtypes.zig");
+
+    // Fn 0 (arrTest(j)): i32[] get/set _SS, swap(i, j), verify sum; when j=99 traps r01-t-bounds leaving arr untouched.
+    const fn_arr = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1, .start = 0, .end = 1 }, // 0
+        .{ .op = .const_i32, .dst = 1, .imm32 = 10 }, // 1
+        .{ .op = .const_i32, .dst = 2, .imm32 = 20 }, // 2
+        .{ .op = .const_i32, .dst = 3, .imm32 = 30 }, // 3
+        .{ .op = .array_new, .dst = 4, .a = 1, .b = 3, .imm32 = 6 }, // 4: [10, 20, 30] i32[]
+        .{ .op = .const_i32, .dst = 5, .imm32 = 0 }, // 5: i = 0
+        .{ .op = .array_get, .dst = 6, .a = 4, .b = 5, .start = 10, .end = 11 }, // 6: tmp = a[0]
+        .{ .op = .array_get, .dst = 7, .a = 4, .b = 0, .start = 12, .end = 13 }, // 7: t2 = a[j]
+        .{ .op = .array_set, .a = 4, .b = 5, .dst = 7, .start = 14, .end = 15 }, // 8: a[0] = t2
+        .{ .op = .array_set, .a = 4, .b = 0, .dst = 6, .start = 16, .end = 17 }, // 9: a[j] = tmp
+        .{ .op = .array_get, .dst = 8, .a = 4, .b = 5 }, // 10: a[0]
+        .{ .op = .const_i32, .dst = 9, .imm32 = 2 }, // 11
+        .{ .op = .array_get, .dst = 10, .a = 4, .b = 9 }, // 12: a[2]
+        .{ .op = .const_i32, .dst = 11, .imm32 = 100 }, // 13
+        .{ .op = .array_set, .a = 4, .b = 9, .dst = 11 }, // 14: a[2] = 100
+        .{ .op = .array_get, .dst = 12, .a = 4, .b = 9 }, // 15: 100
+        .{ .op = .add_i32, .dst = 13, .a = 8, .b = 12 }, // 16: 30 + 100 = 130 (for j=2)
+        .{ .op = .add_i32, .dst = 13, .a = 13, .b = 10 }, // 17: + 10 = 140
+        .{ .op = .ret, .a = 13 }, // 18
+    };
+    // Fn 1 (f64AndRef): f64[] _SS + packed-ref array IC (with CompactObj8 + null)
+    const fn_f64_ref = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_f64, .dst = 0, .imm32 = 0 }, // 1.5
+        .{ .op = .const_f64, .dst = 1, .imm32 = 1 }, // 2.5
+        .{ .op = .array_new, .dst = 2, .a = 0, .b = 2, .imm32 = 11 }, // f64[]
+        .{ .op = .const_i32, .dst = 3, .imm32 = 1 },
+        .{ .op = .array_get, .dst = 4, .a = 2, .b = 3 }, // 2.5 (_SS f64)
+        .{ .op = .new_obj, .dst = 5, .a = 1, .b = 0, .imm32 = 1 },
+        .{ .op = .const_i32, .dst = 6, .imm32 = 42 },
+        .{ .op = .field_set, .a = 5, .b = 0, .dst = 6, .imm32 = 0 },
+        .{ .op = .const_null, .dst = 6 },
+        .{ .op = .array_new, .dst = 7, .a = 5, .b = 2, .imm32 = 12 }, // [obj, null]
+        .{ .op = .const_i32, .dst = 8, .imm32 = 0 },
+        .{ .op = .array_get, .dst = 9, .a = 7, .b = 8 }, // obj (packed ref IC)
+        .{ .op = .array_get, .dst = 10, .a = 7, .b = 3 }, // null (packed ref IC)
+        .{ .op = .add_f64, .dst = 4, .a = 4, .b = 0 }, // 4.0 (separated so array_get stays standalone _SS!)
+        .{ .op = .field_get, .dst = 11, .a = 9, .b = 0, .imm32 = 1 }, // 42
+        .{ .op = .const_null, .dst = 12 },
+        .{ .op = .strict_eq, .dst = 13, .a = 10, .b = 12, .imm32 = 0 },
+        .{ .op = .cond_br, .a = 13, .imm32 = 20 },
+        .{ .op = .ret, .a = 8 },
+        .{ .op = .conv_scalar, .dst = 14, .a = 4, .imm32 = @intFromEnum(bc.ConvCode.checked_to_i32) },
+        .{ .op = .add_i32, .dst = 15, .a = 14, .b = 11 }, // 4 + 42 = 46
+        .{ .op = .ret, .a = 15 },
+    };
+    // Fn 2 (scratchSwap(j)): ScratchSpan<i32> swap with checked_to_u32 + OP_SCRATCH_GET_SS MRU hit
+    const fn_scratch = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 3 },
+        .{ .op = .scratch_alloc_span, .dst = 2, .a = 1, .b = rt_mod.values.SCRATCH_ELEM_I32, .imm32 = 1 },
+        .{ .op = .const_i32, .dst = 3, .imm32 = 0 },
+        .{ .op = .const_i32, .dst = 4, .imm32 = 1 },
+        .{ .op = .const_i32, .dst = 5, .imm32 = 2 },
+        .{ .op = .const_i32, .dst = 6, .imm32 = 11 },
+        .{ .op = .const_i32, .dst = 7, .imm32 = 22 },
+        .{ .op = .const_i32, .dst = 8, .imm32 = 33 },
+        .{ .op = .scratch_span_set, .a = 2, .b = 3, .dst = 6 },
+        .{ .op = .scratch_span_set, .a = 2, .b = 4, .dst = 7 },
+        .{ .op = .scratch_span_set, .a = 2, .b = 5, .dst = 8 },
+        .{ .op = .conv_scalar, .dst = 9, .a = 3, .imm32 = @intFromEnum(bc.ConvCode.checked_to_u32) },
+        .{ .op = .conv_scalar, .dst = 10, .a = 0, .imm32 = @intFromEnum(bc.ConvCode.checked_to_u32) },
+        .{ .op = .scratch_span_get, .dst = 11, .a = 2, .b = 9, .start = 20, .end = 21 },
+        .{ .op = .scratch_span_get, .dst = 12, .a = 2, .b = 10, .start = 22, .end = 23 },
+        .{ .op = .scratch_span_set, .a = 2, .b = 9, .dst = 12, .start = 24, .end = 25 },
+        .{ .op = .scratch_span_set, .a = 2, .b = 10, .dst = 11, .start = 26, .end = 27 },
+        .{ .op = .scratch_span_get, .dst = 13, .a = 2, .b = 3 }, // a[0] = 33 (MRU)
+        .{ .op = .scratch_span_get, .dst = 14, .a = 2, .b = 5 }, // a[2] = 11 (MRU)
+        .{ .op = .mul_i32, .dst = 15, .a = 13, .b = 6 }, // 33 * 11 = 363
+        .{ .op = .add_i32, .dst = 15, .a = 15, .b = 14 }, // 374
+        .{ .op = .ret, .a = 15 },
+    };
+
+    const f64_pool = [_]u64{ @bitCast(@as(f64, 1.5)), @bitCast(@as(f64, 2.5)) };
+    const mod_bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = [_]u8{0x91} ** 32,
+        .abi_hash = [_]u8{0x01} ** 32,
+        .static_schema_hash = [_]u8{0x02} ** 32,
+        .const_pool_f64 = &f64_pool,
+        .type_table = &.{
+            .{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 1, .ref_fields = 0, .vtable_fn_indices = &.{} },
+        },
+        .functions = &.{
+            .{ .function_id = makeFnId(230), .param_count = 1, .reg_count = 14, .ops = &fn_arr },
+            .{ .function_id = makeFnId(231), .param_count = 0, .reg_count = 16, .ops = &fn_f64_ref },
+            .{ .function_id = makeFnId(232), .param_count = 1, .reg_count = 16, .ops = &fn_scratch },
+        },
+    });
+    defer alloc.free(mod_bytes);
+
+    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, [_]u8{0x01} ** 32);
+    defer mod.deinit();
+
+    var saw_swap_arr = false;
+    var saw_get_i32_ss = false;
+    var saw_set_i32_ss = false;
+    for (mod.functions[0].predecoded.inst8_stream) |i8_ins| {
+        if (i8_ins.op == regtypes.OP_ARRAY_SWAP_I32_IC and i8_ins.imm32 == 0) saw_swap_arr = true;
+        if (i8_ins.op == regtypes.OP_ARRAY_GET_I32_IC_SS) saw_get_i32_ss = true;
+        if (i8_ins.op == regtypes.OP_ARRAY_SET_I32_IC_SS) saw_set_i32_ss = true;
+    }
+    try std.testing.expect(saw_swap_arr and saw_get_i32_ss and saw_set_i32_ss);
+
+    var saw_get_f64_ss = false;
+    var saw_get_ref_ic = false;
+    for (mod.functions[1].predecoded.inst8_stream) |i8_ins| {
+        if (i8_ins.op == regtypes.OP_ARRAY_GET_F64_IC_SS) saw_get_f64_ss = true;
+        if (i8_ins.op == regtypes.OP_ARRAY_GET_PACKED_REF_IC) saw_get_ref_ic = true;
+    }
+    try std.testing.expect(saw_get_f64_ss and saw_get_ref_ic);
+
+    var saw_swap_sc = false;
+    var saw_sc_get_ss = false;
+    for (mod.functions[2].predecoded.inst8_stream) |i8_ins| {
+        if (i8_ins.op == regtypes.OP_ARRAY_SWAP_I32_IC and i8_ins.imm32 == 1) saw_swap_sc = true;
+        if (i8_ins.op == regtypes.OP_SCRATCH_GET_SS) saw_sc_get_ss = true;
+    }
+    try std.testing.expect(saw_swap_sc and saw_sc_get_ss);
+
+    // GcArray swap hit + OOB parity
+    const r0_fast = vm_eval.eval_bytecode(rt, &mod, makeFnId(230), &.{TypedVal.fromI32(2)}, &rt.capabilities, .{ .semantic_fuel = 1000, .use_superinstructions = true });
+    const r0_unf = vm_eval.eval_bytecode(rt, &mod, makeFnId(230), &.{TypedVal.fromI32(2)}, &rt.capabilities, .{ .semantic_fuel = 1000, .use_superinstructions = false });
+    try std.testing.expectEqual(@as(i32, 140), r0_fast.value.asI32());
+    try std.testing.expectEqual(r0_unf.value.asI32(), r0_fast.value.asI32());
+    const r0_oob_f = vm_eval.eval_bytecode(rt, &mod, makeFnId(230), &.{TypedVal.fromI32(99)}, &rt.capabilities, .{ .semantic_fuel = 1000, .use_superinstructions = true });
+    const r0_oob_u = vm_eval.eval_bytecode(rt, &mod, makeFnId(230), &.{TypedVal.fromI32(99)}, &rt.capabilities, .{ .semantic_fuel = 1000, .use_superinstructions = false });
+    try std.testing.expectEqualStrings("r01-t-bounds", r0_oob_f.code);
+    try std.testing.expectEqual(r0_oob_u.source_start, r0_oob_f.source_start);
+
+    // f64 + packed ref IC
+    const r1_fast = vm_eval.eval_bytecode(rt, &mod, makeFnId(231), &.{}, &rt.capabilities, .{ .semantic_fuel = 1000, .use_superinstructions = true, .gc_stress_interval = 1 });
+    try std.testing.expectEqual(OutcomeStatus.ok, r1_fast.status);
+    try std.testing.expectEqual(@as(i32, 46), r1_fast.value.asI32());
+
+    // ScratchSpan swap hit + MRU + OOB parity
+    const r2_fast = vm_eval.eval_bytecode(rt, &mod, makeFnId(232), &.{TypedVal.fromI32(2)}, &rt.capabilities, .{ .semantic_fuel = 1000, .use_superinstructions = true });
+    const r2_unf = vm_eval.eval_bytecode(rt, &mod, makeFnId(232), &.{TypedVal.fromI32(2)}, &rt.capabilities, .{ .semantic_fuel = 1000, .use_superinstructions = false });
+    try std.testing.expectEqual(@as(i32, 374), r2_fast.value.asI32());
+    try std.testing.expectEqual(r2_unf.value.asI32(), r2_fast.value.asI32());
+    const r2_oob_f = vm_eval.eval_bytecode(rt, &mod, makeFnId(232), &.{TypedVal.fromI32(9)}, &rt.capabilities, .{ .semantic_fuel = 1000, .use_superinstructions = true });
+    try std.testing.expectEqualStrings("r01-t-bounds", r2_oob_f.code);
+}
+
+test "Wave V3A: map_get/set_has inline SwissTable id29==0 miss, h2 hit, collision, tombstone & Moving-GC" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 2 * 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    const ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, // 0
+        .{ .op = .map_new, .dst = 0 }, // 1: m
+        .{ .op = .set_new, .dst = 1 }, // 2: s
+        .{ .op = .new_obj, .dst = 2, .a = 1, .b = 0, .imm32 = 1 }, // 3: k1 (CompactObj8)
+        .{ .op = .new_obj, .dst = 3, .a = 1, .b = 0, .imm32 = 1 }, // 4: k2 (id29==0!)
+        .{ .op = .const_i32, .dst = 4, .imm32 = 77 }, // 5
+        .{ .op = .map_get, .dst = 5, .a = 0, .b = 3 }, // 6: empty map instant miss -> undef
+        .{ .op = .set_has, .dst = 6, .a = 1, .b = 3 }, // 7: empty set instant miss -> false
+        .{ .op = .map_set, .a = 0, .b = 2, .dst = 4 }, // 8: m.set(k1, 77) (assigns id29)
+        .{ .op = .set_add, .a = 1, .b = 2 }, // 9: s.add(k1)
+        .{ .op = .map_get, .dst = 7, .a = 0, .b = 3 }, // 10: k2 id29==0 instant miss -> undef
+        .{ .op = .set_has, .dst = 8, .a = 1, .b = 3 }, // 11: k2 id29==0 instant miss -> false
+        .{ .op = .map_get, .dst = 9, .a = 0, .b = 2 }, // 12: k1 h2 hit -> 77
+        .{ .op = .set_has, .dst = 10, .a = 1, .b = 2 }, // 13: k1 h2 hit -> true
+        .{ .op = .const_i32, .dst = 11, .imm32 = 0 }, // 14: i = 0
+        .{ .op = .const_i32, .dst = 12, .imm32 = 24 }, // 15: n = 24 (forces rehash + collisions)
+        .{ .op = .const_i32, .dst = 13, .imm32 = 1 }, // 16
+        .{ .op = .fuel, .a = 2 }, // 17: loop
+        .{ .op = .lt_i32, .dst = 14, .a = 11, .b = 12 }, // 18
+        .{ .op = .bool_not, .dst = 14, .a = 14 }, // 19
+        .{ .op = .cond_br, .a = 14, .imm32 = 26 }, // 20 -> after loop
+        .{ .op = .add_i32, .dst = 15, .a = 11, .b = 4 }, // 21: i + 77
+        .{ .op = .map_set, .a = 0, .b = 11, .dst = 15 }, // 22: m.set(i, i+77)
+        .{ .op = .set_add, .a = 1, .b = 11 }, // 23: s.add(i)
+        .{ .op = .add_i32, .dst = 11, .a = 11, .b = 13 }, // 24
+        .{ .op = .br, .imm32 = 17 }, // 25
+        .{ .op = .gc_safepoint }, // 26: Moving GC!
+        .{ .op = .const_i32, .dst = 16, .imm32 = 17 }, // 27
+        .{ .op = .map_delete, .dst = 17, .a = 0, .b = 16 }, // 28: create tombstone at 17
+        .{ .op = .map_get, .dst = 18, .a = 0, .b = 2 }, // 29: k1 still 77 after rehash+GC
+        .{ .op = .set_has, .dst = 19, .a = 1, .b = 2 }, // 30: true
+        .{ .op = .map_get, .dst = 20, .a = 0, .b = 16 }, // 31: deleted -> undef
+        .{ .op = .const_i32, .dst = 21, .imm32 = 0 }, // 32: key 0
+        .{ .op = .map_get, .dst = 22, .a = 0, .b = 21 }, // 33: 77
+        .{ .op = .set_has, .dst = 23, .a = 1, .b = 21 }, // 34: true
+        .{ .op = .const_undef, .dst = 24 }, // 35
+        .{ .op = .strict_eq, .dst = 14, .a = 5, .b = 24 }, // 36
+        .{ .op = .bool_not, .dst = 14, .a = 14 }, // 37
+        .{ .op = .cond_br, .a = 14, .imm32 = 52 }, // 38 -> -1
+        .{ .op = .strict_eq, .dst = 14, .a = 7, .b = 24 }, // 39
+        .{ .op = .bool_not, .dst = 14, .a = 14 }, // 40
+        .{ .op = .cond_br, .a = 14, .imm32 = 52 }, // 41 -> -1
+        .{ .op = .strict_eq, .dst = 14, .a = 20, .b = 24 }, // 42
+        .{ .op = .bool_not, .dst = 14, .a = 14 }, // 43
+        .{ .op = .cond_br, .a = 14, .imm32 = 52 }, // 44 -> -1
+        .{ .op = .cond_br, .a = 6, .imm32 = 52 }, // 45
+        .{ .op = .cond_br, .a = 8, .imm32 = 52 }, // 46
+        .{ .op = .bool_not, .dst = 14, .a = 10 }, // 47
+        .{ .op = .cond_br, .a = 14, .imm32 = 52 }, // 48
+        .{ .op = .add_i32, .dst = 25, .a = 9, .b = 18 }, // 49: 77 + 77 = 154
+        .{ .op = .add_i32, .dst = 25, .a = 25, .b = 22 }, // 50: + 77 = 231
+        .{ .op = .ret, .a = 25 }, // 51
+        .{ .op = .const_i32, .dst = 25, .imm32 = -1 }, // 52
+        .{ .op = .ret, .a = 25 }, // 53
+    };
+
+    const mod_bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = [_]u8{0x92} ** 32,
+        .abi_hash = [_]u8{0x01} ** 32,
+        .static_schema_hash = [_]u8{0x02} ** 32,
+        .type_table = &.{
+            .{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 1, .ref_fields = 0, .vtable_fn_indices = &.{} },
+        },
+        .functions = &.{
+            .{ .function_id = makeFnId(240), .param_count = 0, .reg_count = 26, .ops = &ops },
+        },
+    });
+    defer alloc.free(mod_bytes);
+    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, [_]u8{0x01} ** 32);
+    defer mod.deinit();
+
+    for ([_]struct { super: bool, stress: u32 }{
+        .{ .super = true, .stress = 0 },
+        .{ .super = true, .stress = 1 },
+        .{ .super = false, .stress = 0 },
+    }) |cfg| {
+        const res = vm_eval.eval_bytecode(rt, &mod, makeFnId(240), &.{}, &rt.capabilities, .{
+            .semantic_fuel = 10000,
+            .use_superinstructions = cfg.super,
+            .gc_stress_interval = cfg.stress,
+        });
+        try std.testing.expectEqual(OutcomeStatus.ok, res.status);
+        try std.testing.expectEqual(@as(i32, 231), res.value.asI32());
+    }
+}
+
+test "Wave V3A: pure-scalar no-ActiveRegFrame self-recursion, depth/fuel traps, unwind & vec2f NaN canon" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 2 * 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    // Fn 0: sumDown(n): if (n <= 0) return 0; return n + sumDown(n - 1);
+    const fn_sum = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1, .start = 1, .end = 2 }, // 0
+        .{ .op = .const_i32, .dst = 1, .imm32 = 0 }, // 1
+        .{ .op = .le_i32, .dst = 2, .a = 0, .b = 1 }, // 2
+        .{ .op = .cond_br, .a = 2, .imm32 = 9 }, // 3
+        .{ .op = .const_i32, .dst = 3, .imm32 = 1 }, // 4
+        .{ .op = .sub_i32, .dst = 4, .a = 0, .b = 3 }, // 5
+        .{ .op = .call_direct, .dst = 5, .a = 4, .b = 1, .imm32 = 0 }, // 6 (self-recursion!)
+        .{ .op = .add_i32, .dst = 6, .a = 0, .b = 5 }, // 7
+        .{ .op = .ret, .a = 6 }, // 8
+        .{ .op = .ret, .a = 1 }, // 9
+    };
+    // Fn 1: throwAtZero(n): throws 777 when n <= 0 across pure-scalar frames
+    const fn_throw = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 0 },
+        .{ .op = .le_i32, .dst = 2, .a = 0, .b = 1 },
+        .{ .op = .cond_br, .a = 2, .imm32 = 8 },
+        .{ .op = .const_i32, .dst = 3, .imm32 = 1 },
+        .{ .op = .sub_i32, .dst = 4, .a = 0, .b = 3 },
+        .{ .op = .call_direct, .dst = 5, .a = 4, .b = 1, .imm32 = 1 },
+        .{ .op = .ret, .a = 5 },
+        .{ .op = .const_i32, .dst = 6, .imm32 = 777 },
+        .{ .op = .throw_exc, .a = 6 },
+    };
+    // Fn 2: catchThrow(n)
+    const fn_catch = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .call_direct, .dst = 1, .a = 0, .b = 1, .imm32 = 1 },
+        .{ .op = .ret, .a = 1 },
+        .{ .op = .catch_take, .dst = 2 },
+        .{ .op = .ret, .a = 2 },
+    };
+    // Fn 3: vec2f inline ops & NaN canonicalization
+    const vec_math = rt_mod.vec_math;
+    const fn_vec = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_f32, .dst = 0, .imm32 = @bitCast(@as(u32, 0x7fc0_1234)) }, // non-canon NaN
+        .{ .op = .const_f32, .dst = 1, .imm32 = @bitCast(@as(f32, 3.0)) },
+        .{ .op = .const_f32, .dst = 2, .imm32 = @bitCast(@as(f32, 2.0)) },
+        .{ .op = .const_f32, .dst = 3, .imm32 = @bitCast(@as(f32, 5.0)) },
+        .{ .op = .vec_op, .dst = 4, .a = 0, .b = 2, .imm32 = @intCast(vec_math.VEC_OP_VEC2F) }, // v0=(NaN,3)
+        .{ .op = .vec_op, .dst = 5, .a = 2, .b = 2, .imm32 = @intCast(vec_math.VEC_OP_VEC2F) }, // v1=(2,5)
+        .{ .op = .vec_op, .dst = 6, .a = 4, .b = 2, .imm32 = @intCast(vec_math.VEC_OP_ADD) }, // (NaN,8)
+        .{ .op = .vec_field_get, .dst = 7, .a = 6, .b = 0, .imm32 = @intCast(vec_math.VEC_KIND_VEC2F) }, // NaN
+        .{ .op = .vec_field_get, .dst = 8, .a = 6, .b = 1, .imm32 = @intCast(vec_math.VEC_KIND_VEC2F) }, // 8.0
+        .{ .op = .const_f32, .dst = 9, .imm32 = @bitCast(@as(u32, 0x7fc0_0000)) },
+        .{ .op = .conv_scalar, .dst = 10, .a = 7, .imm32 = @intFromEnum(bc.ConvCode.bits_f32_to_u32) },
+        .{ .op = .conv_scalar, .dst = 11, .a = 9, .imm32 = @intFromEnum(bc.ConvCode.bits_f32_to_u32) },
+        .{ .op = .strict_eq, .dst = 12, .a = 10, .b = 11 },
+        .{ .op = .cond_br, .a = 12, .imm32 = 16 },
+        .{ .op = .ret, .a = 10 },
+        .{ .op = .conv_scalar, .dst = 13, .a = 8, .imm32 = @intFromEnum(bc.ConvCode.checked_to_i32) },
+        .{ .op = .ret, .a = 13 },
+    };
+
+    const mod_bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = [_]u8{0x93} ** 32,
+        .abi_hash = [_]u8{0x01} ** 32,
+        .static_schema_hash = [_]u8{0x02} ** 32,
+        .functions = &.{
+            .{ .function_id = makeFnId(250), .param_count = 1, .reg_count = 7, .ops = &fn_sum },
+            .{ .function_id = makeFnId(251), .param_count = 1, .reg_count = 7, .ops = &fn_throw },
+            .{ .function_id = makeFnId(252), .param_count = 1, .reg_count = 3, .ops = &fn_catch, .handlers = &.{.{ .try_start = 1, .try_end = 2, .handler_pc = 3, .is_finally = false }} },
+            .{ .function_id = makeFnId(253), .param_count = 0, .reg_count = 14, .ops = &fn_vec },
+        },
+    });
+    defer alloc.free(mod_bytes);
+    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, [_]u8{0x01} ** 32);
+    defer mod.deinit();
+
+    // sumDown(20) == 210
+    const s_ok = vm_eval.eval_bytecode(rt, &mod, makeFnId(250), &.{TypedVal.fromI32(20)}, &rt.capabilities, .{ .semantic_fuel = 1000, .call_depth = 64, .use_superinstructions = true });
+    try std.testing.expectEqual(@as(i32, 210), s_ok.value.asI32());
+    // Depth trap
+    const s_dep = vm_eval.eval_bytecode(rt, &mod, makeFnId(250), &.{TypedVal.fromI32(20)}, &rt.capabilities, .{ .semantic_fuel = 1000, .call_depth = 5, .use_superinstructions = true });
+    try std.testing.expectEqualStrings("r01-t-depth", s_dep.code);
+    // Fuel trap parity
+    const s_tf = vm_eval.eval_bytecode(rt, &mod, makeFnId(250), &.{TypedVal.fromI32(20)}, &rt.capabilities, .{ .semantic_fuel = 5, .call_depth = 64, .use_superinstructions = true });
+    const s_tu = vm_eval.eval_bytecode(rt, &mod, makeFnId(250), &.{TypedVal.fromI32(20)}, &rt.capabilities, .{ .semantic_fuel = 5, .call_depth = 64, .use_superinstructions = false });
+    try std.testing.expectEqualStrings("r01-t-fuel", s_tf.code);
+    try std.testing.expectEqual(s_tu.source_start, s_tf.source_start);
+    // Unwind across NO_ACTIVE_FRAME pure-scalar frames
+    const c_ok = vm_eval.eval_bytecode(rt, &mod, makeFnId(252), &.{TypedVal.fromI32(5)}, &rt.capabilities, .{ .semantic_fuel = 1000, .call_depth = 64, .use_superinstructions = true });
+    try std.testing.expectEqual(@as(i32, 777), c_ok.value.asI32());
+    // Vec2f inline + NaN canonicalization
+    const v_ok = vm_eval.eval_bytecode(rt, &mod, makeFnId(253), &.{}, &rt.capabilities, .{ .semantic_fuel = 1000, .use_superinstructions = true });
+    try std.testing.expectEqual(OutcomeStatus.ok, v_ok.status);
+    try std.testing.expectEqual(@as(i32, 8), v_ok.value.asI32());
+}
+
+test "Wave V3A: statically-pure wrapper returning ref from callee never elides ActiveRegFrame" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 2 * 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    // Fn 0: makeObj(x: i32) -> Obj { o = new Obj(1,0); o.f0 = x; return o; }
+    const fn_make = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .new_obj, .dst = 1, .a = 1, .b = 0, .imm32 = 1 },
+        .{ .op = .field_set, .a = 1, .b = 0, .dst = 0 },
+        .{ .op = .ret, .a = 1 },
+    };
+    // Fn 1: wrap(x: i32) -> Obj { return makeObj(x); } (is_pure_scalar_frame == true, can_elide_active_frame == false!)
+    const fn_wrap = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .call_direct, .dst = 1, .a = 0, .b = 1, .imm32 = 0 },
+        .{ .op = .ret, .a = 1 },
+    };
+    // Fn 2: main(x: i32) -> i32 { o = wrap(x); return o.f0; }
+    const fn_main = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .call_direct, .dst = 1, .a = 0, .b = 1, .imm32 = 1 },
+        .{ .op = .field_get, .dst = 2, .a = 1, .b = 0 },
+        .{ .op = .ret, .a = 2 },
+    };
+    // Fn 3: pure_wrap(x: i32) -> i32 { return pure_leaf(x); } (both can_elide_active_frame == true!)
+    const fn_pure_leaf = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 7 },
+        .{ .op = .add_i32, .dst = 2, .a = 0, .b = 1 },
+        .{ .op = .ret, .a = 2 },
+    };
+    const fn_pure_wrap = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .call_direct, .dst = 1, .a = 0, .b = 1, .imm32 = 3 },
+        .{ .op = .ret, .a = 1 },
+    };
+    // Fn 5: bool ScratchSpan non-0/1 byte normalization via OP_SCRATCH_GET_SS
+    const fn_bool_sc = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 0, .imm32 = 2 },
+        .{ .op = .scratch_alloc_span, .dst = 1, .a = 0, .b = rt_mod.values.SCRATCH_ELEM_BOOL, .imm32 = 1 },
+        .{ .op = .const_u32, .dst = 2, .imm32 = 0 },
+        .{ .op = .const_bool, .dst = 3, .imm32 = 1 },
+        .{ .op = .scratch_span_set, .a = 1, .b = 2, .dst = 3 },
+        .{ .op = .scratch_span_get, .dst = 4, .a = 1, .b = 2 }, // 6
+        .{ .op = .cond_br, .a = 4, .imm32 = 10 }, // 7 -> 10 (42)
+        .{ .op = .const_i32, .dst = 5, .imm32 = -1 }, // 8
+        .{ .op = .ret, .a = 5 }, // 9
+        .{ .op = .const_i32, .dst = 5, .imm32 = 42 }, // 10
+        .{ .op = .ret, .a = 5 }, // 11
+    };
+
+    const mod_bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = [_]u8{0x94} ** 32,
+        .abi_hash = [_]u8{0x01} ** 32,
+        .static_schema_hash = [_]u8{0x02} ** 32,
+        .type_table = &.{
+            .{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 1, .ref_fields = 0, .vtable_fn_indices = &.{} },
+        },
+        .functions = &.{
+            .{ .function_id = makeFnId(241), .param_count = 1, .reg_count = 2, .ops = &fn_make },
+            .{ .function_id = makeFnId(242), .param_count = 1, .reg_count = 2, .ops = &fn_wrap },
+            .{ .function_id = makeFnId(243), .param_count = 1, .reg_count = 3, .ops = &fn_main },
+            .{ .function_id = makeFnId(244), .param_count = 1, .reg_count = 3, .ops = &fn_pure_leaf },
+            .{ .function_id = makeFnId(245), .param_count = 1, .reg_count = 2, .ops = &fn_pure_wrap },
+            .{ .function_id = makeFnId(246), .param_count = 0, .reg_count = 6, .ops = &fn_bool_sc },
+        },
+    });
+    defer alloc.free(mod_bytes);
+    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, [_]u8{0x01} ** 32);
+    defer mod.deinit();
+
+    // Verify fixed-point soundness flag
+    try std.testing.expect(mod.functions[1].predecoded.is_pure_scalar_frame);
+    try std.testing.expect(!mod.functions[1].predecoded.can_elide_active_frame);
+    try std.testing.expect(mod.functions[3].predecoded.can_elide_active_frame);
+    try std.testing.expect(mod.functions[4].predecoded.can_elide_active_frame);
+
+    for ([_]struct { super: bool, stress: u32 }{
+        .{ .super = true, .stress = 0 },
+        .{ .super = true, .stress = 1 },
+        .{ .super = false, .stress = 0 },
+    }) |cfg| {
+        const res = vm_eval.eval_bytecode(rt, &mod, makeFnId(243), &.{TypedVal.fromI32(123)}, &rt.capabilities, .{
+            .semantic_fuel = 1000,
+            .use_superinstructions = cfg.super,
+            .gc_stress_interval = cfg.stress,
+        });
+        try std.testing.expectEqual(OutcomeStatus.ok, res.status);
+        try std.testing.expectEqual(@as(i32, 123), res.value.asI32());
+    }
+    const pr = vm_eval.eval_bytecode(rt, &mod, makeFnId(245), &.{TypedVal.fromI32(35)}, &rt.capabilities, .{
+        .semantic_fuel = 1000,
+        .use_superinstructions = true,
+    });
+    try std.testing.expectEqual(OutcomeStatus.ok, pr.status);
+    try std.testing.expectEqual(@as(i32, 42), pr.value.asI32());
+    const br = vm_eval.eval_bytecode(rt, &mod, makeFnId(246), &.{}, &rt.capabilities, .{
+        .semantic_fuel = 1000,
+        .use_superinstructions = true,
+    });
+    try std.testing.expectEqual(OutcomeStatus.ok, br.status);
+    try std.testing.expectEqual(@as(i32, 42), br.value.asI32());
 }

@@ -122,10 +122,28 @@ pub const OP_FUEL_BR_IF_LE_F32_SS: u8 = 193;
 pub const OP_FUEL_BR_IF_NLE_F32_SS: u8 = 194;
 pub const OP_FUEL_BR_IF_NLT_F32_SS: u8 = 195;
 
+// Wave V3A sidecar-free typed array `_SS`, packed-ref, swap, and MRU scratch-span leaf opcodes
+// (colliding canonical `bc.Op` values `13..18` redirect to `OP_COLD_SIDECAR = 212`).
+pub const OP_ARRAY_GET_I32_IC_SS: u8 = 13;
+pub const OP_ARRAY_SET_I32_IC_SS: u8 = 14;
+pub const OP_ARRAY_GET_F64_IC_SS: u8 = 15;
+pub const OP_ARRAY_GET_PACKED_REF_IC: u8 = 16;
+pub const OP_ARRAY_SWAP_I32_IC: u8 = 17;
+pub const OP_SCRATCH_GET_SS: u8 = 18;
+pub const OP_WARM_PURE_SIDECAR: u8 = 19;
+
+/// Flags in `PredecodedInst.extra` for fused swap inside `fused_stream` (`op == Op.array_set`).
+pub const ARRAY_SET_EXTRA_SWAP: u32 = super_mod.ARRAY_SET_EXTRA_SWAP;
+pub const ARRAY_SET_EXTRA_SWAP_SCRATCH: u32 = super_mod.ARRAY_SET_EXTRA_SWAP_SCRATCH;
+/// Modes in `Inst8.imm32` for `OP_SCRATCH_GET_SS` (0 = check `tags[b]`, 1 = static `i32`, 2 = static `u32`).
+pub const SCRATCH_GET_SS_STATIC_I32_IDX: i32 = 1;
+pub const SCRATCH_GET_SS_STATIC_U32_IDX: i32 = 2;
+
 /// True iff `opc` is reused inside `inst8_stream` for an internal alias whose colliding canonical
 /// `bc.Op` must be redirected to `OP_COLD_SIDECAR` before internal `inst8` rewrites run.
 pub inline fn isInternalInst8Alias(opc: u8) bool {
-    return (opc >= 126 and opc <= 134) or
+    return (opc >= 13 and opc <= 19) or
+        (opc >= 126 and opc <= 134) or
         (opc >= 139 and opc <= 144) or
         (opc >= 148 and opc <= 156) or
         (opc >= 158 and opc <= 164) or
@@ -227,6 +245,12 @@ pub fn isHotInst8Opcode(comptime opc: u8) bool {
         OP_FUEL_BR_IF_LE_F32_SS,
         OP_FUEL_BR_IF_NLE_F32_SS,
         OP_FUEL_BR_IF_NLT_F32_SS,
+        OP_ARRAY_GET_I32_IC_SS,
+        OP_ARRAY_SET_I32_IC_SS,
+        OP_ARRAY_GET_F64_IC_SS,
+        OP_ARRAY_GET_PACKED_REF_IC,
+        OP_ARRAY_SWAP_I32_IC,
+        OP_SCRATCH_GET_SS,
         @intFromEnum(Op.nop),
         @intFromEnum(Op.fuel),
         @intFromEnum(Op.const_i32),
@@ -301,12 +325,16 @@ pub fn isHotInst8Opcode(comptime opc: u8) bool {
         @intFromEnum(Op.macro_arith_f32),
         @intFromEnum(Op.macro_arith_f64),
         @intFromEnum(Op.macro_vec_math),
+        @intFromEnum(Op.macro_field_ic),
         @intFromEnum(Op.macro_array_span),
         @intFromEnum(Op.vec_op),
         @intFromEnum(Op.vec_field_get),
         @intFromEnum(Op.math_unary),
         @intFromEnum(Op.math_binary),
+        @intFromEnum(Op.byte_op),
+        @intFromEnum(Op.bit_not),
         @intFromEnum(Op.map_get),
+        @intFromEnum(Op.set_has),
         => true,
         else => false,
     };
@@ -318,6 +346,19 @@ pub const HOT_INST8_OPCODE_LUT: [256]bool = blk: {
     for (0..256) |i| lut[i] = isHotInst8Opcode(@intCast(i));
     break :blk lut;
 };
+
+pub inline fn isWarmPureSidecarOp(opc: u8) bool {
+    return switch (opc) {
+        @intFromEnum(Op.bit_and),
+        @intFromEnum(Op.bit_or),
+        @intFromEnum(Op.bit_xor),
+        @intFromEnum(Op.shl_i32),
+        @intFromEnum(Op.shr_i32),
+        @intFromEnum(Op.ushr_i32),
+        => true,
+        else => false,
+    };
+}
 
 pub inline fn isHotInst8OpcodeRuntime(opc: u8) bool {
     return HOT_INST8_OPCODE_LUT[opc];
@@ -2338,6 +2379,7 @@ pub fn specializeFusedStream(
                 array_ic_count += 1;
             },
             .array_set, .span_set => {
+                if ((ins.extra & ARRAY_SET_EXTRA_SWAP) != 0) continue;
                 ins.op = OP_ARRAY_SET_IC;
                 ins.imm32 = @intCast(array_ic_count);
                 ins.extra = array_ic_count;

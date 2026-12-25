@@ -786,6 +786,195 @@ pub inline fn resolveScratchLeafHit(self: *const VmInstance, sc_epoch: u64, hand
     return null;
 }
 
+pub inline fn resolveScratchMruOrCache(fs: *dispatch_fast.LoopFrameState, handle: u64) ?rt_mod.values.ValueArena.FastScratchView {
+    @setRuntimeSafety(false);
+    return resolveScratchLeafHit(fs.vm, fs.sc_epoch, handle);
+}
+
+pub inline fn execScratchSpanGetLeafMru(fs: *dispatch_fast.LoopFrameState, vals: [*]u64, tags: [*]ValTag, s16: PredecodedInst) bool {
+    @setRuntimeSafety(false);
+    if (tags[s16.a] != .scratch_span) return false;
+    const static_dst = (s16.extra & 1) != 0;
+    const const_idx = (s16.extra & super_mod.SCRATCH_GET_EXTRA_CONST_IDX) != 0;
+    var idx: u32 = 0;
+    if (const_idx) {
+        idx = @bitCast(s16.imm32);
+    } else {
+        const itag = tags[s16.b];
+        if (itag != .i32 and itag != .u32) return false;
+        const idx_i = rI32(vals, s16.b);
+        if (itag == .i32 and idx_i < 0) return false;
+        idx = @bitCast(idx_i);
+    }
+    const view = resolveScratchMruOrCache(fs, vals[s16.a]) orelse return false;
+    if (idx >= view.len) return false;
+    const i: usize = idx;
+    const values = rt_mod.values;
+    switch (view.elem_kind) {
+        values.SCRATCH_ELEM_F64 => {
+            const bits = std.mem.readInt(u64, (view.ptr + i * 8)[0..8], .little);
+            if (static_dst) vals[s16.dst] = bits else writeDyn(vals, tags, s16.dst, .f64, bits);
+            return true;
+        },
+        values.SCRATCH_ELEM_I32 => {
+            const bits = std.mem.readInt(u32, (view.ptr + i * 4)[0..4], .little);
+            if (static_dst) vals[s16.dst] = bits else writeDyn(vals, tags, s16.dst, .i32, bits);
+            return true;
+        },
+        values.SCRATCH_ELEM_U32 => {
+            const bits = std.mem.readInt(u32, (view.ptr + i * 4)[0..4], .little);
+            if (static_dst) vals[s16.dst] = bits else writeDyn(vals, tags, s16.dst, .u32, bits);
+            return true;
+        },
+        values.SCRATCH_ELEM_F32 => {
+            const bits = std.mem.readInt(u32, (view.ptr + i * 4)[0..4], .little);
+            if (static_dst) vals[s16.dst] = bits else writeDyn(vals, tags, s16.dst, .f32, bits);
+            return true;
+        },
+        values.SCRATCH_ELEM_U8 => {
+            const bits: u32 = view.ptr[i];
+            if (static_dst) vals[s16.dst] = bits else writeDyn(vals, tags, s16.dst, .u32, bits);
+            return true;
+        },
+        else => return false,
+    }
+}
+
+pub inline fn execScratchSpanSetLeafMru(fs: *dispatch_fast.LoopFrameState, vals: [*]u64, tags: [*]ValTag, s16: PredecodedInst) bool {
+    @setRuntimeSafety(false);
+    if (tags[s16.a] != .scratch_span) return false;
+    const itag = tags[s16.b];
+    if (itag != .i32 and itag != .u32) return false;
+    const idx_i = rI32(vals, s16.b);
+    if (itag == .i32 and idx_i < 0) return false;
+    const idx: u32 = @bitCast(idx_i);
+    const view = resolveScratchLeafHit(fs.vm, fs.sc_epoch, vals[s16.a]) orelse return false;
+    if (view.is_mut == 0 or idx >= view.len) return false;
+    const i: usize = idx;
+    const values = rt_mod.values;
+    if (s16.extra == super_mod.SCRATCH_SET_EXTRA_IMM_INT) {
+        const raw32: u32 = @bitCast(s16.imm32);
+        if (view.elem_kind == values.SCRATCH_ELEM_U8 or view.elem_kind == values.SCRATCH_ELEM_I8) {
+            view.ptr[i] = @truncate(raw32);
+            return true;
+        }
+        if (view.elem_kind == values.SCRATCH_ELEM_I32 or view.elem_kind == values.SCRATCH_ELEM_U32) {
+            std.mem.writeInt(u32, (view.ptr + i * 4)[0..4], raw32, .little);
+            return true;
+        }
+        return false;
+    }
+    if (s16.extra != 0 and s16.extra != super_mod.SCRATCH_SET_EXTRA_FUSED_IDX) return false;
+    const vt = tags[s16.dst];
+    const raw = vals[s16.dst];
+    if (view.elem_kind == values.SCRATCH_ELEM_I32 or view.elem_kind == values.SCRATCH_ELEM_U32) {
+        if (vt != .i32 and vt != .u32) return false;
+        std.mem.writeInt(u32, (view.ptr + i * 4)[0..4], @truncate(raw), .little);
+        return true;
+    }
+    if (view.elem_kind == values.SCRATCH_ELEM_F32) {
+        if (vt != .f32) return false;
+        const raw32: u32 = @truncate(raw);
+        const f: f32 = @bitCast(raw32);
+        std.mem.writeInt(u32, (view.ptr + i * 4)[0..4], if (f != f) types.CANON_NAN_F32 else raw32, .little);
+        return true;
+    }
+    if (view.elem_kind == values.SCRATCH_ELEM_U8 or view.elem_kind == values.SCRATCH_ELEM_I8) {
+        if (vt != .i32 and vt != .u32) return false;
+        view.ptr[i] = @truncate(raw);
+        return true;
+    }
+    if (view.elem_kind == values.SCRATCH_ELEM_F64) {
+        if (vt != .f64) return false;
+        const d: f64 = @bitCast(raw);
+        std.mem.writeInt(u64, (view.ptr + i * 8)[0..8], if (d != d) types.CANON_NAN_F64 else raw, .little);
+        return true;
+    }
+    return false;
+}
+
+/// Zero-call inline SwissTable first-bucket `id29` / `i32` probe for `Op.map_get` / `Op.set_has`.
+/// Returns `true` when resolved (hit or instant miss); `false` bails to cold full probe.
+inline fn execSwissFirstBucket(comptime is_map: bool, vals: [*]u64, tags: [*]ValTag, ins: Inst8) bool {
+    @setRuntimeSafety(false);
+    const expect_tag: ValTag = if (is_map) .map else .set;
+    const expect_kind: gc_mod.ObjectKind = if (is_map) .map_obj else .set_obj;
+    if (tags[ins.a] != expect_tag) return false;
+    const obj = ptrFromRaw(vals[ins.a]) orelse return false;
+    if (obj.isCompact() or obj.kind != expect_kind) return false;
+    const bcount = obj.bytes.len / 4;
+    if (bcount == 0 or obj.aux_u32 == 0) {
+        if (is_map) writeDyn(vals, tags, ins.dst, .@"undefined", 0) else writeDyn(vals, tags, ins.dst, .bool, 0);
+        return true;
+    }
+    const ktag = tags[ins.b];
+    const is_i32 = (ktag == .i32);
+    var full_hash: u64 = 0;
+    var key_cmp: u64 = 0;
+    if (is_i32) {
+        const kv = rI32(vals, ins.b);
+        const f: f64 = @floatFromInt(kv);
+        const norm_bits: u64 = if (kv == 0) 0 else @bitCast(f);
+        full_hash = rt_mod.values.hashU64(norm_bits ^ 0x1111_2222_3333_4444);
+        key_cmp = @as(u32, @bitCast(kv));
+    } else if (ktag != .string and isManagedRefTagFast(ktag)) {
+        const kobj = ptrFromRaw(vals[ins.b]) orelse return false;
+        const tid: u64 = if (kobj.isCompact8()) blk: {
+            const id29 = kobj.asCompact8Const().getInlineId29();
+            if (id29 == 0) {
+                if (is_map) writeDyn(vals, tags, ins.dst, .@"undefined", 0) else writeDyn(vals, tags, ins.dst, .bool, 0);
+                return true;
+            }
+            if (id29 == gc_mod.CompactObj8.EXT_ID29_SENTINEL) return false;
+            break :blk gc_mod.COMPACT8_TAG_MASK | (@as(u64, id29) << 33);
+        } else if (!kobj.isCompact()) blk: {
+            if (kobj.id == 0) {
+                if (is_map) writeDyn(vals, tags, ins.dst, .@"undefined", 0) else writeDyn(vals, tags, ins.dst, .bool, 0);
+                return true;
+            }
+            break :blk kobj.id;
+        } else return false;
+        full_hash = rt_mod.values.hashU64(tid ^ (@as(u64, @intFromEnum(ktag)) << 56));
+        key_cmp = tid;
+    } else return false;
+
+    const buck = std.mem.readInt(u32, (obj.bytes.ptr + (full_hash & (bcount - 1)) * 4)[0..4], .little);
+    if (buck == 0) {
+        if (is_map) writeDyn(vals, tags, ins.dst, .@"undefined", 0) else writeDyn(vals, tags, ins.dst, .bool, 0);
+        return true;
+    }
+    const h2_raw: u8 = @truncate(full_hash >> 56);
+    const h2: u8 = if (h2_raw == 0) 1 else if (h2_raw == 0xFF) 0xFE else h2_raw;
+    if (buck == 0xFFFF_FFFF or @as(u8, @truncate(buck >> 24)) != h2) return false;
+
+    const slot: usize = (buck & 0x00FF_FFFF) - 1;
+    const stride: usize = if (is_map) 4 else 2;
+    const sc = obj.scalars.ptr;
+    const slot_tag: u16 = @truncate(sc[stride * slot]);
+    const slot_key: u64 = if (is_i32) @as(u32, @truncate(sc[stride * slot + 1])) else sc[stride * slot + 1];
+    if (slot_tag != @intFromEnum(ktag) or slot_key != key_cmp) return false;
+    if (is_map) {
+        const raw_vt: u16 = @truncate(sc[4 * slot + 2]);
+        const vtag: ValTag = if (raw_vt <= 23) @enumFromInt(@as(u8, @intCast(raw_vt))) else .@"undefined";
+        if (vtag.isManagedRef()) {
+            writeRefKeepTag(vals, tags, ins.dst, vtag, obj.edges.ptr[2 * slot + 1]);
+        } else {
+            writeDyn(vals, tags, ins.dst, vtag, sc[4 * slot + 3]);
+        }
+    } else {
+        writeDyn(vals, tags, ins.dst, .bool, 1);
+    }
+    return true;
+}
+
+pub inline fn execMapGetFirstBucket(vals: [*]u64, tags: [*]ValTag, ins: Inst8) bool {
+    return execSwissFirstBucket(true, vals, tags, ins);
+}
+
+pub inline fn execSetHasFirstBucket(vals: [*]u64, tags: [*]ValTag, ins: Inst8) bool {
+    return execSwissFirstBucket(false, vals, tags, ins);
+}
+
 pub inline fn execScratchSpanGetLeaf(self: *const VmInstance, sc_epoch: u64, vals: [*]u64, tags: [*]ValTag, s16: PredecodedInst) bool {
     @setRuntimeSafety(false);
     if (tags[s16.a] != .scratch_span) return false;
@@ -924,6 +1113,86 @@ pub inline fn execScratchSpanSetLeaf(self: *const VmInstance, sc_epoch: u64, val
         else => {},
     }
     return false;
+}
+
+/// Tight L1i-friendly leaf for `OP_ARRAY_SET_IC` (`6, 7, 8, 11, 12` only; `0/1/2/3/span` bail cold).
+pub inline fn execArraySetIcTightLeaf(gc: *gc_mod.GenGc, array_ics: [*]const u8, ic_idx: u32, vals: [*]u64, tags: [*]ValTag, recv_reg: usize, idx_reg: usize, val_reg: usize) bool {
+    @setRuntimeSafety(false);
+    if (tags[recv_reg] != .array) return false;
+    const arr = ptrFromRaw(vals[recv_reg]) orelse return false;
+    const idx_u: u32 = @bitCast(rI32(vals, idx_reg));
+    if (arr.isCompact() or arr.kind != .array_backing or idx_u >= arr.aux_u32) return false;
+    const cached = array_ics[ic_idx];
+    if (arr.aux_u64 != cached) return false;
+    const vt = tags[val_reg];
+    const idx: usize = idx_u;
+    const bp = arr.bytes.ptr;
+    if (cached == 6 or cached == 7) {
+        if (vt != .i32 and vt != .u32) return false;
+        std.mem.writeInt(u32, (bp + idx * 4)[0..4], @truncate(vals[val_reg]), .little);
+        return true;
+    }
+    if (cached == 11) {
+        if (vt != .f64) return false;
+        const raw = vals[val_reg];
+        const d: f64 = @bitCast(raw);
+        std.mem.writeInt(u64, (bp + idx * 8)[0..8], if (d != d) types.CANON_NAN_F64 else raw, .little);
+        return true;
+    }
+    if (cached == 8) {
+        if (vt != .f32) return false;
+        const raw32: u32 = @truncate(vals[val_reg]);
+        const f: f32 = @bitCast(raw32);
+        std.mem.writeInt(u32, (bp + idx * 4)[0..4], if (f != f) types.CANON_NAN_F32 else raw32, .little);
+        return true;
+    }
+    if (cached == 12) {
+        if (vt != .@"null" and !(vt == .ref and vals[val_reg] != 0)) return false;
+        const child = if (vt == .ref) ptrFromRaw(vals[val_reg]) else null;
+        if (!canWriteEdgeLeaf(gc, arr, idx, child)) return false;
+        arr.edges.ptr[idx] = child;
+        return true;
+    }
+    if (cached == 3) {
+        if (vt != .bool) return false;
+        bp[idx] = if (vals[val_reg] != 0) 1 else 0;
+        return true;
+    }
+    if (cached == 1 or cached == 2) {
+        if (vt != .u32 and vt != .i32) return false;
+        bp[idx] = @truncate(vals[val_reg]);
+        return true;
+    }
+    return false;
+}
+
+/// Tight L1i-friendly leaf for `Op.array_push` (`6, 7, 11, 12` only; `0/8` bail cold).
+pub inline fn execArrayPushTypedLeaf(gc: *gc_mod.GenGc, vals: [*]u64, tags: [*]ValTag, ins: Inst8) bool {
+    @setRuntimeSafety(false);
+    if (tags[ins.a] != .array) return false;
+    const arr = ptrFromRaw(vals[ins.a]) orelse return false;
+    if (arr.isCompact() or arr.kind != .array_backing or arr.aux_u32_2 != 0) return false;
+    const len: usize = arr.aux_u32;
+    const vt = tags[ins.b];
+    const raw = vals[ins.b];
+    const k = arr.aux_u64;
+    if (k == 6 or k == 7) {
+        if ((len + 1) * 4 > arr.bytes.len or (vt != .i32 and vt != .u32)) return false;
+        std.mem.writeInt(u32, (arr.bytes.ptr + len * 4)[0..4], @truncate(raw), .little);
+    } else if (k == 11) {
+        if ((len + 1) * 8 > arr.bytes.len or vt != .f64) return false;
+        const d: f64 = @bitCast(raw);
+        std.mem.writeInt(u64, (arr.bytes.ptr + len * 8)[0..8], if (d != d) types.CANON_NAN_F64 else raw, .little);
+    } else if (k == 12) {
+        if (len >= arr.edges.len or !(vt == .@"null" or (vt == .ref and raw != 0))) return false;
+        const child = if (vt == .ref) ptrFromRaw(raw) else null;
+        if (!canWriteEdgeLeaf(gc, arr, len, child)) return false;
+        arr.edges.ptr[len] = child;
+    } else return false;
+    const new_len: u32 = @intCast(len + 1);
+    arr.aux_u32 = new_len;
+    writeDyn(vals, tags, ins.dst, .u32, new_len);
+    return true;
 }
 
 /// Zero-call leaf fast path for `Op.array_push` when spare backing capacity is available.
@@ -1591,7 +1860,7 @@ pub inline fn execMacroArithF64Fast(vals: [*]u64, tags: [*]ValTag, ins: Predecod
     if ((ins.extra & regtypes.MACRO_EXTRA_STATIC_DST) != 0) vals[ins.dst] = bits else writeDyn(vals, tags, ins.dst, .f64, bits);
 }
 
-pub inline fn execMacroVecMathFast(vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) bool {
+pub fn execMacroVecMathFast(vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) bool {
     @setFloatMode(.strict);
     const sub: bc.MacroVecMath = @enumFromInt(bc.unpackMacroSub(ins.imm32));
     switch (sub) {
@@ -1669,7 +1938,7 @@ inline fn readObjScalarFast(mod: *const bc.VerifiedModule, obj: *gc_mod.GcObject
     return .{ .tag = tag, .payload = sp[1 + 2 * fidx + 1] };
 }
 
-pub inline fn execMacroFieldIcFast(self: *VmInstance, mod: *const bc.VerifiedModule, vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) bool {
+pub fn execMacroFieldIcFast(self: *VmInstance, mod: *const bc.VerifiedModule, vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) bool {
     @setRuntimeSafety(false);
     if (!isManagedRefTagFast(tags[ins.a])) return false;
     const obj = ptrFromRaw(vals[ins.a]) orelse return false;
@@ -2119,6 +2388,63 @@ pub inline fn storeSuperArith2SS(vals: [*]u64, ins: PredecodedInst) void {
     }
 }
 
+pub inline fn execScratchSpanSetExtraMru(fs: *dispatch_fast.LoopFrameState, vals: [*]u64, tags: [*]ValTag, s16: PredecodedInst) bool {
+    @setRuntimeSafety(false);
+    const values = rt_mod.values;
+    if (s16.extra == super_mod.SCRATCH_SET_EXTRA_IMM_INT) {
+        if (tags[s16.a] != .scratch_span) return false;
+        const itag = tags[s16.b];
+        if (itag != .i32 and itag != .u32) return false;
+        const idx_i = rI32(vals, s16.b);
+        if (itag == .i32 and idx_i < 0) return false;
+        const idx: u32 = @bitCast(idx_i);
+        const view = resolveScratchMruOrCache(fs, vals[s16.a]) orelse return false;
+        if (view.is_mut == 0 or idx >= view.len) return false;
+        const i: usize = idx;
+        const raw32: u32 = @bitCast(s16.imm32);
+        switch (view.elem_kind) {
+            values.SCRATCH_ELEM_U8, values.SCRATCH_ELEM_I8 => { view.ptr[i] = @truncate(raw32); return true; },
+            values.SCRATCH_ELEM_I32, values.SCRATCH_ELEM_U32 => { std.mem.writeInt(u32, (view.ptr + i * 4)[0..4], raw32, .little); return true; },
+            values.SCRATCH_ELEM_I16, values.SCRATCH_ELEM_U16 => { std.mem.writeInt(u16, (view.ptr + i * 2)[0..2], @truncate(raw32), .little); return true; },
+            else => return false,
+        }
+    }
+    if (s16.extra == super_mod.SCRATCH_SET_EXTRA_COPY_SPAN) {
+        const src_span_reg = s16.dst;
+        const src_idx_reg: u16 = @intCast(s16.imm32);
+        if (tags[src_span_reg] != .scratch_span or tags[s16.a] != .scratch_span) return false;
+        const sitag = tags[src_idx_reg];
+        const ditag = tags[s16.b];
+        if ((sitag != .i32 and sitag != .u32) or (ditag != .i32 and ditag != .u32)) return false;
+        const sidx_i = rI32(vals, src_idx_reg);
+        const didx_i = rI32(vals, s16.b);
+        if ((sitag == .i32 and sidx_i < 0) or (ditag == .i32 and didx_i < 0)) return false;
+        const sidx: u32 = @bitCast(sidx_i);
+        const didx: u32 = @bitCast(didx_i);
+        const sh = vals[src_span_reg];
+        const dh = vals[s16.a];
+        const sview = resolveScratchMruOrCache(fs, sh) orelse return false;
+        if (sidx >= sview.len) return false;
+        const dview = if (dh == sh) sview else (resolveScratchMruOrCache(fs, dh) orelse return false);
+        if (dview.is_mut == 0 or didx >= dview.len or sview.elem_kind != dview.elem_kind) return false;
+        const si: usize = sidx;
+        const di: usize = didx;
+        switch (dview.elem_kind) {
+            values.SCRATCH_ELEM_I32, values.SCRATCH_ELEM_U32, values.SCRATCH_ELEM_F32 => {
+                std.mem.writeInt(u32, (dview.ptr + di * 4)[0..4], std.mem.readInt(u32, (sview.ptr + si * 4)[0..4], .little), .little);
+                return true;
+            },
+            values.SCRATCH_ELEM_U8, values.SCRATCH_ELEM_I8, values.SCRATCH_ELEM_BOOL => { dview.ptr[di] = sview.ptr[si]; return true; },
+            values.SCRATCH_ELEM_F64, values.SCRATCH_ELEM_I64, values.SCRATCH_ELEM_U64, values.SCRATCH_ELEM_ISIZE, values.SCRATCH_ELEM_USIZE => {
+                std.mem.writeInt(u64, (dview.ptr + di * 8)[0..8], std.mem.readInt(u64, (sview.ptr + si * 8)[0..8], .little), .little);
+                return true;
+            },
+            else => return false,
+        }
+    }
+    return false;
+}
+
 pub fn execSuperArith2Dyn(vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) void {
     const ak0: ArithKind = @enumFromInt(@as(u8, @truncate(ins.extra & 0xF)));
     const ak1: ArithKind = @enumFromInt(@as(u8, @truncate((ins.extra >> 4) & 0xF)));
@@ -2144,7 +2470,7 @@ pub fn execSuperArith2Dyn(vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) vo
     }
 }
 
-pub inline fn execSuperLocalArithMovLeaf(vals: [*]u64, tags: [*]ValTag, s16: PredecodedInst) bool {
+pub fn execSuperLocalArithMovLeaf(vals: [*]u64, tags: [*]ValTag, s16: PredecodedInst) bool {
     @setFloatMode(.strict);
     const chk_u32 = (s16.extra & super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT) != 0;
     const int_tag: ValTag = if ((s16.extra & (super_mod.SUPER_ARITH_EXTRA_U32_OUT | super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT)) != 0) .u32 else .i32;
@@ -2931,12 +3257,14 @@ pub inline fn popCalleeFrame(
     mask: *const RefBitSet,
     is_pure: bool,
 ) VmCallFrame {
-    const popped_af = self.reg_file.frames.pop().?;
-    if (popped_af.inline_mask_idx != 0xFFFF) self.reg_file.popInlineMask(popped_af.inline_mask_idx);
     self.call_frames.sp -= 1;
     const cf = self.call_frames.frames[self.call_frames.sp];
-    if (cf.was_overlapped and !is_pure) {
-        VmRegFile.clearFrameRefsOnExit(.{ .scalars = vals, .tags = tags, .len = reg_count, .may_hold_ref = mask, .is_pure_scalar = false });
+    if (cf.pushed_active_frame) {
+        const popped_af = self.reg_file.frames.pop().?;
+        if (popped_af.inline_mask_idx != 0xFFFF) self.reg_file.popInlineMask(popped_af.inline_mask_idx);
+        if (cf.was_overlapped and !is_pure) {
+            VmRegFile.clearFrameRefsOnExit(.{ .scalars = vals, .tags = tags, .len = reg_count, .may_hold_ref = mask, .is_pure_scalar = false });
+        }
     }
     self.reg_file.sp = cf.callee_sp_restore;
     if (self.active_byte_views.items.len > cf.callee_byte_view_mark) self.releaseFrameByteViews(cf.callee_byte_view_mark);
@@ -3234,24 +3562,32 @@ pub const ColdStateOutcome = union(enum) {
 };
 
 pub inline fn syncCalleeFramePointers(self: *VmInstance, fstate: *dispatch_fast.LoopFrameState, cf: VmCallFrame) void {
+    const same_fn = (cf.caller_fn_idx == fstate.cur_fn_idx and cf.caller_mod == fstate.cur_mod);
     if (cf.caller_mod != fstate.cur_mod) {
         fstate.cur_mod = cf.caller_mod;
         fstate.const_f64 = fstate.cur_mod.const_pool_f64.ptr;
     }
-    fstate.cur_func = cf.caller_func;
-    fstate.cur_fn_idx = cf.caller_fn_idx;
-    fstate.ops_base = cf.caller_func.predecoded.inst8_stream.ptr;
-    fstate.side16_base = cf.caller_func.predecoded.fused_stream.ptr;
-    fstate.array_ics = cf.caller_func.predecoded.array_ics.ptr;
-    fstate.blocks = cf.caller_func.predecoded.fused_blocks.ptr;
+    if (!same_fn) {
+        fstate.cur_func = cf.caller_func;
+        fstate.cur_fn_idx = cf.caller_fn_idx;
+        fstate.ops_base = cf.caller_func.predecoded.inst8_stream.ptr;
+        fstate.side16_base = cf.caller_func.predecoded.fused_stream.ptr;
+        fstate.array_ics = cf.caller_func.predecoded.array_ics.ptr;
+        fstate.blocks = cf.caller_func.predecoded.fused_blocks.ptr;
+        fstate.cur_reg_count = cf.caller_reg_count;
+    }
     fstate.cur_base_sp = cf.caller_base_sp;
     fstate.cur_frame_idx = cf.caller_frame_idx;
-    fstate.cur_reg_count = cf.caller_reg_count;
     fstate.scalars = cf.caller_scalars;
     fstate.tags = cf.caller_tags;
-    const caller_af = &self.reg_file.frames.items[fstate.cur_frame_idx];
-    fstate.cur_mask = self.reg_file.maskPtrFor(caller_af);
-    fstate.cur_pure = caller_af.is_pure_scalar_frame;
+    if (cf.caller_frame_idx == call_frames_mod.NO_ACTIVE_FRAME) {
+        fstate.cur_mask = &cf.caller_func.predecoded.may_hold_ref;
+        fstate.cur_pure = true;
+    } else {
+        const caller_af = &self.reg_file.frames.items[fstate.cur_frame_idx];
+        fstate.cur_mask = self.reg_file.maskPtrFor(caller_af);
+        fstate.cur_pure = caller_af.is_pure_scalar_frame;
+    }
 }
 
 pub noinline fn handleStateUnwindCold(
@@ -3314,9 +3650,14 @@ pub noinline fn handleStateDeoptCold(
     phys_ops_ptr.* = self.phys_ops;
     fuel_rem_ptr.* = self.fuel;
     fstate.fuel_snap = self.fuel;
-    const af = &self.reg_file.frames.items[fstate.cur_frame_idx];
-    fstate.cur_mask = self.reg_file.maskPtrFor(af);
-    fstate.cur_pure = af.is_pure_scalar_frame;
+    if (fstate.cur_frame_idx == call_frames_mod.NO_ACTIVE_FRAME) {
+        fstate.cur_mask = &fstate.cur_func.predecoded.may_hold_ref;
+        fstate.cur_pure = true;
+    } else {
+        const af = &self.reg_file.frames.items[fstate.cur_frame_idx];
+        fstate.cur_mask = self.reg_file.maskPtrFor(af);
+        fstate.cur_pure = af.is_pure_scalar_frame;
+    }
     if (self.failed) {
         call_frames_mod.unwindAllInLoopFrames(self, fstate.entry_cf_sp, fstate.entry_cs_len, fstate.cur_frame_idx, fstate.scalars, fstate.tags, fstate.cur_reg_count, fstate.cur_pure);
         fstate.entry_fctx.frame.may_hold_ref = self.reg_file.maskPtrAt(fstate.entry_fctx.frame_idx);
@@ -3370,9 +3711,14 @@ pub noinline fn handleStateSlowOpCold(
     );
     fuel_rem_ptr.* = self.fuel;
     fstate.fuel_snap = self.fuel;
-    const af = &self.reg_file.frames.items[fstate.cur_frame_idx];
-    fstate.cur_mask = self.reg_file.maskPtrFor(af);
-    fstate.cur_pure = af.is_pure_scalar_frame;
+    if (fstate.cur_frame_idx == call_frames_mod.NO_ACTIVE_FRAME) {
+        fstate.cur_mask = &fstate.cur_func.predecoded.may_hold_ref;
+        fstate.cur_pure = true;
+    } else {
+        const af = &self.reg_file.frames.items[fstate.cur_frame_idx];
+        fstate.cur_mask = self.reg_file.maskPtrFor(af);
+        fstate.cur_pure = af.is_pure_scalar_frame;
+    }
     if (self.failed) {
         call_frames_mod.unwindAllInLoopFrames(self, fstate.entry_cf_sp, fstate.entry_cs_len, fstate.cur_frame_idx, fstate.scalars, fstate.tags, fstate.cur_reg_count, fstate.cur_pure);
         return .{ .exit = TypedVal.undef() };
