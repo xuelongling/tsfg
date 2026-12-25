@@ -485,6 +485,7 @@ struct FnCompiler {
   uint32_t lastDebugCol = 0;
   std::vector<std::map<std::string, uint16_t>> scopes;
   std::map<std::string, std::string> localTypes;
+  std::set<std::string> dynInitLocals;
   std::vector<std::vector<uint16_t>> spanScopes;
   std::vector<std::vector<uint16_t>> tryOwnedSpansStack;
   std::vector<std::vector<uint16_t>> byteViewScopes;
@@ -519,10 +520,12 @@ struct FnCompiler {
   uint16_t allocScalarReg();
   uint16_t allocRefReg();
   uint16_t allocTypedReg(llvm::StringRef ty);
+  uint16_t allocDynReg(llvm::StringRef ty);
   uint16_t allocContig(uint16_t count);
   void rewindTempRegs(uint16_t mark);
   void recordEmitRegBank(uint8_t op, uint16_t dst, uint16_t a);
   static bool isPureScalarHirType(llvm::StringRef ty, const HirProgram &prog);
+  static bool isExprDynInPredecode(const HirExpr *e);
   static bool opMayProduceManagedRef(uint8_t op);
   uint64_t computeAccurateRefRegMask() const;
   size_t emit(uint8_t op, uint16_t dst, uint16_t a, uint16_t b, int32_t imm32, const HirSpan &sp);

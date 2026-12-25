@@ -17,36 +17,10 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
   }
   uint16_t dst = preferredDst;
   if (dst == 0xFFFF) {
-    // Ops whose runtime bytecode result is untyped/dynamic in VM predecode (`call_*`,
-    // `field_get`, `array_get`, `scratch_span_get`, `math_*`, `map_get`, `array_pop`)
-    // must not pool into static scalar slots under reg 192.
-    const bool isDynInPredecode =
-        e && (e->kind == "call" || e->kind == "method_call" ||
-              e->kind == "call_indirect" || e->kind == "opt_call" ||
-              ((e->kind == "prop_get" || e->kind == "opt_prop") && e->name != "length") ||
-              e->kind == "elem_get" || e->kind == "opt_elem" ||
-              e->kind == "math_op" ||
-              (e->kind == "map_op" && e->op == "get") ||
-              (e->kind == "arr_op" && e->op == "pop"));
-    if (isDynInPredecode && nextReg < 192) {
-      const bool pureScalar = isPureScalarHirType(e->type, mc.prog);
-      const uint8_t badBank = pureScalar ? 2 : 1;
-      for (uint16_t r = nextReg; r < 192; ++r) {
-        if (regBankUsed[r] == badBank) continue;
-        if (regTypeTag[r] == 0 || regTypeTag[r] == 10) {
-          dst = r;
-          nextReg = static_cast<uint16_t>(r + 1);
-          if (nextReg > maxReg) maxReg = nextReg;
-          if (pureScalar) { if (regBankUsed[r] == 0) regBankUsed[r] = 1; }
-          else regBankUsed[r] = 2;
-          regTypeTag[r] = 10;
-          break;
-        }
-      }
-      if (dst == 0xFFFF) {
-        dst = pureScalar ? allocScalarReg() : allocRefReg();
-        if (dst < 512) regTypeTag[dst] = 10;
-      }
+    // Ops whose runtime bytecode result is untyped/dynamic in VM predecode must not
+    // pool into static scalar slots under reg 192.
+    if (isExprDynInPredecode(e)) {
+      dst = allocDynReg(e->type);
     } else {
       const bool useTyped = e && !e->type.empty() && e->type != "any" && e->type != "unknown" &&
                             e->kind != "undef" && e->kind != "null";
@@ -244,18 +218,24 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
     return dst;
   }
   if (e->kind == "nullish") {
-    uint16_t l = compileExpr(e->left.get(), dst);
-    if (l != dst) emit(OP_MOV, dst, l, 0, 0, sp);
+    const bool i32Nullish =
+        (e->type == "i32" || e->type == "u32") && e->left && isExprDynInPredecode(e->left.get()) &&
+        stripNullish(e->left->type) == e->type && e->right && e->right->kind == "int_lit" &&
+        e->right->type == e->type;
+    uint16_t l = i32Nullish ? compileExpr(e->left.get()) : compileExpr(e->left.get(), dst);
+    if (!i32Nullish && l != dst) emit(OP_MOV, dst, l, 0, 0, sp);
+    uint16_t chkReg = i32Nullish ? l : dst;
     uint16_t uReg = allocReg();
     uint16_t nReg = allocReg();
-    uint16_t isU = allocReg();
-    uint16_t isN = allocReg();
+    uint16_t isU = allocTypedReg("bool");
+    uint16_t isN = allocTypedReg("bool");
     emit(OP_CONST_UNDEF, uReg, 0, 0, 0, sp);
-    emit(OP_STRICT_EQ, isU, dst, uReg, 0, sp);
+    emit(OP_STRICT_EQ, isU, chkReg, uReg, 0, sp);
     size_t brEvalRhs1 = emit(OP_COND_BR, 0, isU, 0, 0, sp);
     emit(OP_CONST_NULL, nReg, 0, 0, 0, sp);
-    emit(OP_STRICT_EQ, isN, dst, nReg, 0, sp);
+    emit(OP_STRICT_EQ, isN, chkReg, nReg, 0, sp);
     size_t brEvalRhs2 = emit(OP_COND_BR, 0, isN, 0, 0, sp);
+    if (i32Nullish) emit(OP_INT_WRAP, dst, l, 0, (e->type == "i32") ? 32 : -32, sp);
     size_t brDone = emit(OP_BR, 0, 0, 0, 0, sp);
     uint32_t rhsPc = curPc();
     patchJump(brEvalRhs1, rhsPc);
@@ -270,12 +250,20 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
     uint16_t notC = allocTypedReg("bool");
     emit(OP_BOOL_NOT, notC, c, 0, 0, sp);
     size_t brElse = emit(OP_COND_BR, 0, notC, 0, 0, sp);
-    uint16_t tv = compileExpr(e->thenExpr.get(), dst);
-    if (tv != dst) emit(OP_MOV, dst, tv, 0, 0, sp);
+    const bool i32Tern = (e->type == "i32" || e->type == "u32");
+    const bool dynT = i32Tern && isExprDynInPredecode(e->thenExpr.get()) && e->thenExpr->type == e->type;
+    const bool dynE = i32Tern && isExprDynInPredecode(e->elseExpr.get()) && e->elseExpr->type == e->type;
+    const bool mixIntLit = (dynT && e->elseExpr && e->elseExpr->kind == "int_lit" && e->elseExpr->type == e->type) ||
+                           (dynE && e->thenExpr && e->thenExpr->kind == "int_lit" && e->thenExpr->type == e->type);
+    const int32_t wrapImm = (e->type == "i32") ? 32 : -32;
+    uint16_t tv = (mixIntLit && dynT) ? compileExpr(e->thenExpr.get()) : compileExpr(e->thenExpr.get(), dst);
+    if (mixIntLit && dynT) emit(OP_INT_WRAP, dst, tv, 0, wrapImm, sp);
+    else if (tv != dst) emit(OP_MOV, dst, tv, 0, 0, sp);
     size_t brEnd = emit(OP_BR, 0, 0, 0, 0, sp);
     patchJump(brElse, curPc());
-    uint16_t ev = compileExpr(e->elseExpr.get(), dst);
-    if (ev != dst) emit(OP_MOV, dst, ev, 0, 0, sp);
+    uint16_t ev = (mixIntLit && dynE) ? compileExpr(e->elseExpr.get()) : compileExpr(e->elseExpr.get(), dst);
+    if (mixIntLit && dynE) emit(OP_INT_WRAP, dst, ev, 0, wrapImm, sp);
+    else if (ev != dst) emit(OP_MOV, dst, ev, 0, 0, sp);
     patchJump(brEnd, curPc());
     return dst;
   }
@@ -287,7 +275,30 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
       }
       uint16_t r = compileExpr(e->right.get());
       pendingArrayLitTargetType = savedArrHint;
-      emitValueCloneIfNeeded(dst, r, e->type, e->right.get(), sp);
+      bool emittedTyped = false;
+      if (e->left && e->left->kind == "local" && e->right) {
+        auto lit = localTypes.find(e->left->name);
+        if (lit != localTypes.end()) {
+          llvm::StringRef lt = lit->second;
+          const bool dynRhs = isExprDynInPredecode(e->right.get()) ||
+                              (e->right->kind == "local" && dynInitLocals.count(e->right->name) != 0) ||
+                              (e->right->kind == "binary" &&
+                               (e->right->op == "&&" || e->right->op == "||") &&
+                               (isExprDynInPredecode(e->right->left.get()) ||
+                                isExprDynInPredecode(e->right->right.get())));
+          if (dynRhs && (lt == "i32" || lt == "u32") && e->right->type == lt) {
+            emit(OP_INT_WRAP, dst, r, 0, (lt == "i32") ? 32 : -32, sp);
+            emittedTyped = true;
+          } else if (dynRhs && (lt == "bool" || lt == "boolean") &&
+                     (e->right->type == "bool" || e->right->type == "boolean")) {
+            uint16_t nb = allocTypedReg("bool");
+            emit(OP_BOOL_NOT, nb, r, 0, 0, sp);
+            emit(OP_BOOL_NOT, dst, nb, 0, 0, sp);
+            emittedTyped = true;
+          }
+        }
+      }
+      if (!emittedTyped) emitValueCloneIfNeeded(dst, r, e->type, e->right.get(), sp);
       emitStoreToLValue(e->left.get(), dst, sp);
       return dst;
     }

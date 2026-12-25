@@ -628,7 +628,23 @@ static bool runPassDeadMovAndCleanup(RawFn &fn) {
       }
     }
 
-    // 3. Fold `OP_BOOL_NOT + OP_BOOL_NOT + OP_COND_BR` -> `OP_COND_BR`.
+    // 3a. Fold `OP_BOOL_NOT + OP_BOOL_NOT + OP_BOOL_NOT` -> single `OP_BOOL_NOT` (exact for all JS values).
+    if (o0.op == OP_BOOL_NOT && pc + 3 <= n && !isTarget[pc + 1] && !isTarget[pc + 2] &&
+        fn.ops[pc + 1].op == OP_BOOL_NOT && fn.ops[pc + 1].a == o0.dst &&
+        fn.ops[pc + 2].op == OP_BOOL_NOT && fn.ops[pc + 2].a == fn.ops[pc + 1].dst) {
+      const uint16_t d0 = o0.dst, d1 = fn.ops[pc + 1].dst, d2 = fn.ops[pc + 2].dst;
+      if ((d0 == d2 || isRegDeadAfter(fn.ops, fn.handlers, pc + 3, d0)) &&
+          (d1 == d2 || isRegDeadAfter(fn.ops, fn.handlers, pc + 3, d1))) {
+        RawOp merged = fn.ops[pc + 2];
+        merged.a = o0.a;
+        emitFusedOp(out, oldToNew, pc, 3, merged);
+        changed = true;
+        pc += 3;
+        continue;
+      }
+    }
+
+    // 3b. Fold `OP_BOOL_NOT + OP_BOOL_NOT + OP_COND_BR` -> `OP_COND_BR`.
     if (o0.op == OP_BOOL_NOT && pc + 3 <= n && !isTarget[pc + 1] && !isTarget[pc + 2] &&
         fn.ops[pc + 1].op == OP_BOOL_NOT && fn.ops[pc + 1].a == o0.dst &&
         fn.ops[pc + 2].op == OP_COND_BR && fn.ops[pc + 2].a == fn.ops[pc + 1].dst) {
@@ -1119,11 +1135,12 @@ bool tryInlineMicroLeafCtor(FnCompiler &fc, const HirExpr *e, const HirTypeDecl 
 
   auto savedScopes = std::move(fc.scopes);
   auto savedLocalTypes = std::move(fc.localTypes);
+  auto savedDynInit = std::move(fc.dynInitLocals);
   auto savedEcs = std::move(fc.ecsBindings);
   uint16_t savedThis = fc.thisReg, savedDbgFile = fc.lastDebugFileId;
   uint32_t savedDbgLine = fc.lastDebugLine, savedDbgCol = fc.lastDebugCol;
   fc.scopes.clear(); fc.scopes.emplace_back();
-  fc.localTypes.clear(); fc.ecsBindings.clear();
+  fc.localTypes.clear(); fc.dynInitLocals.clear(); fc.ecsBindings.clear();
   std::string thisTy = (thisOff == 1) ? ctorFn.params[0].type : td->id;
   fc.thisReg = objDst;
   fc.defineLocal("this", objDst, thisTy);
@@ -1143,6 +1160,7 @@ bool tryInlineMicroLeafCtor(FnCompiler &fc, const HirExpr *e, const HirTypeDecl 
   const bool endedWithRetBr = !retPatches.empty() && retPatches.back() + 1 == fc.out.ops.size();
 
   fc.scopes = std::move(savedScopes); fc.localTypes = std::move(savedLocalTypes);
+  fc.dynInitLocals = std::move(savedDynInit);
   fc.ecsBindings = std::move(savedEcs); fc.thisReg = savedThis;
   fc.lastDebugFileId = savedDbgFile; fc.lastDebugLine = savedDbgLine; fc.lastDebugCol = savedDbgCol;
   if (needGuard) {
@@ -1209,11 +1227,12 @@ bool tryInlineMicroLeafCall(FnCompiler &fc, const HirExpr *e, const HirFunction 
 
   auto savedScopes = std::move(fc.scopes);
   auto savedLocalTypes = std::move(fc.localTypes);
+  auto savedDynInit = std::move(fc.dynInitLocals);
   auto savedEcs = std::move(fc.ecsBindings);
   uint16_t savedThis = fc.thisReg, savedDbgFile = fc.lastDebugFileId;
   uint32_t savedDbgLine = fc.lastDebugLine, savedDbgCol = fc.lastDebugCol;
   fc.scopes.clear(); fc.scopes.emplace_back();
-  fc.localTypes.clear(); fc.ecsBindings.clear(); fc.thisReg = 0xFFFF;
+  fc.localTypes.clear(); fc.dynInitLocals.clear(); fc.ecsBindings.clear(); fc.thisReg = 0xFFFF;
   if (isMethod) {
     std::string thisTy = (thisOff == 1)
                              ? calleeFn.params[0].type
@@ -1241,6 +1260,7 @@ bool tryInlineMicroLeafCall(FnCompiler &fc, const HirExpr *e, const HirFunction 
   if (!endedWithRetBr) fc.emit(OP_CONST_UNDEF, dst, 0, 0, 0, callSpan);
 
   fc.scopes = std::move(savedScopes); fc.localTypes = std::move(savedLocalTypes);
+  fc.dynInitLocals = std::move(savedDynInit);
   fc.ecsBindings = std::move(savedEcs); fc.thisReg = savedThis;
   fc.lastDebugFileId = savedDbgFile; fc.lastDebugLine = savedDbgLine; fc.lastDebugCol = savedDbgCol;
   if (needGuard) {
@@ -2029,6 +2049,235 @@ static bool runPassNarrowParamTernaryMov(RawFn &fn, const HirFunction &hirFn) {
   return changed;
 }
 
+static bool runPassBasicBlockFieldGetCse(RawFn &fn) {
+  const size_t n = fn.ops.size();
+  if (n < 2) return false;
+  auto isTarget = buildTargetFlags(fn.ops, fn.handlers);
+  struct Entry { uint16_t obj; uint16_t fieldIdx; uint16_t reg; };
+  std::vector<Entry> cache;
+  cache.reserve(8);
+  auto invReg = [&](uint16_t r) {
+    cache.erase(std::remove_if(cache.begin(), cache.end(),
+                               [r](const Entry &e) { return e.obj == r || e.reg == r; }),
+                cache.end());
+  };
+  auto invField = [&](uint16_t fIdx) {
+    cache.erase(std::remove_if(cache.begin(), cache.end(),
+                               [fIdx](const Entry &e) { return e.fieldIdx == fIdx; }),
+                cache.end());
+  };
+  bool changed = false;
+  for (size_t pc = 0; pc < n; ++pc) {
+    if (isTarget[pc]) cache.clear();
+    RawOp &ins = fn.ops[pc];
+    if (ins.op == OP_FIELD_GET) {
+      // Preserve adjacent `field_get` inside `array_get .. array_set` swap patterns until VM
+      // predecode propagates `local_arr_kinds` across `field_get` (otherwise Pattern 13 emits
+      // `OP_COLD_SIDECAR` when the array kind is unknown).
+      const bool inArrSwapWindow =
+          (pc > 0 && (fn.ops[pc - 1].op == OP_ARRAY_GET || fn.ops[pc - 1].op == OP_ARRAY_SET)) ||
+          (pc + 1 < n && (fn.ops[pc + 1].op == OP_ARRAY_SET ||
+                          (fn.ops[pc + 1].op == OP_ARRAY_GET && pc + 2 < n &&
+                           fn.ops[pc + 2].op == OP_ARRAY_SET) ||
+                          (fn.ops[pc + 1].op == OP_FIELD_GET && pc + 2 < n &&
+                           fn.ops[pc + 2].op == OP_ARRAY_GET)));
+      uint16_t hit = 0xFFFF;
+      if (!inArrSwapWindow) {
+        for (const auto &e : cache) {
+          if (e.obj == ins.a && e.fieldIdx == ins.b) { hit = e.reg; break; }
+        }
+      }
+      if (hit != 0xFFFF) {
+        if (hit != ins.dst) {
+          ins.op = OP_MOV;
+          ins.a = hit;
+          ins.b = 0;
+          ins.imm32 = 0;
+          changed = true;
+          invReg(ins.dst);
+        }
+        continue;
+      }
+      invReg(ins.dst);
+      cache.push_back({ins.a, ins.b, ins.dst});
+      continue;
+    }
+    if (ins.op == OP_FIELD_SET) {
+      invField(ins.b);
+      continue;
+    }
+    if (isBlockTerminator(ins.op) || opCanThrow(ins.op) || ins.op == OP_CLONE_OBJ ||
+        ins.op == OP_ECS_COL_SET || ins.op == OP_MACRO_FIELD_IC ||
+        ins.op == OP_MACRO_SOA_ECS || ins.op == OP_MACRO_VEC_MATH) {
+      cache.clear();
+      continue;
+    }
+    if (ins.op == OP_MACRO_BRANCH_LOOP &&
+        unpackMacroSub(ins.imm32) == MACRO_FUEL_INC_LT_BR_I32) {
+      invReg(ins.a);
+    } else if (opKillsRegOnNormalFlow(ins, ins.dst)) {
+      invReg(ins.dst);
+    }
+  }
+  return changed;
+}
+
+static bool compactUnusedHighRegs(RawFn &fn) {
+  if (fn.regCount <= 220 || fn.regCount <= fn.paramCount || fn.ops.empty()) return false;
+  const uint16_t R = std::min<uint16_t>(fn.regCount, 512);
+  std::array<uint8_t, 512> used{}, pinned{};
+  for (uint16_t r = 0; r < fn.paramCount && r < 512; ++r) { used[r] = 1; pinned[r] = 1; }
+  for (const auto &ins : fn.ops) {
+    RegReadKind k = classifyOpRegReads(ins.op);
+    if (k == RR_CONSERVATIVE) return false;
+    if (ins.op == OP_MACRO_VEC_MATH) {
+      for (uint16_t j = 0; j < 3 && ins.dst + j < 512; ++j) { used[ins.dst + j] = 1; pinned[ins.dst + j] = 1; }
+      continue;
+    }
+    if (isVcolOpcode(ins.op) || ins.op == OP_GUARD_FN_ID || ins.op == OP_GUARD_SHAPE ||
+        ins.op == OP_MAKE_CLOSURE || ins.op == OP_ENV_NEW) {
+      if (ins.dst < 512 && opKillsRegOnNormalFlow(ins, ins.dst)) { used[ins.dst] = 1; pinned[ins.dst] = 1; }
+      if (ins.a < 512 && ins.a != 0xFFFF) { used[ins.a] = 1; pinned[ins.a] = 1; }
+      if (ins.b < 512 && ins.b != 0xFFFF) { used[ins.b] = 1; pinned[ins.b] = 1; }
+      continue;
+    }
+    if (k == RR_RANGE_AB) {
+      if (opKillsRegOnNormalFlow(ins, ins.dst) && ins.dst < 512) used[ins.dst] = 1;
+      for (uint32_t j = 0; j < ins.b; ++j) {
+        if (ins.a + j < 512) { used[ins.a + j] = 1; pinned[ins.a + j] = 1; }
+      }
+      continue;
+    }
+    if (k == RR_RANGE_AB1) {
+      if (opKillsRegOnNormalFlow(ins, ins.dst) && ins.dst < 512) used[ins.dst] = 1;
+      for (uint32_t j = 0; j <= ins.b; ++j) {
+        if (ins.a + j < 512) { used[ins.a + j] = 1; pinned[ins.a + j] = 1; }
+      }
+      continue;
+    }
+    if (opKillsRegOnNormalFlow(ins, ins.dst) && ins.dst < 512) used[ins.dst] = 1;
+    switch (k) {
+      case RR_A: if (ins.a < 512) used[ins.a] = 1; break;
+      case RR_A_OPT: if (ins.a < 512) used[ins.a] = 1; break;
+      case RR_B_OPT: if (ins.b < 512) used[ins.b] = 1; break;
+      case RR_AB: case RR_A_BOPT:
+        if (ins.a < 512) used[ins.a] = 1;
+        if (ins.b < 512) used[ins.b] = 1;
+        break;
+      case RR_A_DST:
+        if (ins.a < 512) used[ins.a] = 1;
+        if (ins.dst < 512) used[ins.dst] = 1;
+        break;
+      case RR_AB_DST: case RR_AB_DSTOPT:
+        if (ins.a < 512) used[ins.a] = 1;
+        if (ins.b < 512) used[ins.b] = 1;
+        if (ins.dst < 512) used[ins.dst] = 1;
+        break;
+      case RR_AB_IMM:
+        if (ins.a < 512) used[ins.a] = 1;
+        if (ins.b < 512) used[ins.b] = 1;
+        if (ins.imm32 >= 0 && ins.imm32 < 512) used[static_cast<uint16_t>(ins.imm32)] = 1;
+        break;
+      case RR_IMM:
+        if (ins.imm32 >= 0 && ins.imm32 < 512) used[static_cast<uint16_t>(ins.imm32)] = 1;
+        break;
+      case RR_MACRO_I32: {
+        if (ins.a < 512) used[ins.a] = 1;
+        if (ins.b < 512) used[ins.b] = 1;
+        uint8_t sub = unpackMacroSub(ins.imm32);
+        if (sub == MACRO_MADD_I32 || sub == MACRO_MSUB_I32 ||
+            sub == MACRO_SHL_ADD_I32 || sub == MACRO_CLAMP_I32) {
+          uint16_t rc = unpackMacroRegC(ins.imm32);
+          if (rc < 512) used[rc] = 1;
+        }
+        break;
+      }
+      case RR_MACRO_BR:
+        if (ins.a < 512) used[ins.a] = 1;
+        if (unpackMacroSub(ins.imm32) != MACRO_BR_IF_LT_IMM_I32 && ins.b < 512) used[ins.b] = 1;
+        break;
+      default: break;
+    }
+  }
+  std::array<uint16_t, 512> remap{};
+  for (uint16_t r = 0; r < 512; ++r) remap[r] = r;
+  std::vector<uint16_t> freeSlots;
+  for (uint16_t r = fn.paramCount; r < R; ++r) {
+    if (!used[r]) freeSlots.push_back(r);
+  }
+  if (freeSlots.empty()) return false;
+  size_t fi = 0;
+  bool changed = false;
+  for (uint16_t r = R; r-- > fn.paramCount && fi < freeSlots.size();) {
+    if (used[r] && !pinned[r] && freeSlots[fi] < r) {
+      remap[r] = freeSlots[fi++];
+      changed = true;
+    }
+  }
+  if (!changed) return false;
+  for (auto &ins : fn.ops) {
+    if (opKillsRegOnNormalFlow(ins, ins.dst) && ins.dst < 512) ins.dst = remap[ins.dst];
+    RegReadKind k = classifyOpRegReads(ins.op);
+    if (k == RR_RANGE_AB || k == RR_RANGE_AB1 || isVcolOpcode(ins.op) ||
+        ins.op == OP_MACRO_VEC_MATH || ins.op == OP_GUARD_FN_ID ||
+        ins.op == OP_GUARD_SHAPE || ins.op == OP_MAKE_CLOSURE || ins.op == OP_ENV_NEW) {
+      continue;
+    }
+    switch (k) {
+      case RR_A: if (ins.a < 512) ins.a = remap[ins.a]; break;
+      case RR_A_OPT: if (ins.a != 0xFFFF && ins.a < 512) ins.a = remap[ins.a]; break;
+      case RR_B_OPT: if (ins.b != 0xFFFF && ins.b < 512) ins.b = remap[ins.b]; break;
+      case RR_AB:
+        if (ins.a < 512) ins.a = remap[ins.a];
+        if (ins.b < 512) ins.b = remap[ins.b];
+        break;
+      case RR_A_BOPT:
+        if (ins.a < 512) ins.a = remap[ins.a];
+        if (ins.b != 0xFFFF && ins.b < 512) ins.b = remap[ins.b];
+        break;
+      case RR_A_DST:
+        if (ins.a < 512) ins.a = remap[ins.a];
+        if (ins.dst < 512) ins.dst = remap[ins.dst];
+        break;
+      case RR_AB_DST:
+        if (ins.a < 512) ins.a = remap[ins.a];
+        if (ins.b < 512) ins.b = remap[ins.b];
+        if (ins.dst < 512) ins.dst = remap[ins.dst];
+        break;
+      case RR_AB_DSTOPT:
+        if (ins.a < 512) ins.a = remap[ins.a];
+        if (ins.b < 512) ins.b = remap[ins.b];
+        if (ins.dst != 0xFFFF && ins.dst < 512) ins.dst = remap[ins.dst];
+        break;
+      case RR_AB_IMM:
+        if (ins.a < 512) ins.a = remap[ins.a];
+        if (ins.b < 512) ins.b = remap[ins.b];
+        if (ins.imm32 >= 0 && ins.imm32 < 512) ins.imm32 = remap[static_cast<uint16_t>(ins.imm32)];
+        break;
+      case RR_IMM:
+        if (ins.imm32 >= 0 && ins.imm32 < 512) ins.imm32 = remap[static_cast<uint16_t>(ins.imm32)];
+        break;
+      case RR_MACRO_I32: {
+        if (ins.a < 512) ins.a = remap[ins.a];
+        if (ins.b < 512) ins.b = remap[ins.b];
+        uint8_t sub = unpackMacroSub(ins.imm32);
+        if (sub == MACRO_MADD_I32 || sub == MACRO_MSUB_I32 ||
+            sub == MACRO_SHL_ADD_I32 || sub == MACRO_CLAMP_I32) {
+          uint16_t rc = unpackMacroRegC(ins.imm32);
+          if (rc < 512) ins.imm32 = packMacroRegs(sub, remap[rc]);
+        }
+        break;
+      }
+      case RR_MACRO_BR:
+        if (ins.a < 512) ins.a = remap[ins.a];
+        if (unpackMacroSub(ins.imm32) != MACRO_BR_IF_LT_IMM_I32 && ins.b < 512) ins.b = remap[ins.b];
+        break;
+      default: break;
+    }
+  }
+  return true;
+}
+
 void optimizeBytecodeFn(RawFn &fn, const HirFunction &hirFn, const HirProgram &prog, bool isV3) {
   (void)prog;
   if (fn.ops.size() > 2) {
@@ -2037,6 +2286,9 @@ void optimizeBytecodeFn(RawFn &fn, const HirFunction &hirFn, const HirProgram &p
     }
     for (int iter = 0; iter < 4; ++iter) { if (!runPassDeadMovAndCleanup(fn)) break; }
     runPassScalarizeVec2f(fn, hirFn, isV3);
+    if (runPassBasicBlockFieldGetCse(fn)) {
+      for (int iter = 0; iter < 3; ++iter) { if (!runPassDeadMovAndCleanup(fn)) break; }
+    }
     if (runPassBasicBlockCopyProp(fn)) {
       for (int iter = 0; iter < 4; ++iter) { if (!runPassDeadMovAndCleanup(fn)) break; }
     }
@@ -2053,6 +2305,7 @@ void optimizeBytecodeFn(RawFn &fn, const HirFunction &hirFn, const HirProgram &p
       for (int iter = 0; iter < 3; ++iter) { if (!runPassDeadMovAndCleanup(fn)) break; }
     }
     runPassNarrowParamTernaryMov(fn, hirFn);
+    compactUnusedHighRegs(fn);
   }
   shrinkRegCount(fn);
 }

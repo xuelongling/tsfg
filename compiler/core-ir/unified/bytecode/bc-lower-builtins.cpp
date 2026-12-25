@@ -581,8 +581,13 @@ uint16_t FnCompiler::compileMapOpExpr(const HirExpr *e, uint16_t dst, const HirS
   std::pair<size_t, size_t> optBrs{0, 0};
   if (e->optional) optBrs = emitOptNullCheck(recv, sp);
   if (e->op == "size") {
-    emit(OP_MAP_SIZE, dst, recv, 0, 0, sp);
-    if (stripNullish(e->type) == "i32") emit(OP_CONV_SCALAR, dst, dst, 0, 12, sp);
+    if (stripNullish(e->type) == "i32") {
+      uint16_t raw = allocDynReg("u32");
+      emit(OP_MAP_SIZE, raw, recv, 0, 0, sp);
+      emit(OP_CONV_SCALAR, dst, raw, 0, 12, sp);
+    } else {
+      emit(OP_MAP_SIZE, dst, recv, 0, 0, sp);
+    }
   } else if (e->op == "clear") {
     emit(OP_MAP_SIZE, dst, recv, 0, 1, sp);
   } else if (e->op == "entries") {
@@ -654,8 +659,13 @@ uint16_t FnCompiler::compileSetOpExpr(const HirExpr *e, uint16_t dst, const HirS
   std::pair<size_t, size_t> optBrs{0, 0};
   if (e->optional) optBrs = emitOptNullCheck(recv, sp);
   if (e->op == "size") {
-    emit(OP_SET_SIZE, dst, recv, 0, 0, sp);
-    if (stripNullish(e->type) == "i32") emit(OP_CONV_SCALAR, dst, dst, 0, 12, sp);
+    if (stripNullish(e->type) == "i32") {
+      uint16_t raw = allocDynReg("u32");
+      emit(OP_SET_SIZE, raw, recv, 0, 0, sp);
+      emit(OP_CONV_SCALAR, dst, raw, 0, 12, sp);
+    } else {
+      emit(OP_SET_SIZE, dst, recv, 0, 0, sp);
+    }
   } else if (e->op == "clear") {
     emit(OP_SET_SIZE, dst, recv, 0, 1, sp);
   } else if (e->op == "keys" || e->op == "values") {
@@ -705,7 +715,9 @@ uint16_t FnCompiler::compileMathOpExpr(const HirExpr *e, uint16_t dst, const Hir
     }
     int bid = mathBinaryId(e->op);
     if (bid >= 0 && e->args.size() >= 2) {
-      emit(OP_MATH_BINARY, dst, compileExpr(e->args[0].get()), compileExpr(e->args[1].get()), bid, sp);
+      uint16_t a = compileExpr(e->args[0].get());
+      uint16_t b = compileExpr(e->args[1].get());
+      emit(OP_MATH_BINARY, dst, a, b, bid, sp);
       return dst;
     }
   }
