@@ -7,6 +7,7 @@
 #include "unified/coro-verify.h"
 #include "unified/ecs-v3-lower.h"
 #include "unified/hir-opt-sroa.h"
+#include "unified/rollback-verify.h"
 #include "unified/schema-codec-lower.h"
 #include "unified/value-types-lower.h"
 #include "unified-bytecode.h"
@@ -171,6 +172,23 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
       return TSFG_CORE_IR_ERR_VERIFY;
     }
   }
+  if (programHasRollbackSafe(optProg)) {
+    std::vector<HirDiagnostic> rbDiags;
+    if (!verifyRollbackSafety(optProg, effects, rbDiags)) {
+      outRes.errorUtf8 = joinDiags(rbDiags, "[tsfg-rollback-verify] rollback safety verification failed");
+      return TSFG_CORE_IR_ERR_VERIFY;
+    }
+  }
+  bool usedDetMathFixedPrng = false;
+  if ((wantBytecode || wantTmeta || wantAotObj || wantAotEntry) &&
+      programHasDetMathFixedPrng(optProg)) {
+    usedDetMathFixedPrng = true;
+    std::vector<HirDiagnostic> dmDiags;
+    if (!lowerDetMathFixedPrngInProgram(optProg, dmDiags)) {
+      outRes.errorUtf8 = joinDiags(dmDiags, "[tsfg-det-math] deterministic math lowering failed");
+      return TSFG_CORE_IR_ERR_EMIT;
+    }
+  }
   CoroModuleInfo coroInfo;
   if (programHasCoroutines(optProg)) {
     std::vector<HirDiagnostic> coroDiags;
@@ -216,7 +234,7 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
       }
     }
   }
-  if (coroInfo.empty() && valueTypesInfo.empty() && !usedSchemaCodec) {
+  if (coroInfo.empty() && valueTypesInfo.empty() && !usedSchemaCodec && !usedDetMathFixedPrng) {
     HirSroaOptOptions sroaOpts;
     sroaOpts.allowClassMethodInlining = allowClsInline;
     sroaOpts.allowGlobalLoopHoisting = true;

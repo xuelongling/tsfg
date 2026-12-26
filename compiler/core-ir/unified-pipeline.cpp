@@ -7,6 +7,7 @@
 #include "unified/coro-verify.h"
 #include "unified/ecs-v3-lower.h"
 #include "unified/hir-opt-sroa.h"
+#include "unified/rollback-verify.h"
 #include "unified/schema-codec-lower.h"
 #include "unified/value-types-lower.h"
 #include "unified-bytecode.h"
@@ -469,6 +470,36 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
     }
   }
 
+  // 2a-rollback. Transitive `r10-rollback-global-mutation` check on `@rollback_safe` functions/systems.
+  if (programHasRollbackSafe(prog)) {
+    if (!verifyRollbackSafety(prog, effects, verifyDiags)) {
+      for (const auto &d : verifyDiags) {
+        llvm::errs() << "[" << d.code << "] " << d.message;
+        if (!d.span.file.empty()) {
+          llvm::errs() << " (" << d.span.file << ":" << d.span.startLine << ":" << d.span.startCol << ")";
+        }
+        llvm::errs() << '\n';
+      }
+      return 3;
+    }
+  }
+
+  // 2a-math. Lower deterministic math, fixed-point (`fx32`/`fx64`/`Vec2fx`/`Vec3fx`), and PRNG builtins.
+  bool usedDetMathFixedPrng = false;
+  if (emitMode != "abi" && emitMode != "spirv" && programHasDetMathFixedPrng(prog)) {
+    usedDetMathFixedPrng = true;
+    if (!lowerDetMathFixedPrngInProgram(prog, verifyDiags)) {
+      for (const auto &d : verifyDiags) {
+        llvm::errs() << "[" << d.code << "] " << d.message;
+        if (!d.span.file.empty()) {
+          llvm::errs() << " (" << d.span.file << ":" << d.span.startLine << ":" << d.span.startCol << ")";
+        }
+        llvm::errs() << '\n';
+      }
+      return 3;
+    }
+  }
+
   // 2a. Stackless coroutine verification & unified 5-step lowering (only when module uses coroutines).
   CoroModuleInfo coroInfo;
   const bool hasCoros = programHasCoroutines(prog);
@@ -540,7 +571,8 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
   }
 
   // 2b. Run Tier-4 Core-IR Mid-End `HirValueSroaAndFlatArrayPass` on non-SPIRV/ABI non-P0/P1 modes.
-  if (emitMode != "abi" && emitMode != "spirv" && coroInfo.empty() && valueTypesInfo.empty() && !usedSchemaCodec) {
+  if (emitMode != "abi" && emitMode != "spirv" && coroInfo.empty() && valueTypesInfo.empty() &&
+      !usedSchemaCodec && !usedDetMathFixedPrng) {
     HirSroaOptOptions sroaOpts;
     sroaOpts.allowClassMethodInlining = (!useHotCalls && optLevel >= 2);
     sroaOpts.allowGlobalLoopHoisting = true;

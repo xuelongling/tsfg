@@ -12,6 +12,9 @@ pub const array_ops = @import("core/array-ops.zig");
 pub const collection_ops = @import("core/collection-ops.zig");
 pub const vec_math = @import("core/vec-math.zig");
 pub const binary_codec = @import("core/binary-codec.zig");
+pub const det_math = @import("core/det-math.zig");
+pub const fixed_point = @import("core/fixed-point.zig");
+pub const prng = @import("core/prng.zig");
 
 pub const ResourceHandle = values.ResourceHandle;
 pub const GenGc = values.GenGc;
@@ -258,3 +261,9 @@ pub const R06Runtime = struct {
         return self.gc.allocFull(type_id, .value_box, scalar_fields, ref_fields, 0);
     }
 };
+
+test {
+    _ = det_math;
+    _ = fixed_point;
+    _ = prng;
+}
