@@ -60,6 +60,13 @@ void emitInlineFormBTick(const FormBInlineTemplate &tpl,
                          const HirSpan &sp,
                          std::vector<HirStmt> &out);
 
+struct FormASubDelegateInfo {
+  uint16_t stateId = 0;
+  std::string subTickFnId;
+  std::string subRetTy;
+  int32_t resumeVarFieldIdx = -1;
+};
+
 // Synthesize wrap-safe `__coro_tick_<name>(frame, currentTick, input)` for one coroutine.
 HirFunction buildCoroTickWrapper(const HirFunction &fn,
                                  const std::string &stepId,
@@ -70,9 +77,12 @@ HirFunction buildCoroTickWrapper(const HirFunction &fn,
                                  const std::string &rT,
                                  const std::string &stepRetTy,
                                  bool hasSignalMask,
-                                 int32_t signalMaskFieldIdx);
+                                 int32_t signalMaskFieldIdx,
+                                 int32_t subFrameFieldIdx,
+                                 const std::vector<FormASubDelegateInfo> &subDelegates);
 
-// Synthesize `__coro_dyn_step(frame, input, action)` for Form A dynamic receivers.
+// Synthesize `__coro_dyn_step(frame, input, action)` and `__coro_dyn_tick(frame, currentTick, input)`
+// covering all coroutine frame numericTypeIds.
 void buildCoroDynDispatcher(CoroModuleInfo &info,
                             const std::vector<HirTypeDecl> &synthesizedTypes,
                             std::vector<HirFunction> &synthesizedFns);

@@ -309,7 +309,8 @@ pub fn computeTypeRefLayout(tr: TypeRef, structs: []const StructDecl, unions: []
         .bool, .u8, .i8 => .{ .size = 1, .alignment = 1 },
         .u16, .i16 => .{ .size = 2, .alignment = 2 },
         .i32, .u32, .f32 => .{ .size = 4, .alignment = 4 },
-        .i64, .u64, .f64, .handle => .{ .size = 8, .alignment = 8 },
+        .i64, .u64, .f64 => .{ .size = 8, .alignment = 8 },
+        .handle => .{ .size = 8, .alignment = 4 },
         .vec2f => .{ .size = 8, .alignment = 4 },
         .fixed_array => {
             const elem = tr.elem orelse return null;

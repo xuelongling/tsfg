@@ -376,9 +376,6 @@ bool computeCoroLivenessAndLayout(const HirProgram &prog,
           }
         }
       }
-      for (const auto &ce : blk.excChain) {
-        if (ce.catchBlock < numBlocks) succs[bi].push_back(ce.catchBlock);
-      }
       break;
     }
     case CoroTermKind::Return:
@@ -393,12 +390,12 @@ bool computeCoroLivenessAndLayout(const HirProgram &prog,
           }
         }
       }
-      for (const auto &ce : blk.excChain) {
-        if (ce.catchBlock < numBlocks) succs[bi].push_back(ce.catchBlock);
-      }
       break;
     case CoroTermKind::None:
       break;
+    }
+    for (const auto &ce : blk.excChain) {
+      if (ce.catchBlock < numBlocks) succs[bi].push_back(ce.catchBlock);
     }
   }
 
@@ -456,6 +453,15 @@ bool computeCoroLivenessAndLayout(const HirProgram &prog,
           ls.insert(v);
           persistVars.insert(v);
         }
+      }
+    }
+    for (const auto &ce : blk.excChain) {
+      if (ce.catchBlock >= numBlocks) continue;
+      for (const auto &v : liveIn[ce.catchBlock]) {
+        if (v == ce.catchVar) continue;
+        if (!cfg.varTypes.count(v) && !paramNames.count(v)) continue;
+        ls.insert(v);
+        persistVars.insert(v);
       }
     }
   }
@@ -570,9 +576,21 @@ bool computeCoroLivenessAndLayout(const HirProgram &prog,
     case CoroTermKind::Suspend:
       if (!blk.resumeVar.empty() && blk.resumeBlock < numBlocks) {
         for (const auto &v : liveIn[blk.resumeBlock]) addInterfere(blk.resumeVar, v);
+        for (const auto &ce : blk.excChain) {
+          if (ce.catchBlock >= numBlocks) continue;
+          for (const auto &v : liveIn[ce.catchBlock]) {
+            if (v != ce.catchVar) addInterfere(blk.resumeVar, v);
+          }
+        }
         curLive.erase(blk.resumeVar);
       }
       addFinLive();
+      for (const auto &ce : blk.excChain) {
+        if (ce.catchBlock >= numBlocks) continue;
+        for (const auto &v : liveIn[ce.catchBlock]) {
+          if (v != ce.catchVar) curLive.insert(v);
+        }
+      }
       addExprLive(blk.waitExpr.get());
       break;
     case CoroTermKind::CondBr:

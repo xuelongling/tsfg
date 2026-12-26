@@ -141,9 +141,284 @@ bool hasDiagCode(const std::vector<HirDiagnostic> &diags, llvm::StringRef code,
   return false;
 }
 
+bool isEcsV3MethodOp(const HirExpr *e) {
+  if (!e || e->kind != "method_call") return false;
+  return e->op == "lookup_get" || e->op == "lookup_get_or_trap" || e->op == "event_send";
+}
+
+bool exprHasEcsV3Op(const HirExpr *e) {
+  if (!e) return false;
+  if (isEcsV3MethodOp(e)) return true;
+  if (exprHasEcsV3Op(e->left.get()) || exprHasEcsV3Op(e->right.get()) ||
+      exprHasEcsV3Op(e->cond.get()) || exprHasEcsV3Op(e->thenExpr.get()) ||
+      exprHasEcsV3Op(e->elseExpr.get()) || exprHasEcsV3Op(e->receiver.get())) {
+    return true;
+  }
+  for (const auto &a : e->args) if (exprHasEcsV3Op(a.get())) return true;
+  for (const auto &p : e->props) if (exprHasEcsV3Op(p.value.get())) return true;
+  return false;
+}
+
+bool stmtsHaveEcsV3Op(const std::vector<HirStmt> &stmts);
+
+bool stmtHasEcsV3Op(const HirStmt &s) {
+  if (exprHasEcsV3Op(s.expr.get()) || exprHasEcsV3Op(s.cond.get()) ||
+      exprHasEcsV3Op(s.update.get())) {
+    return true;
+  }
+  if (s.init && stmtHasEcsV3Op(*s.init)) return true;
+  if (stmtsHaveEcsV3Op(s.thenStmts) || stmtsHaveEcsV3Op(s.elseStmts) ||
+      stmtsHaveEcsV3Op(s.body) || stmtsHaveEcsV3Op(s.catchBody) ||
+      stmtsHaveEcsV3Op(s.finallyBody)) {
+    return true;
+  }
+  for (const auto &c : s.cases) {
+    if (exprHasEcsV3Op(c.test.get()) || stmtsHaveEcsV3Op(c.body)) return true;
+  }
+  return false;
+}
+
+bool stmtsHaveEcsV3Op(const std::vector<HirStmt> &stmts) {
+  for (const auto &s : stmts) if (stmtHasEcsV3Op(s)) return true;
+  return false;
+}
+
+std::string sanitizeEcsV3Id(llvm::StringRef s) {
+  std::string out;
+  out.reserve(s.size());
+  for (char c : s) {
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || c == '_') {
+      out.push_back(c);
+    } else {
+      out.push_back('_');
+    }
+  }
+  return out.empty() ? "t" : out;
+}
+
+std::string extractEcsV3InnerComp(llvm::StringRef ownerType, const HirProgram &prog,
+                                  std::string &mangledOut) {
+  std::string t = stripNullish(ownerType);
+  if (llvm::StringRef(t).starts_with("Lookup<")) {
+    t = unwrapGenericArg(t, "Lookup<");
+    if (llvm::StringRef(t).starts_with("Read<")) t = unwrapGenericArg(t, "Read<");
+    else if (llvm::StringRef(t).starts_with("Write<")) t = unwrapGenericArg(t, "Write<");
+  } else if (llvm::StringRef(t).starts_with("EventWriter<")) {
+    t = unwrapGenericArg(t, "EventWriter<");
+  }
+  if (const HirTypeDecl *td = prog.findType(t)) {
+    mangledOut = sanitizeEcsV3Id(td->name);
+    return td->id;
+  }
+  mangledOut = sanitizeEcsV3Id(t);
+  return t;
+}
+
+std::unique_ptr<HirExpr> mkEcsLocal(const std::string &name, const std::string &ty, const HirSpan &sp) {
+  auto e = std::make_unique<HirExpr>();
+  e->kind = "local"; e->name = name; e->type = ty; e->span = sp;
+  return e;
+}
+
+std::unique_ptr<HirExpr> mkEcsMapOp(const std::string &op, const std::string &retTy,
+                                    std::unique_ptr<HirExpr> recv, std::unique_ptr<HirExpr> key,
+                                    const HirSpan &sp) {
+  auto e = std::make_unique<HirExpr>();
+  e->kind = "map_op"; e->op = op; e->type = retTy;
+  e->receiver = std::move(recv); e->args.push_back(std::move(key)); e->span = sp;
+  return e;
+}
+
+std::unique_ptr<HirExpr> mkEcsPropGet(std::unique_ptr<HirExpr> recv, const std::string &ownerTy,
+                                      const std::string &name, int32_t idx, const std::string &ty,
+                                      const HirSpan &sp) {
+  auto e = std::make_unique<HirExpr>();
+  e->kind = "prop_get"; e->ownerType = ownerTy; e->name = name; e->fieldIndex = idx;
+  e->type = ty; e->receiver = std::move(recv); e->span = sp;
+  return e;
+}
+
+std::unique_ptr<HirExpr> mkEcsCall(const std::string &target, const std::string &name,
+                                   const std::string &retTy,
+                                   std::vector<std::unique_ptr<HirExpr>> args,
+                                   const HirSpan &sp) {
+  auto e = std::make_unique<HirExpr>();
+  e->kind = "call"; e->target = target; e->name = name; e->op = name;
+  e->type = retTy; e->args = std::move(args); e->span = sp;
+  return e;
+}
+
+std::unique_ptr<HirExpr> cloneEcsValueExpr(const HirExpr *src, llvm::StringRef ty,
+                                           const HirProgram &prog, const HirSpan &sp,
+                                           std::set<std::string> &visiting) {
+  auto cloneLocalOrExpr = [&](const HirExpr *e) -> std::unique_ptr<HirExpr> {
+    auto out = std::make_unique<HirExpr>();
+    out->kind = e->kind; out->name = e->name; out->type = e->type;
+    out->ownerType = e->ownerType; out->fieldIndex = e->fieldIndex;
+    out->span = sp;
+    if (e->receiver) {
+      out->receiver = std::make_unique<HirExpr>();
+      out->receiver->kind = e->receiver->kind;
+      out->receiver->name = e->receiver->name;
+      out->receiver->type = e->receiver->type;
+      out->receiver->span = sp;
+    }
+    return out;
+  };
+  const HirTypeDecl *td = prog.findType(stripNullish(ty));
+  if (!td || (td->kind != "value" && td->kind != "component") || !visiting.insert(td->id).second) {
+    return cloneLocalOrExpr(src);
+  }
+  auto obj = std::make_unique<HirExpr>();
+  obj->kind = "object_lit"; obj->type = td->id; obj->span = sp;
+  for (const auto &f : td->fields) {
+    if (f.isStatic) continue;
+    auto rd = mkEcsPropGet(cloneLocalOrExpr(src), td->id, f.name, f.index, f.type, sp);
+    obj->props.push_back({f.name, cloneEcsValueExpr(rd.get(), f.type, prog, sp, visiting), false});
+  }
+  visiting.erase(td->id);
+  return obj;
+}
+
+struct EcsV3OpLowerer {
+  const HirProgram &prog;
+  std::vector<HirFunction> helpers;
+  std::set<std::string> createdHelpers;
+
+  std::string ensureEventSendHelper(const std::string &evTy, const std::string &mangled,
+                                    const HirSpan &sp) {
+    std::string fnId = "ecs_v3:event_send:" + mangled;
+    if (!createdHelpers.insert(fnId).second) return fnId;
+    std::string arrTy = "Array<" + evTy + ">";
+    HirFunction hf;
+    hf.id = fnId; hf.name = "__ecs_event_send_" + mangled;
+    hf.kind = "function"; hf.returnType = "void"; hf.span = sp;
+    hf.params.push_back({"writer", arrTy, false, false, -1, nullptr});
+    hf.params.push_back({"ev", evTy, false, false, -1, nullptr});
+    auto evRef = mkEcsLocal("ev", evTy, sp);
+    std::set<std::string> visiting;
+    auto cloned = cloneEcsValueExpr(evRef.get(), evTy, prog, sp, visiting);
+    auto push = std::make_unique<HirExpr>();
+    push->kind = "arr_op"; push->op = "push"; push->type = "u32"; push->span = sp;
+    push->receiver = mkEcsLocal("writer", arrTy, sp);
+    push->args.push_back(std::move(cloned));
+    HirStmt ps; ps.kind = "expr"; ps.expr = std::move(push); ps.span = sp;
+    hf.body.push_back(std::move(ps));
+    helpers.push_back(std::move(hf));
+    return fnId;
+  }
+
+  std::string ensureLookupGetHelper(const std::string &compTy, const std::string &hTy,
+                                    const std::string &mangled, const HirSpan &sp) {
+    std::string fnId = "ecs_v3:lookup_get:" + mangled + ":" + sanitizeEcsV3Id(hTy);
+    if (!createdHelpers.insert(fnId).second) return fnId;
+    std::string mapTy = "Map<u64," + compTy + ">";
+    HirFunction hf;
+    hf.id = fnId; hf.name = "__ecs_lookup_get_" + mangled;
+    hf.kind = "function"; hf.returnType = compTy + "|undefined"; hf.span = sp;
+    hf.params.push_back({"lookup", mapTy, false, false, -1, nullptr});
+    hf.params.push_back({"h", hTy, false, false, -1, nullptr});
+    HirStmt chk; chk.kind = "if"; chk.span = sp;
+    chk.cond = mkEcsMapOp("has", "bool", mkEcsLocal("lookup", mapTy, sp), mkEcsLocal("h", hTy, sp), sp);
+    HirStmt retVal; retVal.kind = "return"; retVal.span = sp;
+    retVal.expr = mkEcsMapOp("get", compTy, mkEcsLocal("lookup", mapTy, sp), mkEcsLocal("h", hTy, sp), sp);
+    chk.thenStmts.push_back(std::move(retVal));
+    hf.body.push_back(std::move(chk));
+    auto undef = std::make_unique<HirExpr>();
+    undef->kind = "undef"; undef->type = "undefined"; undef->span = sp;
+    HirStmt retU; retU.kind = "return"; retU.expr = std::move(undef); retU.span = sp;
+    hf.body.push_back(std::move(retU));
+    helpers.push_back(std::move(hf));
+    return fnId;
+  }
+
+  std::string ensureLookupGetOrTrapHelper(const std::string &compTy, const std::string &hTy,
+                                          const std::string &mangled, const HirSpan &sp) {
+    std::string fnId = "ecs_v3:lookup_get_or_trap:" + mangled + ":" + sanitizeEcsV3Id(hTy);
+    if (!createdHelpers.insert(fnId).second) return fnId;
+    std::string mapTy = "Map<u64," + compTy + ">";
+    HirFunction hf;
+    hf.id = fnId; hf.name = "__ecs_lookup_get_or_trap_" + mangled;
+    hf.kind = "function"; hf.returnType = compTy; hf.span = sp;
+    hf.params.push_back({"lookup", mapTy, false, false, -1, nullptr});
+    hf.params.push_back({"h", hTy, false, false, -1, nullptr});
+    HirStmt chk; chk.kind = "if"; chk.span = sp;
+    chk.cond = mkEcsMapOp("has", "bool", mkEcsLocal("lookup", mapTy, sp), mkEcsLocal("h", hTy, sp), sp);
+    HirStmt retVal; retVal.kind = "return"; retVal.span = sp;
+    retVal.expr = mkEcsMapOp("get", compTy, mkEcsLocal("lookup", mapTy, sp), mkEcsLocal("h", hTy, sp), sp);
+    chk.thenStmts.push_back(std::move(retVal));
+    hf.body.push_back(std::move(chk));
+    auto trap = std::make_unique<HirExpr>();
+    trap->kind = "trap_invalid_handle"; trap->type = "void"; trap->span = sp;
+    HirStmt ts; ts.kind = "expr"; ts.expr = std::move(trap); ts.span = sp;
+    hf.body.push_back(std::move(ts));
+    helpers.push_back(std::move(hf));
+    return fnId;
+  }
+
+  void rewriteExpr(std::unique_ptr<HirExpr> &e) {
+    if (!e) return;
+    rewriteExpr(e->left);
+    rewriteExpr(e->right);
+    rewriteExpr(e->cond);
+    rewriteExpr(e->thenExpr);
+    rewriteExpr(e->elseExpr);
+    rewriteExpr(e->receiver);
+    for (auto &a : e->args) rewriteExpr(a);
+    for (auto &p : e->props) rewriteExpr(p.value);
+
+    if (!isEcsV3MethodOp(e.get()) || !e->receiver || e->args.empty() || !e->args[0]) return;
+    const HirSpan sp = e->span;
+    std::string ownerTy = !e->ownerType.empty() ? e->ownerType : e->receiver->type;
+    std::string mangled;
+    std::string compTy = extractEcsV3InnerComp(ownerTy, prog, mangled);
+    std::string argTy = !e->args[0]->type.empty() ? e->args[0]->type : "u64";
+    std::vector<std::unique_ptr<HirExpr>> args;
+    args.push_back(std::move(e->receiver));
+    args.push_back(std::move(e->args[0]));
+    if (e->op == "event_send") {
+      std::string fnId = ensureEventSendHelper(compTy, mangled, sp);
+      e = mkEcsCall(fnId, "__ecs_event_send_" + mangled, "void", std::move(args), sp);
+    } else if (e->op == "lookup_get") {
+      std::string fnId = ensureLookupGetHelper(compTy, argTy, mangled, sp);
+      e = mkEcsCall(fnId, "__ecs_lookup_get_" + mangled, compTy + "|undefined", std::move(args), sp);
+    } else if (e->op == "lookup_get_or_trap") {
+      std::string fnId = ensureLookupGetOrTrapHelper(compTy, argTy, mangled, sp);
+      e = mkEcsCall(fnId, "__ecs_lookup_get_or_trap_" + mangled, compTy, std::move(args), sp);
+    }
+  }
+
+  void rewriteStmts(std::vector<HirStmt> &stmts) {
+    for (auto &s : stmts) {
+      rewriteExpr(s.expr);
+      rewriteExpr(s.cond);
+      rewriteExpr(s.update);
+      if (s.init) {
+        std::vector<HirStmt> one;
+        one.push_back(std::move(*s.init));
+        rewriteStmts(one);
+        *s.init = std::move(one[0]);
+      }
+      rewriteStmts(s.thenStmts);
+      rewriteStmts(s.elseStmts);
+      rewriteStmts(s.body);
+      rewriteStmts(s.catchBody);
+      rewriteStmts(s.finallyBody);
+      for (auto &c : s.cases) {
+        rewriteExpr(c.test);
+        rewriteStmts(c.body);
+      }
+    }
+  }
+};
+
 } // namespace
 
 bool programHasEcsV3(const HirProgram &prog) {
+  for (const auto &g : prog.globals) {
+    if (exprHasEcsV3Op(g.initExpr.get())) return true;
+  }
   for (const auto &fn : prog.functions) {
     if (fn.ecsSystem.has_value()) {
       const auto &es = *fn.ecsSystem;
@@ -162,6 +437,7 @@ bool programHasEcsV3(const HirProgram &prog) {
         return true;
       }
     }
+    if (stmtsHaveEcsV3Op(fn.body)) return true;
   }
   return false;
 }
@@ -435,6 +711,15 @@ bool verifyAndLowerEcsV3(HirProgram &prog, VerifiedEffects &effects,
     }
   }
 
+  if (diags.size() == initialDiags) {
+    EcsV3OpLowerer lr{prog, {}, {}};
+    for (auto &fn : prog.functions) lr.rewriteStmts(fn.body);
+    for (auto &g : prog.globals) lr.rewriteExpr(g.initExpr);
+    if (!lr.helpers.empty()) {
+      for (auto &hf : lr.helpers) prog.functions.push_back(std::move(hf));
+      prog.buildIndexes();
+    }
+  }
   return diags.size() == initialDiags;
 }
 

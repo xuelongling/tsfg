@@ -4,7 +4,7 @@
 
 R00 defines the boundary but intentionally ships no tooling implementation; the product CLI, LSP, debugger, compiler-service, PGO/live-patch CLI, conformance, adversarial fuzz, VS Code extension, and release-audit tooling documented below was added in subsequent milestones.
 
-本目录承载面向 tsfg 用户的开发者工具：原生 Zig 0.16 主控 CLI（`tooling/tsfgc/` → `bin/tsfgc(.exe)`，覆盖编译、同进程 VM、三档 AOT 链接、混合层级 `.tpkg` 包管理、`.tprof` 离线字节码 PGO `optimize-tbc`、Ed25519 `.tpak` 补丁签发 `keygen`/`pack-patch`/`verify-patch`、LSP 监管、原生 DAP、目录树防抖 `BatchReloadTx` 热更与 SDK 审计）、零运行期 npm 依赖 VS Code 扩展，以及仓库级差分验证平台、对抗性 Fuzz 与一致性语料套件。发行版 Binary SDK 仅随包提供原生 `bin/tsfgc(.exe)` 与 `tooling/vscode-tsfg/`，零 Node.js、零产品 `.mjs`（[ADR-0023](../docs/adr/0023-zig-master-cli-and-native-compiler-convergence.md)、[ADR-0024](../docs/adr/0024-host-delegation-batch-reload-and-tpak-live-patching.md)、[ADR-0025](../docs/adr/0025-split-plane-vm-bytecode-pgo-and-mixed-tier-execution.md)）。全目录生产文件均 ≤ 1,200 行。
+本目录承载面向 tsfg 用户的开发者工具：原生 Zig 0.16 主控 CLI（`tooling/tsfgc/` → `bin/tsfgc(.exe)`，覆盖编译、同进程 VM、三档 AOT 链接、混合层级 `.tpkg` 包管理、`.tprof` 离线字节码 PGO `optimize-tbc`、Ed25519 `.tpak` 补丁签发 `keygen`/`pack-patch`/`verify-patch`、LSP 监管、原生 DAP、目录树防抖 `BatchReloadTx` 热更与 SDK 审计）、零运行期 npm 依赖 VS Code 扩展，以及仓库级差分验证平台、对抗性 Fuzz 与一致性语料套件。发行版 Binary SDK 仅随包提供原生 `bin/tsfgc(.exe)` 与 `tooling/vscode-tsfg/`，零 Node.js、零产品 `.mjs`（[ADR-0023](../docs/adr/0023-zig-master-cli-and-native-compiler-convergence.md)、[ADR-0024](../docs/adr/0024-host-delegation-batch-reload-and-tpak-live-patching.md)、[ADR-0025](../docs/adr/0025-split-plane-vm-bytecode-pgo-and-mixed-tier-execution.md)）。绝大多数生产文件保持 ≤ 1,200 行（重型链接器与发布审计入口除外）。
 
 ## 目录与模块索引
 

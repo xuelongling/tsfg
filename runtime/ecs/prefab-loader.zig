@@ -140,11 +140,11 @@ pub fn writePrefab(allocator: std.mem.Allocator, spec: PrefabWriteSpec) PrefabEr
         if ((seen_mask & bit) != 0) return error.InvalidSchema;
         seen_mask |= bit;
 
-        try appendInt(allocator, &meta, u32, @intCast(sc.name.len));
+        try appendInt(allocator, &meta, u32, std.math.cast(u32, sc.name.len) orelse return error.InvalidSchema);
         meta.appendSlice(allocator, sc.name) catch return error.OutOfMemory;
-        try appendInt(allocator, &meta, u32, @intCast(sc.stride));
-        try appendInt(allocator, &meta, u32, @intCast(sc.alignment));
-        try appendInt(allocator, &meta, u32, @intCast(sc.fields.len));
+        try appendInt(allocator, &meta, u32, std.math.cast(u32, sc.stride) orelse return error.InvalidSchema);
+        try appendInt(allocator, &meta, u32, std.math.cast(u32, sc.alignment) orelse return error.InvalidSchema);
+        try appendInt(allocator, &meta, u32, std.math.cast(u32, sc.fields.len) orelse return error.InvalidSchema);
         meta.appendSlice(allocator, &sc.schema_hash) catch return error.OutOfMemory;
 
         if (sc.fields.len == 0) {
@@ -152,10 +152,11 @@ pub fn writePrefab(allocator: std.mem.Allocator, spec: PrefabWriteSpec) PrefabEr
             if (cd.raw_bytes.len != expected_len) return error.InvalidChunkState;
             const pad = fixed_blob.alignUp(payload.items.len, PREFAB_ALIGN) - payload.items.len;
             payload.appendNTimes(allocator, 0, pad) catch return error.OutOfMemory;
-            const data_off: u32 = @intCast(payload.items.len);
+            const data_off = std.math.cast(u32, payload.items.len) orelse return error.InvalidSchema;
+            const data_len = std.math.cast(u32, expected_len) orelse return error.InvalidSchema;
             payload.appendSlice(allocator, cd.raw_bytes) catch return error.OutOfMemory;
             try appendInt(allocator, &meta, u32, data_off);
-            try appendInt(allocator, &meta, u32, @intCast(expected_len));
+            try appendInt(allocator, &meta, u32, data_len);
         } else {
             if (cd.field_slabs.len != sc.fields.len) return error.InvalidChunkState;
             for (sc.fields, 0..) |f, fi| {
@@ -164,7 +165,8 @@ pub fn writePrefab(allocator: std.mem.Allocator, spec: PrefabWriteSpec) PrefabEr
                 if (cd.field_slabs[fi].len != expected_len) return error.InvalidChunkState;
                 const pad = fixed_blob.alignUp(payload.items.len, PREFAB_ALIGN) - payload.items.len;
                 payload.appendNTimes(allocator, 0, pad) catch return error.OutOfMemory;
-                const data_off: u32 = @intCast(payload.items.len);
+                const data_off = std.math.cast(u32, payload.items.len) orelse return error.InvalidSchema;
+                const data_len = std.math.cast(u32, expected_len) orelse return error.InvalidSchema;
                 payload.appendSlice(allocator, cd.field_slabs[fi]) catch return error.OutOfMemory;
 
                 try appendInt(allocator, &meta, u8, @intFromEnum(f.kind));
@@ -172,7 +174,7 @@ pub fn writePrefab(allocator: std.mem.Allocator, spec: PrefabWriteSpec) PrefabEr
                 try appendInt(allocator, &meta, u16, f.align_bytes);
                 try appendInt(allocator, &meta, u32, f.byte_size);
                 try appendInt(allocator, &meta, u32, data_off);
-                try appendInt(allocator, &meta, u32, @intCast(expected_len));
+                try appendInt(allocator, &meta, u32, data_len);
             }
         }
     }
@@ -187,8 +189,13 @@ pub fn writePrefab(allocator: std.mem.Allocator, spec: PrefabWriteSpec) PrefabEr
         try appendInt(allocator, &meta, u32, rel.flags);
     }
 
-    const payload_offset = fixed_blob.alignUp(PREFAB_HEADER_SIZE + meta.items.len, PREFAB_ALIGN);
-    const total_size = payload_offset + payload.items.len;
+    const meta_total = std.math.add(usize, PREFAB_HEADER_SIZE, meta.items.len) catch return error.InvalidSchema;
+    const payload_offset = fixed_blob.alignUp(meta_total, PREFAB_ALIGN);
+    const payload_offset_u32 = std.math.cast(u32, payload_offset) orelse return error.InvalidSchema;
+    const comp_count_u32 = std.math.cast(u32, spec.components.len) orelse return error.InvalidSchema;
+    const rel_count_u32 = std.math.cast(u32, spec.relations.len) orelse return error.InvalidSchema;
+    const payload_size_u32 = std.math.cast(u32, payload.items.len) orelse return error.InvalidSchema;
+    const total_size = std.math.add(usize, payload_offset, payload.items.len) catch return error.InvalidSchema;
     const out = allocator.alignedAlloc(u8, .@"16", total_size) catch return error.OutOfMemory;
     errdefer allocator.free(out);
     @memset(out, 0);
@@ -200,11 +207,11 @@ pub fn writePrefab(allocator: std.mem.Allocator, spec: PrefabWriteSpec) PrefabEr
     @memcpy(out[0..8], PREFAB_MAGIC);
     std.mem.writeInt(u32, out[8..12], PREFAB_VERSION, .little);
     std.mem.writeInt(u32, out[12..16], 0, .little); // flags
-    std.mem.writeInt(u32, out[16..20], @intCast(spec.components.len), .little);
+    std.mem.writeInt(u32, out[16..20], comp_count_u32, .little);
     std.mem.writeInt(u32, out[20..24], spec.entity_count, .little);
-    std.mem.writeInt(u32, out[24..28], @intCast(spec.relations.len), .little);
-    std.mem.writeInt(u32, out[28..32], @intCast(payload_offset), .little);
-    std.mem.writeInt(u32, out[32..36], @intCast(payload.items.len), .little);
+    std.mem.writeInt(u32, out[24..28], rel_count_u32, .little);
+    std.mem.writeInt(u32, out[28..32], payload_offset_u32, .little);
+    std.mem.writeInt(u32, out[32..36], payload_size_u32, .little);
     std.mem.writeInt(u32, out[36..40], CHUNK_CAP, .little);
     @memcpy(out[40..72], &schema_hash);
     @memcpy(out[72..104], &payload_sha);
@@ -366,6 +373,7 @@ pub fn loadPrefab(
     schema_hasher.final(&actual_schema_hash);
     if (!std.mem.eql(u8, &actual_schema_hash, expected_schema_hash)) return error.SchemaMismatch;
 
+    if (rel_count > (cur.bytes.len - cur.pos) / 16) return error.CorruptPrefab;
     const rel_entries = alloc.alloc(PrefabRelationEntry, rel_count) catch return error.OutOfMemory;
     defer alloc.free(rel_entries);
     for (0..rel_count) |ri| {
@@ -414,7 +422,7 @@ pub fn loadPrefab(
         const chunk = world.archetypes.items[rec.arch_idx].chunks.items[rec.chunk_idx];
         const run_len = blk: {
             var count: usize = 1;
-            while (local_idx + count < ec and chunk.len + count <= CHUNK_CAP) {
+            while (local_idx + count < ec and rec.row + count < CHUNK_CAP) {
                 const next_h = try world.spawn(archetype_mask);
                 const next_rec = world.records.items[next_h.index];
                 if (next_rec.arch_idx != rec.arch_idx or next_rec.chunk_idx != rec.chunk_idx or next_rec.row != rec.row + count) {
@@ -592,10 +600,21 @@ test ".tprefab 16B-aligned bulk chunk round-trip, relation remapping, and corrup
     @memcpy(unaligned_buf[1..], image);
     try std.testing.expectError(error.UnalignedPayload, loadPrefab(&world, &rels, unaligned_buf[1..], .{ .require_aligned_base = true }));
 
+    // Verify rec.row + count < CHUNK_CAP fills chunk 0 to full CHUNK_CAP=64 rows, leaving 6 in chunk 1.
+    try std.testing.expectEqual(@as(usize, CHUNK_CAP), world.archetypes.items[0].chunks.items[0].len);
+    try std.testing.expectEqual(@as(usize, N - CHUNK_CAP), world.archetypes.items[0].chunks.items[1].len);
+
     // Unaligned `payload_offset` header -> rejected cleanly
     const bad_off = try allocator.alignedAlloc(u8, .@"16", image.len);
     defer allocator.free(bad_off);
     @memcpy(bad_off, image);
     std.mem.writeInt(u32, bad_off[28..32], std.mem.readInt(u32, bad_off[28..32], .little) + 4, .little);
     try std.testing.expectError(error.UnalignedPayload, loadPrefab(&world, &rels, bad_off, .{}));
+
+    // Inflated `rel_count` header -> rejected cleanly before allocating relation buffer.
+    const bad_rel = try allocator.alignedAlloc(u8, .@"16", image.len);
+    defer allocator.free(bad_rel);
+    @memcpy(bad_rel, image);
+    std.mem.writeInt(u32, bad_rel[24..28], 0x1000_0000, .little);
+    try std.testing.expectError(error.CorruptPrefab, loadPrefab(&world, &rels, bad_rel, .{}));
 }

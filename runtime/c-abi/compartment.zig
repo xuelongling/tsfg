@@ -149,6 +149,8 @@ pub const Compartment = struct {
     state: CompartmentState = .active,
     tripped: bool = false,
     pending_unload: bool = false,
+    pending_destroy: bool = false,
+    ecs_allow_all: bool = false,
     active_call_depth: u32 = 0,
     fault_count: u32 = 0,
     max_consecutive_faults: u32 = 0,
@@ -181,6 +183,7 @@ pub const Compartment = struct {
     rt: ?*core_rt.R06Runtime = null,
     modules: std.ArrayListUnmanaged(*CompartmentModule) = .empty,
     local_host_fns: std.StringHashMapUnmanaged(TsfgHotNativeFn) = .empty,
+    cap_trampolines: std.ArrayListUnmanaged(*CapTrampolineCtx) = .empty,
 
     last_trap_code: i32 = c_eng.TRAP_NONE,
     last_trap_line: u32 = 0,
@@ -247,10 +250,22 @@ pub const Compartment = struct {
         comp_rt.log_user_data = eng.rt.log_user_data;
         comp_rt.log_engine_handle = eng;
 
-        // Populate isolated `CapabilityTable` strictly with parent grants permitted by `allowed_host_fns`.
+        // Populate isolated `CapabilityTable` strictly with parent grants permitted by `allowed_host_fns`,
+        // wrapped in a trip-checking trampoline so `Op.host_call` fails closed on compartment trip.
         for (eng.rt.capabilities.grants.items) |g| {
             if (comp.isHostFnAllowed(g.name)) {
-                try comp_rt.capabilities.grant(g.id, g.name, g.ctx, g.callback);
+                const tramp = try alloc.create(CapTrampolineCtx);
+                errdefer alloc.destroy(tramp);
+                tramp.* = .{ .comp = comp, .orig_ctx = g.ctx, .orig_cb = g.callback };
+                try comp.cap_trampolines.append(alloc, tramp);
+                try comp_rt.capabilities.grantWithTripCheck(
+                    g.id,
+                    g.name,
+                    tramp,
+                    &capTrampolineCb,
+                    tramp,
+                    &capTrampolineCheck,
+                );
             }
         }
         comp.rt = comp_rt;
@@ -258,6 +273,25 @@ pub const Compartment = struct {
         try eng.compartments.append(alloc, comp);
         eng.compartment_destroy_fn = &destroyOpaque;
         return comp;
+    }
+
+    const CapTrampolineCtx = struct {
+        comp: *Compartment,
+        orig_ctx: *anyopaque,
+        orig_cb: core_rt.HostCallbackFn,
+    };
+
+    fn capTrampolineCheck(ctx: *anyopaque) bool {
+        const t: *const CapTrampolineCtx = @ptrCast(@alignCast(ctx));
+        return t.comp.tripped or t.comp.state != .active;
+    }
+
+    fn capTrampolineCb(ctx: *anyopaque, arg0: i64, arg1: i64) i64 {
+        const t: *const CapTrampolineCtx = @ptrCast(@alignCast(ctx));
+        if (t.comp.tripped or t.comp.state != .active) return 0;
+        const ret = t.orig_cb(t.orig_ctx, arg0, arg1);
+        if (t.comp.tripped or t.comp.state != .active) return 0;
+        return ret;
     }
 
     fn destroyOpaque(ptr: *anyopaque) void {
@@ -282,6 +316,9 @@ pub const Compartment = struct {
         while (hfn_it.next()) |kp| alloc.free(kp.*);
         self.local_host_fns.deinit(alloc);
         self.local_host_fns = .empty;
+        for (self.cap_trampolines.items) |t| alloc.destroy(t);
+        self.cap_trampolines.deinit(alloc);
+        self.cap_trampolines = .empty;
     }
 
     /// O(1) bulk heap teardown: destroys every VM instance, verified module, and the entire
@@ -314,11 +351,22 @@ pub const Compartment = struct {
         self.state = .unloaded;
     }
 
-    fn destroyUnregistered(self: *Compartment) void {
+    fn finalizeDestroy(self: *Compartment) void {
         const alloc = self.allocator;
         self.unload();
         self.freePolicyAndState();
         alloc.destroy(self);
+    }
+
+    fn destroyUnregistered(self: *Compartment) void {
+        self.tripped = true;
+        self.pending_destroy = true;
+        if (self.active_call_depth > 0) {
+            self.pending_unload = true;
+            return;
+        }
+        self.pending_destroy = false;
+        self.finalizeDestroy();
     }
 
     pub fn destroy(self: *Compartment) void {
@@ -413,6 +461,10 @@ pub const Compartment = struct {
             if (self.active_call_depth == 0) comp_rt.arena.reset();
         }
 
+        // Guard callbacks so re-entrant unload()/destroy() defers teardown until callbacks unwind.
+        self.enterCall();
+        defer self.leaveCall();
+
         // Discard pending uncommitted side effects (CommandBuffer / EventWriter).
         if (self.discard_pending_fn) |discard_fn| {
             self.discard_count += 1;
@@ -450,6 +502,11 @@ pub const Compartment = struct {
         if (self.active_call_depth == 0) {
             if (self.tripped) {
                 if (self.rt) |comp_rt| comp_rt.arena.reset();
+            }
+            if (self.pending_destroy) {
+                self.pending_destroy = false;
+                self.finalizeDestroy();
+                return;
             }
             if (self.pending_unload) self.unload();
         }
@@ -542,7 +599,7 @@ pub const Compartment = struct {
     pub fn loadModuleWithTmeta(self: *Compartment, bc_bytes: []const u8, tmeta_json: []const u8) !*CompartmentModule {
         if (self.state == .unloaded) return error.CompartmentUnloaded;
         if (self.state == .faulted or self.tripped) return error.CompartmentFaulted;
-        if (tmeta_json.len > 0) try self.verifyTmetaEcsPolicy(tmeta_json);
+        try self.verifyTmetaEcsPolicy(tmeta_json);
         return self.loadModule(bc_bytes);
     }
 
@@ -605,13 +662,163 @@ pub const Compartment = struct {
         return null;
     }
 
-    /// Static load-time `.tmeta` guard validating every `ecsSystems[]` access entry
-    /// (`read`/`lookup_read` -> `ecs_read`, `write`/`lookup_write` -> `ecs_write`) and
-    /// `commandParam` (`CommandBuffer` mutations) against the compartment policy.
+    fn resolveEcsComponentIdFromMeta(
+        self: *const Compartment,
+        meta_obj: std.json.ObjectMap,
+        comp_name: []const u8,
+        comp_id_val: ?std.json.Value,
+    ) ?u32 {
+        if (self.resolveEcsComponentId(comp_name, comp_id_val)) |cid| return cid;
+        const tables = [_][]const u8{ "types", "components" };
+        for (tables) |key| {
+            const arr_val = meta_obj.get(key) orelse continue;
+            if (arr_val != .array) continue;
+            for (arr_val.array.items) |entry| {
+                if (entry != .object) continue;
+                const eo = entry.object;
+                const ename: []const u8 = if (eo.get("name")) |nv| (if (nv == .string) nv.string else "") else "";
+                const name_match = comp_name.len > 0 and std.mem.eql(u8, ename, comp_name);
+                var id_match = false;
+                if (comp_id_val) |cv| {
+                    if (cv == .string and cv.string.len > 0) {
+                        if (eo.get("id")) |iv| if (iv == .string and std.mem.eql(u8, iv.string, cv.string)) {
+                            id_match = true;
+                        };
+                        if (eo.get("componentId")) |iv| if (iv == .string and std.mem.eql(u8, iv.string, cv.string)) {
+                            id_match = true;
+                        };
+                    }
+                }
+                if (!name_match and !id_match) continue;
+                if (self.resolveEcsComponentId(ename, eo.get("componentId"))) |cid| return cid;
+                if (self.resolveEcsComponentId("", eo.get("id"))) |cid| return cid;
+                if (self.resolveEcsComponentId("", eo.get("typeId"))) |cid| return cid;
+            }
+        }
+        return null;
+    }
+
+    fn verifyCommandBufferField(self: *Compartment, sys_name: []const u8, obj: std.json.ObjectMap) CompartmentError!void {
+        if (obj.get("commandParam")) |cpv| {
+            if (cpv == .string and cpv.string.len > 0 and self.ecs_write.unique_len == 0) {
+                return self.denyCap("system '{s}' uses CommandBuffer '{s}' without ECS write permission", .{ sys_name, cpv.string });
+            }
+        }
+        if (obj.get("commandBuffer")) |cbv| {
+            switch (cbv) {
+                .null => {},
+                .bool => |b| if (b and self.ecs_write.unique_len == 0) {
+                    return self.denyCap("system '{s}' uses CommandBuffer without ECS write permission", .{sys_name});
+                },
+                .string => |s| if (s.len > 0 and self.ecs_write.unique_len == 0) {
+                    return self.denyCap("system '{s}' uses CommandBuffer '{s}' without ECS write permission", .{ sys_name, s });
+                },
+                else => return self.denyCap("system '{s}' has invalid commandBuffer field", .{sys_name}),
+            }
+        }
+    }
+
+    fn verifySystemEntryEcsPolicy(self: *Compartment, meta_obj: std.json.ObjectMap, sys_val: std.json.Value) CompartmentError!void {
+        if (sys_val != .object) {
+            return self.denyCap(".tmeta system entry must be a JSON object", .{});
+        }
+        const sys_obj = sys_val.object;
+        const sys_name: []const u8 = if (sys_obj.get("name")) |nv| (if (nv == .string) nv.string else "<unnamed>") else "<unnamed>";
+        try self.verifyCommandBufferField(sys_name, sys_obj);
+
+        if (sys_obj.get("accesses")) |acc_arr_val| {
+            if (acc_arr_val != .array) {
+                return self.denyCap("system '{s}' accesses must be an array", .{sys_name});
+            }
+            for (acc_arr_val.array.items) |acc_val| {
+                if (acc_val != .object) {
+                    return self.denyCap("system '{s}' access entry must be a JSON object", .{sys_name});
+                }
+                const acc_obj = acc_val.object;
+                const acc_str: []const u8 = if (acc_obj.get("access")) |av| (if (av == .string) av.string else "") else "";
+                const is_write: bool = if (std.mem.eql(u8, acc_str, "write") or std.mem.eql(u8, acc_str, "lookup_write"))
+                    true
+                else if (std.mem.eql(u8, acc_str, "read") or std.mem.eql(u8, acc_str, "lookup_read"))
+                    false
+                else
+                    return self.denyCap("system '{s}' has unknown ECS access mode '{s}'", .{ sys_name, acc_str });
+
+                const comp_name: []const u8 = if (acc_obj.get("component")) |cv| (if (cv == .string) cv.string else "") else "";
+                if (comp_name.len == 0) {
+                    return self.denyCap("system '{s}' access entry missing component name", .{sys_name});
+                }
+                const cid = self.resolveEcsComponentIdFromMeta(meta_obj, comp_name, acc_obj.get("componentId")) orelse {
+                    return self.denyCap("system '{s}' references unresolved ECS component '{s}'", .{ sys_name, comp_name });
+                };
+                const ok = if (is_write) self.ecs_write.contains(cid) else self.ecs_read.contains(cid);
+                if (!ok) {
+                    return self.denyCap("system '{s}' denied ECS {s} for component '{s}' (id={d})", .{
+                        sys_name,
+                        if (is_write) "write" else "read",
+                        comp_name,
+                        cid,
+                    });
+                }
+            }
+        }
+    }
+
+    fn verifyQueryCompList(
+        self: *Compartment,
+        meta_obj: std.json.ObjectMap,
+        q_name: []const u8,
+        arr_val: std.json.Value,
+        is_write: bool,
+    ) CompartmentError!void {
+        if (arr_val != .array) {
+            return self.denyCap("query '{s}' {s} must be an array", .{ q_name, if (is_write) "writes" else "reads" });
+        }
+        for (arr_val.array.items) |item| {
+            var comp_name: []const u8 = "";
+            var comp_id_val: ?std.json.Value = null;
+            switch (item) {
+                .string => |s| comp_name = s,
+                .object => |obj| {
+                    comp_name = if (obj.get("component")) |cv|
+                        (if (cv == .string) cv.string else "")
+                    else if (obj.get("name")) |nv|
+                        (if (nv == .string) nv.string else "")
+                    else
+                        "";
+                    comp_id_val = obj.get("componentId") orelse obj.get("id");
+                },
+                else => return self.denyCap("query '{s}' {s} entry must be a string or object", .{ q_name, if (is_write) "writes" else "reads" }),
+            }
+            if (comp_name.len == 0) {
+                return self.denyCap("query '{s}' {s} entry missing component name", .{ q_name, if (is_write) "writes" else "reads" });
+            }
+            const cid = self.resolveEcsComponentIdFromMeta(meta_obj, comp_name, comp_id_val) orelse {
+                return self.denyCap("query '{s}' references unresolved ECS component '{s}'", .{ q_name, comp_name });
+            };
+            const ok = if (is_write) self.ecs_write.contains(cid) else self.ecs_read.contains(cid);
+            if (!ok) {
+                return self.denyCap("query '{s}' denied ECS {s} for component '{s}' (id={d})", .{
+                    q_name,
+                    if (is_write) "write" else "read",
+                    comp_name,
+                    cid,
+                });
+            }
+        }
+    }
+
+    /// Static load-time `.tmeta` guard validating direct `ecsSystems[]`, canonical `tsfg.tmeta`
+    /// envelope `queries[]` (`reads[]`, `writes[]`, `commandBuffer`), and `ecsV3` (`systems[]`,
+    /// `observers[]`) against the compartment ECS policy (fail-closed).
     pub fn verifyTmetaEcsPolicy(self: *Compartment, tmeta_json: []const u8) CompartmentError!void {
         if (self.state == .unloaded) return error.CompartmentUnloaded;
         if (self.state == .faulted or self.tripped) return error.CompartmentFaulted;
-        if (tmeta_json.len == 0) return;
+        if (tmeta_json.len == 0) {
+            if (!self.ecs_allow_all) {
+                return self.denyCap("missing .tmeta for compartment with restricted ECS policy", .{});
+            }
+            return;
+        }
 
         var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, tmeta_json, .{}) catch {
             return self.denyCap("invalid .tmeta JSON during ECS policy verification", .{});
@@ -620,45 +827,96 @@ pub const Compartment = struct {
         if (parsed.value != .object) {
             return self.denyCap(".tmeta root must be a JSON object", .{});
         }
-        const systems_val = parsed.value.object.get("ecsSystems") orelse return;
-        if (systems_val != .array) {
-            return self.denyCap(".tmeta 'ecsSystems' must be an array", .{});
+
+        var inner_parsed: ?std.json.Parsed(std.json.Value) = null;
+        defer if (inner_parsed) |*ip| ip.deinit();
+        var meta_obj = parsed.value.object;
+        if (meta_obj.get("family")) |fam| {
+            if (fam == .string and std.mem.eql(u8, fam.string, "tsfg.tmeta")) {
+                const pay_val = meta_obj.get("payload") orelse {
+                    return self.denyCap(".tmeta envelope missing 'payload'", .{});
+                };
+                if (pay_val != .string) {
+                    return self.denyCap(".tmeta envelope 'payload' must be a JSON string", .{});
+                }
+                inner_parsed = std.json.parseFromSlice(std.json.Value, self.allocator, pay_val.string, .{}) catch {
+                    return self.denyCap("invalid inner payload JSON in tsfg.tmeta envelope", .{});
+                };
+                if (inner_parsed.?.value != .object) {
+                    return self.denyCap("tsfg.tmeta envelope payload root must be a JSON object", .{});
+                }
+                meta_obj = inner_parsed.?.value.object;
+            }
         }
 
-        for (systems_val.array.items) |sys_val| {
-            if (sys_val != .object) continue;
-            const sys_obj = sys_val.object;
-            const sys_name: []const u8 = if (sys_obj.get("name")) |nv| (if (nv == .string) nv.string else "<unnamed>") else "<unnamed>";
+        if (meta_obj.get("ecsSystems")) |systems_val| {
+            if (systems_val != .array) {
+                return self.denyCap(".tmeta 'ecsSystems' must be an array", .{});
+            }
+            for (systems_val.array.items) |sys_val| {
+                try self.verifySystemEntryEcsPolicy(meta_obj, sys_val);
+            }
+        }
 
-            if (sys_obj.get("commandParam")) |cpv| {
-                if (cpv == .string and cpv.string.len > 0 and self.ecs_write.unique_len == 0) {
-                    return self.denyCap("system '{s}' uses CommandBuffer '{s}' without ECS write permission", .{ sys_name, cpv.string });
+        if (meta_obj.get("queries")) |queries_val| {
+            if (queries_val != .array) {
+                return self.denyCap(".tmeta 'queries' must be an array", .{});
+            }
+            for (queries_val.array.items) |q_val| {
+                if (q_val != .object) {
+                    return self.denyCap(".tmeta query entry must be a JSON object", .{});
+                }
+                const qo = q_val.object;
+                const q_name: []const u8 = if (qo.get("name")) |nv| (if (nv == .string) nv.string else "<unnamed>") else "<unnamed>";
+                try self.verifyCommandBufferField(q_name, qo);
+                if (qo.get("reads")) |rv| try self.verifyQueryCompList(meta_obj, q_name, rv, false);
+                if (qo.get("writes")) |wv| try self.verifyQueryCompList(meta_obj, q_name, wv, true);
+            }
+        }
+
+        if (meta_obj.get("ecsV3")) |v3_val| {
+            if (v3_val != .object) {
+                return self.denyCap(".tmeta 'ecsV3' must be a JSON object", .{});
+            }
+            const v3_obj = v3_val.object;
+            if (v3_obj.get("systems")) |v3_sys| {
+                if (v3_sys != .array) {
+                    return self.denyCap(".tmeta 'ecsV3.systems' must be an array", .{});
+                }
+                for (v3_sys.array.items) |sys_val| {
+                    try self.verifySystemEntryEcsPolicy(meta_obj, sys_val);
                 }
             }
-
-            if (sys_obj.get("accesses")) |acc_arr_val| {
-                if (acc_arr_val != .array) {
-                    return self.denyCap("system '{s}' accesses must be an array", .{sys_name});
+            if (v3_obj.get("observers")) |v3_obs| {
+                if (v3_obs != .array) {
+                    return self.denyCap(".tmeta 'ecsV3.observers' must be an array", .{});
                 }
-                for (acc_arr_val.array.items) |acc_val| {
-                    if (acc_val != .object) continue;
-                    const acc_obj = acc_val.object;
-                    const acc_str: []const u8 = if (acc_obj.get("access")) |av| (if (av == .string) av.string else "") else "";
-                    const is_write: bool = if (std.mem.eql(u8, acc_str, "write") or std.mem.eql(u8, acc_str, "lookup_write"))
-                        true
-                    else if (std.mem.eql(u8, acc_str, "read") or std.mem.eql(u8, acc_str, "lookup_read"))
-                        false
-                    else
-                        continue;
-
-                    const comp_name: []const u8 = if (acc_obj.get("component")) |cv| (if (cv == .string) cv.string else "") else "";
-                    const cid = self.resolveEcsComponentId(comp_name, acc_obj.get("componentId")) orelse {
-                        return self.denyCap("system '{s}' references unresolved ECS component '{s}'", .{ sys_name, comp_name });
+                for (v3_obs.array.items) |obs_val| {
+                    if (obs_val != .object) {
+                        return self.denyCap(".tmeta 'ecsV3.observers' entry must be a JSON object", .{});
+                    }
+                    const oo = obs_val.object;
+                    const comp_name: []const u8 = if (oo.get("component")) |cv| (if (cv == .string) cv.string else "") else "";
+                    if (comp_name.len == 0) {
+                        return self.denyCap(".tmeta observer entry missing component name", .{});
+                    }
+                    const cid = self.resolveEcsComponentIdFromMeta(meta_obj, comp_name, oo.get("componentId")) orelse {
+                        return self.denyCap("observer references unresolved ECS component '{s}'", .{comp_name});
                     };
+                    var is_write = false;
+                    if (oo.get("access")) |av| {
+                        const acc_str: []const u8 = if (av == .string) av.string else "";
+                        if (std.mem.eql(u8, acc_str, "write") or std.mem.eql(u8, acc_str, "lookup_write")) {
+                            is_write = true;
+                        } else if (std.mem.eql(u8, acc_str, "read") or std.mem.eql(u8, acc_str, "lookup_read")) {
+                            is_write = false;
+                        } else {
+                            return self.denyCap("observer for '{s}' has unknown ECS access mode '{s}'", .{ comp_name, acc_str });
+                        }
+                    }
                     const ok = if (is_write) self.ecs_write.contains(cid) else self.ecs_read.contains(cid);
                     if (!ok) {
-                        return self.denyCap("system '{s}' denied ECS {s} for component '{s}' (id={d})", .{
-                            sys_name,
+                        return self.denyCap("observer denied ECS {s} for component '{s}' (id={d})", .{
                             if (is_write) "write" else "read",
                             comp_name,
                             cid,
@@ -669,10 +927,10 @@ pub const Compartment = struct {
         }
     }
 
-    fn ownsModule(self: *const Compartment, cm: *const CompartmentModule) bool {
-        if (cm.comp != self) return false;
+    fn ownsModule(self: *const Compartment, cm: *const anyopaque) bool {
+        const needle = @intFromPtr(cm);
         for (self.modules.items) |entry| {
-            if (entry == cm) return true;
+            if (@intFromPtr(entry) == needle) return true;
         }
         return false;
     }
@@ -690,12 +948,13 @@ pub const Compartment = struct {
             .call_depth = self.max_call_depth,
         };
         self.enterCall();
-        defer self.leaveCall();
         const out = cm.inst.callFunction(cm.mod.functions[fn_idx].function_id, args[0..@min(pc, 2)], limits, null);
         self.total_fuel_used +|= out.fuel_consumed;
         self.fuel_remaining = out.fuel_remaining;
         self.heap_peak_bytes = @max(self.heap_peak_bytes, comp_rt.gc.stats.live_bytes);
-        return self.finishVmCall(cm.mod, fn_idx, &out, null);
+        const res = self.finishVmCall(cm.mod, fn_idx, &out, null);
+        self.leaveCall();
+        return res;
     }
 
     pub fn callExport(
@@ -716,13 +975,14 @@ pub const Compartment = struct {
 
         // Forbid cross-compartment managed GC references entering from the host boundary.
         if (argc > 0 and args_ptr == null) return -1;
+        const alloc = self.allocator;
         var stack_args: [16]vm.TypedVal = undefined;
         var heap_args: ?[]vm.TypedVal = null;
-        defer if (heap_args) |ha| self.allocator.free(ha);
+        defer if (heap_args) |ha| alloc.free(ha);
         const typed_args: []vm.TypedVal = if (argc <= stack_args.len)
             stack_args[0..argc]
         else blk: {
-            const ha = self.allocator.alloc(vm.TypedVal, argc) catch return c_eng.TRAP_OOM;
+            const ha = alloc.alloc(vm.TypedVal, argc) catch return c_eng.TRAP_OOM;
             heap_args = ha;
             break :blk ha;
         };
@@ -743,12 +1003,13 @@ pub const Compartment = struct {
             .call_depth = self.max_call_depth,
         };
         self.enterCall();
-        defer self.leaveCall();
         const out = cm.inst.callFunction(cm.mod.functions[fn_idx].function_id, typed_args, limits, null);
         self.total_fuel_used +|= out.fuel_consumed;
         self.fuel_remaining = out.fuel_remaining;
         self.heap_peak_bytes = @max(self.heap_peak_bytes, comp_rt.gc.stats.live_bytes);
-        return self.finishVmCall(cm.mod, fn_idx, &out, out_val).status;
+        const rc = self.finishVmCall(cm.mod, fn_idx, &out, out_val).status;
+        self.leaveCall();
+        return rc;
     }
 
     fn finishVmCall(
@@ -761,7 +1022,7 @@ pub const Compartment = struct {
         switch (out.status) {
             .ok => {
                 if (self.tripped) {
-                    return .{ .status = self.last_trap_code, .value = 0 };
+                    return .{ .status = if (self.last_trap_code != c_eng.TRAP_NONE) self.last_trap_code else c_eng.TRAP_INVALID_HANDLE, .value = 0 };
                 }
                 if (out.value.tag.isManagedRef()) {
                     if (out_val != null) {
@@ -776,11 +1037,14 @@ pub const Compartment = struct {
             },
             .managed_exception => {
                 if (self.tripped) {
-                    return .{ .status = self.last_trap_code, .value = 0 };
+                    return .{ .status = if (self.last_trap_code != c_eng.TRAP_NONE) self.last_trap_code else c_eng.TRAP_INVALID_HANDLE, .value = 0 };
                 }
                 return .{ .status = @intFromEnum(vm.OutcomeStatus.managed_exception), .value = 0 };
             },
             .trap, .execution_abort => {
+                if (self.tripped and self.last_trap_code != c_eng.TRAP_NONE) {
+                    return .{ .status = self.last_trap_code, .value = 0 };
+                }
                 const tc = c_eng.mapTrapNameToCode(out.code, c_eng.TRAP_INVALID_HANDLE);
                 const loc_fn_idx = if (out.fail_fn_idx < mod.functions.len) out.fail_fn_idx else entry_fn_idx;
                 var line: u32 = 0;
@@ -895,6 +1159,35 @@ fn compartmentHostFnHook(
     }
 
     var out_val = TsfgVal.undef();
+    const aot = &comp.parent_engine.aot;
+    const saved_trap_code = aot.trap_code;
+    const saved_has_exc = aot.has_exc;
+    const saved_exc_val = aot.exc_val;
+    const saved_has_last_trap = aot.has_last_trap;
+    const saved_last_trap_code = aot.last_trap_code;
+    const saved_last_trap_pc = aot.last_trap_pc;
+    const saved_last_trap_line = aot.last_trap_line;
+    const saved_last_trap_column = aot.last_trap_column;
+    const saved_last_trap_fn_buf = aot.last_trap_fn_buf;
+    const saved_last_trap_file_buf = aot.last_trap_file_buf;
+    const saved_last_trap_msg_buf = aot.last_trap_msg_buf;
+    const saved_last_trap_frame_count = aot.last_trap_frame_count;
+    const saved_last_trap_frames = aot.last_trap_frames;
+    defer {
+        aot.trap_code = saved_trap_code;
+        aot.has_exc = saved_has_exc;
+        aot.exc_val = saved_exc_val;
+        aot.has_last_trap = saved_has_last_trap;
+        aot.last_trap_code = saved_last_trap_code;
+        aot.last_trap_pc = saved_last_trap_pc;
+        aot.last_trap_line = saved_last_trap_line;
+        aot.last_trap_column = saved_last_trap_column;
+        aot.last_trap_fn_buf = saved_last_trap_fn_buf;
+        aot.last_trap_file_buf = saved_last_trap_file_buf;
+        aot.last_trap_msg_buf = saved_last_trap_msg_buf;
+        aot.last_trap_frame_count = saved_last_trap_frame_count;
+        aot.last_trap_frames = saved_last_trap_frames;
+    }
     const rc = fn_ptr(comp.parent_engine, null, if (c_args.len > 0) c_args.ptr else null, @intCast(c_args.len), &out_val);
     if (comp.tripped) {
         return .{ .handled = true, .trapped = true, .trap_code = if (comp.last_reason_len > 0) comp.lastReason() else c_eng.trapCodeToName(comp.last_trap_code) };

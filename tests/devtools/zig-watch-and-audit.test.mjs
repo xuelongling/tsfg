@@ -446,13 +446,17 @@ test('N7 live E2E: tsfgc audit --sdk (clean zero-Node SDK with streaming ISA + p
   try {
     const cleanSdk = path.join(workDir, 'clean-sdk');
     const cleanBin = path.join(cleanSdk, 'bin');
+    const cleanInclude = path.join(cleanSdk, 'include');
     await mkdir(cleanBin, { recursive: true });
+    await mkdir(cleanInclude, { recursive: true });
     await copyFile(TSFGC_EXE, path.join(cleanBin, `tsfgc${EXE_EXT}`));
     await copyFile(FRONTEND_EXE, path.join(cleanBin, `tsfg-frontend${EXE_EXT}`));
     await copyFile(CORE_IR_LIB, path.join(cleanBin, `${SHARED_PREFIX}tsfg_core_ir${SHARED_EXT}`));
     await copyFile(RUNTIME_EXE, path.join(cleanBin, `tsfg-runtime${EXE_EXT}`));
     await copyFile(VM_EXE, path.join(cleanBin, `tsfg-vm${EXE_EXT}`));
     await copyFile(RUNTIME_SHARED, path.join(cleanBin, `${SHARED_PREFIX}tsfg_runtime${SHARED_EXT}`));
+    await copyFile(path.join(REPO_ROOT, 'include', 'tsfg_runtime.h'), path.join(cleanInclude, 'tsfg_runtime.h'));
+    await copyFile(path.join(REPO_ROOT, 'include', 'tsfg_val_helpers.h'), path.join(cleanInclude, 'tsfg_val_helpers.h'));
 
     // Clean zero-Node SDK audited WITH real streaming ISA disassembly (NO --skip-isa!)
     const rClean = spawnSync(TSFGC_EXE, ['audit', '--sdk', cleanSdk], {

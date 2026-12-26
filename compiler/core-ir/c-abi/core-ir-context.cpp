@@ -189,19 +189,15 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
       return TSFG_CORE_IR_ERR_EMIT;
     }
   }
+  // Verify coroutines BEFORE value-type lowering so Form B sees pure-value FixedArray/tagged unions;
+  // lower coroutines AFTER value-type lowering so Form A frames trace lowered Array<T> backing slots.
   CoroModuleInfo coroInfo;
-  if (programHasCoroutines(optProg)) {
+  const bool hasCoros = programHasCoroutines(optProg);
+  if (hasCoros) {
     std::vector<HirDiagnostic> coroDiags;
     if (!verifyCoroutines(optProg, effects, coroDiags)) {
       outRes.errorUtf8 = joinDiags(coroDiags, "[tsfg-coro-verify] coroutine verification failed");
       return TSFG_CORE_IR_ERR_VERIFY;
-    }
-    if (wantBytecode || wantTmeta || wantAotObj || wantAotEntry) {
-      std::string coroErr;
-      if (!lowerCoroutinesInProgram(optProg, effects, coroInfo, coroErr)) {
-        outRes.errorUtf8 = std::move(coroErr);
-        return TSFG_CORE_IR_ERR_EMIT;
-      }
     }
   }
   ValueTypesModuleInfo valueTypesInfo;
@@ -221,7 +217,7 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
         outRes.errorUtf8 = joinDiags(scDiags, "[tsfg-schema-codec] schema codec lowering failed");
         return TSFG_CORE_IR_ERR_VERIFY;
       }
-      if (!valueTypesInfo.empty()) {
+      if (!valueTypesInfo.empty() || programHasValueTypesP0B(optProg)) {
         std::vector<HirDiagnostic> vtRe;
         (void)collectAndVerifyValueTypes(optProg, valueTypesInfo, vtRe);
       }
@@ -233,8 +229,17 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
         return TSFG_CORE_IR_ERR_EMIT;
       }
     }
+    if (hasCoros) {
+      std::string coroErr;
+      if (!lowerCoroutinesInProgram(optProg, effects, coroInfo, coroErr)) {
+        outRes.errorUtf8 = std::move(coroErr);
+        return TSFG_CORE_IR_ERR_EMIT;
+      }
+    }
   }
-  if (coroInfo.empty() && valueTypesInfo.empty() && !usedSchemaCodec && !usedDetMathFixedPrng) {
+  (void)usedSchemaCodec;
+  (void)usedDetMathFixedPrng;
+  if (coroInfo.empty()) {
     HirSroaOptOptions sroaOpts;
     sroaOpts.allowClassMethodInlining = allowClsInline;
     sroaOpts.allowGlobalLoopHoisting = true;

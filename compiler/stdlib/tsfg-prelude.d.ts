@@ -156,7 +156,9 @@ interface Span<T> {
 }
 
 declare function readSpan<T>(owner: readonly T[], start: u32, length: u32): ReadSpan<T>;
+declare function readSpan<T, N extends number>(source: FixedArray<T, N>, start?: u32, length?: u32): ReadSpan<T>;
 declare function mutSpan<T>(owner: T[], start: u32, length: u32): Span<T>;
+declare function mutSpan<T, N extends number>(source: FixedArray<T, N>, start?: u32, length?: u32): Span<T>;
 
 // Stack/Frame Scratch Arena (E1 — zero-GC, non-escaping, fixed-width scalar elements only)
 interface ReadScratchSpan<T> {

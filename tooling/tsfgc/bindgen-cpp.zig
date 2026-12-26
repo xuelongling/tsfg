@@ -19,7 +19,8 @@ fn cppFieldDefault(ty: HostType) []const u8 {
         .u8, .u16, .u32 => "0u",
         .i8, .i16, .i32 => "0",
         .i64 => "0LL",
-        .u64, .handle => "0ULL",
+        .u64 => "0ULL",
+        .handle => "{0u, 0u}",
         .f32 => "0.0f",
         .f64 => "0.0",
         .string => "{}",
@@ -33,7 +34,7 @@ fn appendCppTypeRef(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocat
     switch (tr.ty) {
         .string => try out.appendSlice(allocator, "std::string_view"),
         .vec2f => try out.appendSlice(allocator, "Vec2f"),
-        .handle => try out.appendSlice(allocator, "uint64_t"),
+        .handle => try out.appendSlice(allocator, "TsfgResourceHandle"),
         .value_struct, .tagged_union => try out.appendSlice(allocator, tr.type_name.?),
         .fixed_array => {
             try out.appendSlice(allocator, "std::array<");
@@ -44,16 +45,94 @@ fn appendCppTypeRef(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocat
     }
 }
 
-fn structUsesTaggedUnion(st: *const StructDecl) bool {
-    for (st.fields) |f| {
-        if (f.ty == .tagged_union) return true;
-        var cur = f.type_ref;
-        while (cur) |tr| {
-            if (tr.ty == .tagged_union) return true;
-            cur = if (tr.elem) |e| e.* else null;
+fn specHasHandle(spec: *const ParsedSpec) bool {
+    for (spec.structs) |st| {
+        for (st.fields) |f| {
+            var cur: ?TypeRef = f.type_ref orelse TypeRef{ .ty = f.ty };
+            while (cur) |tr| {
+                if (tr.ty == .handle) return true;
+                cur = if (tr.elem) |e| e.* else null;
+            }
         }
     }
     return false;
+}
+
+fn emitCppTypesTopo(
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: std.mem.Allocator,
+    spec: *const ParsedSpec,
+) !void {
+    const total = spec.structs.len + spec.tagged_unions.len;
+    if (total == 0) return;
+    const states = try allocator.alloc(u8, total);
+    defer allocator.free(states);
+    @memset(states, 0);
+
+    const Ctx = struct {
+        out: *std.ArrayListUnmanaged(u8),
+        allocator: std.mem.Allocator,
+        spec: *const ParsedSpec,
+        states: []u8,
+
+        fn findStructIdx(self: *const @This(), name: []const u8) ?usize {
+            for (self.spec.structs, 0..) |s, i| {
+                if (std.mem.eql(u8, s.name, name)) return i;
+            }
+            return null;
+        }
+        fn findUnionIdx(self: *const @This(), name: []const u8) ?usize {
+            for (self.spec.tagged_unions, 0..) |u, i| {
+                if (std.mem.eql(u8, u.name, name)) return i;
+            }
+            return null;
+        }
+        fn visitTypeRef(self: *const @This(), tr: TypeRef) anyerror!void {
+            switch (tr.ty) {
+                .fixed_array => if (tr.elem) |e| try self.visitTypeRef(e.*),
+                .value_struct => if (tr.type_name) |nm| {
+                    if (self.findStructIdx(nm)) |si| try self.visitStruct(si);
+                },
+                .tagged_union => if (tr.type_name) |nm| {
+                    if (self.findUnionIdx(nm)) |ui| try self.visitUnion(ui);
+                },
+                else => {},
+            }
+        }
+        fn visitStruct(self: *const @This(), si: usize) anyerror!void {
+            if (self.states[si] != 0) return;
+            self.states[si] = 1;
+            const st = &self.spec.structs[si];
+            for (st.fields) |fld| {
+                if (fld.is_discriminant_literal) continue;
+                const tr: TypeRef = fld.type_ref orelse .{ .ty = fld.ty };
+                try self.visitTypeRef(tr);
+            }
+            try emitCppStruct(self.out, self.allocator, st);
+            self.states[si] = 2;
+        }
+        fn visitUnion(self: *const @This(), ui: usize) anyerror!void {
+            const node = self.spec.structs.len + ui;
+            if (self.states[node] != 0) return;
+            self.states[node] = 1;
+            const u = &self.spec.tagged_unions[ui];
+            for (u.variants) |v| {
+                if (self.findStructIdx(v.struct_name)) |si| try self.visitStruct(si);
+            }
+            try emitCppTaggedUnion(self.out, self.allocator, u);
+            self.states[node] = 2;
+        }
+    };
+
+    const ctx = Ctx{
+        .out = out,
+        .allocator = allocator,
+        .spec = spec,
+        .states = states,
+    };
+    try out.appendSlice(allocator, "// Shared value structs & unboxed tagged unions\n");
+    for (0..spec.structs.len) |si| try ctx.visitStruct(si);
+    for (0..spec.tagged_unions.len) |ui| try ctx.visitUnion(ui);
 }
 
 fn emitCppStruct(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, st: *const StructDecl) !void {
@@ -151,6 +230,21 @@ pub fn generateCppHeaderWithOptionsAlloc(
     try out.appendSlice(allocator, "#include <vector>\n\n");
     try out.appendSlice(allocator, "#include \"tsfg_runtime.h\"\n");
     try out.appendSlice(allocator, "#include \"tsfg_val_helpers.h\"\n\n");
+    if (specHasHandle(spec)) {
+        try out.appendSlice(allocator,
+            \\#ifndef TSFG_RUNTIME_H
+            \\#ifndef TSFG_RESOURCE_HANDLE_DEFINED
+            \\#define TSFG_RESOURCE_HANDLE_DEFINED
+            \\typedef struct TsfgResourceHandle {
+            \\    uint32_t index;
+            \\    uint32_t generation;
+            \\} TsfgResourceHandle;
+            \\#endif
+            \\#endif
+            \\
+            \\
+        );
+    }
 
     var ns_parts: std.ArrayListUnmanaged([]const u8) = .empty;
     defer ns_parts.deinit(allocator);
@@ -199,23 +293,7 @@ pub fn generateCppHeaderWithOptionsAlloc(
     try out.appendSlice(allocator, "using Vec2f = ::TsfgVec2f;\n\n");
     try out.appendSlice(allocator, "struct ByteSlice {\n    const uint8_t* data = nullptr;\n    uint32_t len = 0;\n};\n\n");
 
-    if (spec.structs.len > 0) {
-        try out.appendSlice(allocator, "// Shared flat value structs\n");
-        for (spec.structs) |*st| {
-            if (!structUsesTaggedUnion(st)) try emitCppStruct(&out, allocator, st);
-        }
-    }
-
-    if (spec.tagged_unions.len > 0) {
-        try out.appendSlice(allocator, "// Unboxed @value tagged unions\n");
-        for (spec.tagged_unions) |*u| {
-            try emitCppTaggedUnion(&out, allocator, u);
-        }
-    }
-
-    for (spec.structs) |*st| {
-        if (structUsesTaggedUnion(st)) try emitCppStruct(&out, allocator, st);
-    }
+    try emitCppTypesTopo(&out, allocator, spec);
 
     try out.print(allocator, "template <typename Host>\nstruct {s} {{\n", .{cls});
     try out.print(allocator, "    static constexpr uint32_t kFunctionCount = {d}u;\n\n", .{spec.functions.len});
@@ -780,10 +858,10 @@ test "bindgen-parser parses FixedArray<T, N>, @value class, and inline tagged un
 
     const evt = spec.findTaggedUnion("InlineEvt").?;
     try std.testing.expectEqual(@as(u8, 1), evt.tag_width_bytes);
-    try std.testing.expectEqual(@as(usize, 8), evt.payload_offset);
-    try std.testing.expectEqual(@as(usize, 16), evt.payload_size);
-    try std.testing.expectEqual(@as(usize, 24), evt.byte_size);
-    try std.testing.expectEqual(@as(usize, 8), evt.alignment);
+    try std.testing.expectEqual(@as(usize, 4), evt.payload_offset);
+    try std.testing.expectEqual(@as(usize, 12), evt.payload_size);
+    try std.testing.expectEqual(@as(usize, 16), evt.byte_size);
+    try std.testing.expectEqual(@as(usize, 4), evt.alignment);
 }
 
 test "bindgen handles definite-assignment fields and nominal interface discriminated unions" {
@@ -824,4 +902,67 @@ test "bindgen handles definite-assignment fields and nominal interface discrimin
     try std.testing.expect(std.mem.indexOf(u8, c_hdr, "_Static_assert(sizeof(HitBox) == 32u, \"HitBox size mismatch\");") != null);
     try std.testing.expect(std.mem.indexOf(u8, c_hdr, "_Static_assert(sizeof(HitShape) == 36u, \"HitShape size mismatch\");") != null);
     try std.testing.expect(std.mem.indexOf(u8, c_hdr, "_Static_assert(offsetof(HitShape, payload) == 4u, \"HitShape payload offset mismatch\");") != null);
+}
+
+test "bindgen emits TsfgResourceHandle 16B/4B layout, nested tagged union DFS order, and numeric tag discriminants" {
+    const alloc = std.testing.allocator;
+    const src =
+        \\@value
+        \\export class HandleEvt {
+        \\  readonly tag: 0;
+        \\  target: Handle<Entity>;
+        \\  damage: i32;
+        \\}
+        \\@value
+        \\export class EmptyEvt {
+        \\  readonly tag: 1;
+        \\}
+        \\export type InnerEvt = HandleEvt | EmptyEvt;
+        \\@value
+        \\export class WrappedA {
+        \\  readonly tag: 10;
+        \\  inner: InnerEvt;
+        \\}
+        \\@value
+        \\export class WrappedB {
+        \\  readonly tag: 11;
+        \\  code: u32;
+        \\}
+        \\export type OuterEvt = WrappedA | WrappedB;
+    ;
+    var spec = switch (try bg.parseHostSourceAlloc(alloc, src)) {
+        .ok => |s| s,
+        .err => |m| {
+            defer alloc.free(m);
+            return error.TestUnexpectedResult;
+        },
+    };
+    defer spec.deinit();
+
+    const inner = spec.findTaggedUnion("InnerEvt").?;
+    try std.testing.expectEqual(@as(usize, 16), inner.byte_size);
+    try std.testing.expectEqual(@as(usize, 4), inner.alignment);
+    try std.testing.expectEqual(@as(usize, 4), inner.payload_offset);
+    try std.testing.expectEqual(@as(u16, 0), inner.variants[0].tag_value);
+    try std.testing.expectEqual(@as(u16, 1), inner.variants[1].tag_value);
+
+    const cpp = try generateCppHeaderAlloc(alloc, &spec, "nested.ts", "evt", "EvtHost");
+    defer alloc.free(cpp);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "#ifndef TSFG_RUNTIME_H") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "TsfgResourceHandle target = {0u, 0u};") != null);
+    const pos_inner_cpp = std.mem.indexOf(u8, cpp, "struct InnerEvt {").?;
+    const pos_wrapped_cpp = std.mem.indexOf(u8, cpp, "struct WrappedA {").?;
+    const pos_outer_cpp = std.mem.indexOf(u8, cpp, "struct OuterEvt {").?;
+    try std.testing.expect(pos_inner_cpp < pos_wrapped_cpp);
+    try std.testing.expect(pos_wrapped_cpp < pos_outer_cpp);
+
+    const c_hdr = try bg.generateCHeaderAlloc(alloc, &spec, "nested.ts", "evt");
+    defer alloc.free(c_hdr);
+    try std.testing.expect(std.mem.indexOf(u8, c_hdr, "#ifndef TSFG_RUNTIME_H") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c_hdr, "TsfgResourceHandle target;") != null);
+    const pos_inner_c = std.mem.indexOf(u8, c_hdr, "typedef struct InnerEvt {").?;
+    const pos_wrapped_c = std.mem.indexOf(u8, c_hdr, "typedef struct WrappedA {").?;
+    const pos_outer_c = std.mem.indexOf(u8, c_hdr, "typedef struct OuterEvt {").?;
+    try std.testing.expect(pos_inner_c < pos_wrapped_c);
+    try std.testing.expect(pos_wrapped_c < pos_outer_c);
 }

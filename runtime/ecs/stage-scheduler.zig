@@ -22,6 +22,7 @@ pub const StageError = EcsError || error{
     DuplicateSystemName,
     UnknownResource,
     ResourceTypeMismatch,
+    TooManyComponents,
 };
 
 /// Fixed 5-stage ECS v3 execution pipeline (matches Wave 0 `StageEnum` verbatim).
@@ -240,25 +241,30 @@ fn sliceContainsU32(slice: []const u32, needle: u32) bool {
     return false;
 }
 
+fn componentBit(cid: u32) error{TooManyComponents}!u64 {
+    if (cid >= 64) return error.TooManyComponents;
+    return DynamicEcsWorld.maskFor(cid);
+}
+
 /// True iff two systems have any component, `Lookup`, or `Res`/`ResMut` read/write conflict.
-pub fn systemsConflict(a: *const StageSystemDesc, b: *const StageSystemDesc) bool {
+pub fn systemsConflict(a: *const StageSystemDesc, b: *const StageSystemDesc) error{TooManyComponents}!bool {
     var a_r: u64 = 0;
     var a_w: u64 = 0;
     for (a.accesses) |acc| {
-        const bit = DynamicEcsWorld.maskFor(acc.comp_id);
+        const bit = try componentBit(acc.comp_id);
         if (acc.access == .write) a_w |= bit else a_r |= bit;
     }
-    for (a.lookup_reads) |cid| a_r |= DynamicEcsWorld.maskFor(cid);
-    for (a.lookup_writes) |cid| a_w |= DynamicEcsWorld.maskFor(cid);
+    for (a.lookup_reads) |cid| a_r |= try componentBit(cid);
+    for (a.lookup_writes) |cid| a_w |= try componentBit(cid);
 
     var b_r: u64 = 0;
     var b_w: u64 = 0;
     for (b.accesses) |acc| {
-        const bit = DynamicEcsWorld.maskFor(acc.comp_id);
+        const bit = try componentBit(acc.comp_id);
         if (acc.access == .write) b_w |= bit else b_r |= bit;
     }
-    for (b.lookup_reads) |cid| b_r |= DynamicEcsWorld.maskFor(cid);
-    for (b.lookup_writes) |cid| b_w |= DynamicEcsWorld.maskFor(cid);
+    for (b.lookup_reads) |cid| b_r |= try componentBit(cid);
+    for (b.lookup_writes) |cid| b_w |= try componentBit(cid);
 
     if (((a_w & b_w) | (a_w & b_r) | (a_r & b_w)) != 0) return true;
 
@@ -506,4 +512,13 @@ test "Res/ResMut borrow conflict, 5-stage topological order, and r10-system-cycl
     var xdiag = StageDiagnostic{};
     try std.testing.expectError(error.SystemCycle, buildStageSchedule(allocator, &cross_systems, &xdiag));
     try std.testing.expectEqualStrings("r10-system-cycle", xdiag.code);
+
+    // systemsConflict guards comp_id >= 64 cleanly and detects normal conflicts.
+    const sys_a = StageSystemDesc{ .name = "sa", .lookup_writes = &.{3} };
+    const sys_b = StageSystemDesc{ .name = "sb", .lookup_reads = &.{3} };
+    const sys_c = StageSystemDesc{ .name = "sc", .lookup_reads = &.{4} };
+    const sys_oob = StageSystemDesc{ .name = "soob", .accesses = &.{.{ .comp_id = 64, .access = .read }} };
+    try std.testing.expect(try systemsConflict(&sys_a, &sys_b));
+    try std.testing.expect(!(try systemsConflict(&sys_a, &sys_c)));
+    try std.testing.expectError(error.TooManyComponents, systemsConflict(&sys_oob, &sys_a));
 }

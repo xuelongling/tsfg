@@ -168,7 +168,7 @@ pub const CoreIrBridge = struct {
             self.lib_handle = null;
         }
         if (self.fallback_exe) |p| {
-            self.allocator.free(p);
+            self.sdk.allocator.free(p);
             self.fallback_exe = null;
         }
         self.vtable = null;
@@ -211,7 +211,7 @@ pub const CoreIrBridge = struct {
         }
 
         if (try self.sdk.resolveCoreIrLibAlloc(self.override_lib)) |lib_path| {
-            defer self.allocator.free(lib_path);
+            defer self.sdk.allocator.free(lib_path);
             if (rt.platform.openLibrary(self.allocator, lib_path)) |handle| {
                 if (loadVTable(handle)) |vt| {
                     if (vt.abi_version) |ver_fn| {

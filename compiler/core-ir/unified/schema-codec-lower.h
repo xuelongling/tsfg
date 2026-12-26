@@ -21,13 +21,20 @@ bool verifyAndLowerSchemaCodecAndViews(HirProgram &prog,
                                        const ValueTypesModuleInfo &vtInfo,
                                        std::vector<HirDiagnostic> &diags);
 
-// Internal helper implemented in `schema-codec-json.cpp`.
+// Internal helpers implemented in `schema-codec-json.cpp`.
+std::string ensureJsonU16CharHelper(const HirSpan &sp,
+                                    std::set<std::string> &createdFns,
+                                    std::vector<HirFunction> &synthFns);
+
 std::string synthesizeJsonDecoderFn(const HirProgram &prog,
                                     const HirTypeDecl &td,
                                     const std::string &resTypeId,
                                     bool isStrView,
                                     const HirSpan &sp,
                                     std::set<std::string> &createdFns,
-                                    std::vector<HirFunction> &synthFns);
+                                    std::vector<HirTypeDecl> &synthTypes,
+                                    std::vector<HirFunction> &synthFns,
+                                    int32_t &nextTypeId,
+                                    std::vector<HirDiagnostic> &diags);
 
 } // namespace tsfg::unified

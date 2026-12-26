@@ -1717,6 +1717,12 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
     emitSetTrap(RT_TRAP_BOUNDS);
     return dummy;
   }
+  if (e->kind == "trap_invalid_handle") {
+    setCurrentDebugLoc(e->span);
+    BoxedVal dummy{mb.cI16(TAG_UNDEF), mb.cI64(0)};
+    emitSetTrap(RT_TRAP_INVALID_HANDLE);
+    return dummy;
+  }
 
   if (e->kind == "coro_env_save") {
     if (ownEnvLocal.payPtr) {

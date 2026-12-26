@@ -10,6 +10,34 @@ pub const STATE_RUNNING: u16 = 65532;
 pub const STATE_CANCELLED: u16 = 65533;
 pub const STATE_COMPLETED: u16 = 65534;
 pub const STATE_FAULTED: u16 = 65535;
+pub const MAX_CORO_FRAME_BYTES: u64 = 65536;
+
+fn coroSlotTypeByteSize(type_name: []const u8) u64 {
+    if (std.mem.eql(u8, type_name, "bool") or std.mem.eql(u8, type_name, "u8") or std.mem.eql(u8, type_name, "i8")) return 1;
+    if (std.mem.eql(u8, type_name, "u16") or std.mem.eql(u8, type_name, "i16") or std.mem.eql(u8, type_name, "f16")) return 2;
+    if (std.mem.eql(u8, type_name, "i32") or std.mem.eql(u8, type_name, "u32") or std.mem.eql(u8, type_name, "f32") or std.mem.eql(u8, type_name, "fx32")) return 4;
+    if (std.mem.eql(u8, type_name, "i64") or std.mem.eql(u8, type_name, "u64") or std.mem.eql(u8, type_name, "f64") or
+        std.mem.eql(u8, type_name, "number") or std.mem.eql(u8, type_name, "fx64") or
+        std.mem.eql(u8, type_name, "isize") or std.mem.eql(u8, type_name, "usize") or
+        std.mem.eql(u8, type_name, "Vec2f") or std.mem.eql(u8, type_name, "Vec2fx") or
+        std.mem.startsWith(u8, type_name, "Handle<") or std.mem.startsWith(u8, type_name, "ref:")) return 8;
+    if (std.mem.eql(u8, type_name, "Vec3f") or std.mem.eql(u8, type_name, "Vec3fx") or std.mem.eql(u8, type_name, "YieldWait")) return 12;
+    if (std.mem.eql(u8, type_name, "Vec4f") or std.mem.eql(u8, type_name, "Mat2f") or std.mem.eql(u8, type_name, "Quat") or
+        std.mem.eql(u8, type_name, "Pcg32") or std.mem.eql(u8, type_name, "Xoroshiro128Plus")) return 16;
+    if (std.mem.eql(u8, type_name, "Mat3f")) return 36;
+    if (std.mem.eql(u8, type_name, "Mat4f")) return 64;
+    if (type_name.len > "FixedArray<>".len and std.mem.startsWith(u8, type_name, "FixedArray<") and type_name[type_name.len - 1] == '>') {
+        const inner = type_name["FixedArray<".len .. type_name.len - 1];
+        if (std.mem.lastIndexOfScalar(u8, inner, ',')) |comma| {
+            const elem = std.mem.trim(u8, inner[0..comma], " ");
+            const cnt_s = std.mem.trim(u8, inner[comma + 1 ..], " ");
+            if (std.fmt.parseInt(u64, cnt_s, 10)) |cnt| {
+                return std.math.mul(u64, coroSlotTypeByteSize(elem), cnt) catch MAX_CORO_FRAME_BYTES + 1;
+            } else |_| {}
+        }
+    }
+    return 8;
+}
 
 pub const CoroLiveSlot = struct {
     name: []const u8,
@@ -243,6 +271,20 @@ pub fn validateCoroutinesAlloc(a: std.mem.Allocator, coros: []const CoroReflecti
                         a,
                         "r04-tmeta-coro-bad-slot: '{s}' stateId {d} slot[{d}] empty name/type",
                         .{ c.step_fn_id, sp.state_id, li },
+                    );
+                }
+                const slot_end = std.math.add(u64, slot.slot_offset, coroSlotTypeByteSize(slot.type_name)) catch {
+                    return try std.fmt.allocPrint(
+                        a,
+                        "r04-tmeta-coro-slot-bounds: '{s}' stateId {d} slot '{s}' offset {d} exceeds {d}",
+                        .{ c.step_fn_id, sp.state_id, slot.name, slot.slot_offset, MAX_CORO_FRAME_BYTES },
+                    );
+                };
+                if (slot_end > MAX_CORO_FRAME_BYTES) {
+                    return try std.fmt.allocPrint(
+                        a,
+                        "r04-tmeta-coro-slot-bounds: '{s}' stateId {d} slot '{s}' end {d} exceeds {d}",
+                        .{ c.step_fn_id, sp.state_id, slot.name, slot_end, MAX_CORO_FRAME_BYTES },
                     );
                 }
                 for (sp.live_slots[0..li]) |prev| {
@@ -521,4 +563,13 @@ test "pkg-tmeta-coroutines extracts, validates, serializes JCS, and classifies T
     try std.testing.expectEqual(CoroReloadFallback.cancel, try parseManifestCoroReloadFallback(mf_cancel.value.object));
     const mf_bad = try std.json.parseFromSlice(std.json.Value, a, "{\"coroReloadFallback\":\"explode\"}", .{});
     try std.testing.expectError(error.InvalidCoroReloadFallback, parseManifestCoroReloadFallback(mf_bad.value.object));
+
+    // Validation rejects oversized slotOffset exceeding MAX_CORO_FRAME_BYTES (65536)
+    const bad_off =
+        \\{"coroutines":[{"stepFnId":"sha256:ddd","coroLayoutHash":"sha256:1","isValueCoroutine":true,"stateCount":1,"suspendPoints":[{"stateId":1,"anchorKey":"a","liveSlots":[{"name":"big","type":"i64","slotOffset":65532}]}]}]}
+    ;
+    const pbad_off = try std.json.parseFromSlice(std.json.Value, a, bad_off, .{});
+    const cbad_off = try extractCoroutinesAlloc(a, pbad_off.value.object);
+    const off_err = (try validateCoroutinesAlloc(a, cbad_off)) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, off_err, "r04-tmeta-coro-slot-bounds") != null);
 }

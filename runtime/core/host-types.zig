@@ -241,6 +241,8 @@ pub const CapabilityGrant = struct {
     ctx: *anyopaque,
     callback: HostCallbackFn,
     call_count: u64 = 0,
+    trip_check_ctx: ?*anyopaque = null,
+    trip_check_fn: ?*const fn (ctx: *anyopaque) bool = null,
 };
 
 pub const CapabilityTable = struct {
@@ -256,15 +258,36 @@ pub const CapabilityTable = struct {
     }
 
     pub fn grant(self: *CapabilityTable, id: u32, name: []const u8, ctx: *anyopaque, callback: HostCallbackFn) RuntimeError!void {
+        return self.grantWithTripCheck(id, name, ctx, callback, null, null);
+    }
+
+    pub fn grantWithTripCheck(
+        self: *CapabilityTable,
+        id: u32,
+        name: []const u8,
+        ctx: *anyopaque,
+        callback: HostCallbackFn,
+        trip_check_ctx: ?*anyopaque,
+        trip_check_fn: ?*const fn (ctx: *anyopaque) bool,
+    ) RuntimeError!void {
         for (self.grants.items) |*g| {
             if (g.id == id) {
                 g.name = name;
                 g.ctx = ctx;
                 g.callback = callback;
+                g.trip_check_ctx = trip_check_ctx;
+                g.trip_check_fn = trip_check_fn;
                 return;
             }
         }
-        self.grants.append(self.allocator, .{ .id = id, .name = name, .ctx = ctx, .callback = callback }) catch return error.OutOfMemory;
+        self.grants.append(self.allocator, .{
+            .id = id,
+            .name = name,
+            .ctx = ctx,
+            .callback = callback,
+            .trip_check_ctx = trip_check_ctx,
+            .trip_check_fn = trip_check_fn,
+        }) catch return error.OutOfMemory;
     }
 
     pub fn revoke(self: *CapabilityTable, id: u32) void {
@@ -279,8 +302,15 @@ pub const CapabilityTable = struct {
     pub fn invoke(self: *CapabilityTable, id: u32, arg0: i64, arg1: i64) RuntimeError!i64 {
         for (self.grants.items) |*g| {
             if (g.id == id) {
+                if (g.trip_check_fn) |check| {
+                    if (check(g.trip_check_ctx orelse g.ctx)) return error.CapabilityDenied;
+                }
                 g.call_count += 1;
-                return g.callback(g.ctx, arg0, arg1);
+                const ret = g.callback(g.ctx, arg0, arg1);
+                if (g.trip_check_fn) |check| {
+                    if (check(g.trip_check_ctx orelse g.ctx)) return error.CapabilityDenied;
+                }
+                return ret;
             }
         }
         return error.CapabilityDenied;

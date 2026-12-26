@@ -249,6 +249,43 @@ fn emitRejectionsEvent(
     writeStdoutLocked(stdout_mu, io, rej.items);
 }
 
+fn tmetaDefinesAnyComponents(allocator: std.mem.Allocator, tmeta_bytes: []const u8) bool {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parsed = std.json.parseFromSlice(std.json.Value, a, tmeta_bytes, .{}) catch return false;
+    if (parsed.value != .object) return false;
+    var root = parsed.value.object;
+    if (root.get("family")) |fv| {
+        if (fv == .string and std.mem.eql(u8, fv.string, "tsfg.tmeta")) {
+            const pay_v = root.get("payload") orelse return false;
+            if (pay_v != .string) return false;
+            const inner = std.json.parseFromSlice(std.json.Value, a, pay_v.string, .{}) catch return false;
+            if (inner.value != .object) return false;
+            root = inner.value.object;
+        }
+    }
+    if (root.get("components")) |cv| {
+        if (cv == .array and cv.array.items.len > 0) return true;
+    }
+    if (root.get("types")) |tv| {
+        if (tv == .array) {
+            for (tv.array.items) |item| {
+                if (item != .object) continue;
+                const obj = item.object;
+                if (obj.get("isComponent")) |v| {
+                    if (v == .bool and v.bool) return true;
+                }
+                if (obj.get("kind")) |v| {
+                    if (v == .string and std.mem.eql(u8, v.string, "component")) return true;
+                }
+                if (obj.get("componentId") != null) return true;
+            }
+        }
+    }
+    return false;
+}
+
 fn rebuildReverseGraphFromWatcher(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -630,6 +667,10 @@ pub fn runWatchServiceCommand(
             const patch_tmeta = try std.fmt.allocPrint(allocator, "{s}/patch_v{d}.tmeta", .{ sess_dir, patch_seq });
             defer allocator.free(patch_tmeta);
             try ju.writeFileBytes(io, patch_tmeta, upd_core.tmeta);
+            const effective_patch_tmeta: []const u8 = if (abs_tmeta) |ext_tmeta|
+                (if (!tmetaDefinesAnyComponents(allocator, upd_core.tmeta)) ext_tmeta else patch_tmeta)
+            else
+                patch_tmeta;
 
             if (std.mem.eql(u8, opts.tier, "native")) {
                 code_version += 1;
@@ -646,7 +687,7 @@ pub fn runWatchServiceCommand(
                     .stdout_mu = &stdout_mu, .edit_gen = &edit_gen, .my_gen = gen,
                     .watch_path = abs_watch, .sess_dir = sess_dir, .tag = job_tag,
                     .static_schema_hash = new_snap.static_schema_hash, .abi_hash = base_snap.abi_hash,
-                    .tmeta_path = patch_tmeta,
+                    .tmeta_path = effective_patch_tmeta,
                     .hir_payload = upd_fe.hir_payload, .is_binary_hir = upd_fe.is_binary_hir,
                     .code_version = native_ver, .tx_id = batch.generation, .module_count = mod_count,
                     .fast_link = opts.fast_link, .emit_timings = opts.timings,
@@ -694,7 +735,7 @@ pub fn runWatchServiceCommand(
                 base_snap.abi_hash,
                 bc_ver,
                 mod_count,
-                patch_tmeta,
+                effective_patch_tmeta,
                 false,
             );
             defer allocator.free(stage_rpc);
@@ -807,7 +848,7 @@ pub fn runWatchServiceCommand(
                                 .tag = std.fmt.allocPrint(allocator, "hot_v{d}", .{patch_seq}) catch "",
                                 .static_schema_hash = allocator.dupe(u8, prev_snap.static_schema_hash) catch "",
                                 .abi_hash = allocator.dupe(u8, base_snap.abi_hash) catch "",
-                                .tmeta_path = allocator.dupe(u8, patch_tmeta) catch "",
+                                .tmeta_path = allocator.dupe(u8, effective_patch_tmeta) catch "",
                                 .hir_payload = hc,
                                 .is_binary_hir = upd_fe.is_binary_hir,
                                 .code_version = native_ver,
@@ -1105,11 +1146,15 @@ fn runBgNativePatch(job: *const BgNativeJob) void {
     defer _ = bg_gpa.deinit();
     const bg_alloc = bg_gpa.allocator();
 
-    var bridge = core_mod.CoreIrBridge.init(bg_alloc, job.io, job.sdk);
+    // Thread-local SdkPaths copy so every `resolve*Alloc` allocates and frees on `bg_alloc`.
+    var bg_sdk = job.sdk.*;
+    bg_sdk.allocator = bg_alloc;
+
+    var bridge = core_mod.CoreIrBridge.init(bg_alloc, job.io, &bg_sdk);
     defer bridge.deinit();
     const tmeta_opt: ?[]const u8 = if (job.tmeta_path.len > 0) job.tmeta_path else null;
     _ = executeNativeBatchPatch(.{
-        .allocator = bg_alloc, .io = job.io, .sdk = job.sdk, .conn = job.conn,
+        .allocator = bg_alloc, .io = job.io, .sdk = &bg_sdk, .conn = job.conn,
         .stdout_mu = job.stdout_mu, .edit_gen = job.edit_gen, .my_gen = job.my_gen,
         .watch_path = job.watch_path, .sess_dir = job.sess_dir, .tag = job.tag,
         .static_schema_hash = job.static_schema_hash, .abi_hash = job.abi_hash,

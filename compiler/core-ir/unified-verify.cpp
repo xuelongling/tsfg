@@ -563,6 +563,11 @@ bool verifyUnifiedHir(const HirProgram &prog, VerifiedEffects &outEffects,
   for (const auto &fn : prog.functions) {
     auto &eff = outEffects.transitiveEffectsByFn[fn.id];
     for (const auto &e : fn.effects) eff.insert(e);
+    // Form A managed coroutine factories allocate a GC-managed frame carrying managed refs.
+    if (fn.isCoroutine() && !(fn.fnMeta && fn.fnMeta->isValueCoroutine)) {
+      eff.insert("alloc");
+      eff.insert("managed_ref");
+    }
     bool mutArr = false;
     for (const auto &st : fn.body) scanStmtEffects(st, prog, eff, mutArr);
     outEffects.mutatesArrayStructByFn[fn.id] = mutArr;

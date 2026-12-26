@@ -58,15 +58,78 @@ std::string joinParts(const std::vector<std::string> &parts) {
 
 std::string slotWordTypeForScalar(llvm::StringRef ty) {
   if (ty == "i64" || ty == "u64" || ty == "f64" || ty == "number" ||
-      ty == "isize" || ty == "usize") {
+      ty == "isize" || ty == "usize" || ty == "fx64" || isHandleType(ty)) {
     return "u64";
   }
   return "u32";
 }
 
-bool isPackableScalarField(llvm::StringRef ty) {
-  return isScalarType(ty) && ty != "void" && ty != "undefined" &&
-         ty != "null" && ty != "f16";
+bool collectVariantLeafDescs(llvm::StringRef rawType, const HirProgram &prog,
+                             const std::string &pathPrefix,
+                             std::vector<std::pair<std::string, std::string>> &outLeaves,
+                             std::set<std::string> &visiting) {
+  std::string s = stripNullish(rawType);
+  llvm::StringRef t = llvm::StringRef(s).trim();
+  if (t.empty() || t == "void" || t == "undefined" || t == "null") return false;
+  if (t == "fx32") { outLeaves.push_back({pathPrefix, "i32"}); return true; }
+  if (t == "fx64") { outLeaves.push_back({pathPrefix, "i64"}); return true; }
+  if (isScalarType(t)) { outLeaves.push_back({pathPrefix, t.str()}); return true; }
+  if (isHandleType(t)) { outLeaves.push_back({pathPrefix, "u64"}); return true; }
+  if (t == "Vec2f") {
+    outLeaves.push_back({pathPrefix + ".x", "f32"});
+    outLeaves.push_back({pathPrefix + ".y", "f32"});
+    return true;
+  }
+  if (t == "Vec3f") {
+    outLeaves.push_back({pathPrefix + ".x", "f32"});
+    outLeaves.push_back({pathPrefix + ".y", "f32"});
+    outLeaves.push_back({pathPrefix + ".z", "f32"});
+    return true;
+  }
+  if (t == "Vec4f" || t == "Quatf") {
+    outLeaves.push_back({pathPrefix + ".x", "f32"});
+    outLeaves.push_back({pathPrefix + ".y", "f32"});
+    outLeaves.push_back({pathPrefix + ".z", "f32"});
+    outLeaves.push_back({pathPrefix + ".w", "f32"});
+    return true;
+  }
+  if (t == "Mat4f") {
+    static const char *kCols[4] = {".c0", ".c1", ".c2", ".c3"};
+    static const char *kComps[4] = {".x", ".y", ".z", ".w"};
+    for (int c = 0; c < 4; ++c) {
+      for (int k = 0; k < 4; ++k) {
+        outLeaves.push_back({pathPrefix + kCols[c] + kComps[k], "f32"});
+      }
+    }
+    return true;
+  }
+  if (t == "Vec2fx") {
+    outLeaves.push_back({pathPrefix + ".x", "i32"});
+    outLeaves.push_back({pathPrefix + ".y", "i32"});
+    return true;
+  }
+  if (t == "Vec3fx") {
+    outLeaves.push_back({pathPrefix + ".x", "i32"});
+    outLeaves.push_back({pathPrefix + ".y", "i32"});
+    outLeaves.push_back({pathPrefix + ".z", "i32"});
+    return true;
+  }
+  if (t == "string" || t == "any" || t == "unknown" || isArrayType(t) ||
+      isMapType(t) || isSetType(t) || isFunctionType(t)) {
+    return false;
+  }
+  const HirTypeDecl *td = prog.findType(t);
+  if (!td || (td->kind != "value" && td->kind != "component")) return false;
+  if (!visiting.insert(td->id).second) return false;
+  for (const auto &f : td->fields) {
+    if (f.isStatic) continue;
+    if (!collectVariantLeafDescs(f.type, prog, pathPrefix + "." + f.name, outLeaves, visiting)) {
+      visiting.erase(td->id);
+      return false;
+    }
+  }
+  visiting.erase(td->id);
+  return true;
 }
 
 bool computeValueTypeMetricsRec(llvm::StringRef rawType, const HirProgram &prog,
@@ -82,15 +145,15 @@ bool computeValueTypeMetricsRec(llvm::StringRef rawType, const HirProgram &prog,
   if (t == "i16" || t == "u16" || t == "f16") {
     byteSizeOut = 2; alignOut = 2; leafCountOut = 1; return true;
   }
-  if (t == "i32" || t == "u32" || t == "f32") {
+  if (t == "i32" || t == "u32" || t == "f32" || t == "fx32") {
     byteSizeOut = 4; alignOut = 4; leafCountOut = 1; return true;
   }
   if (t == "i64" || t == "u64" || t == "f64" || t == "number" ||
-      t == "isize" || t == "usize") {
+      t == "isize" || t == "usize" || t == "fx64") {
     byteSizeOut = 8; alignOut = 8; leafCountOut = 1; return true;
   }
-  if (t == "Vec2f") { byteSizeOut = 8; alignOut = 4; leafCountOut = 2; return true; }
-  if (t == "Vec3f") { byteSizeOut = 12; alignOut = 4; leafCountOut = 3; return true; }
+  if (t == "Vec2f" || t == "Vec2fx") { byteSizeOut = 8; alignOut = 4; leafCountOut = 2; return true; }
+  if (t == "Vec3f" || t == "Vec3fx") { byteSizeOut = 12; alignOut = 4; leafCountOut = 3; return true; }
   if (t == "Vec4f" || t == "Quatf") { byteSizeOut = 16; alignOut = 4; leafCountOut = 4; return true; }
   if (t == "Mat4f") { byteSizeOut = 64; alignOut = 4; leafCountOut = 16; return true; }
   if (isHandleType(t)) { byteSizeOut = 8; alignOut = 4; leafCountOut = 2; return true; }
@@ -409,7 +472,9 @@ bool collectAndVerifyValueTypes(const HirProgram &prog,
           if (f.type == "string") u.isStringDiscriminant = true;
           continue;
         }
-        if (!isPackableScalarField(f.type)) {
+        std::vector<std::pair<std::string, std::string>> leafDescs;
+        std::set<std::string> leafVisiting;
+        if (!collectVariantLeafDescs(f.type, prog, "", leafDescs, leafVisiting) || leafDescs.empty()) {
           addVtDiag(diags, "r01-value-nonvalue", "r01-values", "types",
                     "tagged_union '" + td.name + "' variant '" + vtd->name + "." + f.name +
                         "' has non-value/managed type '" + f.type + "'",
@@ -422,27 +487,33 @@ bool collectAndVerifyValueTypes(const HirProgram &prog,
         curSz = alignUpU32(curSz, fAl) + fSz;
         if (fAl > maxAl) maxAl = fAl;
 
-        std::string wTy = slotWordTypeForScalar(f.type);
-        int32_t slotIdx = -1;
-        if (wTy == "u64") {
-          if (usedU64 < u64Slots.size()) slotIdx = u64Slots[usedU64];
-          else {
-            slotIdx = static_cast<int32_t>(u.slotTypes.size());
-            u.slotTypes.push_back("u64");
-            u64Slots.push_back(slotIdx);
+        std::vector<TaggedUnionLeafSlot> allocated;
+        allocated.reserve(leafDescs.size());
+        for (const auto &[lPath, lType] : leafDescs) {
+          std::string wTy = slotWordTypeForScalar(lType);
+          int32_t slotIdx = -1;
+          if (wTy == "u64") {
+            if (usedU64 < u64Slots.size()) slotIdx = u64Slots[usedU64];
+            else {
+              slotIdx = static_cast<int32_t>(u.slotTypes.size());
+              u.slotTypes.push_back("u64");
+              u64Slots.push_back(slotIdx);
+            }
+            usedU64++;
+          } else {
+            if (usedU32 < u32Slots.size()) slotIdx = u32Slots[usedU32];
+            else {
+              slotIdx = static_cast<int32_t>(u.slotTypes.size());
+              u.slotTypes.push_back("u32");
+              u32Slots.push_back(slotIdx);
+            }
+            usedU32++;
           }
-          usedU64++;
-        } else {
-          if (usedU32 < u32Slots.size()) slotIdx = u32Slots[usedU32];
-          else {
-            slotIdx = static_cast<int32_t>(u.slotTypes.size());
-            u.slotTypes.push_back("u32");
-            u32Slots.push_back(slotIdx);
-          }
-          usedU32++;
+          allocated.push_back({lPath, lType, slotIdx});
         }
-        vm.fieldToSlot.push_back({f.name, slotIdx});
+        vm.fieldToSlot.push_back({f.name, allocated[0].slotIdx});
         vm.fieldTypes.push_back(f.type);
+        vm.fieldLeaves.push_back(std::move(allocated));
       }
       vm.byteSize = alignUpU32(curSz, maxAl);
       vm.alignBytes = maxAl;

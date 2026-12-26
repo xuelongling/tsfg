@@ -45,6 +45,11 @@ pub const PairEdge = struct {
     target: EntityHandle,
 };
 
+pub const IncomingEdge = struct {
+    subject: EntityHandle,
+    rel_id: u32,
+};
+
 fn removeHandleOnce(list: *std.ArrayListUnmanaged(EntityHandle), h: EntityHandle) bool {
     for (list.items, 0..) |cur, i| {
         if (cur.index == h.index and cur.generation == h.generation) {
@@ -69,6 +74,7 @@ pub const RelationStore = struct {
     children_by_parent: std.AutoHashMapUnmanaged(u64, std.ArrayListUnmanaged(EntityHandle)) = .empty,
     depth_by_entity: std.AutoHashMapUnmanaged(u64, u16) = .empty,
     pairs_by_subject: std.AutoHashMapUnmanaged(u64, std.ArrayListUnmanaged(PairEdge)) = .empty,
+    incoming_by_target: std.AutoHashMapUnmanaged(u64, std.ArrayListUnmanaged(IncomingEdge)) = .empty,
     subjects_by_pair: std.AutoHashMapUnmanaged(u64, std.ArrayListUnmanaged(EntityHandle)) = .empty,
     relation_tags: std.StringHashMapUnmanaged(u32) = .empty,
     next_custom_rel_id: u32 = FIRST_CUSTOM_RELATION_ID,
@@ -85,6 +91,10 @@ pub const RelationStore = struct {
         var pit = self.pairs_by_subject.valueIterator();
         while (pit.next()) |list| list.deinit(self.allocator);
         self.pairs_by_subject.deinit(self.allocator);
+
+        var iit = self.incoming_by_target.valueIterator();
+        while (iit.next()) |list| list.deinit(self.allocator);
+        self.incoming_by_target.deinit(self.allocator);
 
         var sit = self.subjects_by_pair.valueIterator();
         while (sit.next()) |list| list.deinit(self.allocator);
@@ -180,6 +190,36 @@ pub const RelationStore = struct {
         if (!containsHandle(rev_entry.value_ptr.items, subject)) {
             rev_entry.value_ptr.append(self.allocator, subject) catch return error.OutOfMemory;
         }
+
+        const tk = entityKey(target);
+        const inc_entry = self.incoming_by_target.getOrPut(self.allocator, tk) catch return error.OutOfMemory;
+        if (!inc_entry.found_existing) inc_entry.value_ptr.* = .empty;
+        var found_inc = false;
+        for (inc_entry.value_ptr.items) |inc| {
+            if (inc.rel_id == rel_id and inc.subject.index == subject.index and inc.subject.generation == subject.generation) {
+                found_inc = true;
+                break;
+            }
+        }
+        if (!found_inc) {
+            inc_entry.value_ptr.append(self.allocator, .{ .subject = subject, .rel_id = rel_id }) catch return error.OutOfMemory;
+        }
+    }
+
+    fn removeIncomingEntry(self: *RelationStore, target: EntityHandle, subject: EntityHandle, rel_id: u32) void {
+        const tk = entityKey(target);
+        if (self.incoming_by_target.getPtr(tk)) |incs| {
+            for (incs.items, 0..) |inc, i| {
+                if (inc.rel_id == rel_id and inc.subject.index == subject.index and inc.subject.generation == subject.generation) {
+                    _ = incs.orderedRemove(i);
+                    break;
+                }
+            }
+            if (incs.items.len == 0) {
+                incs.deinit(self.allocator);
+                _ = self.incoming_by_target.remove(tk);
+            }
+        }
     }
 
     fn removeGenericEdge(self: *RelationStore, subject: EntityHandle, rel_id: u32, target: EntityHandle) void {
@@ -204,6 +244,7 @@ pub const RelationStore = struct {
                 _ = self.subjects_by_pair.remove(pk);
             }
         }
+        self.removeIncomingEntry(target, subject, rel_id);
     }
 
     /// Attach `Pair<rel_id, target>` to `subject`. Rejects cycles and self-parenting for `REL_CHILD_OF`.
@@ -355,6 +396,35 @@ pub const RelationStore = struct {
                 const pk = packPair(edge.rel_id, edge.target.index);
                 if (self.subjects_by_pair.getPtr(pk)) |subs| {
                     _ = removeHandleOnce(subs, entity);
+                    if (subs.items.len == 0) {
+                        subs.deinit(self.allocator);
+                        _ = self.subjects_by_pair.remove(pk);
+                    }
+                }
+                self.removeIncomingEntry(edge.target, entity, edge.rel_id);
+            }
+        }
+
+        if (self.incoming_by_target.fetchRemove(ek)) |kv| {
+            var incs = kv.value;
+            defer incs.deinit(self.allocator);
+            for (incs.items) |inc| {
+                const sk = entityKey(inc.subject);
+                if (self.pairs_by_subject.getPtr(sk)) |edges| {
+                    for (edges.items, 0..) |edge, i| {
+                        if (edge.rel_id == inc.rel_id and edge.target.index == entity.index and edge.target.generation == entity.generation) {
+                            _ = edges.orderedRemove(i);
+                            break;
+                        }
+                    }
+                    if (edges.items.len == 0) {
+                        edges.deinit(self.allocator);
+                        _ = self.pairs_by_subject.remove(sk);
+                    }
+                }
+                const pk = packPair(inc.rel_id, entity.index);
+                if (self.subjects_by_pair.getPtr(pk)) |subs| {
+                    _ = removeHandleOnce(subs, inc.subject);
                     if (subs.items.len == 0) {
                         subs.deinit(self.allocator);
                         _ = self.subjects_by_pair.remove(pk);
@@ -625,4 +695,16 @@ test "PairKey packing, ChildOf cycle rejection, depth propagation, and cascading
     try std.testing.expect(!rels.hasPair(child_a, REL_PREFAB_OF, prefab_tag));
     _ = try world.validateEntity(root);
     _ = try world.validateEntity(child_b);
+
+    // Removing a target entity purges all non-ChildOf incoming edges pointing at it.
+    const observer = try world.spawn(m);
+    try rels.addPair(&world, observer, custom_rel, child_b);
+    try std.testing.expect(rels.hasPair(observer, custom_rel, child_b));
+    rels.removeAllForEntity(child_b);
+    try std.testing.expect(!rels.hasPair(observer, custom_rel, child_b));
+    var subs: std.ArrayListUnmanaged(EntityHandle) = .empty;
+    defer subs.deinit(allocator);
+    try rels.collectSubjects(allocator, custom_rel, child_b, &subs);
+    try std.testing.expectEqual(@as(usize, 0), subs.items.len);
+    try std.testing.expectEqual(@as(usize, 0), rels.incoming_by_target.count());
 }

@@ -37,6 +37,9 @@ inline constexpr uint8_t kCoroWaitTicksOrSignal = 5;
 inline constexpr uint8_t kCoroFlagHasRefSlots = 1u << 0;
 inline constexpr uint8_t kCoroFlagInFinally = 1u << 1;
 inline constexpr uint8_t kCoroFlagHasSignalMask = 1u << 2;
+inline constexpr uint8_t kCoroFlagWakeArmed = 1u << 3;
+inline constexpr uint8_t kCoroFlagSubDone = 1u << 4;
+inline constexpr uint8_t kCoroFlagArmOnly = 1u << 5;
 
 // Reserved frame header field indices (0..3 -> 8 B header).
 inline constexpr int32_t kCoroFieldState = 0;
@@ -81,6 +84,7 @@ struct CoroReflectionMeta {
   bool hasSignalMask = false;
   bool hasOwnEnv = false;
   bool hasFinally = false;
+  bool hasDelegate = false;
   uint32_t stateCount = 0;
   uint32_t refSlotCount = 0;
   uint32_t valBytes = 0;
@@ -106,6 +110,7 @@ struct CoroModuleInfo {
   std::set<std::string> stepFnIds;
   std::set<std::string> hasFinallyCoroFnIds;
   std::string dynStepFnId;
+  std::string dynTickFnId;
 
   bool empty() const { return coroutines.empty(); }
 };

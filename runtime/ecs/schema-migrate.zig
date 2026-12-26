@@ -283,6 +283,14 @@ fn validateAndComputeLayout(
     return out;
 }
 
+fn diffAppend(
+    allocator: std.mem.Allocator,
+    list: *std.ArrayListUnmanaged(FieldDiffItem),
+    item: FieldDiffItem,
+) MigrationError!void {
+    list.append(allocator, item) catch return error.OutOfMemory;
+}
+
 /// Classify the diff between a live `ComponentSchema` and a candidate `TargetFieldSpec` slice.
 /// Performs full layout validation and reports per-field actions without mutating the world.
 pub fn diffComponentSchema(
@@ -294,7 +302,6 @@ pub fn diffComponentSchema(
     if (old_schema.fields.len == 0) return error.UnsupportedLayout;
 
     const layout = try validateAndComputeLayout(target_fields, null, null);
-
     var temp_specs: [MAX_FIELDS_PER_COMPONENT]ComponentFieldSpec = undefined;
     for (target_fields, 0..) |tf, i| {
         temp_specs[i] = .{
@@ -326,6 +333,7 @@ pub fn diffComponentSchema(
     for (target_fields, 0..) |tf, new_idx| {
         if (old_schema.findField(tf.name)) |old_idx| {
             const old_f = old_schema.fields[old_idx];
+            var action: FieldDiffAction = .incompatible_type;
             if (old_f.kind == tf.kind and tf.kind == .fixed_blob) {
                 const same_blob = (old_f.byte_size == layout.byte_sizes[new_idx] and old_f.fieldAlignment() == layout.align_bytes[new_idx]);
                 const same_pos = (old_idx == new_idx and old_f.offset == layout.offsets[new_idx]);
@@ -335,58 +343,26 @@ pub fn diffComponentSchema(
                         res.changed = true;
                         res.reordered_count += 1;
                     }
-                    entries_list.append(allocator, .{ .name = tf.name, .action = if (same_pos) .unchanged else .reordered, .old_index = old_idx, .new_index = new_idx, .old_kind = old_f.kind, .new_kind = tf.kind }) catch return error.OutOfMemory;
+                    action = if (same_pos) .unchanged else .reordered;
                 } else if (layout.byte_sizes[new_idx] >= old_f.byte_size and old_f.fieldAlignment() == layout.align_bytes[new_idx]) {
                     res.changed = true;
                     res.widened_count += 1;
-                    entries_list.append(allocator, .{ .name = tf.name, .action = .widened, .old_index = old_idx, .new_index = new_idx, .old_kind = old_f.kind, .new_kind = tf.kind }) catch return error.OutOfMemory;
-                } else {
-                    res.changed = true;
-                    res.migratable = false;
-                    res.incompatible_count += 1;
-                    if (res.first_error == null) {
-                        res.first_error = error.IncompatibleFieldType;
-                        res.first_error_field = tf.name;
-                    }
-                    entries_list.append(allocator, .{ .name = tf.name, .action = .incompatible_type, .old_index = old_idx, .new_index = new_idx, .old_kind = old_f.kind, .new_kind = tf.kind }) catch return error.OutOfMemory;
+                    action = .widened;
                 }
             } else if (old_f.kind == tf.kind) {
                 const same_pos = (old_idx == new_idx and old_f.offset == layout.offsets[new_idx]);
-                if (same_pos) {
-                    res.copied_count += 1;
-                    entries_list.append(allocator, .{
-                        .name = tf.name,
-                        .action = .unchanged,
-                        .old_index = old_idx,
-                        .new_index = new_idx,
-                        .old_kind = old_f.kind,
-                        .new_kind = tf.kind,
-                    }) catch return error.OutOfMemory;
-                } else {
+                res.copied_count += 1;
+                if (!same_pos) {
                     res.changed = true;
-                    res.copied_count += 1;
                     res.reordered_count += 1;
-                    entries_list.append(allocator, .{
-                        .name = tf.name,
-                        .action = .reordered,
-                        .old_index = old_idx,
-                        .new_index = new_idx,
-                        .old_kind = old_f.kind,
-                        .new_kind = tf.kind,
-                    }) catch return error.OutOfMemory;
                 }
+                action = if (same_pos) .unchanged else .reordered;
             } else if (isSafeWidening(old_f.kind, tf.kind)) {
                 res.changed = true;
                 res.widened_count += 1;
-                entries_list.append(allocator, .{
-                    .name = tf.name,
-                    .action = .widened,
-                    .old_index = old_idx,
-                    .new_index = new_idx,
-                    .old_kind = old_f.kind,
-                    .new_kind = tf.kind,
-                }) catch return error.OutOfMemory;
-            } else {
+                action = .widened;
+            }
+            if (action == .incompatible_type) {
                 res.changed = true;
                 res.migratable = false;
                 res.incompatible_count += 1;
@@ -394,24 +370,14 @@ pub fn diffComponentSchema(
                     res.first_error = error.IncompatibleFieldType;
                     res.first_error_field = tf.name;
                 }
-                entries_list.append(allocator, .{
-                    .name = tf.name,
-                    .action = .incompatible_type,
-                    .old_index = old_idx,
-                    .new_index = new_idx,
-                    .old_kind = old_f.kind,
-                    .new_kind = tf.kind,
-                }) catch return error.OutOfMemory;
             }
+            try diffAppend(allocator, &entries_list, .{
+                .name = tf.name, .action = action, .old_index = old_idx, .new_index = new_idx, .old_kind = old_f.kind, .new_kind = tf.kind,
+            });
         } else {
             res.changed = true;
             res.added_count += 1;
-            entries_list.append(allocator, .{
-                .name = tf.name,
-                .action = .added,
-                .new_index = new_idx,
-                .new_kind = tf.kind,
-            }) catch return error.OutOfMemory;
+            try diffAppend(allocator, &entries_list, .{ .name = tf.name, .action = .added, .new_index = new_idx, .new_kind = tf.kind });
         }
     }
 
@@ -426,12 +392,7 @@ pub fn diffComponentSchema(
         if (!kept) {
             res.changed = true;
             res.removed_count += 1;
-            entries_list.append(allocator, .{
-                .name = of.name,
-                .action = .removed,
-                .old_index = old_idx,
-                .old_kind = of.kind,
-            }) catch return error.OutOfMemory;
+            try diffAppend(allocator, &entries_list, .{ .name = of.name, .action = .removed, .old_index = old_idx, .old_kind = of.kind });
         }
     }
 
@@ -549,6 +510,7 @@ const StagedChunkColumn = struct {
     new_data: []u8,
     new_field_buffers: [][]align(16) u8,
     live_rows: usize,
+    is_pooled: bool = false,
 
     fn freeStaged(self: StagedChunkColumn, allocator: std.mem.Allocator) void {
         for (self.new_field_buffers) |fb| allocator.free(fb);
@@ -755,13 +717,11 @@ fn stageComponentMigration(
     }
     const new_hash = computeSchemaHash(comp_name, vt.new_stride, vt.new_alignment, new_specs);
 
-    // 2. Count EVERY chunk (including empty chunks) holding `comp_id` so ZERO stale `field_specs` survive
+    // 2. Count EVERY live AND pooled chunk holding `comp_id` so ZERO stale `field_specs` survive.
     const comp_bit = DynamicEcsWorld.maskFor(vt.comp_id);
     var chunk_total: usize = 0;
     for (world.archetypes.items) |*arch| {
-        if ((arch.mask & comp_bit) != 0) {
-            chunk_total += arch.chunks.items.len;
-        }
+        if ((arch.mask & comp_bit) != 0) chunk_total += arch.chunks.items.len + arch.pooled_chunks.items.len;
     }
 
     var staged_chunks: []StagedChunkColumn = &.{};
@@ -777,105 +737,81 @@ fn stageComponentMigration(
     var entities_migrated: usize = 0;
     for (world.archetypes.items) |*arch| {
         if ((arch.mask & comp_bit) == 0) continue;
-        for (arch.chunks.items) |chunk| {
-            const col = chunk.findColumn(vt.comp_id) orelse return error.UnsupportedLayout;
+        const lists = [_][]const *storage.DynamicChunk{ arch.chunks.items, arch.pooled_chunks.items };
+        for (lists, 0..) |chunk_list, li| {
+            const is_pooled = (li == 1);
+            for (chunk_list) |chunk| {
+                const col = chunk.findColumn(vt.comp_id) orelse return error.UnsupportedLayout;
+                const new_data = alloc.alloc(u8, CHUNK_CAP * vt.new_stride) catch return error.OutOfMemory;
+                errdefer alloc.free(new_data);
+                @memset(new_data, 0);
 
-            // Allocate staged AoS `col.data` (`CHUNK_CAP * new_stride`)
-            const new_data = alloc.alloc(u8, CHUNK_CAP * vt.new_stride) catch return error.OutOfMemory;
-            errdefer alloc.free(new_data);
-            @memset(new_data, 0);
-
-            // Allocate staged 16B-aligned SoA `field_buffers`
-            const new_fbufs = alloc.alloc([]align(16) u8, vt.field_count) catch return error.OutOfMemory;
-            var fb_built: usize = 0;
-            errdefer {
-                for (0..fb_built) |fk| alloc.free(new_fbufs[fk]);
-                alloc.free(new_fbufs);
-            }
-
-            const live_rows = chunk.len;
-            for (0..vt.field_count) |fi| {
-                const plan = vt.plans[fi];
-                if ((plan.kind == .copy or plan.kind == .widen) and plan.old_index >= col.field_buffers.len) {
-                    return error.UnsupportedLayout;
+                const new_fbufs = alloc.alloc([]align(16) u8, vt.field_count) catch return error.OutOfMemory;
+                var fb_built: usize = 0;
+                errdefer {
+                    for (0..fb_built) |fk| alloc.free(new_fbufs[fk]);
+                    alloc.free(new_fbufs);
                 }
-                const fsz: usize = if (plan.new_kind == .fixed_blob)
-                    fixed_blob.colStride(plan.byte_size, plan.align_bytes)
-                else
-                    plan.new_kind.byteSize();
-                const fb = alloc.alignedAlloc(u8, .@"16", CHUNK_CAP * fsz) catch return error.OutOfMemory;
-                @memset(fb, 0);
 
-                if (live_rows > 0) {
-                    if (plan.new_kind == .fixed_blob) {
-                        switch (plan.kind) {
-                            .copy, .widen => {
+                const live_rows: usize = if (is_pooled) 0 else chunk.len;
+                for (0..vt.field_count) |fi| {
+                    const plan = vt.plans[fi];
+                    if ((plan.kind == .copy or plan.kind == .widen) and plan.old_index >= col.field_buffers.len) {
+                        return error.UnsupportedLayout;
+                    }
+                    const fsz: usize = if (plan.new_kind == .fixed_blob)
+                        fixed_blob.colStride(plan.byte_size, plan.align_bytes)
+                    else
+                        plan.new_kind.byteSize();
+                    const fb = alloc.alignedAlloc(u8, .@"16", CHUNK_CAP * fsz) catch return error.OutOfMemory;
+                    @memset(fb, 0);
+
+                    if (live_rows > 0) {
+                        if (plan.new_kind == .fixed_blob) {
+                            switch (plan.kind) {
+                                .copy, .widen => fixed_blob.copyOrGrowBlobColumn(
+                                    fb, plan.byte_size, plan.align_bytes,
+                                    col.field_buffers[plan.old_index], plan.old_byte_size, plan.old_align_bytes,
+                                    live_rows, plan.default_blob,
+                                ) catch return error.InvalidSchema,
+                                .add_default => fixed_blob.initBlobDefaultRows(
+                                    fb, plan.byte_size, plan.align_bytes, live_rows, plan.default_blob,
+                                ) catch return error.InvalidDefaultValue,
+                            }
+                        } else switch (plan.kind) {
+                            .copy => {
                                 const old_fb = col.field_buffers[plan.old_index];
-                                fixed_blob.copyOrGrowBlobColumn(
-                                    fb,
-                                    plan.byte_size,
-                                    plan.align_bytes,
-                                    old_fb,
-                                    plan.old_byte_size,
-                                    plan.old_align_bytes,
-                                    live_rows,
-                                    plan.default_blob,
-                                ) catch return error.InvalidSchema;
+                                @memcpy(fb[0 .. live_rows * fsz], old_fb[0 .. live_rows * fsz]);
                             },
-                            .add_default => {
-                                fixed_blob.initBlobDefaultRows(
-                                    fb,
-                                    plan.byte_size,
-                                    plan.align_bytes,
-                                    live_rows,
-                                    plan.default_blob,
-                                ) catch return error.InvalidDefaultValue;
+                            .widen => widenColumnElements(fb, col.field_buffers[plan.old_index], live_rows, plan.old_kind, plan.new_kind),
+                            .add_default => if (plan.default_nonzero) {
+                                for (0..live_rows) |row| @memcpy(fb[row * fsz .. (row + 1) * fsz], plan.default_bytes[0..fsz]);
                             },
                         }
-                    } else switch (plan.kind) {
-                        .copy => {
-                            const old_fb = col.field_buffers[plan.old_index];
-                            @memcpy(fb[0 .. live_rows * fsz], old_fb[0 .. live_rows * fsz]);
-                        },
-                        .widen => {
-                            const old_fb = col.field_buffers[plan.old_index];
-                            widenColumnElements(fb, old_fb, live_rows, plan.old_kind, plan.new_kind);
-                        },
-                        .add_default => {
-                            if (plan.default_nonzero) {
-                                for (0..live_rows) |row| {
-                                    @memcpy(fb[row * fsz .. (row + 1) * fsz], plan.default_bytes[0..fsz]);
-                                }
-                            }
-                        },
+                    }
+
+                    new_fbufs[fi] = fb;
+                    fb_built += 1;
+                }
+
+                for (0..live_rows) |row| {
+                    const row_base = row * vt.new_stride;
+                    for (new_specs, 0..) |spec, fi| {
+                        const fsz = spec.fieldByteSize();
+                        const cstride = spec.fieldColStride();
+                        @memcpy(
+                            new_data[row_base + spec.offset .. row_base + spec.offset + fsz],
+                            new_fbufs[fi][row * cstride .. row * cstride + fsz],
+                        );
                     }
                 }
 
-                new_fbufs[fi] = fb;
-                fb_built += 1;
+                staged_chunks[chunks_built] = .{
+                    .col = col, .new_data = new_data, .new_field_buffers = new_fbufs, .live_rows = live_rows, .is_pooled = is_pooled,
+                };
+                chunks_built += 1;
+                entities_migrated += live_rows;
             }
-
-            // Populate AoS `new_data` identically from SoA `new_fbufs` for all live rows
-            for (0..live_rows) |row| {
-                const row_base = row * vt.new_stride;
-                for (new_specs, 0..) |spec, fi| {
-                    const fsz = spec.fieldByteSize();
-                    const cstride = spec.fieldColStride();
-                    @memcpy(
-                        new_data[row_base + spec.offset .. row_base + spec.offset + fsz],
-                        new_fbufs[fi][row * cstride .. row * cstride + fsz],
-                    );
-                }
-            }
-
-            staged_chunks[chunks_built] = .{
-                .col = col,
-                .new_data = new_data,
-                .new_field_buffers = new_fbufs,
-                .live_rows = live_rows,
-            };
-            chunks_built += 1;
-            entities_migrated += live_rows;
         }
     }
 
@@ -946,16 +882,19 @@ pub fn applyBatchSchemaMigrations(
     }
     for (world.archetypes.items) |*arch| {
         if ((arch.mask & changed_mask) == 0) continue;
-        for (arch.chunks.items) |chunk| {
-            for (0..world.schemas.items.len) |ci| {
-                const cid: u32 = @intCast(ci);
-                if ((changed_mask & DynamicEcsWorld.maskFor(cid)) == 0) continue;
-                const col = chunk.findColumn(cid) orelse continue;
-                col.acquireWrite() catch return error.ActiveChunkBorrow;
-                locked_cols.append(alloc, col) catch {
-                    col.releaseWrite();
-                    return error.OutOfMemory;
-                };
+        const lists = [_][]const *storage.DynamicChunk{ arch.chunks.items, arch.pooled_chunks.items };
+        for (lists) |chunk_list| {
+            for (chunk_list) |chunk| {
+                for (0..world.schemas.items.len) |ci| {
+                    const cid: u32 = @intCast(ci);
+                    if ((changed_mask & DynamicEcsWorld.maskFor(cid)) == 0) continue;
+                    const col = chunk.findColumn(cid) orelse continue;
+                    col.acquireWrite() catch return error.ActiveChunkBorrow;
+                    locked_cols.append(alloc, col) catch {
+                        col.releaseWrite();
+                        return error.OutOfMemory;
+                    };
+                }
             }
         }
     }
@@ -994,7 +933,9 @@ pub fn applyBatchSchemaMigrations(
         schema.schema_version +|= 1;
         schema.schema_hash = sc.new_schema_hash;
 
+        var live_chunks_migrated: usize = 0;
         for (sc.chunks) |chunk_col| {
+            if (!chunk_col.is_pooled) live_chunks_migrated += 1;
             const old_bufs = chunk_col.col.swapBuffersAtomic(
                 sc.new_stride,
                 chunk_col.new_data,
@@ -1014,7 +955,7 @@ pub fn applyBatchSchemaMigrations(
         if (sc.chunks.len > 0) alloc.free(sc.chunks);
 
         stats.components_migrated += 1;
-        stats.chunks_migrated += sc.chunks.len;
+        stats.chunks_migrated += live_chunks_migrated;
         stats.entities_migrated += sc.entities_migrated;
         stats.fields_copied += vt.fields_copied;
         stats.fields_reordered += vt.fields_reordered;
@@ -1025,6 +966,7 @@ pub fn applyBatchSchemaMigrations(
         stats.last_schema_hash = schema.schema_hash;
     }
 
+    if (stats.components_migrated > 0) world.schema_epoch +%= 1;
     alloc.free(staged);
     return stats;
 }
@@ -1107,6 +1049,7 @@ fn appendTmetaTargetsFromArray(
         const is_comp = (!from_types) or
             (if (obj.get("isComponent")) |v| (v == .bool and v.bool) else false) or
             (if (obj.get("kind")) |v| (v == .string and std.mem.eql(u8, v.string, "component")) else false) or
+            (if (obj.get("id")) |v| (v == .string and std.mem.startsWith(u8, v.string, "comp:")) else false) or
             (obj.get("componentId") != null);
         if (!is_comp) continue;
 

@@ -1,5 +1,5 @@
-#include "../verify-scratch-vec.h"
 // SPDX-License-Identifier: MIT
+#include "../verify-scratch-vec.h"
 #include "aot-module-ctx.h"
 #include "aot-vec-scratch.h"
 

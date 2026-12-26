@@ -24,7 +24,7 @@ const CANONICAL_QNAN_F32: u32 = 0x7FC0_0000;
 const CANONICAL_QNAN_F64: u64 = 0x7FF8_0000_0000_0000;
 
 pub const RollbackError = EcsError || error{
-    InvalidCapacity, NonMonotonicTick, SnapshotNotFound, SnapshotOverflow,
+    InvalidCapacity, NonMonotonicTick, InvalidSnapshotTick, SnapshotNotFound, SnapshotOverflow,
     SchemaChangedSinceSnapshot, InvalidRollbackToken, NoActiveSnapshot, ActiveBorrow,
 };
 
@@ -353,6 +353,7 @@ pub const SnapshotStats = struct {
 };
 
 const SavedColumnUndo = struct {
+    buf_allocator: std.mem.Allocator,
     chunk: *DynamicChunk,
     col_idx: usize,
     comp_id: u32,
@@ -367,10 +368,11 @@ const SavedColumnUndo = struct {
     prev_last_changed_tick: u64,
     prev_cow_epoch: u64,
 
-    fn deinit(self: *SavedColumnUndo, allocator: std.mem.Allocator) void {
-        if (self.owns_field_buffers) for (self.field_buffers) |fb| allocator.free(fb);
-        if (self.owns_field_buffer_headers and self.field_buffers.len > 0) allocator.free(self.field_buffers);
-        if (self.owns_data and self.data.len > 0) allocator.free(self.data);
+    fn deinit(self: *SavedColumnUndo) void {
+        const a = self.buf_allocator;
+        if (self.owns_field_buffers) for (self.field_buffers) |fb| a.free(fb);
+        if (self.owns_field_buffer_headers and self.field_buffers.len > 0) a.free(self.field_buffers);
+        if (self.owns_data and self.data.len > 0) a.free(self.data);
     }
 };
 
@@ -390,6 +392,7 @@ const SnapshotSlot = struct {
     change_tick: u64 = 0,
     next_chunk_id: u64 = 1,
     structure_epoch: u64 = 0,
+    schema_epoch: u64 = 0,
     prev_arch_count: usize = 0,
     free_indices_saved: bool = false,
     free_indices_snap: ?[]u32 = null,
@@ -399,7 +402,7 @@ const SnapshotSlot = struct {
     arch_count_undos: std.ArrayListUnmanaged(SavedArchCountUndo) = .empty,
 
     fn clearUndos(self: *SnapshotSlot, allocator: std.mem.Allocator) void {
-        for (self.col_undos.items) |*u| u.deinit(allocator);
+        for (self.col_undos.items) |*u| u.deinit();
         self.col_undos.clearRetainingCapacity();
         self.chunk_undos.clearRetainingCapacity();
         for (self.dir_page_undos.items) |u| u.page.release(allocator);
@@ -574,6 +577,7 @@ pub const SnapshotRing = struct {
         slot.change_tick = world.change_tick;
         slot.next_chunk_id = world.next_chunk_id;
         slot.structure_epoch = world.structure_epoch;
+        slot.schema_epoch = world.schema_epoch;
         slot.prev_arch_count = world.archetypes.items.len;
         slot.free_indices_saved = false;
 
@@ -586,7 +590,10 @@ pub const SnapshotRing = struct {
 
     /// Capture an opaque rollback token for `TsfgCompartment` / undo integration.
     pub fn captureRollbackToken(self: *SnapshotRing, world: *DynamicEcsWorld) RollbackError!RollbackToken {
-        const next_tick: u64 = if (self.has_latest_tick) self.latest_tick + 1 else 1;
+        const next_tick: u64 = if (self.has_latest_tick)
+            std.math.add(u64, self.latest_tick, 1) catch return error.InvalidSnapshotTick
+        else
+            1;
         try self.snapshot(world, next_tick);
         return .{
             .tick = next_tick,
@@ -620,6 +627,8 @@ pub const SnapshotRing = struct {
     pub fn restore(self: *SnapshotRing, world: *DynamicEcsWorld, tick: u64) RollbackError!void {
         if (self.valid_count == 0) return error.NoActiveSnapshot;
         const target_off = self.findOffsetFromHead(tick) orelse return error.SnapshotNotFound;
+        const target_idx = (self.head_idx + self.capacity - target_off) % self.capacity;
+        if (self.slots[target_idx].schema_epoch != world.schema_epoch) return error.SchemaChangedSinceSnapshot;
 
         // Pre-validate borrows and schema compatibility ONLY on affected dirty chunks/columns (O(dirty)).
         var check_off: usize = 0;
@@ -664,14 +673,13 @@ pub const SnapshotRing = struct {
         while (off <= target_off) : (off += 1) {
             const idx = (self.head_idx + self.capacity - off) % self.capacity;
             const slot = &self.slots[idx];
-            self.unwindSlot(world, slot);
+            unwindSlot(world, slot);
             if (off < target_off) {
                 slot.clearUndos(self.allocator);
                 slot.valid = false;
             }
         }
 
-        const target_idx = (self.head_idx + self.capacity - target_off) % self.capacity;
         const target_slot = &self.slots[target_idx];
 
         // Restore global world counters from target snapshot.
@@ -699,7 +707,7 @@ pub const SnapshotRing = struct {
         self.attach(world);
     }
 
-    fn unwindSlot(self: *SnapshotRing, world: *DynamicEcsWorld, slot: *SnapshotSlot) void {
+    fn unwindSlot(world: *DynamicEcsWorld, slot: *SnapshotSlot) void {
         // 1. Restore columns in reverse order.
         var ci = slot.col_undos.items.len;
         while (ci > 0) {
@@ -719,7 +727,7 @@ pub const SnapshotRing = struct {
                 u.owns_data = false;
                 u.owns_field_buffers = false;
                 u.owns_field_buffer_headers = false;
-                freeOwnedBuffers(self.allocator, old_data, old_fbufs, old_owns_d, old_owns_f);
+                freeOwnedBuffers(u.buf_allocator, old_data, old_fbufs, old_owns_d, old_owns_f);
             } else {
                 // Slab-backed snapshot: copy saved slab bytes back into live owned buffer (never re-aliases slab!).
                 if (col.data.len > 0) @memcpy(col.data, u.data);
@@ -771,6 +779,7 @@ pub const SnapshotRing = struct {
                 for (arch.chunks.items) |c| {
                     c.len = 0;
                     c.cow_epoch = 0;
+                    for (c.columns) |*col| col.cow_epoch = 0;
                 }
             }
         }
@@ -804,8 +813,8 @@ pub const SnapshotRing = struct {
         if (col.cow_epoch == slot.epoch) return;
         if (col.isBorrowed()) return error.BorrowConflict;
 
-        // Allocate owned 16B-aligned buffers and copy pre-mutation bytes.
-        const cloned = try cloneColumnBuffersOwned(self.allocator, col);
+        // Allocate owned 16B-aligned buffers using `world.allocator` so pooled/live ownership never mixes allocators.
+        const cloned = try cloneColumnBuffersOwned(world.allocator, col);
         const was_slab = !col.owns_data or !col.owns_field_buffers;
 
         // Swap live column to owned 16B-aligned buffers (ZERO slab aliasing on subsequent writes!).
@@ -819,6 +828,7 @@ pub const SnapshotRing = struct {
         col.cow_epoch = slot.epoch;
 
         slot.col_undos.append(self.allocator, .{
+            .buf_allocator = world.allocator,
             .chunk = chunk,
             .col_idx = col_idx,
             .comp_id = col.comp_id,
@@ -844,13 +854,12 @@ pub const SnapshotRing = struct {
             col.owns_data = prev.owns_data;
             col.owns_field_buffers = prev.owns_field_buffers;
             col.cow_epoch = 0;
-            freeOwnedBuffers(self.allocator, rolled.data, rolled.field_buffers, true, true);
+            freeOwnedBuffers(world.allocator, rolled.data, rolled.field_buffers, true, true);
             return error.OutOfMemory;
         };
 
         self.stats.col_cow_detaches += 1;
         if (was_slab) self.stats.slab_cow_detaches += 1;
-        _ = world;
     }
 
     fn onChunkWriteHook(ctx: *anyopaque, world: *DynamicEcsWorld, chunk: *DynamicChunk) EcsError!void {
@@ -1159,4 +1168,76 @@ test "SnapshotRing 8192-entity page-boundary spawn/despawn rollback" {
     try std.testing.expectEqual(@as(i32, 4096), try world.getFieldI32(handles[4096], cid, 0));
     try std.testing.expectEqual(@as(i32, 4099), try world.getFieldI32(handles[4099], cid, 0));
     try std.testing.expectEqual(@as(usize, 4100), world.live_count);
+}
+
+test "SnapshotRing separate allocators, schema_epoch invalidation, tick overflow, tweak-tx CoW, and pooled zeroRow" {
+    var world_gpa = std.heap.DebugAllocator(.{}){};
+    defer std.debug.assert(world_gpa.deinit() == .ok);
+    var ring_gpa = std.heap.DebugAllocator(.{}){};
+    defer std.debug.assert(ring_gpa.deinit() == .ok);
+
+    var world = DynamicEcsWorld.init(world_gpa.allocator());
+    defer world.deinit();
+
+    // align_bytes > 16 rejected in registerComponentSchema.
+    try std.testing.expectError(error.InvalidSchema, world.registerComponentSchema("TooAligned", &.{
+        .{ .name = "blob", .kind = .fixed_blob, .byte_size = 32, .align_bytes = 32 },
+    }));
+
+    const cid = try world.registerComponentSchema("Stats", &.{
+        .{ .name = "hp", .kind = .i32 },
+        .{ .name = "speed", .kind = .f32 },
+    });
+    const mask = DynamicEcsWorld.maskFor(cid);
+    const e0 = try world.spawn(mask);
+    try world.setFieldI32(e0, cid, 0, 100);
+    try world.setFieldF32(e0, cid, 1, 5.0);
+
+    var ring = try SnapshotRing.init(ring_gpa.allocator(), 8);
+    defer ring.deinitWithWorld(&world);
+
+    const h0 = worldStateHash(&world);
+    try ring.snapshot(&world, 1);
+
+    // tweak-tx detaches CoW cleanly without self-conflict and restores exact snapshot state.
+    try world.applyComponentTweaks(&.{
+        .{ .entity = e0, .comp_id = cid, .field_index = 0, .value = .{ .int = 42 } },
+        .{ .entity = e0, .comp_id = cid, .field_index = 1, .value = .{ .float = 9.5 } },
+    });
+    try std.testing.expectEqual(@as(i32, 42), try world.getFieldI32(e0, cid, 0));
+    try ring.restore(&world, 1);
+    try std.testing.expectEqual(h0, worldStateHash(&world));
+    try std.testing.expectEqual(@as(i32, 100), try world.getFieldI32(e0, cid, 0));
+
+    // Recycled pooled chunk zeroes row 0 (erasing stale 777) and resets col.cow_epoch.
+    var fillers: [CHUNK_CAP]EntityHandle = undefined;
+    for (0..fillers.len) |i| {
+        fillers[i] = try world.spawn(mask);
+        try world.setFieldI32(fillers[i], cid, 0, 777);
+        try world.setFieldF32(fillers[i], cid, 1, 99.0);
+    }
+    try ring.restore(&world, 1);
+    const arch = &world.archetypes.items[0];
+    try std.testing.expect(arch.pooled_chunks.items.len > 0);
+    // Refill chunk 0 (rows 1..CHUNK_CAP-1) so the next spawn actually pops the recycled pooled chunk.
+    for (0..CHUNK_CAP - 1) |_| _ = try world.spawn(mask);
+    const recycled = try world.spawn(mask);
+    try std.testing.expectEqual(@as(usize, 2), arch.chunks.items.len);
+    try std.testing.expectEqual(@as(i32, 0), try world.getFieldI32(recycled, cid, 0));
+    try std.testing.expectEqual(@as(f32, 0.0), try world.getFieldF32(recycled, cid, 1));
+    const rec_chunk = arch.chunks.items[world.records.items[recycled.index].chunk_idx];
+    for (rec_chunk.columns) |col| try std.testing.expectEqual(@as(u64, 0), col.cow_epoch);
+
+    // Schema registration and metadata strip bump schema_epoch -> restore fails closed.
+    try ring.snapshot(&world, 2);
+    _ = try world.registerComponent("ExtraTag", 4, 4);
+    try std.testing.expectError(error.SchemaChangedSinceSnapshot, ring.restore(&world, 2));
+
+    try ring.snapshot(&world, 3);
+    try world.setComponentMetadataStripped(cid, true);
+    try std.testing.expectError(error.SchemaChangedSinceSnapshot, ring.restore(&world, 3));
+
+    // captureRollbackToken rejects u64 tick overflow instead of wrapping/panicking.
+    try ring.snapshot(&world, std.math.maxInt(u64));
+    try std.testing.expectError(error.InvalidSnapshotTick, ring.captureRollbackToken(&world));
 }

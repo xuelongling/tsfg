@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Wave 2 Value-Plane Lowering (`FixedArray<T, N>` bounds-checked lowering and unboxed
+// Wave 2 Value-Plane Lowering (`FixedArray<T, N>` bounds-checked value-copy lowering and unboxed
 // `@value` tagged-union lowering into padding-free canonical structs).
 #include "value-types-lower.h"
 #include <algorithm>
@@ -127,13 +127,26 @@ std::unique_ptr<HirExpr> mkVtBool(bool val, const HirSpan &sp) {
   return e;
 }
 
+std::unique_ptr<HirExpr> mkVtStr(const std::string &s, const HirSpan &sp) {
+  auto e = std::make_unique<HirExpr>();
+  e->kind = "str_lit"; e->type = "string"; e->strVal = s; e->codeUnits = utf8ToUtf16(s); e->span = sp;
+  return e;
+}
+
+std::unique_ptr<HirExpr> mkVtFloat(const std::string &ty, const std::string &val, const HirSpan &sp) {
+  auto e = std::make_unique<HirExpr>();
+  e->kind = "float_lit"; e->type = ty; e->floatVal = val; e->span = sp;
+  return e;
+}
+
 std::unique_ptr<HirExpr> mkVtDefault(llvm::StringRef ty, const HirSpan &sp) {
   auto e = std::make_unique<HirExpr>();
   e->span = sp; e->type = ty.str();
   if (ty == "bool" || ty == "boolean") { e->kind = "bool_lit"; e->boolVal = false; }
   else if (ty == "f16" || ty == "f32" || ty == "f64" || ty == "number") { e->kind = "float_lit"; e->floatVal = "0.0"; }
-  else if (isIntScalarType(ty)) { e->kind = "int_lit"; e->intVal = "0"; }
+  else if (isIntScalarType(ty) || ty == "fx32" || ty == "fx64") { e->kind = "int_lit"; e->intVal = "0"; }
   else if (ty == "string") { e->kind = "str_lit"; }
+  else if (isHandleType(ty)) { e->kind = "int_lit"; e->type = "u64"; e->intVal = "0"; }
   else { e->kind = "undef"; }
   return e;
 }
@@ -150,6 +163,29 @@ std::unique_ptr<HirExpr> mkVtBin(const std::string &op, const std::string &ty,
                                  const HirSpan &sp) {
   auto e = std::make_unique<HirExpr>();
   e->kind = "binary"; e->op = op; e->type = ty; e->left = std::move(l); e->right = std::move(r); e->span = sp;
+  return e;
+}
+
+std::unique_ptr<HirExpr> mkVtMath1(const std::string &op, const std::string &retTy,
+                                   std::unique_ptr<HirExpr> a, const HirSpan &sp) {
+  auto e = std::make_unique<HirExpr>();
+  e->kind = "math_op"; e->op = op; e->name = op; e->type = retTy; e->args.push_back(std::move(a)); e->span = sp;
+  return e;
+}
+
+std::unique_ptr<HirExpr> mkVtMath2(const std::string &op, const std::string &retTy,
+                                   std::unique_ptr<HirExpr> a, std::unique_ptr<HirExpr> b, const HirSpan &sp) {
+  auto e = std::make_unique<HirExpr>();
+  e->kind = "math_op"; e->op = op; e->name = op; e->type = retTy;
+  e->args.push_back(std::move(a)); e->args.push_back(std::move(b)); e->span = sp;
+  return e;
+}
+
+std::unique_ptr<HirExpr> mkVtVecOp(const std::string &op, const std::string &ownerTy,
+                                   std::vector<std::unique_ptr<HirExpr>> args, const HirSpan &sp) {
+  auto e = std::make_unique<HirExpr>();
+  e->kind = "vec_op"; e->op = op; e->ownerType = ownerTy; e->type = ownerTy;
+  e->args = std::move(args); e->span = sp;
   return e;
 }
 
@@ -177,9 +213,22 @@ HirStmt mkVtReturn(std::unique_ptr<HirExpr> val, const HirSpan &sp) {
   return s;
 }
 
+HirStmt mkVtVar(const std::string &name, const std::string &ty, bool mut,
+                std::unique_ptr<HirExpr> init, const HirSpan &sp) {
+  HirStmt s; s.kind = "var"; s.name = name; s.type = ty;
+  s.mutableVar = mut; s.expr = std::move(init); s.span = sp;
+  return s;
+}
+
 std::unique_ptr<HirExpr> packScalarToWord(std::unique_ptr<HirExpr> val, llvm::StringRef srcTy,
                                           llvm::StringRef wordTy, const HirSpan &sp) {
+  if (srcTy == "fx32") srcTy = "i32";
+  if (srcTy == "fx64") srcTy = "i64";
+  if (isHandleType(srcTy) && wordTy == "u64") return val;
   if (srcTy == wordTy) return val;
+  if (srcTy == "f16" && wordTy == "u32") {
+    return mkVtConv("u32", "wrap", mkVtConv("u16", "reinterpret", std::move(val), sp), sp);
+  }
   if (srcTy == "f32" && wordTy == "u32") return mkVtConv("u32", "reinterpret", std::move(val), sp);
   if ((srcTy == "f64" || srcTy == "number") && wordTy == "u64") return mkVtConv("u64", "reinterpret", std::move(val), sp);
   if (srcTy == "bool" || srcTy == "boolean") {
@@ -195,7 +244,13 @@ std::unique_ptr<HirExpr> packScalarToWord(std::unique_ptr<HirExpr> val, llvm::St
 
 std::unique_ptr<HirExpr> unpackWordToScalar(std::unique_ptr<HirExpr> word, llvm::StringRef wordTy,
                                             llvm::StringRef dstTy, const HirSpan &sp) {
+  if (dstTy == "fx32") dstTy = "i32";
+  if (dstTy == "fx64") dstTy = "i64";
+  if (isHandleType(dstTy) && wordTy == "u64") return word;
   if (dstTy == wordTy) return word;
+  if (dstTy == "f16" && wordTy == "u32") {
+    return mkVtConv("f16", "reinterpret", mkVtConv("u16", "wrap", std::move(word), sp), sp);
+  }
   if (dstTy == "f32" && wordTy == "u32") return mkVtConv("f32", "reinterpret", std::move(word), sp);
   if ((dstTy == "f64" || dstTy == "number") && wordTy == "u64") return mkVtConv(dstTy.str(), "reinterpret", std::move(word), sp);
   if (dstTy == "bool" || dstTy == "boolean") return mkVtBin("!==", "bool", std::move(word), mkVtInt(wordTy.str(), 0, sp), sp);
@@ -205,7 +260,11 @@ std::unique_ptr<HirExpr> unpackWordToScalar(std::unique_ptr<HirExpr> word, llvm:
 const TaggedUnionLayoutMeta *findUnionByTypeStr(llvm::StringRef rawType,
                                                 const ValueTypesModuleInfo &info) {
   if (rawType.empty() || info.taggedUnions.empty()) return nullptr;
-  auto it = info.unionByTypeKey.find(canonicalUnionKey(rawType));
+  std::string s = stripNullish(rawType);
+  for (const auto &u : info.taggedUnions) {
+    if (u.unionId == s || u.synthTypeId == s) return &u;
+  }
+  auto it = info.unionByTypeKey.find(canonicalUnionKey(s));
   return it != info.unionByTypeKey.end() ? &info.taggedUnions[it->second] : nullptr;
 }
 
@@ -227,8 +286,19 @@ std::string normalizeIdxTyForFa(llvm::StringRef t) {
   return "i32";
 }
 
-std::string fixedArrayHelperKey(llvm::StringRef elemTy, uint32_t n, llvm::StringRef idxTy) {
-  return sanitizeVtId(elemTy) + "_" + std::to_string(n) + "_" + sanitizeVtId(idxTy);
+std::unique_ptr<HirExpr> widenSub32Idx(std::unique_ptr<HirExpr> idx, llvm::StringRef rawIdxTy,
+                                       const HirSpan &sp) {
+  if (rawIdxTy == "u8" || rawIdxTy == "u16") {
+    return mkVtConv("u32", "wrap", std::move(idx), sp);
+  }
+  if (rawIdxTy == "i8" || rawIdxTy == "i16") {
+    return mkVtConv("i32", "checked", std::move(idx), sp);
+  }
+  return idx;
+}
+
+std::string fixedArrayHelperKey(llvm::StringRef origElemTy, uint32_t n, llvm::StringRef idxTy) {
+  return sanitizeVtId(origElemTy) + "_" + std::to_string(n) + "_" + sanitizeVtId(idxTy);
 }
 
 HirStmt makeFaBoundsGuard(const std::string &idxTy, uint32_t n, const HirSpan &sp) {
@@ -249,6 +319,166 @@ HirStmt makeFaBoundsGuard(const std::string &idxTy, uint32_t n, const HirSpan &s
   return guard;
 }
 
+bool isVtHelperTarget(llvm::StringRef target) {
+  return target.starts_with("vt_fa_") || target.starts_with("vt_val_") || target.starts_with("vt_tu_");
+}
+
+bool isFreshValueExpr(const HirExpr *e) {
+  if (!e) return true;
+  if (e->kind == "array_lit" || e->kind == "object_lit" || e->kind == "undef" ||
+      e->kind == "int_lit" || e->kind == "float_lit" || e->kind == "bool_lit" ||
+      e->kind == "str_lit" || e->kind == "null") {
+    return true;
+  }
+  if (e->kind == "call" &&
+      (llvm::StringRef(e->target).starts_with("vt_fa_alloc:") ||
+       llvm::StringRef(e->target).starts_with("vt_fa_clone:") ||
+       llvm::StringRef(e->target).starts_with("vt_val_clone:") ||
+       llvm::StringRef(e->target).starts_with("vt_tu_from:"))) {
+    return true;
+  }
+  return false;
+}
+
+bool typeContainsFixedArrayRec(llvm::StringRef rawType, const HirProgram &prog,
+                               std::set<std::string> &visiting) {
+  std::string s = stripNullish(rawType);
+  std::string elem;
+  uint32_t n = 0;
+  if (parseFixedArrayType(s, elem, n)) return true;
+  const HirTypeDecl *td = prog.findType(s);
+  if (!td || (td->kind != "value" && td->kind != "component")) return false;
+  if (!visiting.insert(td->id).second) return false;
+  bool found = false;
+  for (const auto &f : td->fields) {
+    if (f.isStatic) continue;
+    if (typeContainsFixedArrayRec(f.type, prog, visiting)) {
+      found = true;
+      break;
+    }
+  }
+  visiting.erase(td->id);
+  return found;
+}
+
+bool typeContainsFixedArray(llvm::StringRef rawType, const HirProgram &prog) {
+  std::set<std::string> visiting;
+  return typeContainsFixedArrayRec(rawType, prog, visiting);
+}
+
+int32_t builtinFieldIndex(llvm::StringRef ownerTy, llvm::StringRef fieldName) {
+  if (ownerTy == "Vec2f" || ownerTy == "Vec3f" || ownerTy == "Vec4f" ||
+      ownerTy == "Quatf" || ownerTy == "Vec2fx" || ownerTy == "Vec3fx") {
+    if (fieldName == "x") return 0;
+    if (fieldName == "y") return 1;
+    if (fieldName == "z") return 2;
+    if (fieldName == "w") return 3;
+  }
+  if (ownerTy == "Mat4f") {
+    if (fieldName == "c0") return 0;
+    if (fieldName == "c1") return 1;
+    if (fieldName == "c2") return 2;
+    if (fieldName == "c3") return 3;
+  }
+  return 0;
+}
+
+std::string lookupSubFieldType(const HirProgram &prog, llvm::StringRef ownerTy,
+                               llvm::StringRef fieldName, int32_t &idxOut) {
+  if (ownerTy == "Vec2f" || ownerTy == "Vec3f" || ownerTy == "Vec4f" || ownerTy == "Quatf") {
+    idxOut = builtinFieldIndex(ownerTy, fieldName);
+    return "f32";
+  }
+  if (ownerTy == "Vec2fx" || ownerTy == "Vec3fx") {
+    idxOut = builtinFieldIndex(ownerTy, fieldName);
+    return "i32";
+  }
+  if (ownerTy == "Mat4f") {
+    idxOut = builtinFieldIndex(ownerTy, fieldName);
+    return "Vec4f";
+  }
+  if (const HirTypeDecl *td = prog.findType(ownerTy)) {
+    for (const auto &f : td->fields) {
+      if (f.name == fieldName) { idxOut = f.index; return f.type; }
+    }
+  }
+  idxOut = 0;
+  return "u32";
+}
+
+std::unique_ptr<HirExpr> mkVtLeafGet(const HirProgram &prog, std::unique_ptr<HirExpr> base,
+                                     llvm::StringRef baseTy, llvm::StringRef leafPath,
+                                     const HirSpan &sp) {
+  llvm::StringRef cur = leafPath;
+  if (cur.starts_with(".")) cur = cur.drop_front(1);
+  std::string curTy = stripNullish(baseTy);
+  std::unique_ptr<HirExpr> expr = std::move(base);
+  while (!cur.empty()) {
+    auto [seg, rest] = cur.split('.');
+    int32_t idx = 0;
+    std::string nextTy = lookupSubFieldType(prog, curTy, seg, idx);
+    expr = mkVtPropGet(std::move(expr), curTy, seg.str(), idx, nextTy, sp);
+    curTy = stripNullish(nextTy);
+    cur = rest;
+  }
+  return expr;
+}
+
+bool exprMutatesLocal(const HirExpr *e, llvm::StringRef varName) {
+  if (!e) return false;
+  if ((e->kind == "assign" || e->kind == "update") && e->left &&
+      e->left->kind == "local" && e->left->name == varName) {
+    return true;
+  }
+  if (exprMutatesLocal(e->left.get(), varName) || exprMutatesLocal(e->right.get(), varName) ||
+      exprMutatesLocal(e->cond.get(), varName) || exprMutatesLocal(e->thenExpr.get(), varName) ||
+      exprMutatesLocal(e->elseExpr.get(), varName) || exprMutatesLocal(e->receiver.get(), varName)) {
+    return true;
+  }
+  for (const auto &a : e->args) if (exprMutatesLocal(a.get(), varName)) return true;
+  for (const auto &p : e->props) if (exprMutatesLocal(p.value.get(), varName)) return true;
+  return false;
+}
+
+bool stmtsMutateVar(const std::vector<HirStmt> &stmts, llvm::StringRef varName) {
+  for (const auto &s : stmts) {
+    if (s.kind == "var" && s.name == varName) continue; // shadows outer var
+    if (exprMutatesLocal(s.expr.get(), varName) || exprMutatesLocal(s.cond.get(), varName) ||
+        exprMutatesLocal(s.update.get(), varName)) {
+      return true;
+    }
+    if (s.init && (exprMutatesLocal(s.init->expr.get(), varName) ||
+                   exprMutatesLocal(s.init->cond.get(), varName) ||
+                   exprMutatesLocal(s.init->update.get(), varName))) {
+      return true;
+    }
+    if (stmtsMutateVar(s.thenStmts, varName) || stmtsMutateVar(s.elseStmts, varName) ||
+        stmtsMutateVar(s.body, varName) || stmtsMutateVar(s.catchBody, varName) ||
+        stmtsMutateVar(s.finallyBody, varName)) {
+      return true;
+    }
+    for (const auto &c : s.cases) {
+      if (exprMutatesLocal(c.test.get(), varName) || stmtsMutateVar(c.body, varName)) return true;
+    }
+  }
+  return false;
+}
+
+bool stmtsAlwaysExit(const std::vector<HirStmt> &stmts) {
+  for (const auto &s : stmts) {
+    if (s.kind == "return" || s.kind == "throw" || s.kind == "break" ||
+        s.kind == "continue" || s.kind == "coro_trap") {
+      return true;
+    }
+    if (s.kind == "block" && stmtsAlwaysExit(s.body)) return true;
+    if (s.kind == "if" && !s.elseStmts.empty() &&
+        stmtsAlwaysExit(s.thenStmts) && stmtsAlwaysExit(s.elseStmts)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 struct ValueTypesRewriter {
   HirProgram &prog;
   ValueTypesModuleInfo &info;
@@ -257,22 +487,41 @@ struct ValueTypesRewriter {
   std::set<std::string> createdHelpers;
   std::map<std::string, std::string> varOrigTypes;
   std::map<std::string, std::pair<const TaggedUnionLayoutMeta *, const TaggedUnionVariantMeta *>> narrowed;
+  int32_t nextExtraTypeId = 4000;
 
-  std::string ensureFaGetHelper(const std::string &elemTy, uint32_t n, const std::string &rawIdxTy,
+  void ensureFxVecType(llvm::StringRef name) {
+    if (prog.findType(name)) return;
+    HirTypeDecl td;
+    td.id = name.str();
+    td.name = name.str();
+    td.kind = "value";
+    td.numericTypeId = nextExtraTypeId++;
+    td.fields.push_back({"x", "i32", 0, true, false, false, nullptr});
+    td.fields.push_back({"y", "i32", 1, true, false, false, nullptr});
+    if (name == "Vec3fx") {
+      td.fields.push_back({"z", "i32", 2, true, false, false, nullptr});
+    }
+    prog.types.push_back(std::move(td));
+    prog.buildIndexes();
+  }
+
+  std::string ensureFaGetHelper(const std::string &origElemTy, uint32_t n, const std::string &rawIdxTy,
                                 const HirSpan &sp) {
     std::string idxTy = normalizeIdxTyForFa(rawIdxTy);
-    std::string fnId = "vt_fa_get:" + fixedArrayHelperKey(elemTy, n, idxTy);
+    std::string loweredElem = rewriteTypeStrForLower(origElemTy, info);
+    std::string key = fixedArrayHelperKey(origElemTy, n, idxTy);
+    std::string fnId = "vt_fa_get:" + key;
     if (!createdHelpers.insert(fnId).second) return fnId;
 
     HirFunction hf;
-    hf.id = fnId; hf.name = "__fa_get_" + fixedArrayHelperKey(elemTy, n, idxTy);
-    hf.kind = "function"; hf.returnType = elemTy; hf.span = sp;
-    hf.params.push_back({"a", "Array<" + elemTy + ">", false, false, -1, nullptr});
+    hf.id = fnId; hf.name = "__fa_get_" + key;
+    hf.kind = "function"; hf.returnType = loweredElem; hf.span = sp;
+    hf.params.push_back({"a", "Array<" + loweredElem + ">", false, false, -1, nullptr});
     hf.params.push_back({"i", idxTy, false, false, -1, nullptr});
     hf.body.push_back(makeFaBoundsGuard(idxTy, n, sp));
     auto get = std::make_unique<HirExpr>();
-    get->kind = "elem_get"; get->type = elemTy; get->span = sp;
-    get->receiver = mkVtLocal("a", "Array<" + elemTy + ">", sp);
+    get->kind = "elem_get"; get->type = loweredElem; get->span = sp;
+    get->receiver = mkVtLocal("a", "Array<" + loweredElem + ">", sp);
     get->args.push_back((idxTy == "i32" || idxTy == "u32")
                             ? mkVtLocal("i", idxTy, sp)
                             : mkVtConv("i32", "wrap", mkVtLocal("i", idxTy, sp), sp));
@@ -281,31 +530,126 @@ struct ValueTypesRewriter {
     return fnId;
   }
 
-  std::string ensureFaSetHelper(const std::string &elemTy, uint32_t n, const std::string &rawIdxTy,
+  std::string ensureFaSetHelper(const std::string &origElemTy, uint32_t n, const std::string &rawIdxTy,
                                 const HirSpan &sp) {
     std::string idxTy = normalizeIdxTyForFa(rawIdxTy);
-    std::string fnId = "vt_fa_set:" + fixedArrayHelperKey(elemTy, n, idxTy);
+    std::string loweredElem = rewriteTypeStrForLower(origElemTy, info);
+    std::string key = fixedArrayHelperKey(origElemTy, n, idxTy);
+    std::string fnId = "vt_fa_set:" + key;
     if (!createdHelpers.insert(fnId).second) return fnId;
 
     HirFunction hf;
-    hf.id = fnId; hf.name = "__fa_set_" + fixedArrayHelperKey(elemTy, n, idxTy);
-    hf.kind = "function"; hf.returnType = elemTy; hf.span = sp;
-    hf.params.push_back({"a", "Array<" + elemTy + ">", false, false, -1, nullptr});
+    hf.id = fnId; hf.name = "__fa_set_" + key;
+    hf.kind = "function"; hf.returnType = loweredElem; hf.span = sp;
+    hf.params.push_back({"a", "Array<" + loweredElem + ">", false, false, -1, nullptr});
     hf.params.push_back({"i", idxTy, false, false, -1, nullptr});
-    hf.params.push_back({"v", elemTy, false, false, -1, nullptr});
+    hf.params.push_back({"v", loweredElem, false, false, -1, nullptr});
     hf.body.push_back(makeFaBoundsGuard(idxTy, n, sp));
     auto set = std::make_unique<HirExpr>();
-    set->kind = "elem_set"; set->op = "="; set->type = elemTy; set->span = sp;
-    set->receiver = mkVtLocal("a", "Array<" + elemTy + ">", sp);
+    set->kind = "elem_set"; set->op = "="; set->type = loweredElem; set->span = sp;
+    set->receiver = mkVtLocal("a", "Array<" + loweredElem + ">", sp);
     set->args.push_back((idxTy == "i32" || idxTy == "u32")
                             ? mkVtLocal("i", idxTy, sp)
                             : mkVtConv("i32", "wrap", mkVtLocal("i", idxTy, sp), sp));
-    set->args.push_back(mkVtLocal("v", elemTy, sp));
+    set->args.push_back(mkVtLocal("v", loweredElem, sp));
     HirStmt es; es.kind = "expr"; es.expr = std::move(set); es.span = sp;
     hf.body.push_back(std::move(es));
-    hf.body.push_back(mkVtReturn(mkVtLocal("v", elemTy, sp), sp));
+    hf.body.push_back(mkVtReturn(mkVtLocal("v", loweredElem, sp), sp));
     helpers.push_back(std::move(hf));
     return fnId;
+  }
+
+  std::string ensureFaCloneHelper(const std::string &origElemTy, uint32_t n, const HirSpan &sp) {
+    std::string loweredElem = rewriteTypeStrForLower(origElemTy, info);
+    std::string arrTy = "Array<" + loweredElem + ">";
+    std::string key = sanitizeVtId(origElemTy) + "_" + std::to_string(n);
+    std::string fnId = "vt_fa_clone:" + key;
+    if (!createdHelpers.insert(fnId).second) return fnId;
+
+    HirFunction hf;
+    hf.id = fnId; hf.name = "__fa_clone_" + key;
+    hf.kind = "function"; hf.returnType = arrTy; hf.span = sp;
+    hf.params.push_back({"src", arrTy, false, false, -1, nullptr});
+
+    auto emptyArr = std::make_unique<HirExpr>();
+    emptyArr->kind = "array_lit"; emptyArr->type = arrTy; emptyArr->span = sp;
+    hf.body.push_back(mkVtVar("dst", arrTy, true, std::move(emptyArr), sp));
+    hf.body.push_back(mkVtVar("i", "i32", true, mkVtInt("i32", 0, sp), sp));
+
+    HirStmt loop; loop.kind = "while"; loop.span = sp;
+    loop.cond = mkVtBin("<", "bool", mkVtLocal("i", "i32", sp), mkVtInt("i32", n, sp), sp);
+    auto eg = std::make_unique<HirExpr>();
+    eg->kind = "elem_get"; eg->type = loweredElem; eg->span = sp;
+    eg->receiver = mkVtLocal("src", arrTy, sp);
+    eg->args.push_back(mkVtLocal("i", "i32", sp));
+    auto clonedElem = cloneValueExprIfNeeded(std::move(eg), origElemTy, sp, /*force=*/true);
+    auto push = std::make_unique<HirExpr>();
+    push->kind = "arr_op"; push->op = "push"; push->type = "u32"; push->span = sp;
+    push->receiver = mkVtLocal("dst", arrTy, sp);
+    push->args.push_back(std::move(clonedElem));
+    HirStmt ps; ps.kind = "expr"; ps.expr = std::move(push); ps.span = sp;
+    loop.body.push_back(std::move(ps));
+    auto inc = std::make_unique<HirExpr>();
+    inc->kind = "assign"; inc->op = "="; inc->type = "i32"; inc->span = sp;
+    inc->left = mkVtLocal("i", "i32", sp);
+    inc->right = mkVtBin("+", "i32", mkVtLocal("i", "i32", sp), mkVtInt("i32", 1, sp), sp);
+    HirStmt is; is.kind = "expr"; is.expr = std::move(inc); is.span = sp;
+    loop.body.push_back(std::move(is));
+
+    hf.body.push_back(std::move(loop));
+    hf.body.push_back(mkVtReturn(mkVtLocal("dst", arrTy, sp), sp));
+    helpers.push_back(std::move(hf));
+    return fnId;
+  }
+
+  std::string ensureValueCloneHelper(const HirTypeDecl &td, const HirSpan &sp) {
+    std::string key = sanitizeVtId(td.name);
+    std::string fnId = "vt_val_clone:" + td.id;
+    if (!createdHelpers.insert(fnId).second) return fnId;
+
+    HirFunction hf;
+    hf.id = fnId; hf.name = "__val_clone_" + key;
+    hf.kind = "function"; hf.returnType = td.id; hf.span = sp;
+    hf.params.push_back({"src", td.id, false, false, -1, nullptr});
+
+    auto lit = std::make_unique<HirExpr>();
+    lit->kind = "object_lit"; lit->type = td.id; lit->span = sp;
+    for (const auto &f : td.fields) {
+      if (f.isStatic) continue;
+      std::string loweredFty = rewriteTypeStrForLower(f.type, info);
+      auto rd = mkVtPropGet(mkVtLocal("src", td.id, sp), td.id, f.name, f.index, loweredFty, sp);
+      lit->props.push_back({f.name, cloneValueExprIfNeeded(std::move(rd), f.type, sp, /*force=*/true), false});
+    }
+    hf.body.push_back(mkVtReturn(std::move(lit), sp));
+    helpers.push_back(std::move(hf));
+    return fnId;
+  }
+
+  std::unique_ptr<HirExpr> cloneValueExprIfNeeded(std::unique_ptr<HirExpr> expr,
+                                                  llvm::StringRef origTy,
+                                                  const HirSpan &sp,
+                                                  bool force = false) {
+    if (!expr) return expr;
+    if (!force && isFreshValueExpr(expr.get())) return expr;
+    std::string s = stripNullish(origTy);
+    std::string elem;
+    uint32_t n = 0;
+    if (parseFixedArrayType(s, elem, n)) {
+      std::string loweredArr = "Array<" + rewriteTypeStrForLower(elem, info) + ">";
+      std::string fnId = ensureFaCloneHelper(elem, n, sp);
+      std::vector<std::unique_ptr<HirExpr>> args;
+      args.push_back(std::move(expr));
+      return mkVtCall(fnId, "__fa_clone", loweredArr, std::move(args), sp);
+    }
+    if (const HirTypeDecl *td = prog.findType(s)) {
+      if ((td->kind == "value" || td->kind == "component") && typeContainsFixedArray(s, prog)) {
+        std::string fnId = ensureValueCloneHelper(*td, sp);
+        std::vector<std::unique_ptr<HirExpr>> args;
+        args.push_back(std::move(expr));
+        return mkVtCall(fnId, "__val_clone", td->id, std::move(args), sp);
+      }
+    }
+    return expr;
   }
 
   std::string ensureTuFromHelper(const TaggedUnionLayoutMeta &u, const TaggedUnionVariantMeta &vm,
@@ -325,7 +669,7 @@ struct ValueTypesRewriter {
 
     std::map<int32_t, std::unique_ptr<HirExpr>> slotInits;
     for (size_t fi = 0; fi < vm.fieldToSlot.size(); ++fi) {
-      const auto &[fname, slotIdx] = vm.fieldToSlot[fi];
+      const std::string &fname = vm.fieldToSlot[fi].first;
       const std::string &fty = vm.fieldTypes[fi];
       int32_t srcIdx = 0;
       if (vtd) {
@@ -333,8 +677,13 @@ struct ValueTypesRewriter {
           if (df.name == fname) { srcIdx = df.index; break; }
         }
       }
-      auto rd = mkVtPropGet(mkVtLocal("v", vm.variantTypeId, sp), vm.variantTypeId, fname, srcIdx, fty, sp);
-      slotInits[slotIdx] = packScalarToWord(std::move(rd), fty, u.slotTypes[slotIdx], sp);
+      if (fi < vm.fieldLeaves.size()) {
+        for (const auto &lf : vm.fieldLeaves[fi]) {
+          auto baseRd = mkVtPropGet(mkVtLocal("v", vm.variantTypeId, sp), vm.variantTypeId, fname, srcIdx, fty, sp);
+          auto leafRd = mkVtLeafGet(prog, std::move(baseRd), fty, lf.path, sp);
+          slotInits[lf.slotIdx] = packScalarToWord(std::move(leafRd), lf.leafType, u.slotTypes[lf.slotIdx], sp);
+        }
+      }
     }
     for (size_t si = 1; si < u.slotTypes.size(); ++si) {
       auto it = slotInits.find(static_cast<int32_t>(si));
@@ -347,15 +696,156 @@ struct ValueTypesRewriter {
     return fnId;
   }
 
+  std::string ensureTuDiscStrHelper(const TaggedUnionLayoutMeta &u, const HirSpan &sp) {
+    std::string fnId = "vt_tu_disc_str:" + u.synthTypeName;
+    if (!createdHelpers.insert(fnId).second) return fnId;
+
+    HirFunction hf;
+    hf.id = fnId; hf.name = "__tu_disc_str_" + u.synthTypeName;
+    hf.kind = "function"; hf.returnType = "string"; hf.span = sp;
+    hf.params.push_back({"u", u.synthTypeId, false, false, -1, nullptr});
+
+    HirStmt sw; sw.kind = "switch"; sw.span = sp;
+    sw.expr = mkVtPropGet(mkVtLocal("u", u.synthTypeId, sp), u.synthTypeId, "__tag", 0, u.tagType, sp);
+    for (const auto &vm : u.variants) {
+      HirSwitchCase sc; sc.test = mkVtInt(u.tagType, vm.tagValue, sp); sc.span = sp;
+      sc.body.push_back(mkVtReturn(mkVtStr(vm.name, sp), sp));
+      sw.cases.push_back(std::move(sc));
+    }
+    hf.body.push_back(std::move(sw));
+    hf.body.push_back(mkVtReturn(mkVtStr("", sp), sp));
+    helpers.push_back(std::move(hf));
+    return fnId;
+  }
+
+  std::unique_ptr<HirExpr> reconstructFieldFromLeaves(const TaggedUnionLayoutMeta &u,
+                                                      const std::vector<TaggedUnionLeafSlot> &leaves,
+                                                      size_t &cursor,
+                                                      llvm::StringRef fieldType,
+                                                      std::vector<HirStmt> &preamble,
+                                                      const HirSpan &sp) {
+    std::string t = stripNullish(fieldType);
+    if (t == "Vec2f") {
+      std::vector<std::unique_ptr<HirExpr>> a;
+      for (int i = 0; i < 2; ++i) {
+        const auto &lf = leaves[cursor++];
+        auto w = mkVtPropGet(mkVtLocal("u", u.synthTypeId, sp), u.synthTypeId,
+                             "__w" + std::to_string(lf.slotIdx), lf.slotIdx, u.slotTypes[lf.slotIdx], sp);
+        a.push_back(unpackWordToScalar(std::move(w), u.slotTypes[lf.slotIdx], "f32", sp));
+      }
+      return mkVtVecOp("vec2f", "Vec2f", std::move(a), sp);
+    }
+    if (t == "Vec3f") {
+      std::vector<std::unique_ptr<HirExpr>> a;
+      for (int i = 0; i < 3; ++i) {
+        const auto &lf = leaves[cursor++];
+        auto w = mkVtPropGet(mkVtLocal("u", u.synthTypeId, sp), u.synthTypeId,
+                             "__w" + std::to_string(lf.slotIdx), lf.slotIdx, u.slotTypes[lf.slotIdx], sp);
+        a.push_back(unpackWordToScalar(std::move(w), u.slotTypes[lf.slotIdx], "f32", sp));
+      }
+      return mkVtVecOp("vec3f", "Vec3f", std::move(a), sp);
+    }
+    if (t == "Vec4f") {
+      std::vector<std::unique_ptr<HirExpr>> a;
+      for (int i = 0; i < 4; ++i) {
+        const auto &lf = leaves[cursor++];
+        auto w = mkVtPropGet(mkVtLocal("u", u.synthTypeId, sp), u.synthTypeId,
+                             "__w" + std::to_string(lf.slotIdx), lf.slotIdx, u.slotTypes[lf.slotIdx], sp);
+        a.push_back(unpackWordToScalar(std::move(w), u.slotTypes[lf.slotIdx], "f32", sp));
+      }
+      return mkVtVecOp("vec4f", "Vec4f", std::move(a), sp);
+    }
+    if (t == "Quatf") {
+      const char *names[4] = {"__qx", "__qy", "__qz", "__qw"};
+      for (int i = 0; i < 4; ++i) {
+        const auto &lf = leaves[cursor++];
+        auto w = mkVtPropGet(mkVtLocal("u", u.synthTypeId, sp), u.synthTypeId,
+                             "__w" + std::to_string(lf.slotIdx), lf.slotIdx, u.slotTypes[lf.slotIdx], sp);
+        preamble.push_back(mkVtVar(names[i], "f32", false,
+                                   unpackWordToScalar(std::move(w), u.slotTypes[lf.slotIdx], "f32", sp), sp));
+      }
+      auto sq = mkVtBin("+", "f32",
+                        mkVtBin("+", "f32",
+                                mkVtBin("*", "f32", mkVtLocal("__qx", "f32", sp), mkVtLocal("__qx", "f32", sp), sp),
+                                mkVtBin("*", "f32", mkVtLocal("__qy", "f32", sp), mkVtLocal("__qy", "f32", sp), sp), sp),
+                        mkVtBin("*", "f32", mkVtLocal("__qz", "f32", sp), mkVtLocal("__qz", "f32", sp), sp), sp);
+      preamble.push_back(mkVtVar("__qs", "f32", false,
+                                 mkVtMath1("fround", "f32",
+                                           mkVtMath1("sqrt", "f64", mkVtConv("f64", "checked", std::move(sq), sp), sp), sp), sp));
+      HirStmt ifPos; ifPos.kind = "if"; ifPos.span = sp;
+      ifPos.cond = mkVtBin(">", "bool", mkVtLocal("__qs", "f32", sp), mkVtFloat("f32", "0.0", sp), sp);
+      ifPos.thenStmts.push_back(mkVtVar("__qinv", "f32", false,
+                                        mkVtBin("/", "f32", mkVtFloat("f32", "1.0", sp), mkVtLocal("__qs", "f32", sp), sp), sp));
+      ifPos.thenStmts.push_back(mkVtVar("__qang", "f32", false,
+                                        mkVtMath1("fround", "f32",
+                                                  mkVtBin("*", "f64", mkVtFloat("f64", "2.0", sp),
+                                                          mkVtMath2("atan2", "f64",
+                                                                    mkVtConv("f64", "checked", mkVtLocal("__qs", "f32", sp), sp),
+                                                                    mkVtConv("f64", "checked", mkVtLocal("__qw", "f32", sp), sp), sp), sp), sp), sp));
+      std::vector<std::unique_ptr<HirExpr>> axArgs;
+      axArgs.push_back(mkVtBin("*", "f32", mkVtLocal("__qx", "f32", sp), mkVtLocal("__qinv", "f32", sp), sp));
+      axArgs.push_back(mkVtBin("*", "f32", mkVtLocal("__qy", "f32", sp), mkVtLocal("__qinv", "f32", sp), sp));
+      axArgs.push_back(mkVtBin("*", "f32", mkVtLocal("__qz", "f32", sp), mkVtLocal("__qinv", "f32", sp), sp));
+      std::vector<std::unique_ptr<HirExpr>> qArgs;
+      qArgs.push_back(mkVtVecOp("vec3f", "Vec3f", std::move(axArgs), sp));
+      qArgs.push_back(mkVtLocal("__qang", "f32", sp));
+      ifPos.thenStmts.push_back(mkVtReturn(mkVtVecOp("quatfFromAxisAngle", "Quatf", std::move(qArgs), sp), sp));
+      preamble.push_back(std::move(ifPos));
+      return mkVtVecOp("quatfIdentity", "Quatf", {}, sp);
+    }
+    if (t == "Mat4f") {
+      cursor += 16;
+      addVtLowerDiag(diags, "r01-value-nonvalue",
+                     "Mat4f field extraction from @value tagged union '" + u.unionName +
+                         "' requires a runtime 16-float Mat4f constructor (not present in vec-math v2)",
+                     sp);
+      return mkVtVecOp("mat4fIdentity", "Mat4f", {}, sp);
+    }
+    if (t == "Vec2fx" || t == "Vec3fx") {
+      ensureFxVecType(t);
+      auto obj = std::make_unique<HirExpr>();
+      obj->kind = "object_lit"; obj->type = t; obj->span = sp;
+      const char *comps[3] = {"x", "y", "z"};
+      int count = (t == "Vec3fx") ? 3 : 2;
+      for (int i = 0; i < count; ++i) {
+        const auto &lf = leaves[cursor++];
+        auto w = mkVtPropGet(mkVtLocal("u", u.synthTypeId, sp), u.synthTypeId,
+                             "__w" + std::to_string(lf.slotIdx), lf.slotIdx, u.slotTypes[lf.slotIdx], sp);
+        obj->props.push_back({comps[i], unpackWordToScalar(std::move(w), u.slotTypes[lf.slotIdx], "i32", sp), false});
+      }
+      return obj;
+    }
+    if (const HirTypeDecl *td = prog.findType(t)) {
+      if (td->kind == "value" || td->kind == "component") {
+        auto obj = std::make_unique<HirExpr>();
+        obj->kind = "object_lit"; obj->type = td->id; obj->span = sp;
+        for (const auto &f : td->fields) {
+          if (f.isStatic) continue;
+          obj->props.push_back({f.name, reconstructFieldFromLeaves(u, leaves, cursor, f.type, preamble, sp), false});
+        }
+        return obj;
+      }
+    }
+    const auto &lf = leaves[cursor++];
+    auto w = mkVtPropGet(mkVtLocal("u", u.synthTypeId, sp), u.synthTypeId,
+                         "__w" + std::to_string(lf.slotIdx), lf.slotIdx, u.slotTypes[lf.slotIdx], sp);
+    return unpackWordToScalar(std::move(w), u.slotTypes[lf.slotIdx], t, sp);
+  }
+
   std::string ensureTuGetHelper(const TaggedUnionLayoutMeta &u, const TaggedUnionVariantMeta &vm,
                                 const std::string &fieldName, const std::string &fieldType,
-                                int32_t slotIdx, const HirSpan &sp) {
+                                size_t fieldIdx, const HirSpan &sp) {
     std::string fnId = "vt_tu_get:" + u.synthTypeName + ":" + sanitizeVtId(vm.variantTypeName) + ":" + fieldName;
     if (!createdHelpers.insert(fnId).second) return fnId;
 
     HirFunction hf;
     hf.id = fnId; hf.name = "__tu_get_" + u.synthTypeName + "_" + sanitizeVtId(vm.variantTypeName) + "_" + fieldName;
-    hf.kind = "function"; hf.returnType = fieldType; hf.span = sp;
+    hf.kind = "function";
+    std::string retTy = fieldType;
+    if (retTy == "fx32") retTy = "i32";
+    else if (retTy == "fx64") retTy = "i64";
+    hf.returnType = retTy;
+    hf.span = sp;
     hf.params.push_back({"u", u.synthTypeId, false, false, -1, nullptr});
 
     HirStmt g; g.kind = "if"; g.span = sp;
@@ -366,9 +856,9 @@ struct ValueTypesRewriter {
     g.thenStmts.push_back(std::move(trap));
     hf.body.push_back(std::move(g));
 
-    auto rawWord = mkVtPropGet(mkVtLocal("u", u.synthTypeId, sp), u.synthTypeId,
-                               "__w" + std::to_string(slotIdx), slotIdx, u.slotTypes[slotIdx], sp);
-    hf.body.push_back(mkVtReturn(unpackWordToScalar(std::move(rawWord), u.slotTypes[slotIdx], fieldType, sp), sp));
+    size_t cursor = 0;
+    auto val = reconstructFieldFromLeaves(u, vm.fieldLeaves[fieldIdx], cursor, fieldType, hf.body, sp);
+    hf.body.push_back(mkVtReturn(std::move(val), sp));
     helpers.push_back(std::move(hf));
     return fnId;
   }
@@ -395,18 +885,19 @@ struct ValueTypesRewriter {
     for (const auto &vm : u.variants) {
       HirSwitchCase sc; sc.test = mkVtInt(u.tagType, vm.tagValue, sp); sc.span = sp;
       std::unique_ptr<HirExpr> acc;
-      for (size_t fi = 0; fi < vm.fieldToSlot.size(); ++fi) {
-        int32_t slotIdx = vm.fieldToSlot[fi].second;
-        const std::string &fty = vm.fieldTypes[fi];
-        auto wa = mkVtPropGet(mkVtLocal("a", u.synthTypeId, sp), u.synthTypeId,
-                              "__w" + std::to_string(slotIdx), slotIdx, u.slotTypes[slotIdx], sp);
-        auto wb = mkVtPropGet(mkVtLocal("b", u.synthTypeId, sp), u.synthTypeId,
-                              "__w" + std::to_string(slotIdx), slotIdx, u.slotTypes[slotIdx], sp);
-        std::unique_ptr<HirExpr> eqExpr = (fty == "f32" || fty == "f64" || fty == "number")
-            ? mkVtBin("===", "bool", unpackWordToScalar(std::move(wa), u.slotTypes[slotIdx], fty, sp),
-                      unpackWordToScalar(std::move(wb), u.slotTypes[slotIdx], fty, sp), sp)
-            : mkVtBin("===", "bool", std::move(wa), std::move(wb), sp);
-        acc = acc ? mkVtBin("&&", "bool", std::move(acc), std::move(eqExpr), sp) : std::move(eqExpr);
+      for (const auto &leaves : vm.fieldLeaves) {
+        for (const auto &lf : leaves) {
+          auto wa = mkVtPropGet(mkVtLocal("a", u.synthTypeId, sp), u.synthTypeId,
+                                "__w" + std::to_string(lf.slotIdx), lf.slotIdx, u.slotTypes[lf.slotIdx], sp);
+          auto wb = mkVtPropGet(mkVtLocal("b", u.synthTypeId, sp), u.synthTypeId,
+                                "__w" + std::to_string(lf.slotIdx), lf.slotIdx, u.slotTypes[lf.slotIdx], sp);
+          std::unique_ptr<HirExpr> eqExpr = (lf.leafType == "f16" || lf.leafType == "f32" ||
+                                             lf.leafType == "f64" || lf.leafType == "number")
+              ? mkVtBin("===", "bool", unpackWordToScalar(std::move(wa), u.slotTypes[lf.slotIdx], lf.leafType, sp),
+                        unpackWordToScalar(std::move(wb), u.slotTypes[lf.slotIdx], lf.leafType, sp), sp)
+              : mkVtBin("===", "bool", std::move(wa), std::move(wb), sp);
+          acc = acc ? mkVtBin("&&", "bool", std::move(acc), std::move(eqExpr), sp) : std::move(eqExpr);
+        }
       }
       sc.body.push_back(mkVtReturn(acc ? std::move(acc) : mkVtBool(true, sp), sp));
       sw.cases.push_back(std::move(sc));
@@ -425,6 +916,17 @@ struct ValueTypesRewriter {
     const auto *u = findUnionByTypeStr(targetOrigType, info);
     if (!u) return expr;
     if (expr->kind == "object_lit" && !expr->props.empty() && expr->props[0].key == "__tag") {
+      return expr;
+    }
+    if (expr->kind == "local") {
+      // A local declared as this tagged union is already lowered to u->synthTypeId
+      // even when the frontend narrowed expr->type to a specific variant.
+      auto oit = varOrigTypes.find(expr->name);
+      if (oit != varOrigTypes.end() && findUnionByTypeStr(oit->second, info) == u) {
+        return expr;
+      }
+    }
+    if (expr->type == u->synthTypeId) {
       return expr;
     }
     const TaggedUnionVariantMeta *vmPtr = nullptr;
@@ -455,19 +957,29 @@ struct ValueTypesRewriter {
         if (p.key == u->discriminantField) continue;
         for (size_t fi = 0; fi < vm.fieldToSlot.size(); ++fi) {
           if (vm.fieldToSlot[fi].first == p.key) {
-            int32_t si = vm.fieldToSlot[fi].second;
-            slotInits[si] = packScalarToWord(std::move(p.value), vm.fieldTypes[fi], u->slotTypes[si], sp);
+            const auto &leaves = vm.fieldLeaves[fi];
+            if (leaves.size() == 1 && leaves[0].path.empty()) {
+              slotInits[leaves[0].slotIdx] = packScalarToWord(std::move(p.value), leaves[0].leafType, u->slotTypes[leaves[0].slotIdx], sp);
+            } else {
+              // Composite field: delegate through synthesized __tu_from helper via object_lit if complex.
+              tu = nullptr;
+            }
             break;
           }
         }
+        if (!tu) break;
       }
-      for (size_t si = 1; si < u->slotTypes.size(); ++si) {
-        auto it = slotInits.find(static_cast<int32_t>(si));
-        tu->props.push_back({"__w" + std::to_string(si),
-                             it != slotInits.end() ? std::move(it->second) : mkVtInt(u->slotTypes[si], 0, sp),
-                             false});
+      if (tu) {
+        for (size_t si = 1; si < u->slotTypes.size(); ++si) {
+          auto it = slotInits.find(static_cast<int32_t>(si));
+          tu->props.push_back({"__w" + std::to_string(si),
+                               it != slotInits.end() ? std::move(it->second) : mkVtInt(u->slotTypes[si], 0, sp),
+                               false});
+        }
+        return tu;
       }
-      return tu;
+      // Composite field inside object_lit: tag as variant type and convert via __tu_from.
+      expr->type = vm.variantTypeId;
     }
     std::string fnId = ensureTuFromHelper(*u, vm, sp);
     std::vector<std::unique_ptr<HirExpr>> args;
@@ -490,54 +1002,25 @@ struct ValueTypesRewriter {
     hf.span = sp;
 
     auto emptyArr = std::make_unique<HirExpr>();
-    emptyArr->kind = "array_lit";
-    emptyArr->type = arrTy;
-    emptyArr->span = sp;
-    HirStmt va;
-    va.kind = "var";
-    va.name = "a";
-    va.type = arrTy;
-    va.mutableVar = true;
-    va.expr = std::move(emptyArr);
-    va.span = sp;
-    hf.body.push_back(std::move(va));
+    emptyArr->kind = "array_lit"; emptyArr->type = arrTy; emptyArr->span = sp;
+    hf.body.push_back(mkVtVar("a", arrTy, true, std::move(emptyArr), sp));
+    hf.body.push_back(mkVtVar("i", "i32", true, mkVtInt("i32", 0, sp), sp));
 
-    HirStmt vi;
-    vi.kind = "var";
-    vi.name = "i";
-    vi.type = "i32";
-    vi.mutableVar = true;
-    vi.expr = mkVtInt("i32", 0, sp);
-    vi.span = sp;
-    hf.body.push_back(std::move(vi));
-
-    HirStmt loop;
-    loop.kind = "while";
-    loop.span = sp;
+    HirStmt loop; loop.kind = "while"; loop.span = sp;
     loop.cond = mkVtBin("<", "bool", mkVtLocal("i", "i32", sp), mkVtInt("i32", n, sp), sp);
     auto push = std::make_unique<HirExpr>();
-    push->kind = "arr_op";
-    push->op = "push";
-    push->type = "u32";
+    push->kind = "arr_op"; push->op = "push"; push->type = "u32";
     push->receiver = mkVtLocal("a", arrTy, sp);
     push->args.push_back(makeVtZeroValueExpr(origElemTy, sp));
     push->span = sp;
-    HirStmt ps;
-    ps.kind = "expr";
-    ps.expr = std::move(push);
-    ps.span = sp;
+    HirStmt ps; ps.kind = "expr"; ps.expr = std::move(push); ps.span = sp;
     loop.body.push_back(std::move(ps));
     auto inc = std::make_unique<HirExpr>();
-    inc->kind = "assign";
-    inc->op = "=";
-    inc->type = "i32";
+    inc->kind = "assign"; inc->op = "="; inc->type = "i32";
     inc->left = mkVtLocal("i", "i32", sp);
     inc->right = mkVtBin("+", "i32", mkVtLocal("i", "i32", sp), mkVtInt("i32", 1, sp), sp);
     inc->span = sp;
-    HirStmt is;
-    is.kind = "expr";
-    is.expr = std::move(inc);
-    is.span = sp;
+    HirStmt is; is.kind = "expr"; is.expr = std::move(inc); is.span = sp;
     loop.body.push_back(std::move(is));
     hf.body.push_back(std::move(loop));
     hf.body.push_back(mkVtReturn(mkVtLocal("a", arrTy, sp), sp));
@@ -551,9 +1034,7 @@ struct ValueTypesRewriter {
     std::string arrTy = "Array<" + loweredElem + ">";
     if (n <= 32u) {
       auto lit = std::make_unique<HirExpr>();
-      lit->kind = "array_lit";
-      lit->type = arrTy;
-      lit->span = sp;
+      lit->kind = "array_lit"; lit->type = arrTy; lit->span = sp;
       lit->args.reserve(n);
       for (uint32_t i = 0; i < n; ++i) lit->args.push_back(makeVtZeroValueExpr(origElemTy, sp));
       return lit;
@@ -568,12 +1049,28 @@ struct ValueTypesRewriter {
     std::string elem;
     uint32_t n = 0;
     if (parseFixedArrayType(s, elem, n)) return makeFaZeroInitExpr(elem, n, sp);
+    if (const auto *u = findUnionByTypeStr(s, info)) {
+      auto lit = std::make_unique<HirExpr>();
+      lit->kind = "object_lit"; lit->type = u->synthTypeId; lit->span = sp;
+      lit->props.push_back({"__tag", mkVtInt(u->tagType, 0, sp), false});
+      for (size_t si = 1; si < u->slotTypes.size(); ++si) {
+        lit->props.push_back({"__w" + std::to_string(si), mkVtInt(u->slotTypes[si], 0, sp), false});
+      }
+      return lit;
+    }
+    if (s == "Vec2fx" || s == "Vec3fx") {
+      ensureFxVecType(s);
+      auto obj = std::make_unique<HirExpr>();
+      obj->kind = "object_lit"; obj->type = s; obj->span = sp;
+      obj->props.push_back({"x", mkVtInt("i32", 0, sp), false});
+      obj->props.push_back({"y", mkVtInt("i32", 0, sp), false});
+      if (s == "Vec3fx") obj->props.push_back({"z", mkVtInt("i32", 0, sp), false});
+      return obj;
+    }
     if (const HirTypeDecl *td = prog.findType(s)) {
       if (td->kind == "value" || td->kind == "component") {
         auto obj = std::make_unique<HirExpr>();
-        obj->kind = "object_lit";
-        obj->type = td->id;
-        obj->span = sp;
+        obj->kind = "object_lit"; obj->type = td->id; obj->span = sp;
         for (const auto &f : td->fields) {
           if (!f.isStatic) obj->props.push_back({f.name, makeVtZeroValueExpr(f.type, sp), false});
         }
@@ -581,6 +1078,65 @@ struct ValueTypesRewriter {
       }
     }
     return mkVtDefault(s, sp);
+  }
+
+  bool matchDiscriminantCond(const HirExpr *cond,
+                             std::string &recvNameOut,
+                             const TaggedUnionLayoutMeta *&uOut,
+                             const TaggedUnionVariantMeta *&vmOut,
+                             bool &isNegOut) const {
+    if (!cond || cond->kind != "binary" || (cond->op != "===" && cond->op != "!==")) return false;
+    if (!cond->left || !cond->right) return false;
+    auto tryPair = [&](const HirExpr *propExpr, const HirExpr *litExpr) -> bool {
+      if (!propExpr || propExpr->kind != "prop_get" || !propExpr->receiver ||
+          propExpr->receiver->kind != "local") return false;
+      const std::string &rname = propExpr->receiver->name;
+      std::string origTy = propExpr->receiver->type;
+      auto oit = varOrigTypes.find(rname);
+      if (oit != varOrigTypes.end()) origTy = oit->second;
+      const auto *u = findUnionByTypeStr(origTy, info);
+      if (!u || propExpr->name != u->discriminantField) return false;
+      const TaggedUnionVariantMeta *vm = nullptr;
+      if (litExpr->kind == "str_lit") {
+        auto nit = u->variantByName.find(litExpr->strVal);
+        if (nit != u->variantByName.end()) vm = &u->variants[nit->second];
+      } else if (litExpr->kind == "int_lit") {
+        auto tit = u->variantByTag.find(static_cast<int32_t>(parseInt64Val(litExpr->intVal)));
+        if (tit != u->variantByTag.end()) vm = &u->variants[tit->second];
+      }
+      if (!vm) return false;
+      recvNameOut = rname;
+      uOut = u;
+      vmOut = vm;
+      isNegOut = (cond->op == "!==");
+      return true;
+    };
+    return tryPair(cond->left.get(), cond->right.get()) ||
+           tryPair(cond->right.get(), cond->left.get());
+  }
+
+  static const TaggedUnionVariantMeta *complementVariant(const TaggedUnionLayoutMeta *u,
+                                                         const TaggedUnionVariantMeta *vm) {
+    if (!u || !vm || u->variants.size() != 2) return nullptr;
+    for (const auto &cand : u->variants) {
+      if (cand.tagValue != vm->tagValue) return &cand;
+    }
+    return nullptr;
+  }
+
+  std::string resolvePropFieldOrigType(const HirExpr *recv, llvm::StringRef fieldName) const {
+    if (!recv) return "";
+    std::string recvTy = stripNullish(recv->type);
+    if (recv->kind == "local") {
+      auto oit = varOrigTypes.find(recv->name);
+      if (oit != varOrigTypes.end()) recvTy = stripNullish(oit->second);
+    }
+    if (const HirTypeDecl *td = prog.findType(recvTy)) {
+      for (const auto &f : td->fields) {
+        if (f.name == fieldName) return f.type;
+      }
+    }
+    return "";
   }
 
   void rewriteExpr(std::unique_ptr<HirExpr> &e, const std::string &expectedOrigType = "") {
@@ -599,14 +1155,15 @@ struct ValueTypesRewriter {
     if (e->kind == "elem_get" && e->receiver && !e->args.empty()) {
       std::string elem; uint32_t n = 0;
       if (parseFixedArrayType(stripNullish(e->receiver->type), elem, n)) {
-        std::string idxTy = e->args[0] ? e->args[0]->type : "i32";
+        std::string rawIdxTy = e->args[0] ? e->args[0]->type : "i32";
         rewriteExpr(e->receiver);
         rewriteExpr(e->args[0]);
-        std::string fnId = ensureFaGetHelper(elem, n, idxTy, sp);
+        auto idxArg = widenSub32Idx(std::move(e->args[0]), rawIdxTy, sp);
+        std::string fnId = ensureFaGetHelper(elem, n, rawIdxTy, sp);
         std::vector<std::unique_ptr<HirExpr>> args;
         args.push_back(std::move(e->receiver));
-        args.push_back(std::move(e->args[0]));
-        e = mkVtCall(fnId, "__fa_get", elem, std::move(args), sp);
+        args.push_back(std::move(idxArg));
+        e = mkVtCall(fnId, "__fa_get", rewriteTypeStrForLower(elem, info), std::move(args), sp);
         return;
       }
     }
@@ -614,26 +1171,31 @@ struct ValueTypesRewriter {
     if (e->kind == "elem_set" && e->receiver && e->args.size() >= 2) {
       std::string elem; uint32_t n = 0;
       if (parseFixedArrayType(stripNullish(e->receiver->type), elem, n)) {
-        std::string idxTy = e->args[0] ? e->args[0]->type : "i32";
+        std::string rawIdxTy = e->args[0] ? e->args[0]->type : "i32";
+        std::string origRhsTy = e->args[1] ? e->args[1]->type : "";
         rewriteExpr(e->receiver);
         rewriteExpr(e->args[0]);
-        rewriteExpr(e->args[1]);
-        std::string fnId = ensureFaSetHelper(elem, n, idxTy, sp);
+        rewriteExpr(e->args[1], elem);
+        auto idxArg = widenSub32Idx(std::move(e->args[0]), rawIdxTy, sp);
+        std::string fnId = ensureFaSetHelper(elem, n, rawIdxTy, sp);
+        std::string loweredElem = rewriteTypeStrForLower(elem, info);
         std::vector<std::unique_ptr<HirExpr>> args;
         args.push_back(std::move(e->receiver));
-        args.push_back(std::move(e->args[0]));
+        args.push_back(std::move(idxArg));
         if (!e->op.empty() && e->op != "=") {
-          std::string getFn = ensureFaGetHelper(elem, n, idxTy, sp);
+          std::string getFn = ensureFaGetHelper(elem, n, rawIdxTy, sp);
           std::vector<std::unique_ptr<HirExpr>> ga;
           ga.push_back(cloneVtExpr(args[0].get()));
           ga.push_back(cloneVtExpr(args[1].get()));
           std::string binOp = e->op.substr(0, e->op.size() - 1);
-          args.push_back(mkVtBin(binOp, elem, mkVtCall(getFn, "__fa_get", elem, std::move(ga), sp),
+          args.push_back(mkVtBin(binOp, loweredElem, mkVtCall(getFn, "__fa_get", loweredElem, std::move(ga), sp),
                                  std::move(e->args[1]), sp));
         } else {
-          args.push_back(std::move(e->args[1]));
+          auto rhs = coerceToUnionIfNeeded(std::move(e->args[1]), origRhsTy, elem, sp);
+          rhs = cloneValueExprIfNeeded(std::move(rhs), elem, sp);
+          args.push_back(std::move(rhs));
         }
-        e = mkVtCall(fnId, "__fa_set", elem, std::move(args), sp);
+        e = mkVtCall(fnId, "__fa_set", loweredElem, std::move(args), sp);
         return;
       }
     }
@@ -658,55 +1220,93 @@ struct ValueTypesRewriter {
         }
         return;
       }
-      if (e->left->kind == "prop_get" && e->left->receiver) {
-        if (const auto *u = findUnionByTypeStr(e->left->receiver->type, info)) {
-          if (e->left->name == u->discriminantField) {
-            int32_t tagVal = 0; bool matched = false;
-            if (e->right->kind == "str_lit") {
-              auto it = u->variantByName.find(e->right->strVal);
-              if (it != u->variantByName.end()) { tagVal = u->variants[it->second].tagValue; matched = true; }
-            } else if (e->right->kind == "int_lit") {
-              tagVal = static_cast<int32_t>(parseInt64Val(e->right->intVal)); matched = true;
+      auto tryCanonDiscEq = [&](std::unique_ptr<HirExpr> &propSide, std::unique_ptr<HirExpr> &litSide) -> bool {
+        if (!propSide || propSide->kind != "prop_get" || !propSide->receiver || !litSide) return false;
+        std::string recvTy = propSide->receiver->type;
+        if (propSide->receiver->kind == "local") {
+          auto oit = varOrigTypes.find(propSide->receiver->name);
+          if (oit != varOrigTypes.end()) recvTy = oit->second;
+        }
+        const auto *u = findUnionByTypeStr(recvTy, info);
+        if (!u || propSide->name != u->discriminantField) return false;
+        int32_t tagVal = 0; bool matched = false;
+        if (litSide->kind == "str_lit") {
+          auto it = u->variantByName.find(litSide->strVal);
+          if (it != u->variantByName.end()) { tagVal = u->variants[it->second].tagValue; matched = true; }
+        } else if (litSide->kind == "int_lit") {
+          tagVal = static_cast<int32_t>(parseInt64Val(litSide->intVal)); matched = true;
+        }
+        if (!matched) return false;
+        rewriteExpr(propSide->receiver);
+        propSide = mkVtPropGet(std::move(propSide->receiver), u->synthTypeId, "__tag", 0, u->tagType, sp);
+        litSide = mkVtInt(u->tagType, tagVal, sp);
+        return true;
+      };
+      if (tryCanonDiscEq(e->left, e->right) || tryCanonDiscEq(e->right, e->left)) {
+        return;
+      }
+    }
+
+    if (e->kind == "prop_get" && e->receiver) {
+      if (e->receiver->kind == "local") {
+        auto nit = narrowed.find(e->receiver->name);
+        if (nit != narrowed.end()) {
+          const auto *u = nit->second.first;
+          const auto *vm = nit->second.second;
+          if (e->name == u->discriminantField) {
+            if (u->isStringDiscriminant) {
+              std::string fnId = ensureTuDiscStrHelper(*u, sp);
+              std::vector<std::unique_ptr<HirExpr>> args;
+              args.push_back(mkVtLocal(e->receiver->name, u->synthTypeId, sp));
+              e = mkVtCall(fnId, "__tu_disc_str_" + u->synthTypeName, "string", std::move(args), sp);
+            } else {
+              e = mkVtConv("i32", "wrap", mkVtPropGet(mkVtLocal(e->receiver->name, u->synthTypeId, sp),
+                                                      u->synthTypeId, "__tag", 0, u->tagType, sp), sp);
             }
-            if (matched) {
-              rewriteExpr(e->left->receiver);
-              e->left = mkVtPropGet(std::move(e->left->receiver), u->synthTypeId, "__tag", 0, u->tagType, sp);
-              e->right = mkVtInt(u->tagType, tagVal, sp);
+            return;
+          }
+          for (size_t fi = 0; fi < vm->fieldToSlot.size(); ++fi) {
+            if (vm->fieldToSlot[fi].first == e->name) {
+              std::string fnId = ensureTuGetHelper(*u, *vm, e->name, vm->fieldTypes[fi], fi, sp);
+              std::vector<std::unique_ptr<HirExpr>> args;
+              args.push_back(mkVtLocal(e->receiver->name, u->synthTypeId, sp));
+              std::string retTy = vm->fieldTypes[fi];
+              if (retTy == "fx32") retTy = "i32";
+              else if (retTy == "fx64") retTy = "i64";
+              e = mkVtCall(fnId, "__tu_get", retTy, std::move(args), sp);
               return;
             }
           }
         }
-      }
-    }
-
-    if (e->kind == "prop_get" && e->receiver && e->receiver->kind == "local") {
-      auto nit = narrowed.find(e->receiver->name);
-      if (nit != narrowed.end()) {
-        const auto *u = nit->second.first;
-        const auto *vm = nit->second.second;
-        if (e->name == u->discriminantField && !u->isStringDiscriminant) {
-          e = mkVtConv("i32", "wrap", mkVtPropGet(mkVtLocal(e->receiver->name, u->synthTypeId, sp),
-                                                  u->synthTypeId, "__tag", 0, u->tagType, sp), sp);
-          return;
+        auto oit = varOrigTypes.find(e->receiver->name);
+        if (oit != varOrigTypes.end()) {
+          if (const auto *u = findUnionByTypeStr(oit->second, info)) {
+            if (e->name == u->discriminantField) {
+              if (u->isStringDiscriminant) {
+                std::string fnId = ensureTuDiscStrHelper(*u, sp);
+                std::vector<std::unique_ptr<HirExpr>> args;
+                args.push_back(mkVtLocal(e->receiver->name, u->synthTypeId, sp));
+                e = mkVtCall(fnId, "__tu_disc_str_" + u->synthTypeName, "string", std::move(args), sp);
+              } else {
+                e = mkVtConv("i32", "wrap", mkVtPropGet(mkVtLocal(e->receiver->name, u->synthTypeId, sp),
+                                                        u->synthTypeId, "__tag", 0, u->tagType, sp), sp);
+              }
+              return;
+            }
+          }
         }
-        for (size_t fi = 0; fi < vm->fieldToSlot.size(); ++fi) {
-          if (vm->fieldToSlot[fi].first == e->name) {
-            std::string fnId = ensureTuGetHelper(*u, *vm, e->name, vm->fieldTypes[fi], vm->fieldToSlot[fi].second, sp);
+      } else if (const auto *u = findUnionByTypeStr(e->receiver->type, info)) {
+        if (e->name == u->discriminantField) {
+          rewriteExpr(e->receiver);
+          if (u->isStringDiscriminant) {
+            std::string fnId = ensureTuDiscStrHelper(*u, sp);
             std::vector<std::unique_ptr<HirExpr>> args;
-            args.push_back(mkVtLocal(e->receiver->name, u->synthTypeId, sp));
-            e = mkVtCall(fnId, "__tu_get", vm->fieldTypes[fi], std::move(args), sp);
-            return;
+            args.push_back(std::move(e->receiver));
+            e = mkVtCall(fnId, "__tu_disc_str_" + u->synthTypeName, "string", std::move(args), sp);
+          } else {
+            e = mkVtConv("i32", "wrap", mkVtPropGet(std::move(e->receiver), u->synthTypeId, "__tag", 0, u->tagType, sp), sp);
           }
-        }
-      }
-      auto oit = varOrigTypes.find(e->receiver->name);
-      if (oit != varOrigTypes.end()) {
-        if (const auto *u = findUnionByTypeStr(oit->second, info)) {
-          if (e->name == u->discriminantField && !u->isStringDiscriminant) {
-            e = mkVtConv("i32", "wrap", mkVtPropGet(mkVtLocal(e->receiver->name, u->synthTypeId, sp),
-                                                    u->synthTypeId, "__tag", 0, u->tagType, sp), sp);
-            return;
-          }
+          return;
         }
       }
     }
@@ -719,8 +1319,13 @@ struct ValueTypesRewriter {
                          "FixedArray literal has " + std::to_string(e->args.size()) +
                              " elements, exceeding bound " + std::to_string(n), sp);
         }
-        for (auto &a : e->args) rewriteExpr(a, elem);
-        while (e->args.size() < n) e->args.push_back(mkVtDefault(elem, sp));
+        for (auto &a : e->args) {
+          std::string origAT = a ? a->type : "";
+          rewriteExpr(a, elem);
+          a = coerceToUnionIfNeeded(std::move(a), origAT, elem, sp);
+          a = cloneValueExprIfNeeded(std::move(a), elem, sp);
+        }
+        while (e->args.size() < n) e->args.push_back(makeVtZeroValueExpr(elem, sp));
         e->type = "Array<" + rewriteTypeStrForLower(elem, info) + ">";
         return;
       }
@@ -728,12 +1333,17 @@ struct ValueTypesRewriter {
 
     if (e->kind == "call" && !e->target.empty()) {
       if (const HirFunction *callee = prog.findFunction(e->target)) {
+        const bool skipClone = isVtHelperTarget(e->target);
         for (size_t i = 0; i < e->args.size() && i < callee->params.size(); ++i) {
           std::string pt = callee->params[i].type;
           std::string origArgTy = e->args[i] ? e->args[i]->type : "";
           rewriteExpr(e->args[i], pt);
           e->args[i] = coerceToUnionIfNeeded(std::move(e->args[i]), origArgTy, pt,
                                                e->args[i] ? e->args[i]->span : sp);
+          if (!skipClone) {
+            e->args[i] = cloneValueExprIfNeeded(std::move(e->args[i]), pt,
+                                                e->args[i] ? e->args[i]->span : sp);
+          }
         }
         e->type = rewriteTypeStrForLower(e->type, info);
         return;
@@ -742,8 +1352,22 @@ struct ValueTypesRewriter {
 
     if (e->kind == "object_lit") {
       std::string origObjTy = stripNullish(e->type);
-      for (auto &p : e->props) rewriteExpr(p.value);
-      if (const HirTypeDecl *td = prog.findType(origObjTy)) {
+      const HirTypeDecl *td = prog.findType(origObjTy);
+      for (auto &p : e->props) {
+        std::string fOrigTy;
+        if (td) {
+          for (const auto &f : td->fields) {
+            if (f.name == p.key) { fOrigTy = f.type; break; }
+          }
+        }
+        std::string origValTy = p.value ? p.value->type : "";
+        rewriteExpr(p.value, fOrigTy);
+        if (!fOrigTy.empty()) {
+          p.value = coerceToUnionIfNeeded(std::move(p.value), origValTy, fOrigTy, sp);
+          p.value = cloneValueExprIfNeeded(std::move(p.value), fOrigTy, sp);
+        }
+      }
+      if (td) {
         std::set<std::string> present;
         for (const auto &p : e->props) present.insert(p.key);
         for (const auto &f : td->fields) {
@@ -759,16 +1383,44 @@ struct ValueTypesRewriter {
       return;
     }
 
+    if (e->kind == "prop_set" && e->receiver && e->right) {
+      std::string fOrigTy = resolvePropFieldOrigType(e->receiver.get(), e->name);
+      if (fOrigTy.empty()) fOrigTy = e->type;
+      std::string origRt = e->right->type;
+      rewriteExpr(e->receiver);
+      rewriteExpr(e->right, fOrigTy);
+      e->right = coerceToUnionIfNeeded(std::move(e->right), origRt, fOrigTy, sp);
+      e->right = cloneValueExprIfNeeded(std::move(e->right), fOrigTy, sp);
+      e->type = rewriteTypeStrForLower(e->type, info);
+      e->ownerType = rewriteTypeStrForLower(e->ownerType, info);
+      return;
+    }
+
     if (e->kind == "assign" && e->left && e->right) {
       std::string lt = e->left->type;
+      if (e->left->kind == "local") {
+        auto oit = varOrigTypes.find(e->left->name);
+        if (oit != varOrigTypes.end()) lt = oit->second;
+      }
       std::string origRt = e->right->type;
       rewriteExpr(e->left);
       rewriteExpr(e->right, lt);
       e->right = coerceToUnionIfNeeded(std::move(e->right), origRt, lt, sp);
-    } else {
-      rewriteExpr(e->left);
-      rewriteExpr(e->right);
+      e->right = cloneValueExprIfNeeded(std::move(e->right), lt, sp);
+      if (e->left->kind == "local") {
+        narrowed.erase(e->left->name);
+      }
+      e->type = rewriteTypeStrForLower(e->type, info);
+      e->ownerType = rewriteTypeStrForLower(e->ownerType, info);
+      return;
     }
+
+    if (e->kind == "update" && e->left && e->left->kind == "local") {
+      narrowed.erase(e->left->name);
+    }
+
+    rewriteExpr(e->left);
+    rewriteExpr(e->right);
     rewriteExpr(e->cond);
     {
       std::string origThenTy = e->thenExpr ? e->thenExpr->type : "";
@@ -781,7 +1433,13 @@ struct ValueTypesRewriter {
       }
     }
     rewriteExpr(e->receiver);
-    for (auto &a : e->args) rewriteExpr(a);
+    for (auto &a : e->args) {
+      std::string origAT = a ? a->type : "";
+      rewriteExpr(a);
+      if (e->kind == "method_call") {
+        a = cloneValueExprIfNeeded(std::move(a), origAT, sp);
+      }
+    }
     for (auto &p : e->props) rewriteExpr(p.value);
     if (e->kind == "local") {
       auto nit = narrowed.find(e->name);
@@ -792,20 +1450,32 @@ struct ValueTypesRewriter {
     e->ownerType = rewriteTypeStrForLower(e->ownerType, info);
   }
 
+  void rewriteScopedBlock(std::vector<HirStmt> &stmts, const std::string &fnOrigRetType) {
+    auto savedVarTypes = varOrigTypes;
+    auto savedNarrowed = narrowed;
+    rewriteStmts(stmts, fnOrigRetType);
+    varOrigTypes = std::move(savedVarTypes);
+    narrowed = std::move(savedNarrowed);
+  }
+
   void rewriteStmts(std::vector<HirStmt> &stmts, const std::string &fnOrigRetType) {
     for (auto &s : stmts) {
       if (s.kind == "var") {
         std::string origTy = s.type;
-        if (!s.name.empty() && !origTy.empty()) varOrigTypes[s.name] = origTy;
         if (s.expr) {
           std::string origInitTy = s.expr->type;
           rewriteExpr(s.expr, origTy);
           s.expr = coerceToUnionIfNeeded(std::move(s.expr), origInitTy, origTy, s.span);
+          s.expr = cloneValueExprIfNeeded(std::move(s.expr), origTy, s.span);
         } else {
           std::string elem; uint32_t n = 0;
           if (parseFixedArrayType(stripNullish(origTy), elem, n)) {
             s.expr = makeFaZeroInitExpr(elem, n, s.span);
           }
+        }
+        if (!s.name.empty()) {
+          narrowed.erase(s.name);
+          if (!origTy.empty()) varOrigTypes[s.name] = origTy;
         }
         s.type = rewriteTypeStrForLower(s.type, info);
         continue;
@@ -815,6 +1485,48 @@ struct ValueTypesRewriter {
           std::string origRetExprTy = s.expr->type;
           rewriteExpr(s.expr, fnOrigRetType);
           s.expr = coerceToUnionIfNeeded(std::move(s.expr), origRetExprTy, fnOrigRetType, s.span);
+          s.expr = cloneValueExprIfNeeded(std::move(s.expr), fnOrigRetType, s.span);
+        }
+        continue;
+      }
+      if (s.kind == "if") {
+        std::string recvName;
+        const TaggedUnionLayoutMeta *u = nullptr;
+        const TaggedUnionVariantMeta *vm = nullptr;
+        bool isNeg = false;
+        const bool isDisc = matchDiscriminantCond(s.cond.get(), recvName, u, vm, isNeg);
+        const TaggedUnionVariantMeta *comp = isDisc ? complementVariant(u, vm) : nullptr;
+        const bool thenMutates = isDisc && stmtsMutateVar(s.thenStmts, recvName);
+        const bool thenExits = isDisc && stmtsAlwaysExit(s.thenStmts);
+        const bool elseEmpty = s.elseStmts.empty();
+
+        rewriteExpr(s.cond);
+
+        {
+          auto savedVar = varOrigTypes;
+          auto savedNar = narrowed;
+          if (isDisc) {
+            if (!isNeg) narrowed[recvName] = {u, vm};
+            else if (comp) narrowed[recvName] = {u, comp};
+          }
+          rewriteStmts(s.thenStmts, fnOrigRetType);
+          varOrigTypes = std::move(savedVar);
+          narrowed = std::move(savedNar);
+        }
+        if (!s.elseStmts.empty()) {
+          auto savedVar = varOrigTypes;
+          auto savedNar = narrowed;
+          if (isDisc && !thenMutates) {
+            if (isNeg) narrowed[recvName] = {u, vm};
+            else if (comp) narrowed[recvName] = {u, comp};
+          }
+          rewriteStmts(s.elseStmts, fnOrigRetType);
+          varOrigTypes = std::move(savedVar);
+          narrowed = std::move(savedNar);
+        }
+        if (isDisc && !thenMutates && thenExits && elseEmpty) {
+          if (isNeg) narrowed[recvName] = {u, vm};
+          else if (comp) narrowed[recvName] = {u, comp};
         }
         continue;
       }
@@ -851,10 +1563,12 @@ struct ValueTypesRewriter {
                   c.test = mkVtInt(u->tagType, tv, c.test->span);
                 }
               }
-              auto saved = narrowed;
+              auto savedVar = varOrigTypes;
+              auto savedNar = narrowed;
               if (vm && !recvName.empty()) narrowed[recvName] = {u, vm};
               rewriteStmts(c.body, fnOrigRetType);
-              narrowed = std::move(saved);
+              varOrigTypes = std::move(savedVar);
+              narrowed = std::move(savedNar);
             }
             if (!hasDefault && covered.size() < u->variants.size()) {
               HirSwitchCase dc; dc.test = nullptr; dc.span = sp;
@@ -866,6 +1580,40 @@ struct ValueTypesRewriter {
           }
         }
       }
+      if (s.kind == "block" || s.kind == "labeled" || s.kind == "scratch_scope") {
+        rewriteScopedBlock(s.body, fnOrigRetType);
+        continue;
+      }
+      if (s.kind == "for" || s.kind == "for_of" || s.kind == "ecs_for_query") {
+        auto savedVar = varOrigTypes;
+        auto savedNar = narrowed;
+        rewriteExpr(s.expr);
+        if (s.init) {
+          std::vector<HirStmt> one;
+          one.push_back(std::move(*s.init));
+          rewriteStmts(one, fnOrigRetType);
+          *s.init = std::move(one[0]);
+        }
+        rewriteExpr(s.cond);
+        rewriteExpr(s.update);
+        rewriteScopedBlock(s.body, fnOrigRetType);
+        s.type = rewriteTypeStrForLower(s.type, info);
+        for (auto &it : s.iterTypes) it = rewriteTypeStrForLower(it, info);
+        varOrigTypes = std::move(savedVar);
+        narrowed = std::move(savedNar);
+        continue;
+      }
+      if (s.kind == "while" || s.kind == "do_while") {
+        rewriteExpr(s.cond);
+        rewriteScopedBlock(s.body, fnOrigRetType);
+        continue;
+      }
+      if (s.kind == "try") {
+        rewriteScopedBlock(s.body, fnOrigRetType);
+        rewriteScopedBlock(s.catchBody, fnOrigRetType);
+        rewriteScopedBlock(s.finallyBody, fnOrigRetType);
+        continue;
+      }
       rewriteExpr(s.expr);
       rewriteExpr(s.cond);
       rewriteExpr(s.update);
@@ -875,14 +1623,14 @@ struct ValueTypesRewriter {
         rewriteStmts(one, fnOrigRetType);
         *s.init = std::move(one[0]);
       }
-      rewriteStmts(s.thenStmts, fnOrigRetType);
-      rewriteStmts(s.elseStmts, fnOrigRetType);
-      rewriteStmts(s.body, fnOrigRetType);
-      rewriteStmts(s.catchBody, fnOrigRetType);
-      rewriteStmts(s.finallyBody, fnOrigRetType);
+      rewriteScopedBlock(s.thenStmts, fnOrigRetType);
+      rewriteScopedBlock(s.elseStmts, fnOrigRetType);
+      rewriteScopedBlock(s.body, fnOrigRetType);
+      rewriteScopedBlock(s.catchBody, fnOrigRetType);
+      rewriteScopedBlock(s.finallyBody, fnOrigRetType);
       for (auto &c : s.cases) {
         rewriteExpr(c.test);
-        rewriteStmts(c.body, fnOrigRetType);
+        rewriteScopedBlock(c.body, fnOrigRetType);
       }
       s.type = rewriteTypeStrForLower(s.type, info);
       for (auto &it : s.iterTypes) it = rewriteTypeStrForLower(it, info);
@@ -919,7 +1667,7 @@ bool lowerValueTypesInProgram(HirProgram &prog,
   }
   prog.buildIndexes();
 
-  ValueTypesRewriter rw{prog, info, diags, {}, {}, {}, {}};
+  ValueTypesRewriter rw{prog, info, diags, {}, {}, {}, {}, maxTid + 1};
   std::vector<std::string> origRetTypes;
   origRetTypes.reserve(prog.functions.size());
   for (const auto &fn : prog.functions) origRetTypes.push_back(fn.returnType);
@@ -999,6 +1747,7 @@ bool lowerValueTypesInProgram(HirProgram &prog,
     std::string origInitTy = g.initExpr ? g.initExpr->type : "";
     rw.rewriteExpr(g.initExpr, origGt);
     g.initExpr = rw.coerceToUnionIfNeeded(std::move(g.initExpr), origInitTy, origGt, g.span);
+    g.initExpr = rw.cloneValueExprIfNeeded(std::move(g.initExpr), origGt, g.span);
     g.type = rewriteTypeStrForLower(g.type, info);
   }
   for (auto &fn : prog.functions) {

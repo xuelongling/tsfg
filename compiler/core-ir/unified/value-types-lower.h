@@ -36,6 +36,12 @@ struct FixedArrayLayoutMeta {
   bool isFixedBlob = false;  // true iff leafCount > 32
 };
 
+struct TaggedUnionLeafSlot {
+  std::string path;     // "" for direct scalar/handle, ".x" / ".c0.x" / ".sub.field" for composite leaves
+  std::string leafType; // lowered leaf scalar type ("i32", "u32", "f32", "u64", etc.)
+  int32_t slotIdx = -1; // slot index in synthesized `__TU_*` struct (1..M)
+};
+
 struct TaggedUnionVariantMeta {
   std::string name;
   int32_t tagValue = 0;
@@ -46,6 +52,8 @@ struct TaggedUnionVariantMeta {
   // Field name -> lowered slot index in synthesized `__TU_*` struct (1..M) + original field type.
   std::vector<std::pair<std::string, int32_t>> fieldToSlot;
   std::vector<std::string> fieldTypes;
+  // Parallel to fieldToSlot/fieldTypes: flattened leaf slots for each variant field.
+  std::vector<std::vector<TaggedUnionLeafSlot>> fieldLeaves;
 };
 
 struct TaggedUnionLayoutMeta {

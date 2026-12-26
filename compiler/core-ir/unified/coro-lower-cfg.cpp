@@ -400,6 +400,73 @@ bool hasYieldInStmts(const std::vector<HirStmt> &v) {
   return false;
 }
 
+bool stmtNeedsCoroCfgInner(const HirStmt &s,
+                           uint32_t innerLoopDepth,
+                           uint32_t innerBreakDepth,
+                           std::set<std::string> &innerLabels) {
+  if (s.kind == "coro_yield" || s.kind == "return" || s.kind == "throw") return true;
+  if (hasYieldInExpr(s.expr.get()) || hasYieldInExpr(s.cond.get()) || hasYieldInExpr(s.update.get())) {
+    return true;
+  }
+  if (s.kind == "break") {
+    if (s.label.empty()) return innerBreakDepth == 0;
+    return innerLabels.count(s.label) == 0;
+  }
+  if (s.kind == "continue") {
+    if (s.label.empty()) return innerLoopDepth == 0;
+    return innerLabels.count(s.label) == 0;
+  }
+  auto addLabel = [&](const std::string &lbl) -> bool {
+    if (!lbl.empty() && !innerLabels.count(lbl)) {
+      innerLabels.insert(lbl);
+      return true;
+    }
+    return false;
+  };
+  auto checkList = [&](const std::vector<HirStmt> &list, uint32_t ld, uint32_t bd) {
+    for (const auto &st : list) {
+      if (stmtNeedsCoroCfgInner(st, ld, bd, innerLabels)) return true;
+    }
+    return false;
+  };
+  if (s.kind == "while" || s.kind == "do_while" || s.kind == "for" || s.kind == "for_of") {
+    if (s.init && stmtNeedsCoroCfgInner(*s.init, innerLoopDepth, innerBreakDepth, innerLabels)) return true;
+    bool added = addLabel(s.label);
+    bool hit = checkList(s.body, innerLoopDepth + 1, innerBreakDepth + 1);
+    if (added) innerLabels.erase(s.label);
+    return hit;
+  }
+  if (s.kind == "switch") {
+    bool added = addLabel(s.label);
+    bool hit = false;
+    for (const auto &c : s.cases) {
+      if (hasYieldInExpr(c.test.get()) || checkList(c.body, innerLoopDepth, innerBreakDepth + 1)) {
+        hit = true;
+        break;
+      }
+    }
+    if (added) innerLabels.erase(s.label);
+    return hit;
+  }
+  if (s.kind == "labeled") {
+    bool added = addLabel(s.label);
+    bool hit = checkList(s.body, innerLoopDepth, innerBreakDepth);
+    if (added) innerLabels.erase(s.label);
+    return hit;
+  }
+  if (checkList(s.thenStmts, innerLoopDepth, innerBreakDepth)) return true;
+  if (checkList(s.elseStmts, innerLoopDepth, innerBreakDepth)) return true;
+  if (checkList(s.body, innerLoopDepth, innerBreakDepth)) return true;
+  if (checkList(s.catchBody, innerLoopDepth, innerBreakDepth)) return true;
+  if (checkList(s.finallyBody, innerLoopDepth, innerBreakDepth)) return true;
+  return false;
+}
+
+bool stmtNeedsCoroCfg(const HirStmt &s) {
+  std::set<std::string> innerLabels;
+  return stmtNeedsCoroCfgInner(s, 0, 0, innerLabels);
+}
+
 bool exprUsesWaitTicksOrSignal(const HirExpr *e) {
   if (!e) return false;
   if (e->kind == "call" && e->target == "builtin:waitTicksOrSignal") return true;
@@ -410,6 +477,24 @@ bool exprUsesWaitTicksOrSignal(const HirExpr *e) {
   }
   for (const auto &a : e->args) if (exprUsesWaitTicksOrSignal(a.get())) return true;
   for (const auto &p : e->props) if (exprUsesWaitTicksOrSignal(p.value.get())) return true;
+  return false;
+}
+
+bool stmtUsesWaitTicksOrSignal(const HirStmt &s) {
+  if (exprUsesWaitTicksOrSignal(s.expr.get()) || exprUsesWaitTicksOrSignal(s.cond.get()) ||
+      exprUsesWaitTicksOrSignal(s.update.get())) {
+    return true;
+  }
+  if (s.init && stmtUsesWaitTicksOrSignal(*s.init)) return true;
+  for (const auto &x : s.thenStmts) if (stmtUsesWaitTicksOrSignal(x)) return true;
+  for (const auto &x : s.elseStmts) if (stmtUsesWaitTicksOrSignal(x)) return true;
+  for (const auto &x : s.body) if (stmtUsesWaitTicksOrSignal(x)) return true;
+  for (const auto &c : s.cases) {
+    if (exprUsesWaitTicksOrSignal(c.test.get())) return true;
+    for (const auto &x : c.body) if (stmtUsesWaitTicksOrSignal(x)) return true;
+  }
+  for (const auto &x : s.catchBody) if (stmtUsesWaitTicksOrSignal(x)) return true;
+  for (const auto &x : s.finallyBody) if (stmtUsesWaitTicksOrSignal(x)) return true;
   return false;
 }
 
@@ -563,16 +648,26 @@ struct CoroAnfNormalizer {
       if (s.expr && s.expr->kind == "yield") {
         auto opnd = normExpr(std::move(s.expr->left), out);
         std::string rTy = s.expr->type.empty() ? "void" : s.expr->type;
+        std::string resVar;
+        if ((s.kind == "return" && rTy != "void") || s.kind == "throw") {
+          resVar = freshTemp("__coro_anf_", rTy);
+        }
         HirStmt ys;
         ys.kind = "coro_yield";
-        ys.name = "";
+        ys.name = resVar;
         ys.type = rTy;
         ys.captured = s.expr->delegate;
         ys.expr = std::move(opnd);
         ys.span = s.expr->span;
         out.push_back(std::move(ys));
         if (s.kind == "return") {
-          out.push_back(mkReturn(mkUndef(s.span), s.span));
+          out.push_back(mkReturn(resVar.empty() ? mkUndef(s.span) : mkLocal(resVar, rTy, s.span), s.span));
+        } else if (s.kind == "throw") {
+          HirStmt ts;
+          ts.kind = "throw";
+          ts.expr = mkLocal(resVar, rTy, s.span);
+          ts.span = s.span;
+          out.push_back(std::move(ts));
         }
         return;
       }
@@ -659,9 +754,9 @@ struct CoroAnfNormalizer {
       out.push_back(std::move(s));
       return;
     }
-    if (s.kind == "for_of" && hasYieldInStmt(s)) {
-      // Lower `for (const x of iter)` containing `yield` into explicit snapshot + index `while` loop
-      // so Form A persists both snapshot array (`ref_slot`) and index (`val_slot`).
+    if (s.kind == "for_of" && stmtNeedsCoroCfg(s)) {
+      // Lower `for (const x of iter)` containing `yield`/`return`/`throw`/outer `break`/`continue`
+      // into explicit snapshot + index `while` loop so Form A persists both snapshot array and index.
       s.expr = normExpr(std::move(s.expr), out);
       std::string iterTy = s.expr ? stripNullish(s.expr->type) : "";
       bool isColl = isMapType(iterTy) || isSetType(iterTy);
@@ -778,6 +873,7 @@ struct CoroCfgBuilder {
     CoroCfgBlock b;
     b.id = static_cast<uint32_t>(cfg.blocks.size());
     b.isLoopHeader = isLoopHdr;
+    b.excChain = excStack;
     cfg.blocks.push_back(std::move(b));
     return static_cast<uint32_t>(cfg.blocks.size() - 1);
   }
@@ -892,7 +988,7 @@ struct CoroCfgBuilder {
       return;
     }
     if (s.kind == "while" || s.kind == "do_while" || s.kind == "for") {
-      if (!hasYieldInStmt(s)) {
+      if (!stmtNeedsCoroCfg(s)) {
         cfg.blocks[curBlk].stmts.push_back(std::move(s));
         return;
       }
@@ -957,7 +1053,7 @@ struct CoroCfgBuilder {
       curBlk = exitB;
       return;
     }
-    if (s.kind == "switch" && hasYieldInStmt(s)) {
+    if (s.kind == "switch" && stmtNeedsCoroCfg(s)) {
       std::string savedPath = blockPath;
       uint32_t tag = pathSeq++;
       uint32_t endB = newBlock(false);
@@ -1018,7 +1114,7 @@ struct CoroCfgBuilder {
       }
       return;
     }
-    if (s.kind == "try" && hasYieldInStmt(s)) {
+    if (s.kind == "try" && stmtNeedsCoroCfg(s)) {
       cfg.hasTryAcrossYield = true;
       bool hasFin = !s.finallyBody.empty();
       if (hasFin) cfg.hasFinallyAcrossYield = true;
@@ -1054,6 +1150,9 @@ struct CoroCfgBuilder {
       }
       if (s.hasCatch) excStack.push_back({catchB, s.catchVar, s.catchType});
       tryIdStack.push_back(tryBodyId);
+      uint32_t tryStartB = newBlock(false);
+      gotoBlock(tryStartB, sp);
+      curBlk = tryStartB;
       emitSetExcState(tryBodyId, sp);
 
       std::string savedPath = blockPath;
@@ -1097,9 +1196,29 @@ struct CoroCfgBuilder {
       curBlk = mergeB;
       return;
     }
-    if (s.kind == "block" || s.kind == "labeled") {
-      if (hasYieldInStmt(s)) {
+    if (s.kind == "block") {
+      if (stmtNeedsCoroCfg(s)) {
         lowerStmts(s.body);
+      } else {
+        cfg.blocks[curBlk].stmts.push_back(std::move(s));
+      }
+      return;
+    }
+    if (s.kind == "labeled") {
+      if (stmtNeedsCoroCfg(s)) {
+        if (s.body.size() == 1 && s.body[0].label.empty() &&
+            (s.body[0].kind == "while" || s.body[0].kind == "do_while" ||
+             s.body[0].kind == "for" || s.body[0].kind == "switch")) {
+          s.body[0].label = s.label;
+          lowerStmt(s.body[0]);
+        } else {
+          uint32_t exitB = newBlock(false);
+          loopStack.push_back({s.label, UINT32_MAX, exitB, finallyStack.size(), currentTryId()});
+          lowerStmts(s.body);
+          loopStack.pop_back();
+          gotoBlock(exitB, sp);
+          curBlk = exitB;
+        }
       } else {
         cfg.blocks[curBlk].stmts.push_back(std::move(s));
       }
@@ -1125,6 +1244,12 @@ void buildCoroCfg(const HirProgram &prog,
                   CoroCfg &outCfg) {
   CoroCfgBuilder cb(prog);
   cb.cfg.varTypes = varTypes;
+  for (const auto &s : normBody) {
+    if (stmtUsesWaitTicksOrSignal(s)) {
+      cb.cfg.hasSignalMask = true;
+      break;
+    }
+  }
   cb.lowerStmts(normBody);
   outCfg = std::move(cb.cfg);
 }

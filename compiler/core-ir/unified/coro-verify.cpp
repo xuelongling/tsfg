@@ -56,7 +56,8 @@ bool isEcsBorrowType(llvm::StringRef rawType) {
   s.consume_front("ro:");
   return s.starts_with("Query<") || s.starts_with("EcsQuery<") ||
          s.starts_with("Lookup<") || s == "CommandBuffer" ||
-         s.starts_with("EventReader<") || s.starts_with("EventWriter<");
+         s.starts_with("EventReader<") || s.starts_with("EventWriter<") ||
+         s.starts_with("Res<") || s.starts_with("ResMut<");
 }
 
 bool exprContainsYield(const HirExpr *e) {
@@ -189,9 +190,39 @@ struct CoroBodyChecker {
   bool isValCoro = false;
   bool noAllocOrNoGc = false;
   bool hasMapSetYieldIter = false;
+  uint32_t inFinallyDepth = 0;
   std::vector<HirDiagnostic> &diags;
   std::map<std::string, GuardedVarInfo> guarded;
   std::set<std::string> reportedVars;
+
+  bool classifyBorrowExpr(const HirExpr *ex, GuardKind &kindOut, std::string &typeOut) const {
+    if (!ex) return false;
+    const std::string &effTy = ex->type;
+    if (isBorrowViewType(effTy) || ex->kind == "read_span" || ex->kind == "mut_span" ||
+        ex->kind == "string_view" ||
+        (ex->kind == "byte_op" && (ex->op == "reader" || ex->op == "writer"))) {
+      kindOut = GuardKind::Borrow;
+      typeOut = effTy.empty() ? ex->kind : effTy;
+      return true;
+    }
+    if (isScratchLocalType(effTy) ||
+        (ex->kind == "scratch_op" && (ex->op == "alloc_span" || ex->op == "alloc_read_span"))) {
+      kindOut = GuardKind::Scratch;
+      typeOut = effTy.empty() ? ex->kind : effTy;
+      return true;
+    }
+    if (isEcsBorrowType(effTy) ||
+        (ex->kind == "method_call" && (ex->op == "lookup_get" || ex->op == "lookup_get_or_trap"))) {
+      kindOut = GuardKind::Ecs;
+      typeOut = effTy.empty() ? ex->op : effTy;
+      return true;
+    }
+    if (ex->kind == "ternary") {
+      return classifyBorrowExpr(ex->thenExpr.get(), kindOut, typeOut) ||
+             classifyBorrowExpr(ex->elseExpr.get(), kindOut, typeOut);
+    }
+    return false;
+  }
 
   void reportCrossing(const std::string &var, const GuardedVarInfo &info, const HirSpan &yieldSpan) {
     std::string key = var + ":" + std::to_string(static_cast<int>(info.kind));
@@ -245,15 +276,61 @@ struct CoroBodyChecker {
       guarded[name] = {GuardKind::Ecs, sp, effTy};
       return;
     }
+    if (init && init->kind == "local") {
+      auto it = guarded.find(init->name);
+      if (it != guarded.end()) {
+        guarded[name] = {it->second.kind, sp, effTy.empty() ? it->second.type : effTy};
+        return;
+      }
+    }
+  }
+
+  void reportAnonCrossing(GuardKind kind, const std::string &ty, const HirSpan &yieldSpan) {
+    std::string key = "<anon>:" + std::to_string(static_cast<int>(kind)) + ":" +
+                      std::to_string(yieldSpan.startLine) + ":" + std::to_string(yieldSpan.startCol);
+    if (!reportedVars.insert(key).second) return;
+    reportCrossing("<temporary>", {kind, yieldSpan, ty}, yieldSpan);
   }
 
   void checkYieldInExpr(const HirExpr *e, const std::set<std::string> &liveAfterYield) {
     if (!e) return;
     if (e->kind == "yield") {
+      if (inFinallyDepth > 0) {
+        addCoroDiag(diags, "r03-coro-yield-in-finally", "r03-coro-finally", "semantic",
+                    "cannot yield inside finally block in '" + fn.name + "'", e->span);
+      }
       for (const auto &v : liveAfterYield) {
         auto it = guarded.find(v);
         if (it != guarded.end()) reportCrossing(v, it->second, e->span);
       }
+    }
+    auto checkLeftAnon = [&](const HirExpr *sub, const HirSpan &sp) {
+      GuardKind gk;
+      std::string gt;
+      if (classifyBorrowExpr(sub, gk, gt)) reportAnonCrossing(gk, gt, sp);
+    };
+    bool rightHasYield = exprContainsYield(e->right.get());
+    bool argsHaveYield = false;
+    for (const auto &a : e->args) if (exprContainsYield(a.get())) { argsHaveYield = true; break; }
+    if (e->receiver && (exprContainsYield(e->left.get()) || rightHasYield || argsHaveYield)) {
+      checkLeftAnon(e->receiver.get(), e->span);
+    }
+    if (e->left && (rightHasYield || argsHaveYield)) {
+      checkLeftAnon(e->left.get(), e->span);
+    }
+    for (size_t i = 0; i < e->args.size(); ++i) {
+      bool laterYield = false;
+      for (size_t j = i + 1; j < e->args.size(); ++j) {
+        if (exprContainsYield(e->args[j].get())) { laterYield = true; break; }
+      }
+      if (laterYield) checkLeftAnon(e->args[i].get(), e->span);
+    }
+    for (size_t i = 0; i < e->props.size(); ++i) {
+      bool laterYield = false;
+      for (size_t j = i + 1; j < e->props.size(); ++j) {
+        if (exprContainsYield(e->props[j].value.get())) { laterYield = true; break; }
+      }
+      if (laterYield) checkLeftAnon(e->props[i].value.get(), e->span);
     }
     checkYieldInExpr(e->left.get(), liveAfterYield);
     checkYieldInExpr(e->right.get(), liveAfterYield);
@@ -323,15 +400,65 @@ struct CoroBodyChecker {
     for (const auto &st : s.finallyBody) checkValueCoroForbidden(st);
   }
 
+  static std::set<std::string> computeStmtsLiveIn(const std::vector<HirStmt> &stmts,
+                                                  std::set<std::string> cur) {
+    for (size_t i = stmts.size(); i-- > 0;) {
+      cur = computeStmtLiveIn(stmts[i], std::move(cur));
+    }
+    return cur;
+  }
+
+  static std::set<std::string> computeStmtLiveIn(const HirStmt &s,
+                                                 std::set<std::string> liveAfter) {
+    if (s.kind == "block" || s.kind == "labeled" || s.kind == "scratch_scope") {
+      return computeStmtsLiveIn(s.body, std::move(liveAfter));
+    }
+    if (s.kind == "if") {
+      std::set<std::string> tIn = computeStmtsLiveIn(s.thenStmts, liveAfter);
+      std::set<std::string> eIn = computeStmtsLiveIn(s.elseStmts, std::move(liveAfter));
+      tIn.insert(eIn.begin(), eIn.end());
+      coroCollectExprReads(s.cond.get(), tIn);
+      return tIn;
+    }
+    if (s.kind == "while" || s.kind == "do_while" || s.kind == "for" ||
+        s.kind == "for_of" || s.kind == "ecs_for_query") {
+      std::set<std::string> loopLive = liveAfter;
+      coroCollectExprReads(s.cond.get(), loopLive);
+      coroCollectExprReads(s.update.get(), loopLive);
+      bool changed = true;
+      while (changed) {
+        changed = false;
+        std::set<std::string> bodyIn = computeStmtsLiveIn(s.body, loopLive);
+        for (const auto &v : bodyIn) {
+          if (loopLive.insert(v).second) changed = true;
+        }
+      }
+      if (s.init) loopLive = computeStmtLiveIn(*s.init, std::move(loopLive));
+      coroCollectExprReads(s.expr.get(), loopLive);
+      return loopLive;
+    }
+    if (s.kind == "try") {
+      std::set<std::string> finIn = computeStmtsLiveIn(s.finallyBody, liveAfter);
+      std::set<std::string> catchIn = computeStmtsLiveIn(s.catchBody, finIn);
+      std::set<std::string> tryAfter = finIn;
+      tryAfter.insert(catchIn.begin(), catchIn.end());
+      std::set<std::string> tryIn = computeStmtsLiveIn(s.body, std::move(tryAfter));
+      tryIn.insert(catchIn.begin(), catchIn.end());
+      return tryIn;
+    }
+    std::set<std::string> r, w;
+    coroCollectStmtReadsWrites(s, r, w);
+    for (const auto &v : w) liveAfter.erase(v);
+    liveAfter.insert(r.begin(), r.end());
+    return liveAfter;
+  }
+
   void checkStmtList(const std::vector<HirStmt> &stmts, const std::set<std::string> &liveAfterBlock) {
     std::vector<std::set<std::string>> liveAfter(stmts.size());
     std::set<std::string> cur = liveAfterBlock;
     for (size_t i = stmts.size(); i-- > 0;) {
       liveAfter[i] = cur;
-      std::set<std::string> r, w;
-      coroCollectStmtReadsWrites(stmts[i], r, w);
-      for (const auto &v : w) cur.erase(v);
-      cur.insert(r.begin(), r.end());
+      cur = computeStmtLiveIn(stmts[i], std::move(cur));
     }
 
     auto savedGuarded = guarded;
@@ -395,10 +522,13 @@ struct CoroBodyChecker {
         std::set<std::string> loopLive = after;
         coroCollectExprReads(s.cond.get(), loopLive);
         coroCollectExprReads(s.update.get(), loopLive);
-        for (const auto &bs : s.body) {
-          std::set<std::string> r, w;
-          coroCollectStmtReadsWrites(bs, r, w);
-          loopLive.insert(r.begin(), r.end());
+        bool changed = true;
+        while (changed) {
+          changed = false;
+          std::set<std::string> bodyIn = computeStmtsLiveIn(s.body, loopLive);
+          for (const auto &v : bodyIn) {
+            if (loopLive.insert(v).second) changed = true;
+          }
         }
         if (s.kind == "ecs_for_query") {
           for (size_t vi = 0; vi < s.iterVars.size(); ++vi) {
@@ -439,7 +569,9 @@ struct CoroBodyChecker {
           catchLive.insert(r.begin(), r.end());
         }
         checkStmtList(s.catchBody, catchLive);
+        ++inFinallyDepth;
         checkStmtList(s.finallyBody, after);
+        --inFinallyDepth;
       } else if (s.kind == "block" || s.kind == "labeled" || s.kind == "scratch_scope") {
         checkStmtList(s.body, after);
       }
@@ -535,13 +667,13 @@ bool verifyCoroutines(const HirProgram &prog, VerifiedEffects &effects,
       }
       for (const auto &st : fn.body) {
         // Also run statement-level Form B checks (try/throw/freshEnv/closures/ref locals/managed delegate).
-        CoroBodyChecker vb{prog, fn, true, true, false, diags};
+        CoroBodyChecker vb{prog, fn, true, true, false, 0, diags};
         vb.checkValueCoroForbidden(st);
       }
     }
 
     // 4. Cross-yield borrow/scratch/ECS escape and Map/Set snapshot allocation checks.
-    CoroBodyChecker checker{prog, fn, isValCoro, noAllocOrNoGc, false, diags};
+    CoroBodyChecker checker{prog, fn, isValCoro, noAllocOrNoGc, false, 0, diags};
     for (const auto &p : fn.params) {
       if (isBorrowViewType(p.type)) checker.guarded[p.name] = {GuardKind::Borrow, p.span, p.type};
       else if (isScratchLocalType(p.type)) checker.guarded[p.name] = {GuardKind::Scratch, p.span, p.type};

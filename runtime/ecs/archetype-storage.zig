@@ -7,7 +7,7 @@ const tweak_tx = @import("tweak-tx.zig");
 const EcsError = legacy.EcsError;
 const EntityHandle = legacy.EntityHandle;
 const EntityRecord = legacy.EntityRecord;
-const CHUNK_CAP = legacy.CHUNK_CAP;
+pub const CHUNK_CAP = legacy.CHUNK_CAP;
 
 pub const ComponentFieldKind = enum(u8) {
     f32 = 0,
@@ -101,7 +101,7 @@ pub const ComponentFieldSpec = struct {
 
     pub inline fn fieldColStride(self: ComponentFieldSpec) usize {
         if (self.kind != .fixed_blob) return self.kind.byteSize();
-        const a = @min(self.fieldAlignment(), @as(usize, 64));
+        const a = @min(self.fieldAlignment(), @as(usize, 16));
         return alignUp(self.byte_size, a);
     }
 };
@@ -485,6 +485,7 @@ pub const DynamicEcsWorld = struct {
     change_tick: u64 = 0,
     next_chunk_id: u64 = 1,
     structure_epoch: u64 = 0,
+    schema_epoch: u64 = 0,
     cow_epoch: u64 = 0,
     cow_hook: ?CowDetachHook = null,
 
@@ -554,6 +555,7 @@ pub const DynamicEcsWorld = struct {
             self.allocator.free(dup);
             return error.OutOfMemory;
         };
+        self.schema_epoch +%= 1;
         return id;
     }
 
@@ -599,7 +601,7 @@ pub const DynamicEcsWorld = struct {
             const f_align: usize = if (fi.kind == .fixed_blob) blk: {
                 if (fi.byte_size == 0 or fi.byte_size > 65536) return error.InvalidSchema;
                 const ab: u16 = if (fi.align_bytes == 0) 16 else fi.align_bytes;
-                if ((ab & (ab - 1)) != 0 or ab > 64) return error.InvalidSchema;
+                if ((ab & (ab - 1)) != 0 or ab > 16) return error.InvalidSchema;
                 eff_byte_size = fi.byte_size;
                 eff_align_bytes = ab;
                 break :blk ab;
@@ -635,12 +637,14 @@ pub const DynamicEcsWorld = struct {
             .schema_version = 1,
             .schema_hash = ComponentSchema.computeSchemaHash(name_dup, stride, max_align, specs),
         }) catch return error.OutOfMemory;
+        self.schema_epoch +%= 1;
         return id;
     }
 
     pub fn setComponentMetadataStripped(self: *DynamicEcsWorld, comp_id: u32, stripped: bool) EcsError!void {
         if (comp_id >= self.schemas.items.len) return error.UnknownComponent;
         self.schemas.items[comp_id].metadata_stripped = stripped;
+        self.schema_epoch +%= 1;
     }
 
     /// Transactional two-phase live component field tweak (all-or-nothing across dual SoA + AoS layers).
@@ -740,7 +744,10 @@ pub const DynamicEcsWorld = struct {
             chunk.chunk_id = self.next_chunk_id;
             chunk.len = 1;
             chunk.cow_epoch = 0;
-            for (chunk.columns) |*col| col.cow_epoch = 0;
+            for (chunk.columns) |*col| {
+                col.cow_epoch = 0;
+                col.zeroRow(0);
+            }
             arch.chunks.appendAssumeCapacity(chunk);
             self.next_chunk_id += 1;
             return .{ .chunk_idx = arch.chunks.items.len - 1, .row = 0 };

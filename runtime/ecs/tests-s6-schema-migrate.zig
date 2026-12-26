@@ -649,3 +649,48 @@ test "S6 regressions: merge types+components, removed live component, strict lay
     try std.testing.expectError(error.CorruptSnapshot, DynamicEcsWorld.deserialize(allocator, bad_snap));
 }
 
+test "S6 pooled chunks migrate alongside live chunks and bump schema_epoch" {
+    const allocator = std.testing.allocator;
+    var world = DynamicEcsWorld.init(allocator);
+    defer world.deinit();
+
+    const epoch_before_reg = world.schema_epoch;
+    const cid = try world.registerComponentSchema("Pooled", &.{
+        .{ .name = "x", .kind = .i16 },
+    });
+    try std.testing.expect(world.schema_epoch > epoch_before_reg);
+    const mask = DynamicEcsWorld.maskFor(cid);
+
+    // Fill chunk 0 and spawn one row into chunk 1 so batching allocates pooled chunks.
+    var handles: [ecs.CHUNK_CAP + 1]EntityHandle = undefined;
+    for (0..handles.len) |i| {
+        handles[i] = try world.spawn(mask);
+        try world.setFieldValue(handles[i], cid, 0, .{ .i16 = @intCast(i) });
+    }
+    try std.testing.expect(world.archetypes.items[0].pooled_chunks.items.len > 0);
+    const pooled_ptr = world.archetypes.items[0].pooled_chunks.items[world.archetypes.items[0].pooled_chunks.items.len - 1];
+
+    const epoch_before_mig = world.schema_epoch;
+    const st = try schema_mig.migrateComponentInPlace(&world, cid, &.{
+        .{ .name = "x", .kind = .i32 },
+        .{ .name = "bonus", .kind = .f32, .default_value = .{ .f32 = 3.5 } },
+    });
+    try std.testing.expectEqual(@as(usize, 1), st.components_migrated);
+    try std.testing.expectEqual(epoch_before_mig +% 1, world.schema_epoch);
+
+    const new_specs = world.getSchema(cid).?.fields;
+    try std.testing.expectEqual(new_specs.ptr, pooled_ptr.columns[0].field_specs.ptr);
+    try std.testing.expectEqual(world.getSchema(cid).?.stride, pooled_ptr.columns[0].stride);
+
+    // Fill chunk 1 to pop the migrated pooled chunk and verify zero UAF / valid SoA+AoS layout.
+    var extra: [ecs.CHUNK_CAP]EntityHandle = undefined;
+    for (0..extra.len) |i| {
+        extra[i] = try world.spawn(mask);
+        try world.setFieldI32(extra[i], cid, 0, @intCast(1000 + i));
+        try world.setFieldF32(extra[i], cid, 1, 7.25);
+    }
+    try std.testing.expectEqual(@as(i32, 1000 + ecs.CHUNK_CAP - 1), try world.getFieldI32(extra[ecs.CHUNK_CAP - 1], cid, 0));
+    try std.testing.expectEqual(@as(f32, 7.25), try world.getFieldF32(extra[ecs.CHUNK_CAP - 1], cid, 1));
+    try std.testing.expectEqual(@as(usize, 0), ecs.countSoaPackedMismatches(&world));
+}
+

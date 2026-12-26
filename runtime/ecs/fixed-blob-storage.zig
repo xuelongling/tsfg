@@ -18,7 +18,7 @@ const DynamicColumn = storage.DynamicColumn;
 const DynamicEcsWorld = storage.DynamicEcsWorld;
 
 pub const DEFAULT_BLOB_ALIGN: u16 = 16;
-pub const MAX_BLOB_ALIGN: u16 = 64;
+pub const MAX_BLOB_ALIGN: u16 = 16;
 pub const MAX_FLATTEN_FIXED_ARRAY_LEAVES: usize = 32;
 pub const MAX_FIXED_ARRAY_LEN: usize = 65536;
 pub const MAX_FIXED_BLOB_BYTES: u32 = 65536;
@@ -221,16 +221,20 @@ pub fn setTaggedUnionValue(
 ) EcsError!void {
     const rec = try world.validateEntity(e);
     const chunk = world.archetypes.items[rec.arch_idx].chunks.items[rec.chunk_idx];
-    const col = chunk.findColumn(comp_id) orelse return error.ComponentMissing;
+    const col_idx = chunk.findColumnIndex(comp_id) orelse return error.ComponentMissing;
+    const col = &chunk.columns[col_idx];
     if (col.field_specs.len < 2 or col.field_specs[1].kind != .fixed_blob) return error.FieldTypeMismatch;
 
     const d_spec = col.field_specs[0];
     const p_spec = col.field_specs[1];
     if (active_payload.len > p_spec.byte_size) return error.FieldTypeMismatch;
+    if (d_spec.kind == .u8 and discriminant > std.math.maxInt(u8)) return error.TweakTypeRange;
+    if (d_spec.kind != .u8 and d_spec.kind != .u16) return error.FieldTypeMismatch;
+    if (col.isBorrowed()) return error.BorrowConflict;
+    try world.notifyColWrite(chunk, col_idx);
 
     switch (d_spec.kind) {
         .u8 => {
-            if (discriminant > std.math.maxInt(u8)) return error.TweakTypeRange;
             const b: u8 = @intCast(discriminant);
             col.field_buffers[0][rec.row] = b;
             col.data[rec.row * col.stride + d_spec.offset] = b;
@@ -241,7 +245,7 @@ pub fn setTaggedUnionValue(
             @memcpy(col.field_buffers[0][rec.row * 2 .. rec.row * 2 + 2], &tmp);
             @memcpy(col.data[rec.row * col.stride + d_spec.offset .. rec.row * col.stride + d_spec.offset + 2], &tmp);
         },
-        else => return error.FieldTypeMismatch,
+        else => unreachable,
     }
 
     const p_stride = colStride(p_spec.byte_size, p_spec.align_bytes);
@@ -457,4 +461,42 @@ test "fixed_blob schema migration preserves bytes, applies >8B default blob, gro
     }));
     try std.testing.expectEqual(@as(u32, 42), try world.getFieldU32(e0, cid, 0));
     try std.testing.expectEqual(@as(usize, 40), (try world.getFieldValue(e0, cid, 1)).fixed_blob.len);
+}
+
+test "fixed_blob MAX_BLOB_ALIGN is 16 and setTaggedUnionValue enforces borrow guard and CoW detach" {
+    const allocator = std.testing.allocator;
+    const cow = @import("world-snapshot-cow.zig");
+
+    try std.testing.expectEqual(@as(u16, 16), MAX_BLOB_ALIGN);
+    try std.testing.expectError(error.InvalidSchema, validateBlobSpec(16, 32));
+
+    var world = DynamicEcsWorld.init(allocator);
+    defer world.deinit();
+
+    const u_cid = try registerTaggedUnionComponent(&world, "Variant", .{
+        .discriminant_kind = .u8_tag,
+        .payload_byte_size = 16,
+        .payload_align_bytes = 16,
+    });
+    const e0 = try world.spawn(DynamicEcsWorld.maskFor(u_cid));
+    try setTaggedUnionValue(&world, e0, u_cid, 1, &.{ 1, 2, 3, 4 });
+
+    var ring = try cow.SnapshotRing.init(allocator, 4);
+    defer ring.deinitWithWorld(&world);
+    const h0 = cow.worldStateHash(&world);
+    try ring.snapshot(&world, 1);
+
+    const col = world.archetypes.items[0].chunks.items[0].findColumn(u_cid).?;
+    try col.acquireRead();
+    try std.testing.expectError(error.BorrowConflict, setTaggedUnionValue(&world, e0, u_cid, 2, &.{ 9, 8 }));
+    col.releaseRead();
+
+    try setTaggedUnionValue(&world, e0, u_cid, 2, &.{ 9, 8, 7 });
+    try std.testing.expectEqual(@as(u16, 2), (try getTaggedUnionValue(&world, e0, u_cid)).discriminant);
+
+    try ring.restore(&world, 1);
+    try std.testing.expectEqual(h0, cow.worldStateHash(&world));
+    const restored = try getTaggedUnionValue(&world, e0, u_cid);
+    try std.testing.expectEqual(@as(u16, 1), restored.discriminant);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, restored.payload[0..4]);
 }

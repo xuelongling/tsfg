@@ -100,8 +100,8 @@ pub const FuzzVal = union(FuzzParamKind) {
             .u16 => |v| std.fmt.allocPrint(allocator, "u16:{d}", .{v}),
             .u32 => |v| std.fmt.allocPrint(allocator, "u32:{d}", .{v}),
             .u64 => |v| std.fmt.allocPrint(allocator, "u64:{d}", .{v}),
-            .f32 => |v| std.fmt.allocPrint(allocator, "f32:{d:.6}", .{v}),
-            .f64 => |v| std.fmt.allocPrint(allocator, "f64:{d:.6}", .{v}),
+            .f32 => |v| std.fmt.allocPrint(allocator, "f32:{d}", .{v}),
+            .f64 => |v| std.fmt.allocPrint(allocator, "f64:{d}", .{v}),
             .bool => |v| allocator.dupe(u8, if (v) "true" else "false"),
         };
     }
@@ -451,4 +451,17 @@ test "binary shrinking minimizes arbitrary failing x >= 17 down to exact 17" {
     try std.testing.expectEqual(@as(u32, 10), mres.minimal[0].u32);
     try std.testing.expectEqual(@as(i32, -5), mres.minimal[1].i32);
     try std.testing.expect(mres.minimal[2].bool);
+}
+
+test "formatCliArgAlloc preserves sub-micro float values without truncating to zero" {
+    const alloc = std.testing.allocator;
+    const f64_arg = try (FuzzVal{ .f64 = 1e-9 }).formatCliArgAlloc(alloc);
+    defer alloc.free(f64_arg);
+    try std.testing.expect(!std.mem.eql(u8, f64_arg, "f64:0.000000"));
+    try std.testing.expectEqual(@as(f64, 1e-9), try std.fmt.parseFloat(f64, f64_arg["f64:".len..]));
+
+    const f32_arg = try (FuzzVal{ .f32 = 1e-9 }).formatCliArgAlloc(alloc);
+    defer alloc.free(f32_arg);
+    try std.testing.expect(!std.mem.eql(u8, f32_arg, "f32:0.000000"));
+    try std.testing.expectEqual(@as(f32, 1e-9), try std.fmt.parseFloat(f32, f32_arg["f32:".len..]));
 }

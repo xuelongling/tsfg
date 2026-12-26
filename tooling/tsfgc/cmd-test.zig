@@ -710,8 +710,10 @@ fn runPropertyCase(
         fn_idx: usize,
         init_fids: []const [32]u8,
         aot_exe: ?[]const u8,
+        fuel_mode: FuelCompareMode,
         tc: TestCase,
         fuel_limit: u64,
+        in_shrink: bool = false,
         last_reason: ?[]u8 = null,
         last_metrics: ExecutionMetrics = .{ .status = .ok },
 
@@ -723,20 +725,23 @@ fn runPropertyCase(
             }
             for (vals, 0..) |v, vi| cli_args[vi] = try v.formatCliArgAlloc(self.alloc);
             const vm_m = try execVmOnce(self.alloc, self.mod, self.fn_idx, self.init_fids, cli_args, self.fuel_limit);
-            self.last_metrics = vm_m;
+            if (!self.in_shrink) self.last_metrics = vm_m;
             if (!isCasePassing(vm_m)) {
+                self.last_metrics = vm_m;
                 if (self.last_reason) |old| self.alloc.free(old);
                 self.last_reason = try std.fmt.allocPrint(self.alloc, "{s}", .{if (vm_m.status != .ok) vm_m.trap_code else "assertion_returned_false"});
                 return true;
             }
             if (checkResourceThresholds(vm_m, self.tc.max_fuel, self.tc.max_alloc_bytes)) |viol| {
+                self.last_metrics = vm_m;
                 if (self.last_reason) |old| self.alloc.free(old);
                 self.last_reason = try std.fmt.allocPrint(self.alloc, "{s}:{d}>{d}", .{ @tagName(viol.kind), viol.actual, viol.limit });
                 return true;
             }
             if (self.aot_exe) |exe| {
                 const aot_m = try execAotOnce(self.alloc, self.io, exe, self.tc.name, cli_args, self.fuel_limit);
-                if (compareDualTier(vm_m, aot_m, .exact)) |mm| {
+                if (compareDualTier(vm_m, aot_m, self.fuel_mode)) |mm| {
+                    self.last_metrics = vm_m;
                     if (self.last_reason) |old| self.alloc.free(old);
                     self.last_reason = try std.fmt.allocPrint(self.alloc, "dual_tier_{s}", .{@tagName(mm.kind)});
                     return true;
@@ -746,6 +751,7 @@ fn runPropertyCase(
         }
     };
 
+    const aot_fuel_mode: FuelCompareMode = .aot_le_vm;
     var ctx = EvalCtx{
         .alloc = allocator,
         .io = io,
@@ -753,6 +759,7 @@ fn runPropertyCase(
         .fn_idx = fn_idx,
         .init_fids = init_fids,
         .aot_exe = aot_exe,
+        .fuel_mode = aot_fuel_mode,
         .tc = tc,
         .fuel_limit = fuel_limit,
     };
@@ -766,6 +773,7 @@ fn runPropertyCase(
         defer allocator.free(inputs);
         if (try ctx.evalFails(inputs)) {
             const orig_reason = if (ctx.last_reason) |lr| try allocator.dupe(u8, lr) else try allocator.dupe(u8, "property_failed");
+            ctx.in_shrink = true;
             const shrunk = try fuzz.shrinkCounterexample(allocator, inputs, first_is_seed, &ctx, EvalCtx.evalFails);
             defer allocator.free(shrunk.minimal);
             const ce = try fuzz.formatArgsListAlloc(allocator, shrunk.minimal);
@@ -842,6 +850,12 @@ pub fn runTestCommand(
     var bridge = core_mod.CoreIrBridge.init(allocator, io, sdk);
     defer bridge.deinit();
 
+    var aot_run_dir: ?[]u8 = null;
+    defer if (aot_run_dir) |td| {
+        std.Io.Dir.cwd().deleteTree(io, td) catch {};
+        allocator.free(td);
+    };
+
     var passed_count: usize = 0;
     var failed_count: usize = 0;
 
@@ -900,12 +914,25 @@ pub fn runTestCommand(
 
         var aot_art: ?aot_mod.AotArtifact = null;
         defer if (aot_art) |*a| a.deinit();
+        const aot_profile_name = "release-patchable";
+        const fuel_mode: FuelCompareMode = if (std.mem.eql(u8, aot_profile_name, "release-patchable") or
+            std.mem.eql(u8, aot_profile_name, "release") or
+            std.mem.eql(u8, aot_profile_name, "release-lto")) .aot_le_vm else .exact;
         if (need_aot) {
+            if (aot_run_dir == null) {
+                const tb = try sdk.tempDirAlloc("tsfg-test");
+                defer allocator.free(tb);
+                const ts: u64 = @intCast(@max(@as(i96, 0), std.Io.Timestamp.now(io, .real).toNanoseconds()));
+                aot_run_dir = try std.fmt.allocPrint(allocator, "{s}/run_{d}_{d}", .{ tb, ts, rt.platform.currentProcessId() });
+                try std.Io.Dir.cwd().createDirPath(io, aot_run_dir.?);
+            }
             aot_art = aot_mod.compileAotArtifact(allocator, io, sdk, &fe, &bridge, .{
                 .ts_file = fpath,
                 .entry = selected.items[0].name,
                 .mode = "exe",
-                .profile = "release-patchable",
+                .profile = aot_profile_name,
+                .emit_pdb = false,
+                .out_dir = aot_run_dir.?,
             }) catch null;
         }
 
@@ -951,7 +978,7 @@ pub fn runTestCommand(
                     reason = try std.fmt.allocPrint(allocator, "{s}: actual={d} limit={d}", .{ @tagName(viol.kind), viol.actual, viol.limit });
                 } else if (aot_exe) |exe| {
                     const aot_m = try execAotOnce(allocator, io, exe, tc.name, &.{}, fuel_limit);
-                    if (compareDualTier(vm_m, aot_m, .exact)) |mm| {
+                    if (compareDualTier(vm_m, aot_m, fuel_mode)) |mm| {
                         reason = try std.fmt.allocPrint(allocator, "dual_tier_{s}: vm={d} aot={d}", .{ @tagName(mm.kind), mm.vm_val, mm.aot_val });
                     }
                 }

@@ -160,6 +160,11 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
     if (e->op == "++" || e->op == "--") {
       // Prefix/postfix increment or decrement
       uint16_t oldVal = compileExpr(e->left.get());
+      if (!e->prefix && e->left && (e->left->kind == "local" || e->left->kind == "this")) {
+        uint16_t saved = allocReg();
+        emit(OP_MOV, saved, oldVal, 0, 0, sp);
+        oldVal = saved;
+      }
       uint16_t one = allocReg();
       if (e->type == "f64" || e->type == "number") {
         uint64_t bits = 0x3ff0000000000000ULL;
@@ -820,6 +825,11 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
   }
   if (e->kind == "trap_bounds") {
     emit(OP_UNREACHABLE_TRAP, 0, 0, 0, 4, sp);
+    emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+    return dst;
+  }
+  if (e->kind == "trap_invalid_handle") {
+    emit(OP_UNREACHABLE_TRAP, 0, 0, 0, 13, sp);
     emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
     return dst;
   }

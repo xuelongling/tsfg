@@ -29,5 +29,5 @@
 - `node eng/ecp-gate.mjs --base 99655c0b30d8ae6929c00dc503207bd9f26b28f7 --head b02ae3f34dad7553b8da4415002ca1c961970434`: `status: "passed", issues: []`
 - `node --test tests/r00/*.test.mjs` & `tests/abi/*.test.mjs`: 全量通过
 - `node --test tests/devtools/module-graph-and-prelude-parity.test.mjs`: `3/3 PASS`
-- `E:\tsfg-build\frontend\tsfg-frontend.exe` 与锁定 MSVC/LLVM 闭包 `tsfg_core_ir` + `tsfg-core-ir` 编译验证通过
+- `tsfg-frontend(.exe)` 与锁定 MSVC/LLVM 闭包 `tsfg_core_ir` + `tsfg-core-ir` 编译验证通过
 - `docs/benchmarks.md` Round 11 `9,798 B` 段未改动且 `git diff --check 7c4c3604..b02ae3f3` 干净

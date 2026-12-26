@@ -18,6 +18,8 @@ const storage = @import("../ecs/archetype-storage.zig");
 const schema_migrate = @import("../ecs/schema-migrate.zig");
 const coro = @import("../ecs/coro-scheduler.zig");
 
+pub const MAX_CORO_FRAME_BYTES: u32 = 65536;
+
 pub const CoroMigrateError = error{
     ExecutionBusy,
     InvalidTmetaCoroutine,
@@ -161,6 +163,10 @@ pub fn parseTmetaCoroutinesAlloc(allocator: std.mem.Allocator, tmeta_json: []con
                         const stype = jsonOptStr(lso, "type") orelse return error.InvalidTmetaCoroutine;
                         const soff = jsonOptU64(lso, "slotOffset") orelse return error.InvalidTmetaCoroutine;
                         if (soff < @sizeOf(coro.CoroFrameHeader)) return error.InvalidTmetaCoroutine;
+                        const sz = typeByteSize(stype);
+                        if (soff > MAX_CORO_FRAME_BYTES or sz > MAX_CORO_FRAME_BYTES - @as(usize, @intCast(soff))) {
+                            return error.InvalidTmetaCoroutine;
+                        }
                         try slots.append(a, .{
                             .name = try a.dupe(u8, sname),
                             .slot_offset = soff,
@@ -662,7 +668,10 @@ pub const ApplyOptions = struct {
 
 const StagedFrameAction = union(enum) {
     skip_terminal,
-    tier1_remap: u16,
+    tier1_remap: struct {
+        new_state_id: u16,
+        new_ref_slot_count: u16,
+    },
     tier2_swap: struct {
         new_state_id: u16,
         new_bytes: []u8,
@@ -739,7 +748,10 @@ pub fn applyCoroMigrationPlan(
         }
 
         if (entry.tier == .tier1_inplace) {
-            actions[idx] = .{ .tier1_remap = sp.new_state_id };
+            actions[idx] = .{ .tier1_remap = .{
+                .new_state_id = sp.new_state_id,
+                .new_ref_slot_count = entry.new_ref_slot_count,
+            } };
             continue;
         }
 
@@ -788,7 +800,7 @@ pub fn applyCoroMigrationPlan(
             .tier2_swap = .{
                 .new_state_id = sp.new_state_id,
                 .new_bytes = new_buf,
-                .new_ref_slot_count = @max(fr.ref_slot_count, entry.new_ref_slot_count),
+                .new_ref_slot_count = entry.new_ref_slot_count,
                 .copied = copied,
                 .widened = widened,
                 .added = added,
@@ -804,10 +816,16 @@ pub fn applyCoroMigrationPlan(
     for (frames, 0..) |*fr, idx| {
         switch (actions[idx]) {
             .skip_terminal => stats.skipped_terminal += 1,
-            .tier1_remap => |new_sid| {
+            .tier1_remap => |p| {
                 var hdr = fr.header();
-                hdr.state = new_sid;
+                hdr.state = p.new_state_id;
+                if (p.new_ref_slot_count > 0) {
+                    hdr.coro_flags |= coro.CORO_FLAG_HAS_REF_SLOTS;
+                } else {
+                    hdr.coro_flags &= ~@as(u8, coro.CORO_FLAG_HAS_REF_SLOTS);
+                }
                 hdr.writeLe(fr.bytes[0..@sizeOf(coro.CoroFrameHeader)]);
+                fr.ref_slot_count = p.new_ref_slot_count;
                 stats.tier1_remapped += 1;
             },
             .tier2_swap => |sw| {
@@ -817,6 +835,11 @@ pub fn applyCoroMigrationPlan(
                 }
                 var hdr = coro.CoroFrameHeader.readLe(sw.new_bytes[0..@sizeOf(coro.CoroFrameHeader)]);
                 hdr.state = sw.new_state_id;
+                if (sw.new_ref_slot_count > 0) {
+                    hdr.coro_flags |= coro.CORO_FLAG_HAS_REF_SLOTS;
+                } else {
+                    hdr.coro_flags &= ~@as(u8, coro.CORO_FLAG_HAS_REF_SLOTS);
+                }
                 hdr.writeLe(sw.new_bytes[0..@sizeOf(coro.CoroFrameHeader)]);
                 allocator.free(fr.bytes);
                 fr.bytes = sw.new_bytes;
@@ -828,22 +851,20 @@ pub fn applyCoroMigrationPlan(
                 stats.tier2_refs_nulled += sw.refs_nulled;
             },
             .tier3_fallback => {
+                if (fr.bytes.len > @sizeOf(coro.CoroFrameHeader)) {
+                    @memset(fr.bytes[@sizeOf(coro.CoroFrameHeader)..], 0);
+                }
+                fr.ref_slot_count = 0;
                 switch (opts.fallback) {
                     .reset_modified => {
                         const hdr = coro.CoroFrameHeader{ .state = coro.STATE_CREATED };
                         hdr.writeLe(fr.bytes[0..@sizeOf(coro.CoroFrameHeader)]);
-                        if (fr.bytes.len > @sizeOf(coro.CoroFrameHeader)) {
-                            @memset(fr.bytes[@sizeOf(coro.CoroFrameHeader)..], 0);
-                        }
                         stats.tier3_reset += 1;
                     },
                     .cancel => {
                         if (opts.cancel_hook) |hook| hook.cancel_fn(hook.ctx, idx);
                         const hdr = coro.CoroFrameHeader{ .state = coro.STATE_CANCELLED };
                         hdr.writeLe(fr.bytes[0..@sizeOf(coro.CoroFrameHeader)]);
-                        if (fr.bytes.len > @sizeOf(coro.CoroFrameHeader)) {
-                            @memset(fr.bytes[@sizeOf(coro.CoroFrameHeader)..], 0);
-                        }
                         fr.cancelled = true;
                         stats.tier3_cancelled += 1;
                     },
@@ -867,13 +888,13 @@ pub fn validateTpakCoroutineUpgrade(
     new_tmeta_json: []const u8,
     live_frames: []const CoroFrameSlot,
 ) CoroMigrateError!void {
-    const old_json = old_tmeta_json orelse return;
-    if (old_json.len == 0) return;
-
     for (live_frames) |*fr| {
         if (fr.bytes.len < @sizeOf(coro.CoroFrameHeader)) return error.InvalidFrameBuffer;
         if (fr.header().state == coro.STATE_RUNNING) return error.ExecutionBusy;
     }
+
+    const old_json = old_tmeta_json orelse return;
+    if (old_json.len == 0) return;
 
     var old_tbl = try parseTmetaCoroutinesAlloc(allocator, old_json);
     defer old_tbl.deinit();
@@ -1043,11 +1064,69 @@ test "coroutine-migrate Tier 3 dev-hotreload reset/cancel/trap vs .tpak fail-clo
 
     var trap_frames = [_]CoroFrameSlot{try makeTestFrame(alloc, "sha256:skill", 16, 2, 0)};
     defer alloc.free(trap_frames[0].bytes);
+    std.mem.writeInt(i32, trap_frames[0].bytes[8..12], 888, .little);
+    trap_frames[0].ref_slot_count = 1;
+    var trap_hdr = trap_frames[0].header();
+    trap_hdr.coro_flags = coro.CORO_FLAG_HAS_REF_SLOTS;
+    trap_hdr.writeLe(trap_frames[0].bytes[0..8]);
     const st_trap = try applyCoroMigrationPlan(alloc, &plan, &trap_frames, .{
         .mode = .dev_hotreload,
         .fallback = .trap,
     });
     try std.testing.expectEqual(@as(usize, 1), st_trap.tier3_trapped);
     try std.testing.expectEqual(coro.STATE_FAULTED, trap_frames[0].header().state);
+    try std.testing.expectEqual(@as(u16, 0), trap_frames[0].ref_slot_count);
+    try std.testing.expect(!trap_frames[0].header().hasRefSlots());
+    try std.testing.expectEqual(@as(u64, 0), std.mem.readInt(u64, trap_frames[0].bytes[8..16], .little));
     try std.testing.expect(trap_frames[0].trapped);
+}
+
+test "coroutine-migrate shrinks ref slots, syncs HAS_REF_SLOTS, checks RUNNING with null old tmeta, and caps slotOffset" {
+    const alloc = std.testing.allocator;
+
+    // 1. Shrinking ref slots 2 -> 1 -> 0 updates ref_slot_count and CORO_FLAG_HAS_REF_SLOTS.
+    const json_2ref =
+        \\{"coroutines":[{"stepFnId":"sha256:shr","coroLayoutHash":"sha256:r2","isValueCoroutine":false,"stateCount":1,"suspendPoints":[{"stateId":1,"anchorKey":"b0:s","liveSlots":[{"name":"a","type":"ref:a","slotOffset":8},{"name":"b","type":"ref:b","slotOffset":16}]}]}]}
+    ;
+    const json_1ref =
+        \\{"coroutines":[{"stepFnId":"sha256:shr","coroLayoutHash":"sha256:r1","isValueCoroutine":false,"stateCount":1,"suspendPoints":[{"stateId":1,"anchorKey":"b0:s","liveSlots":[{"name":"a","type":"ref:a","slotOffset":8},{"name":"scalar","type":"u64","slotOffset":16}]}]}]}
+    ;
+    const json_0ref =
+        \\{"coroutines":[{"stepFnId":"sha256:shr","coroLayoutHash":"sha256:r0","isValueCoroutine":false,"stateCount":1,"suspendPoints":[{"stateId":1,"anchorKey":"b0:s","liveSlots":[{"name":"scalar","type":"u64","slotOffset":8}]}]}]}
+    ;
+    var t2 = try parseTmetaCoroutinesAlloc(alloc, json_2ref);
+    defer t2.deinit();
+    var t1 = try parseTmetaCoroutinesAlloc(alloc, json_1ref);
+    defer t1.deinit();
+    var t0 = try parseTmetaCoroutinesAlloc(alloc, json_0ref);
+    defer t0.deinit();
+
+    var plan_2_1 = try buildCoroMigrationPlan(alloc, t2.coroutines, t1.coroutines);
+    defer plan_2_1.deinit();
+    var frames = [_]CoroFrameSlot{try makeTestFrame(alloc, "sha256:shr", 24, 1, 2)};
+    defer alloc.free(frames[0].bytes);
+    _ = try applyCoroMigrationPlan(alloc, &plan_2_1, &frames, .{});
+    try std.testing.expectEqual(@as(u16, 1), frames[0].ref_slot_count);
+    try std.testing.expect(frames[0].header().hasRefSlots());
+
+    var plan_1_0 = try buildCoroMigrationPlan(alloc, t1.coroutines, t0.coroutines);
+    defer plan_1_0.deinit();
+    _ = try applyCoroMigrationPlan(alloc, &plan_1_0, &frames, .{});
+    try std.testing.expectEqual(@as(u16, 0), frames[0].ref_slot_count);
+    try std.testing.expect(!frames[0].header().hasRefSlots());
+
+    // 2. validateTpakCoroutineUpgrade checks STATE_RUNNING even when old_tmeta_json is null.
+    var running = [_]CoroFrameSlot{try makeTestFrame(alloc, "sha256:shr", 16, coro.STATE_RUNNING, 0)};
+    defer alloc.free(running[0].bytes);
+    try std.testing.expectError(error.ExecutionBusy, validateTpakCoroutineUpgrade(alloc, null, json_0ref, &running));
+
+    // 3. parseTmetaCoroutinesAlloc rejects slotOffset + size > MAX_CORO_FRAME_BYTES.
+    const json_oob_off =
+        \\{"coroutines":[{"stepFnId":"sha256:big","coroLayoutHash":"sha256:b","isValueCoroutine":true,"stateCount":1,"suspendPoints":[{"stateId":1,"anchorKey":"b0:s","liveSlots":[{"name":"x","type":"u32","slotOffset":65540}]}]}]}
+    ;
+    const json_oob_end =
+        \\{"coroutines":[{"stepFnId":"sha256:big","coroLayoutHash":"sha256:b","isValueCoroutine":true,"stateCount":1,"suspendPoints":[{"stateId":1,"anchorKey":"b0:s","liveSlots":[{"name":"x","type":"u64","slotOffset":65532}]}]}]}
+    ;
+    try std.testing.expectError(error.InvalidTmetaCoroutine, parseTmetaCoroutinesAlloc(alloc, json_oob_off));
+    try std.testing.expectError(error.InvalidTmetaCoroutine, parseTmetaCoroutinesAlloc(alloc, json_oob_end));
 }

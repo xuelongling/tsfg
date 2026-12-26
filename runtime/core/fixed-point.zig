@@ -119,7 +119,12 @@ pub const Vec2fx = extern struct {
         return dot(v, v);
     }
     pub inline fn length(v: Vec2fx) i32 {
-        return fx32Sqrt(lengthSq(v));
+        const dx: i128 = v.x;
+        const dy: i128 = v.y;
+        const sum: u128 = @intCast(dx * dx + dy * dy);
+        const root = isqrtU128(sum);
+        if (root > @as(u128, @intCast(FX32_MAX))) return FX32_MAX;
+        return @intCast(root);
     }
 };
 
@@ -154,7 +159,13 @@ pub const Vec3fx = extern struct {
         return dot(v, v);
     }
     pub inline fn length(v: Vec3fx) i32 {
-        return fx32Sqrt(lengthSq(v));
+        const dx: i128 = v.x;
+        const dy: i128 = v.y;
+        const dz: i128 = v.z;
+        const sum: u128 = @intCast(dx * dx + dy * dy + dz * dz);
+        const root = isqrtU128(sum);
+        if (root > @as(u128, @intCast(FX32_MAX))) return FX32_MAX;
+        return @intCast(root);
     }
 };
 
@@ -170,7 +181,7 @@ comptime {
 // ============================================================================
 
 pub inline fn fx32FromI32(v: i32) i32 {
-    return v << FX32_SHIFT;
+    return @bitCast(@as(u32, @bitCast(v)) << FX32_SHIFT);
 }
 
 pub inline fn fx32FromI32Sat(v: i32) i32 {
@@ -192,7 +203,7 @@ pub inline fn fx32ToRaw(v: i32) i32 {
 }
 
 pub inline fn fx64FromI64(v: i64) i64 {
-    return v << FX64_SHIFT;
+    return @bitCast(@as(u64, @bitCast(v)) << FX64_SHIFT);
 }
 
 pub inline fn fx64ToI64(v: i64) i64 {
@@ -277,6 +288,23 @@ pub fn fx64DivSat(a: i64, b: i64) i64 {
     if (q > FX64_MAX) return FX64_MAX;
     if (q < FX64_MIN) return FX64_MIN;
     return @intCast(q);
+}
+
+fn isqrtU128(val: u128) u128 {
+    var n = val;
+    var root: u128 = 0;
+    var bit: u128 = @as(u128, 1) << 126;
+    while (bit > n) : (bit >>= 2) {}
+    while (bit != 0) : (bit >>= 2) {
+        const trial = root + bit;
+        if (n >= trial) {
+            n -= trial;
+            root = (root >> 1) + bit;
+        } else {
+            root >>= 1;
+        }
+    }
+    return root;
 }
 
 /// Bit-exact integer floor square root for Q16.16 (`isqrt(u64(v) << 16)`).
@@ -401,6 +429,12 @@ test "fixed-point: fx32 sin/cos accuracy within 3 LSB across [-20, 20] rad + Vec
     // Vec2fx / Vec3fx geometry
     const v2 = Vec2fx.make(fx32FromI32(3), fx32FromI32(4));
     try std.testing.expectEqual(@as(i32, 5 << 16), v2.length());
+    // Large vectors exceeding i32 dot-product range must compute exact Q16.16 length without overflow
+    try std.testing.expectEqual(@as(i32, 0), fx32FromI32(std.math.minInt(i32)));
+    try std.testing.expectEqual(@as(i64, 0), fx64FromI64(std.math.minInt(i64)));
+    try std.testing.expectEqual(@as(i32, 200 << 16), Vec2fx.make(fx32FromI32(200), 0).length());
+    try std.testing.expectEqual(@as(i32, 200 << 16), Vec3fx.make(0, fx32FromI32(-200), 0).length());
+    try std.testing.expectEqual(FX32_MAX, Vec2fx.make(FX32_MAX, FX32_MAX).length());
     const a = Vec3fx.make(fx32FromI32(1), 0, 0);
     const b = Vec3fx.make(0, fx32FromI32(1), 0);
     const c = a.cross(b);

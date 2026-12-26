@@ -16,7 +16,7 @@ fn appendCFieldBaseType(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.All
     switch (tr.ty) {
         .string => try out.print(allocator, "{s}StrView", .{pascal_pfx}),
         .vec2f => try out.appendSlice(allocator, "TsfgVec2f"),
-        .handle => try out.appendSlice(allocator, "uint64_t"),
+        .handle => try out.appendSlice(allocator, "TsfgResourceHandle"),
         .value_struct, .tagged_union => try out.appendSlice(allocator, tr.type_name.?),
         .fixed_array => try appendCFieldBaseType(out, allocator, tr.elem.?.*, pascal_pfx),
         else => try out.appendSlice(allocator, tr.ty.cTypeName()),
@@ -45,16 +45,97 @@ fn emitCStaticAssertSizeAlign(out: *std.ArrayListUnmanaged(u8), allocator: std.m
     try out.appendSlice(allocator, "#endif\n");
 }
 
-fn structUsesTaggedUnion(st: *const StructDecl) bool {
-    for (st.fields) |f| {
-        if (f.ty == .tagged_union) return true;
-        var cur = f.type_ref;
-        while (cur) |tr| {
-            if (tr.ty == .tagged_union) return true;
-            cur = if (tr.elem) |e| e.* else null;
+fn specHasHandle(spec: *const ParsedSpec) bool {
+    for (spec.structs) |st| {
+        for (st.fields) |f| {
+            var cur: ?TypeRef = f.type_ref orelse TypeRef{ .ty = f.ty };
+            while (cur) |tr| {
+                if (tr.ty == .handle) return true;
+                cur = if (tr.elem) |e| e.* else null;
+            }
         }
     }
     return false;
+}
+
+fn emitCTypesTopo(
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: std.mem.Allocator,
+    spec: *const ParsedSpec,
+    pascal_pfx: []const u8,
+) !void {
+    const total = spec.structs.len + spec.tagged_unions.len;
+    if (total == 0) return;
+    const states = try allocator.alloc(u8, total);
+    defer allocator.free(states);
+    @memset(states, 0);
+
+    const Ctx = struct {
+        out: *std.ArrayListUnmanaged(u8),
+        allocator: std.mem.Allocator,
+        spec: *const ParsedSpec,
+        pascal_pfx: []const u8,
+        states: []u8,
+
+        fn findStructIdx(self: *const @This(), name: []const u8) ?usize {
+            for (self.spec.structs, 0..) |s, i| {
+                if (std.mem.eql(u8, s.name, name)) return i;
+            }
+            return null;
+        }
+        fn findUnionIdx(self: *const @This(), name: []const u8) ?usize {
+            for (self.spec.tagged_unions, 0..) |u, i| {
+                if (std.mem.eql(u8, u.name, name)) return i;
+            }
+            return null;
+        }
+        fn visitTypeRef(self: *const @This(), tr: TypeRef) anyerror!void {
+            switch (tr.ty) {
+                .fixed_array => if (tr.elem) |e| try self.visitTypeRef(e.*),
+                .value_struct => if (tr.type_name) |nm| {
+                    if (self.findStructIdx(nm)) |si| try self.visitStruct(si);
+                },
+                .tagged_union => if (tr.type_name) |nm| {
+                    if (self.findUnionIdx(nm)) |ui| try self.visitUnion(ui);
+                },
+                else => {},
+            }
+        }
+        fn visitStruct(self: *const @This(), si: usize) anyerror!void {
+            if (self.states[si] != 0) return;
+            self.states[si] = 1;
+            const st = &self.spec.structs[si];
+            for (st.fields) |fld| {
+                if (fld.is_discriminant_literal) continue;
+                const tr: TypeRef = fld.type_ref orelse .{ .ty = fld.ty };
+                try self.visitTypeRef(tr);
+            }
+            try emitCStruct(self.out, self.allocator, st, self.pascal_pfx);
+            self.states[si] = 2;
+        }
+        fn visitUnion(self: *const @This(), ui: usize) anyerror!void {
+            const node = self.spec.structs.len + ui;
+            if (self.states[node] != 0) return;
+            self.states[node] = 1;
+            const u = &self.spec.tagged_unions[ui];
+            for (u.variants) |v| {
+                if (self.findStructIdx(v.struct_name)) |si| try self.visitStruct(si);
+            }
+            try emitCTaggedUnion(self.out, self.allocator, u);
+            self.states[node] = 2;
+        }
+    };
+
+    const ctx = Ctx{
+        .out = out,
+        .allocator = allocator,
+        .spec = spec,
+        .pascal_pfx = pascal_pfx,
+        .states = states,
+    };
+    try out.appendSlice(allocator, "/* Shared value structs & unboxed tagged unions */\n");
+    for (0..spec.structs.len) |si| try ctx.visitStruct(si);
+    for (0..spec.tagged_unions.len) |ui| try ctx.visitUnion(ui);
 }
 
 fn emitCStruct(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, st: *const StructDecl, pascal_pfx: []const u8) !void {
@@ -175,21 +256,23 @@ pub fn generateCHeaderWithOptionsAlloc(
         .{ pfx.pascal, pfx.pascal, pfx.pascal, pfx.pascal },
     );
 
-    if (spec.structs.len > 0) {
-        try out.appendSlice(allocator, "/* Shared flat value structs */\n");
-        for (spec.structs) |*st| {
-            if (!structUsesTaggedUnion(st)) try emitCStruct(&out, allocator, st, pfx.pascal);
-        }
+    if (specHasHandle(spec)) {
+        try out.appendSlice(allocator,
+            \\#ifndef TSFG_RUNTIME_H
+            \\#ifndef TSFG_RESOURCE_HANDLE_DEFINED
+            \\#define TSFG_RESOURCE_HANDLE_DEFINED
+            \\typedef struct TsfgResourceHandle {
+            \\    uint32_t index;
+            \\    uint32_t generation;
+            \\} TsfgResourceHandle;
+            \\#endif
+            \\#endif
+            \\
+            \\
+        );
     }
 
-    if (spec.tagged_unions.len > 0) {
-        try out.appendSlice(allocator, "/* Unboxed @value tagged unions */\n");
-        for (spec.tagged_unions) |*u| try emitCTaggedUnion(&out, allocator, u);
-    }
-
-    for (spec.structs) |*st| {
-        if (structUsesTaggedUnion(st)) try emitCStruct(&out, allocator, st, pfx.pascal);
-    }
+    try emitCTypesTopo(&out, allocator, spec, pfx.pascal);
 
     try out.print(allocator, "typedef struct {s}HostVtable {{\n", .{pfx.pascal});
     if (spec.functions.len == 0) {

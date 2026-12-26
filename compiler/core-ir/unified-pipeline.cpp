@@ -500,7 +500,9 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
     }
   }
 
-  // 2a. Stackless coroutine verification & unified 5-step lowering (only when module uses coroutines).
+  // 2a. Stackless coroutine verification (BEFORE value-type lowering so Form B sees
+  //     pure-value FixedArray / tagged unions). Lowering runs AFTER value-type lowering
+  //     so Form A frames classify lowered Array<T> backing slots as GC RefSlots.
   CoroModuleInfo coroInfo;
   const bool hasCoros = programHasCoroutines(prog);
   if (hasCoros) {
@@ -513,13 +515,6 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
         llvm::errs() << '\n';
       }
       return 3;
-    }
-    if (emitMode != "abi" && emitMode != "spirv") {
-      std::string coroErr;
-      if (!lowerCoroutinesInProgram(prog, effects, coroInfo, coroErr)) {
-        llvm::errs() << coroErr << '\n';
-        return 3;
-      }
     }
   }
 
@@ -551,7 +546,7 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
         }
         return 3;
       }
-      if (!valueTypesInfo.empty()) {
+      if (!valueTypesInfo.empty() || programHasValueTypesP0B(prog)) {
         // Re-collect in case codec synthesis introduced FixedArray<T, N> locals.
         (void)collectAndVerifyValueTypes(prog, valueTypesInfo, verifyDiags);
       }
@@ -568,11 +563,19 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
         return 3;
       }
     }
+    if (hasCoros) {
+      std::string coroErr;
+      if (!lowerCoroutinesInProgram(prog, effects, coroInfo, coroErr)) {
+        llvm::errs() << coroErr << '\n';
+        return 3;
+      }
+    }
   }
+  (void)usedSchemaCodec;
+  (void)usedDetMathFixedPrng;
 
-  // 2b. Run Tier-4 Core-IR Mid-End `HirValueSroaAndFlatArrayPass` on non-SPIRV/ABI non-P0/P1 modes.
-  if (emitMode != "abi" && emitMode != "spirv" && coroInfo.empty() && valueTypesInfo.empty() &&
-      !usedSchemaCodec && !usedDetMathFixedPrng) {
+  // 2b. Run Tier-4 Core-IR Mid-End `HirValueSroaAndFlatArrayPass` on non-SPIRV/ABI non-coroutine modes.
+  if (emitMode != "abi" && emitMode != "spirv" && coroInfo.empty()) {
     HirSroaOptOptions sroaOpts;
     sroaOpts.allowClassMethodInlining = (!useHotCalls && optLevel >= 2);
     sroaOpts.allowGlobalLoopHoisting = true;

@@ -255,8 +255,12 @@ pub fn fixedSecondsToTicks(sec: f32, fixed_dt_sec: f32, rem_sec: *f32) u32 {
         return MAX_WRAP_SAFE_TICK_DELTA;
     }
 
-    const snap_eps: f64 = 1e-6 * @max(1.0, ratio);
+    const snap_eps: f64 = 1e-6;
     const whole_f: f64 = @floor(ratio + snap_eps);
+    if (whole_f >= max_ticks_f) {
+        rem_sec.* = 0.0;
+        return MAX_WRAP_SAFE_TICK_DELTA;
+    }
     const whole_u32: u32 = if (whole_f < 1.0) 1 else @intFromFloat(whole_f);
     const consumed: f64 = @as(f64, @floatFromInt(whole_u32)) * dt64;
     const leftover: f64 = if (total > consumed) total - consumed else 0.0;
@@ -341,7 +345,8 @@ pub fn prefilterReadyRows(
     ev: SignalEvent,
     out_rows: []usize,
 ) usize {
-    const n = @min(row_count, @min(headers.len, wake_params.len));
+    var n = @min(row_count, @min(headers.len, wake_params.len));
+    if (signal_masks) |sms| n = @min(n, sms.len);
     if (n == 0 or out_rows.len == 0) return 0;
 
     const V8u = @Vector(8, u32);
@@ -638,13 +643,20 @@ pub const CoroBatch = struct {
                 const ticks = fixedSecondsToTicks(wait.arg_f32, fixed_dt_sec, &self.sec_remainder[row]);
                 wake = computeWakeTick(current_tick, ticks);
             },
-            .wait_signal => wake = wait.arg_u32,
+            .wait_signal => {
+                wake = wait.arg_u32;
+                smask = self.signal_mask[row];
+            },
             .sub_coro_done => wake = wait.arg_u32,
             .wait_ticks_or_signal => {
                 wake = computeWakeTick(current_tick, wait.arg_u32);
                 smask = wait.signalMask();
-                flags |= CORO_FLAG_HAS_SIGNAL_MASK;
             },
+        }
+        if (smask != 0) {
+            flags |= CORO_FLAG_HAS_SIGNAL_MASK;
+        } else {
+            flags &= ~@as(u8, CORO_FLAG_HAS_SIGNAL_MASK);
         }
 
         const next_hdr = CoroFrameHeader{
@@ -662,10 +674,13 @@ pub const CoroBatch = struct {
     pub fn setRowSignalMask(self: *CoroBatch, row: usize, mask: u32) CoroSchedulerError!void {
         if (row >= self.len) return error.InvalidRow;
         self.signal_mask[row] = mask;
+        const flag_bit: u32 = @as(u32, CORO_FLAG_HAS_SIGNAL_MASK) << 24;
         if (mask != 0) {
-            self.header_u32_0[row] |= (@as(u32, CORO_FLAG_HAS_SIGNAL_MASK) << 24);
-            self.markRowDirty(row);
+            self.header_u32_0[row] |= flag_bit;
+        } else {
+            self.header_u32_0[row] &= ~flag_bit;
         }
+        self.markRowDirty(row);
     }
 
     pub fn wakeSubCoroDone(self: *CoroBatch, row: usize, current_tick: u32) CoroSchedulerError!void {
@@ -1052,4 +1067,28 @@ test "coro-scheduler signal wake, ticks_or_signal, fixed_seconds, aos_dirty/sync
     var dirty = true;
     syncDynamicChunkDirtyRows(col, ready[0..dyn_n], &dirty);
     try std.testing.expect(!dirty);
+
+    // fixedSecondsToTicks uses unscaled snap_eps (no premature round-up on large ratios) and clamps overflow.
+    var rem_big: f32 = 0.0;
+    try std.testing.expectEqual(@as(u32, 9999), fixedSecondsToTicks(9999.999, 1.0, &rem_big));
+    try std.testing.expectEqual(MAX_WRAP_SAFE_TICK_DELTA, fixedSecondsToTicks(1.0e12, dt, &rem_big));
+    try std.testing.expectEqual(@as(f32, 0.0), rem_big);
+
+    // prefilterReadyRows clamps row_count to signal_masks.len when non-null.
+    const short_hdrs = [_]u32{0} ** 10;
+    const short_wakes = [_]u32{0} ** 10;
+    const short_smasks = [_]u32{0} ** 4;
+    var short_out: [10]usize = undefined;
+    try std.testing.expectEqual(@as(usize, 4), prefilterReadyRows(&short_hdrs, &short_wakes, &short_smasks, 10, 0, .{ .signal_mask = 1 }, &short_out));
+
+    // setRowSignalMask and applyYieldWait(.wait_signal) preserve mask and sync CORO_FLAG_HAS_SIGNAL_MASK.
+    const r_mask = try batch.spawn(0, &.{});
+    try batch.setRowSignalMask(r_mask, 0x0A);
+    try std.testing.expect((try batch.getHeader(r_mask)).hasSignalMask());
+    try batch.applyYieldWait(r_mask, 5, YieldWait.waitSignal(33), 100, dt, null);
+    try std.testing.expectEqual(@as(u32, 0x0A), batch.signal_mask[r_mask]);
+    try std.testing.expect((try batch.getHeader(r_mask)).hasSignalMask());
+    try batch.setRowSignalMask(r_mask, 0);
+    try std.testing.expect(!(try batch.getHeader(r_mask)).hasSignalMask());
+    try std.testing.expect(batch.isRowDirty(r_mask));
 }

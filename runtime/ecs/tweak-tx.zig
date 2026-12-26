@@ -15,6 +15,7 @@ const EntityHandle = legacy.EntityHandle;
 const ComponentFieldKind = storage.ComponentFieldKind;
 const FieldValue = storage.FieldValue;
 const DynamicColumn = storage.DynamicColumn;
+const DynamicChunk = storage.DynamicChunk;
 const DynamicEcsWorld = storage.DynamicEcsWorld;
 
 pub const TweakRawValue = union(enum) {
@@ -207,6 +208,8 @@ const LockTarget = struct {
     comp_id: u32,
     arch_idx: usize,
     chunk_idx: usize,
+    chunk: *DynamicChunk,
+    col_idx: usize,
     col: *DynamicColumn,
 
     fn lessThan(_: void, a: LockTarget, b: LockTarget) bool {
@@ -266,7 +269,8 @@ pub fn applyComponentTweaksWithStats(
 
         const rec = try world.validateEntity(tw.entity);
         const chunk = world.archetypes.items[rec.arch_idx].chunks.items[rec.chunk_idx];
-        const col = chunk.findColumn(comp_id) orelse return error.ComponentMissing;
+        const col_idx = chunk.findColumnIndex(comp_id) orelse return error.ComponentMissing;
+        const col = &chunk.columns[col_idx];
         if (field_idx >= col.field_specs.len or field_idx >= col.field_buffers.len) {
             return error.UnknownField;
         }
@@ -275,6 +279,8 @@ pub fn applyComponentTweaksWithStats(
             .comp_id = comp_id,
             .arch_idx = rec.arch_idx,
             .chunk_idx = rec.chunk_idx,
+            .chunk = chunk,
+            .col_idx = col_idx,
             .col = col,
         };
         pending[i] = .{
@@ -320,6 +326,24 @@ pub fn applyComponentTweaksWithStats(
             const spec = pw.col.field_specs[pw.field_idx];
             if (pw.typed_value.fixed_blob.len != spec.byte_size) return error.TweakTypeRange;
         }
+    }
+
+    // Notify CoW snapshot hook per target column before Phase B writes, temporarily releasing
+    // the column write lock so `onColWriteHook` never self-conflicts while preserving lock balance.
+    for (unique_locks, 0..) |lt, idx| {
+        lt.col.releaseWrite();
+        world.notifyColWrite(lt.chunk, lt.col_idx) catch |err| {
+            lt.col.acquireWrite() catch {
+                var k = locked_count;
+                while (k > 0) {
+                    k -= 1;
+                    if (k != idx) unique_locks[k].col.releaseWrite();
+                }
+                locked_count = 0;
+            };
+            return err;
+        };
+        lt.col.acquireWrite() catch unreachable;
     }
 
     // Phase B: Atomic dual-layer commit (16-byte-aligned SoA field_buffers + packed AoS col.data)

@@ -81,6 +81,7 @@ inline fn unwrapComp(handle: ?*anyopaque) ?*Compartment {
 
 inline fn unwrapCompMod(handle: ?*anyopaque) ?*CompartmentModule {
     const raw = handle orelse return null;
+    if ((@intFromPtr(raw) & (@alignOf(CompartmentModule) - 1)) != 0) return null;
     return @ptrCast(@alignCast(raw));
 }
 

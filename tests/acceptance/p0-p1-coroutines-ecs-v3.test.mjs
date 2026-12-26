@@ -369,3 +369,197 @@ test('tsfgc test, bindgen C/C++, and tsfg_compartment_* PE exports work end-to-e
     }
   });
 });
+
+test('Review-fix regressions cover cancel lifecycle, cross-yield catch, wake checks, value copies, codecs, and PRNG desugaring', async () => {
+  await withTempDir('tsfg-p0p1-rf-', async (dir) => {
+    expectDiagnostic(dir, 'rf_rb_alloc', `
+      @rollback_safe
+      export function badAlloc(): i32 {
+        const xs: i32[] = [1, 2, 3];
+        return xs[0];
+      }
+      export function main(): i32 { return badAlloc(); }
+    `, 'r03-effect-no-alloc');
+
+    expectDiagnostic(dir, 'rf_coro_no_alloc', `
+      function* managedSeq(): Coroutine<YieldWait, i32, void> {
+        yield waitTicks(2);
+        return 1;
+      }
+      @no_alloc
+      export function hotPath(): void {
+        const c = managedSeq();
+      }
+      export function main(): i32 { return 0; }
+    `, 'r03-effect-no-alloc');
+
+    expectDiagnostic(dir, 'rf_lookup_escape', `
+      @component class Health { hp: i32 = 100; }
+      @system
+      function leak(lk: Lookup<Read<Health>>, h: Handle<unknown>): Health | undefined {
+        return lk.get(h);
+      }
+      export function main(): i32 { return 0; }
+    `, 'r10-query-row-escape');
+
+    const cases = [
+      {
+        name: 'coro_cancel_and_cfg',
+        code: `
+          let gRan: i32 = 0;
+          function* sideSeq(): Coroutine<YieldWait, i32, void> {
+            gRan = gRan + 1;
+            yield waitTicks(5);
+            return 1;
+          }
+          function* findFirst(n: i32): Coroutine<YieldWait, i32, void> {
+            yield waitNextTick();
+            for (let i: i32 = 0; i < n; i = i + 1) {
+              if (i === 2) return 42;
+            }
+            return -1;
+          }
+          function* childWait(): Coroutine<YieldWait, i32, void> {
+            yield waitTicks(5);
+            return 7;
+          }
+          function* parentWait(): Coroutine<YieldWait, i32, void> {
+            return yield* childWait();
+          }
+          function* safeCatch(flag: bool): Coroutine<YieldWait, string, void> {
+            const fallback: string = "safe_" + "ok";
+            try {
+              yield waitNextTick();
+              if (flag) throw new Error("boom");
+            } catch (e) {
+              return fallback;
+            }
+            return "bad";
+          }
+          function drive(c: Coroutine<YieldWait, i32, void>, tick: u32): CoroStep<YieldWait, i32> {
+            return c.tickIfReady(tick);
+          }
+          export function main(): i32 {
+            const c0 = sideSeq();
+            c0.cancel();
+            if (gRan !== 0) return -1;
+
+            const c1 = findFirst(5);
+            let s = c1.stepRaw();
+            while (!s.done) { s = c1.stepRaw(); }
+            if (s.returned !== 42) return -2;
+
+            const p = parentWait();
+            const p0 = drive(p, 100);
+            const p1 = drive(p, 101);
+            const p2 = drive(p, 106);
+            if (p0.done || p1.done || !p2.done || p2.returned !== 7) return -3;
+
+            const ce = safeCatch(true);
+            ce.stepRaw();
+            const ce2 = ce.stepRaw();
+            if (!ce2.done || ce2.returned !== "safe_ok") return -4;
+
+            return 1;
+          }
+        `,
+        expectValue: 1,
+      },
+      {
+        name: 'coro_loop_borrow_valid',
+        code: `
+          function* sumFrames(arr: i32[]): Coroutine<YieldWait, i32, void> {
+            let acc: i32 = 0;
+            for (let i: i32 = 0; i < 4; i = i + 1) {
+              const sp: ReadSpan<i32> = readSpan(arr, 0, 1);
+              acc = acc + sp[0];
+              yield waitNextTick();
+            }
+            return acc;
+          }
+          export function main(): i32 {
+            const arr: i32[] = [5, 6];
+            const c = sumFrames(arr);
+            let s = c.stepRaw();
+            while (!s.done) { s = c.stepRaw(); }
+            return s.returned;
+          }
+        `,
+        expectValue: 20,
+      },
+      {
+        name: 'fa_copy_and_tu_narrow',
+        code: `
+          interface Circle { readonly kind: "circle"; readonly r: f32; }
+          interface Box { readonly kind: "box"; readonly w: f32; }
+          type Shape = Circle | Box;
+
+          function evalShape(s: Shape): i32 {
+            if ("circle" === s.kind) {
+              return toI32(s.r) + s.kind.length;
+            }
+            return toI32(s.w);
+          }
+
+          @value class ArrBox {
+            a!: FixedArray<i32, 4>;
+          }
+
+          export function main(): i32 {
+            const h = new ArrBox();
+            h.a[0] = 1; h.a[1] = 2; h.a[2] = 3; h.a[3] = 4;
+            let b: FixedArray<i32, 4> = h.a;
+            b[0] = 99;
+            if (h.a[0] !== 1 || b[0] !== 99) return -1;
+            const c: Circle = { kind: "circle", r: 10.0 };
+            return evalShape(c);
+          }
+        `,
+        expectValue: 16,
+      },
+      {
+        name: 'json_codec_and_prng',
+        code: `
+          interface User { name: string; score: f32; }
+          export function main(): i32 {
+            const json = "{\\"name\\":\\"Hi\\\\nA\\",\\"score\\":1.5e2}";
+            const bytes: u8[] = [];
+            for (let i: i32 = 0; i < json.length; i = i + 1) {
+              bytes.push(toU8(json.charCodeAt(i)));
+            }
+            const res = JsonCodec.decode<User>(readSpan(bytes, 0, toU32(bytes.length)));
+            if (!res.ok || res.value.name !== "Hi\\nA" || toI32(res.value.score) !== 150) return -1;
+
+            const rngs: Pcg32[] = [pcg32Seed(11, 22), pcg32Seed(33, 44)];
+            let idx: i32 = 0;
+            const flag: bool = false;
+            if (flag && rngs[idx++].nextU32() > 0) return -2;
+            if (idx !== 0) return -3;
+            const v = rngs[idx++].nextU32();
+            if (idx !== 1 || v === 0) return -4;
+            return 1;
+          }
+        `,
+        expectValue: 1,
+      },
+    ];
+
+    for (const c of cases) {
+      const tsPath = path.join(dir, `${c.name}.ts`);
+      writeFileSync(tsPath, c.code, 'utf8');
+      const vm = runBin(TSFGC, ['run', tsPath, '--json']);
+      assert.equal(vm.status, 0, `${c.name} tsfgc run failed: ${vm.stderr}\n${vm.stdout}`);
+      const vmOut = JSON.parse(vm.stdout.trim());
+      assert.equal(vmOut.i32, c.expectValue, `${c.name} VM value mismatch: ${vm.stdout}`);
+
+      const exePath = path.join(dir, `${c.name}.exe`);
+      const aotBuild = runBin(TSFGC, ['aot', tsPath, '--mode', 'exe', '--out', exePath]);
+      assert.equal(aotBuild.status, 0, `${c.name} tsfgc aot failed: ${aotBuild.stderr}\n${aotBuild.stdout}`);
+      const aotRun = runBin(exePath, []);
+      assert.equal(aotRun.status, 0, `${c.name} AOT run failed: ${aotRun.stderr}\n${aotRun.stdout}`);
+      const aotOut = JSON.parse(aotRun.stdout.trim());
+      assert.equal(aotOut.status, 'ok', `${c.name} AOT status mismatch: ${aotRun.stdout}`);
+      assert.equal(aotOut.i32, c.expectValue, `${c.name} AOT value mismatch: ${aotRun.stdout}`);
+    }
+  });
+});

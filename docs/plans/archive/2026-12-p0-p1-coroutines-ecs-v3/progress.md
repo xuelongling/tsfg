@@ -14,6 +14,7 @@
   - `typescript` Wave 0 前端（Prelude、生成器、`TSFGHIR2` `28..32`）：`4c21ba1586d3ee40a09ce94b628582d6d2d0abb8`
   - `typescript` `fast_math`/`fastMath` 装饰器一致性修复：`507d08709d208ffd840d5962a1198b43f37c442f`
   - `typescript` Wave 4 可选 `__tsfgTypedArrayView?` 与包地图刷新：`aaf08290ef96f80bb9be18a0a9a30de627d844e8`
+  - `typescript` Review & Fix 强化（装饰器委托、Form A 协程与 `@rollback_safe` 效果守卫、`Lookup` 逃逸守卫、`FixedArray` `readSpan`/`mutSpan`）：`8d7e9433bf269c55b7cc77b7ce4cd2a70f3f3120`
 - **契约集合身份（`tsfg.tmeta 1.4.0` / `tsfg.hir 0.15.0` / `tsfg.abi 1.4.0`，`tsfg.r05-bytecode` 保持 `3.1.0`）**：
   - `Contract Set ID`: `sha256:da923c12324945369de37e7956c7992546635092a2426adb098c9b5f2e4e21c3`
   - `tsfg.tmeta` (`1.4.0`): `sha256:3c11359a9a7fe8fe428fa943161217fd7030d13884d26bfd7068ac79c0ceff92`
@@ -29,3 +30,4 @@
 | **Phase 2** | ECS v3、`FixedArray`/`@value` 标记联合、`SchemaCodec`、`bindgen` 拆分、`tsfgc test` | Done | `FixedArray` `Bag` `101/101` + `fixed_blob` 实迁；`tsfgc test` + `shrink=17`；`bindgen` C11/C++20 通过 |
 | **Phase 3** | 分页 CoW 回滚网码、确定性数学/定点/PRNG、`TsfgCompartment` 隔离舱 | Done | 10 万实体快照 `318 ns` / 回滚 `4.21 us`；37/37 逐位一致；18/18 `tsfg_compartment_*` 导出；3/3 跨模块集成 |
 | **Phase 4** | Wave 4 全量 E2E、修复 `jai-11`/`ecs-cli`/`net-delta-codec`、规范产物同步与归档 | Done | `runtime` **1,615/1,615**、`tsfgc` **60/60**、Linux x64 `--release=fast`、391 探针 `PASS 193 / WRONG 0 / BUG 0 / GAP 0`、`AOT vs VM 200/200`、`p0-p1-coroutines-ecs-v3` **3/3**、`s6` **2/2**、`s12` **2/2**、`s5` **3/3**、`hardening-and-release-gates` **6/6**、`ABI + parity` **13/13**、`DISPATCH_TABLE.run = 30,587 B <= 32,768 B`、`maxOp = 180 <= 195`、`FMA = 0` |
+| **Review & Fix** | 双轴代码审查与全量修复（ECS 池化迁移/CoW/协程热迁、隔离舱熔断/规范 `.tmeta`/`watch` 跨分配器、无栈协程取消/`return yield*`/块级活跃性/`CoroStep` 实体化、ECS v3/`FixedArray` 值拷贝/联合收窄/`JsonCodec`/`BinaryCodec`/PRNG/规范违例） | Done | `runtime` **1,651/1,651**（0 泄漏）、`tsfgc` **62/62**（0 泄漏）、Go **11/11**、391 探针 `PASS 193 / WRONG 0 / BUG 0 / GAP 0`、`p0-p1-coroutines-ecs-v3` **4/4**、`zig-watch-and-audit` **5/5**、`ABI + parity` **18/18**、`DISPATCH_TABLE.run = 30,587 B <= 32,768 B`、`FMA = 0`、`IPO = 0` |

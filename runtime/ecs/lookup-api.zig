@@ -151,7 +151,10 @@ pub const WriteLookup = struct {
         for (world.archetypes.items) |*arch| {
             if ((arch.mask & bit) == 0) continue;
             for (arch.chunks.items) |chunk| {
-                const col = chunk.findColumn(comp_id) orelse continue;
+                const col_idx = chunk.findColumnIndex(comp_id) orelse continue;
+                const col = &chunk.columns[col_idx];
+                if (col.isBorrowed()) return error.BorrowConflict;
+                try world.notifyColWrite(chunk, col_idx);
                 try col.acquireWrite();
                 self.locked_cols.append(world.allocator, col) catch {
                     col.releaseWrite();
@@ -287,4 +290,35 @@ test "Lookup O(1) read/write, stale generation trap, and borrow conflict enforce
         try std.testing.expectEqual(@as(u32, TRAP_INVALID_HANDLE), lookupTrapId(error.StaleEntity).?);
         try std.testing.expectEqual(@as(i32, 0), (try r.getFieldOrTrap(e2, 0)).i32);
     }
+}
+
+test "WriteLookup.acquire notifies CoW hook before taking write lock" {
+    const allocator = std.testing.allocator;
+    const cow = @import("world-snapshot-cow.zig");
+
+    var world = DynamicEcsWorld.init(allocator);
+    defer world.deinit();
+
+    const hp_id = try world.registerComponentSchema("Health", &.{
+        .{ .name = "hp", .kind = .i32 },
+    });
+    const e0 = try world.spawn(DynamicEcsWorld.maskFor(hp_id));
+    try world.setFieldI32(e0, hp_id, 0, 100);
+
+    var ring = try cow.SnapshotRing.init(allocator, 4);
+    defer ring.deinitWithWorld(&world);
+
+    const h0 = cow.worldStateHash(&world);
+    try ring.snapshot(&world, 1);
+
+    {
+        var w = try WriteLookup.acquire(&world, hp_id);
+        defer w.release();
+        try w.setField(e0, 0, .{ .i32 = 25 });
+        try std.testing.expectEqual(@as(i32, 25), (try w.getFieldOrTrap(e0, 0)).i32);
+    }
+
+    try ring.restore(&world, 1);
+    try std.testing.expectEqual(h0, cow.worldStateHash(&world));
+    try std.testing.expectEqual(@as(i32, 100), try world.getFieldI32(e0, hp_id, 0));
 }

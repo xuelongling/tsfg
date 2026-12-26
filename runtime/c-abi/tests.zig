@@ -4212,3 +4212,260 @@ test "Wave 3 P1-B: load-time bytecode ECS op guard & .tmeta ecsSystems/CommandBu
     try std.testing.expect(c_comp.tsfg_compartment_load_module(comp_dm, bc_macro_r.ptr, bc_macro_r.len) != null);
     try std.testing.expect(c_comp.tsfg_compartment_load_module(comp_zero, bc_macro_r.ptr, bc_macro_r.len) == null);
 }
+
+test "Compartment regressions: re-entrant destroy in on_trip_cb, Op.host_call trip trampoline, canonical tsfg.tmeta queries rejection, and trap code/AOT preservation" {
+    const alloc = std.testing.allocator;
+    const c_comp = rt.c_compartment;
+    const c_ecs = rt.c_ecs;
+
+    const schema = "sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+    const eng = try TsfgEngine.create(alloc, 2 * 1024 * 1024, 65536, 1, schema);
+    defer eng.destroy();
+    const eng_h: ?*anyopaque = eng;
+
+    _ = c_ecs.tsfg_ecs_register_component(eng_h, "Pos", 8, 4);
+    _ = c_ecs.tsfg_ecs_register_component(eng_h, "Health", 4, 4);
+
+    // 1. Canonical tsfg.tmeta envelope: empty .tmeta denied, queries[] write/read/commandBuffer & ecsV3 fail-closed
+    const ro_reads = [_]u32{0};
+    const q_pol = c_comp.TsfgCompartmentPolicy{
+        .struct_size = @sizeOf(c_comp.TsfgCompartmentPolicy),
+        .max_heap_bytes = 256 * 1024,
+        .frame_fuel_limit = 5000,
+        .max_call_depth = 16,
+        .allowed_ecs_read = &ro_reads,
+        .allowed_ecs_read_count = ro_reads.len,
+    };
+    const comp_q = c_comp.tsfg_compartment_create(eng_h, &q_pol).?;
+    defer c_comp.tsfg_compartment_destroy(comp_q);
+
+    try std.testing.expectEqual(rt.TRAP_CAPABILITY_DENIED, c_comp.tsfg_compartment_verify_tmeta(comp_q, null, 0));
+
+    const env_ok =
+        \\{"family":"tsfg.tmeta","payload":"{\"components\":[\"Pos\"],\"queries\":[{\"name\":\"reader\",\"reads\":[\"Pos\"],\"writes\":[]}]}"}
+    ;
+    try std.testing.expectEqual(@as(i32, 0), c_comp.tsfg_compartment_verify_tmeta(comp_q, env_ok.ptr, env_ok.len));
+
+    const env_write_denied =
+        \\{"family":"tsfg.tmeta","payload":"{\"components\":[\"Pos\",\"Health\"],\"queries\":[{\"name\":\"mutator\",\"reads\":[\"Pos\"],\"writes\":[\"Health\"]}]}"}
+    ;
+    try std.testing.expectEqual(rt.TRAP_CAPABILITY_DENIED, c_comp.tsfg_compartment_verify_tmeta(comp_q, env_write_denied.ptr, env_write_denied.len));
+
+    const env_cmd_denied =
+        \\{"family":"tsfg.tmeta","payload":"{\"queries\":[{\"name\":\"spawner\",\"reads\":[\"Pos\"],\"commandBuffer\":true}]}"}
+    ;
+    try std.testing.expectEqual(rt.TRAP_CAPABILITY_DENIED, c_comp.tsfg_compartment_verify_tmeta(comp_q, env_cmd_denied.ptr, env_cmd_denied.len));
+
+    const env_bad_entry =
+        \\{"family":"tsfg.tmeta","payload":"{\"ecsSystems\":[{\"name\":\"bad\",\"accesses\":[{\"component\":\"Pos\",\"access\":\"mystery\"}]}]}"}
+    ;
+    try std.testing.expectEqual(rt.TRAP_CAPABILITY_DENIED, c_comp.tsfg_compartment_verify_tmeta(comp_q, env_bad_entry.ptr, env_bad_entry.len));
+
+    const env_v3_obs_denied =
+        \\{"family":"tsfg.tmeta","payload":"{\"ecsV3\":{\"observers\":[{\"component\":\"Health\"}]}}"}
+    ;
+    try std.testing.expectEqual(rt.TRAP_CAPABILITY_DENIED, c_comp.tsfg_compartment_verify_tmeta(comp_q, env_v3_obs_denied.ptr, env_v3_obs_denied.len));
+
+    // 2. Op.host_call trip trampoline blocks execution after trip and rejects direct tripped invoke
+    const CapState = struct {
+        comp_h: ?*anyopaque = null,
+        calls: u32 = 0,
+        fn cb(ctx: *anyopaque, a0: i64, a1: i64) i64 {
+            const st: *@This() = @ptrCast(@alignCast(ctx));
+            st.calls += 1;
+            _ = c_comp.tsfg_compartment_trip(st.comp_h, TRAP_FUEL, "r01-t-fuel");
+            return a0 + a1;
+        }
+    };
+    var cap_st = CapState{};
+    try eng.rt.capabilities.grant(7, "tripCap", &cap_st, &CapState.cb);
+
+    const allowed_cap = [_]?[*:0]const u8{"tripCap"};
+    const cap_pol = c_comp.TsfgCompartmentPolicy{
+        .struct_size = @sizeOf(c_comp.TsfgCompartmentPolicy),
+        .max_heap_bytes = 256 * 1024,
+        .frame_fuel_limit = 5000,
+        .max_call_depth = 16,
+        .allowed_host_fns = &allowed_cap,
+        .allowed_host_fn_count = allowed_cap.len,
+    };
+    const comp_cap = c_comp.tsfg_compartment_create(eng_h, &cap_pol).?;
+    defer c_comp.tsfg_compartment_destroy(comp_cap);
+    cap_st.comp_h = comp_cap;
+
+    var fid_cap: [32]u8 = [_]u8{0} ** 32;
+    fid_cap[0] = 0x61;
+    const bc_cap = try bytecode.encodeModule(alloc, .{
+        .module_id = [_]u8{0x61} ** 32,
+        .abi_hash = [_]u8{0x62} ** 32,
+        .static_schema_hash = [_]u8{0x63} ** 32,
+        .force_v3 = true,
+        .functions = &.{.{
+            .function_id = fid_cap,
+            .param_count = 2,
+            .reg_count = 4,
+            .ops = &.{
+                .{ .op = .fuel, .a = 1 },
+                .{ .op = .host_call, .dst = 2, .a = 0, .b = 1, .imm32 = 7 },
+                .{ .op = .ret, .a = 2 },
+            },
+        }},
+    });
+    defer alloc.free(bc_cap);
+    const mod_cap = c_comp.tsfg_compartment_load_module(comp_cap, bc_cap.ptr, bc_cap.len).?;
+    var cap_out: i32 = 0;
+    try std.testing.expectEqual(TRAP_FUEL, c_comp.tsfg_compartment_call_i32(comp_cap, mod_cap, 0, 3, 4, &cap_out));
+    try std.testing.expectEqual(@as(u32, 1), cap_st.calls);
+    const comp_cap_ptr: *@import("compartment.zig").Compartment = @ptrCast(@alignCast(comp_cap));
+    try std.testing.expectError(error.CapabilityDenied, comp_cap_ptr.rt.?.capabilities.invoke(7, 1, 2));
+    try std.testing.expectEqual(@as(u32, 1), cap_st.calls);
+
+    // 3. Re-entrant destroy inside on_trip_cb + preserve TRAP_CAPABILITY_DENIED (17) + save/restore parent AOT trap state
+    const ReentState = struct {
+        comp_h: ?*anyopaque = null,
+        on_trip_fired: u32 = 0,
+        fn onFault(ud: ?*anyopaque, trap_code: i32, _: [*]const u8, _: usize, _: u32, _: u32) callconv(.c) void {
+            const st: *@This() = @ptrCast(@alignCast(ud.?));
+            st.on_trip_fired += 1;
+            if (trap_code == TRAP_FUEL) {
+                c_comp.tsfg_compartment_destroy(st.comp_h);
+            }
+        }
+        fn clobberAot(e: ?*anyopaque, _: ?*anyopaque, _: ?[*]const TsfgVal, _: u32, out: ?*TsfgVal) callconv(.c) i32 {
+            const eng_ptr: *TsfgEngine = @ptrCast(@alignCast(e.?));
+            eng_ptr.aot.trap_code = TRAP_BOUNDS;
+            eng_ptr.aot.has_exc = true;
+            eng_ptr.aot.exc_val = TsfgVal.fromI32(999);
+            if (out) |o| o.* = TsfgVal.fromI32(77);
+            return 0;
+        }
+    };
+    eng.aot.trap_code = TRAP_NONE;
+    eng.aot.has_exc = false;
+    eng.aot.exc_val = TsfgVal.undef();
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_rt_register_host_fn(eng_h, "clobberAot", &ReentState.clobberAot));
+
+    const allowed_reent = [_]?[*:0]const u8{"clobberAot"};
+    var rs = ReentState{};
+    const reent_pol = c_comp.TsfgCompartmentPolicy{
+        .struct_size = @sizeOf(c_comp.TsfgCompartmentPolicy),
+        .max_heap_bytes = 256 * 1024,
+        .frame_fuel_limit = 2,
+        .max_call_depth = 16,
+        .allowed_host_fns = &allowed_reent,
+        .allowed_host_fn_count = allowed_reent.len,
+        .callback_user_data = &rs,
+        .fault_callback_fn = &ReentState.onFault,
+    };
+    const comp_reent = c_comp.tsfg_compartment_create(eng_h, &reent_pol).?;
+    rs.comp_h = comp_reent;
+
+    const s_clobber = [_]u16{ 'c', 'l', 'o', 'b', 'b', 'e', 'r', 'A', 'o', 't' };
+    var fid_reent: [32]u8 = [_]u8{0} ** 32;
+    fid_reent[0] = 0x64;
+    const bc_reent = try bytecode.encodeModule(alloc, .{
+        .module_id = [_]u8{0x64} ** 32,
+        .abi_hash = [_]u8{0x65} ** 32,
+        .static_schema_hash = [_]u8{0x66} ** 32,
+        .const_pool_str = &.{&s_clobber},
+        .force_v3 = true,
+        .functions = &.{.{
+            .function_id = fid_reent,
+            .param_count = 0,
+            .reg_count = 2,
+            .is_exported = true,
+            .name = "run",
+            .ops = &.{
+                .{ .op = .fuel, .a = 1 },
+                .{ .op = .call_host, .dst = 0, .a = 0, .b = 0, .imm32 = 0 },
+                .{ .op = .fuel, .a = 2 },
+                .{ .op = .fuel, .a = 2 },
+                .{ .op = .ret, .a = 0 },
+            },
+        }},
+    });
+    defer alloc.free(bc_reent);
+    const mod_reent = c_comp.tsfg_compartment_load_module(comp_reent, bc_reent.ptr, bc_reent.len).?;
+    var reent_out: TsfgVal = TsfgVal.undef();
+    try std.testing.expectEqual(TRAP_FUEL, c_comp.tsfg_compartment_call(comp_reent, mod_reent, "run", null, 0, &reent_out));
+    try std.testing.expectEqual(@as(u32, 1), rs.on_trip_fired);
+    try std.testing.expectEqual(TRAP_NONE, eng.aot.trap_code);
+    try std.testing.expect(!eng.aot.has_exc);
+    // Destroyed compartment was unregistered immediately from parent engine.
+    try std.testing.expectEqual(@as(usize, 2), eng.compartments.items.len);
+
+    // 4. Mid-call dynamic capability denial preserves TRAP_CAPABILITY_DENIED (17), not TRAP_INVALID_HANDLE (13)
+    const comp_dyn = c_comp.tsfg_compartment_create(eng_h, &cap_pol).?;
+    defer c_comp.tsfg_compartment_destroy(comp_dyn);
+    const s_denied = [_]u16{ 'd', 'e', 'n', 'i', 'e', 'd', 'F', 'n' };
+    var fid_dyn: [32]u8 = [_]u8{0} ** 32;
+    fid_dyn[0] = 0x67;
+    const bc_dyn = try bytecode.encodeModule(alloc, .{
+        .module_id = [_]u8{0x67} ** 32,
+        .abi_hash = [_]u8{0x68} ** 32,
+        .static_schema_hash = [_]u8{0x69} ** 32,
+        .const_pool_str = &.{&s_denied},
+        .force_v3 = true,
+        .functions = &.{.{
+            .function_id = fid_dyn,
+            .param_count = 0,
+            .reg_count = 2,
+            .is_exported = true,
+            .name = "run",
+            .ops = &.{
+                .{ .op = .fuel, .a = 1 },
+                .{ .op = .call_host, .dst = 0, .a = 0, .b = 0, .imm32 = 0 },
+                .{ .op = .ret, .a = 0 },
+            },
+        }},
+    });
+    defer alloc.free(bc_dyn);
+    // Note: load_module statically verifies call_host allow-list, so test finishVmCall preservation
+    // directly when a host function trips with TRAP_CAPABILITY_DENIED mid-call.
+    const DenyMidCall = struct {
+        comp_h: ?*anyopaque = null,
+        fn denyNow(_: ?*anyopaque, _: ?*anyopaque, _: ?[*]const TsfgVal, _: u32, _: ?*TsfgVal) callconv(.c) i32 {
+            return rt.TRAP_CAPABILITY_DENIED;
+        }
+    };
+    _ = DenyMidCall{};
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_rt_register_host_fn(eng_h, "denyNow", &DenyMidCall.denyNow));
+    const allowed_deny = [_]?[*:0]const u8{"denyNow"};
+    const deny_pol = c_comp.TsfgCompartmentPolicy{
+        .struct_size = @sizeOf(c_comp.TsfgCompartmentPolicy),
+        .max_heap_bytes = 256 * 1024,
+        .frame_fuel_limit = 5000,
+        .max_call_depth = 16,
+        .allowed_host_fns = &allowed_deny,
+        .allowed_host_fn_count = allowed_deny.len,
+    };
+    const comp_deny = c_comp.tsfg_compartment_create(eng_h, &deny_pol).?;
+    defer c_comp.tsfg_compartment_destroy(comp_deny);
+    const s_deny = [_]u16{ 'd', 'e', 'n', 'y', 'N', 'o', 'w' };
+    var fid_d2: [32]u8 = [_]u8{0} ** 32;
+    fid_d2[0] = 0x6A;
+    const bc_d2 = try bytecode.encodeModule(alloc, .{
+        .module_id = [_]u8{0x6A} ** 32,
+        .abi_hash = [_]u8{0x6B} ** 32,
+        .static_schema_hash = [_]u8{0x6C} ** 32,
+        .const_pool_str = &.{&s_deny},
+        .force_v3 = true,
+        .functions = &.{.{
+            .function_id = fid_d2,
+            .param_count = 0,
+            .reg_count = 2,
+            .is_exported = true,
+            .name = "run",
+            .ops = &.{
+                .{ .op = .fuel, .a = 1 },
+                .{ .op = .call_host, .dst = 0, .a = 0, .b = 0, .imm32 = 0 },
+                .{ .op = .ret, .a = 0 },
+            },
+        }},
+    });
+    defer alloc.free(bc_d2);
+    const mod_deny = c_comp.tsfg_compartment_load_module(comp_deny, bc_d2.ptr, bc_d2.len).?;
+    var deny_out: TsfgVal = TsfgVal.undef();
+    try std.testing.expectEqual(rt.TRAP_CAPABILITY_DENIED, c_comp.tsfg_compartment_call(comp_deny, mod_deny, "run", null, 0, &deny_out));
+    try std.testing.expect(c_comp.tsfg_compartment_load_module(comp_dyn, bc_dyn.ptr, bc_dyn.len) == null);
+}

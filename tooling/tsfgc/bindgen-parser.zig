@@ -330,8 +330,8 @@ const Parser = struct {
             }
             _ = self.advance();
 
-            // Literal discriminant field: e.g. `kind: "circle"` or `kind: 1`
-            if (allow_disc_lit and (self.peek().kind == .string or (self.peek().kind == .number and isIdent(fname, "kind")))) {
+            // Literal discriminant field: e.g. `kind: "circle"` or `tag: 1`
+            if (allow_disc_lit and (self.peek().kind == .string or self.peek().kind == .number)) {
                 const ltok = self.advance();
                 const lit_text = if (ltok.kind == .string) stripQuotes(ltok.text) else ltok.text;
                 if (self.peek().kind == .eq) {
@@ -837,31 +837,36 @@ const Parser = struct {
             exports.deinit(self.allocator);
         }
 
-        // Pre-pass 1: collect flat structs, type aliases, and `@value`/`@component` classes.
-        try self.collectStructsAndClasses(2);
+        // Pre-pass fixed-point: collect structs/classes and unboxed `@value` tagged unions
+        // to arbitrary nesting depth (e.g. union -> struct -> union -> struct).
+        var round: usize = 0;
+        while (round < 8) : (round += 1) {
+            const prev_structs = self.known_structs.items.len;
+            const prev_unions = self.known_unions.items.len;
 
-        // Pre-pass 2: collect unboxed `@value` tagged unions (`type U = A | B` or inline discriminated literals).
-        self.pos = 0;
-        while (self.peek().kind != .eof) {
-            _ = self.consumeDecorators();
-            const tok = self.peek();
-            if (tok.kind == .eof) break;
-            if (tok.kind == .lbrace) {
-                self.skipBalanced(.lbrace, .rbrace);
-                continue;
-            }
-            if (isIdent(tok, "type") and !self.precededByDotOrImport() and self.peekAt(1).kind == .ident and self.peekAt(2).kind == .eq) {
-                _ = self.advance();
-                if (try self.parseTaggedUnionAlias()) |ud| {
-                    try self.known_unions.append(self.allocator, ud);
+            try self.collectStructsAndClasses(1);
+
+            self.pos = 0;
+            while (self.peek().kind != .eof) {
+                _ = self.consumeDecorators();
+                const tok = self.peek();
+                if (tok.kind == .eof) break;
+                if (tok.kind == .lbrace) {
+                    self.skipBalanced(.lbrace, .rbrace);
                     continue;
                 }
+                if (isIdent(tok, "type") and !self.precededByDotOrImport() and self.peekAt(1).kind == .ident and self.peekAt(2).kind == .eq) {
+                    _ = self.advance();
+                    if (try self.parseTaggedUnionAlias()) |ud| {
+                        try self.known_unions.append(self.allocator, ud);
+                        continue;
+                    }
+                }
+                _ = self.advance();
             }
-            _ = self.advance();
-        }
 
-        // Pre-pass 3: collect structs/classes that reference tagged unions declared in pass 2.
-        try self.collectStructsAndClasses(1);
+            if (self.known_structs.items.len == prev_structs and self.known_unions.items.len == prev_unions) break;
+        }
 
         // Main pass: constants, enums, declare functions, and exported functions.
         self.pos = 0;

@@ -601,7 +601,7 @@ pub fn encodeDynamicColumnDelta(
     row_count: usize,
 ) NetCodecError!usize {
     if (baseline_col.field_specs.len != specs.len or current_col.field_specs.len != specs.len) return error.FieldMismatch;
-    if (row_count > std.math.maxInt(u16)) return error.RowCountMismatch;
+    if (row_count > storage.CHUNK_CAP) return error.RowCountMismatch;
     const base_row = writer.allocator.alloc(NetValue, specs.len) catch return error.OutOfMemory;
     defer writer.allocator.free(base_row);
     const cur_row = writer.allocator.alloc(NetValue, specs.len) catch return error.OutOfMemory;
@@ -645,6 +645,7 @@ pub fn decodeDynamicColumnDelta(
     row_count: usize,
 ) NetCodecError!usize {
     if (dst_col.field_specs.len != specs.len) return error.FieldMismatch;
+    if (row_count > storage.CHUNK_CAP) return error.RowCountMismatch;
     const encoded_rows: usize = @intCast(try reader.readBits(16));
     if (encoded_rows != row_count) return error.RowCountMismatch;
     const any_dirty = try reader.readBit();
@@ -891,4 +892,8 @@ test "net-delta-codec DynamicColumn round-trip keeps SoA and AoS synced" {
     try std.testing.expectEqual(@as(u32, 42), try base_world.getFieldU32(eb0, cid_b, 2));
     try std.testing.expectEqual(@as(u32, 77), try base_world.getFieldU32(eb1, cid_b, 2));
     try std.testing.expectEqual(@as(usize, 0), @import("command-buffer.zig").countSoaPackedMismatches(&base_world));
+
+    try std.testing.expectError(error.RowCountMismatch, encodeDynamicColumnDelta(&w, &net_specs, base_col, cur_col, storage.CHUNK_CAP + 1));
+    var r_oob = BitReader.init(&.{ 0, 0, 0 });
+    try std.testing.expectError(error.RowCountMismatch, decodeDynamicColumnDelta(allocator, &r_oob, &net_specs, base_col, storage.CHUNK_CAP + 1));
 }
