@@ -28,6 +28,7 @@ docs/plans/
 | 专项 | 周期 | 当前阶段 | 入口 |
 | :--- | :--- | :--- | :--- |
 | tsfg `v1.0.0` 生产化收口与零拷贝 FFI（P2 + P3） | 2026-12 | Linux x64 全量验收与 Review & Fix 已同步 `origin/dev`（待异构补验归档） | [plan.md](active/2026-12-v1-p2-p3-roadmap/plan.md) / [progress.md](active/2026-12-v1-p2-p3-roadmap/progress.md) |
+| `tsfg-vm` 下一代性能优化专项（V5–V7 / Phases 1–6） | 2026-12 | 立项完成，待启动 Phase 1（`preserve_none` + L1i 冷尾剥离，基线 `V4-Zig0171`） | [plan.md](active/2026-12-vm-nextgen-v5-v7/plan.md) / [progress.md](active/2026-12-vm-nextgen-v5-v7/progress.md) |
 
 ## 已归档专项（Archive）
 
