@@ -476,28 +476,35 @@ bool collectAndVerifyValueTypes(const HirProgram &prog,
   return diags.size() == initialDiags;
 }
 
+const FixedArrayLayoutMeta *findFieldFixedArray(llvm::StringRef ownerTypeId,
+                                                llvm::StringRef fieldName,
+                                                llvm::StringRef fieldType,
+                                                const ValueTypesModuleInfo &info) {
+  std::string key = ownerTypeId.str() + "." + fieldName.str();
+  auto fit = info.fieldFixedArrays.find(key);
+  if (fit != info.fieldFixedArrays.end()) return &fit->second;
+  auto ait = info.fixedArrays.find(stripNullish(fieldType));
+  if (ait != info.fixedArrays.end()) return &ait->second;
+  return nullptr;
+}
+
 void enrichFieldJsonWithValueTypes(llvm::json::Object &fieldObj,
                                    llvm::StringRef ownerTypeId,
                                    llvm::StringRef fieldName,
                                    llvm::StringRef fieldType,
                                    const ValueTypesModuleInfo &info) {
-  std::string key = ownerTypeId.str() + "." + fieldName.str();
-  const FixedArrayLayoutMeta *found = nullptr;
-  auto fit = info.fieldFixedArrays.find(key);
-  if (fit != info.fieldFixedArrays.end()) {
-    found = &fit->second;
-  } else {
-    auto ait = info.fixedArrays.find(stripNullish(fieldType));
-    if (ait != info.fixedArrays.end()) found = &ait->second;
-  }
+  const FixedArrayLayoutMeta *found = findFieldFixedArray(ownerTypeId, fieldName, fieldType, info);
   if (!found) return;
   const auto &m = *found;
+  const uint32_t effAlign = std::min<uint32_t>(std::max<uint32_t>(m.alignBytes, 1u), 16u);
+  fieldObj["type"] = "fixed_blob";
+  fieldObj["hirType"] = m.typeStr;
   fieldObj["kind"] = "fixed_array";
   fieldObj["elementType"] = m.elementType;
   fieldObj["count"] = static_cast<int64_t>(m.count);
   fieldObj["leafCount"] = static_cast<int64_t>(m.leafCount);
   fieldObj["byteSize"] = static_cast<int64_t>(m.byteSize);
-  fieldObj["alignBytes"] = static_cast<int64_t>(m.alignBytes);
+  fieldObj["alignBytes"] = static_cast<int64_t>(effAlign);
   fieldObj["soaRowStride"] = static_cast<int64_t>(m.soaRowStride);
   fieldObj["storageKind"] = m.isFixedBlob ? "fixed_blob" : "soa_scalars";
   if (m.isFixedBlob) {

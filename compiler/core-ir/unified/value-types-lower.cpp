@@ -455,11 +455,120 @@ struct ValueTypesRewriter {
     return mkVtCall(fnId, "__tu_from_" + u->synthTypeName, u->synthTypeId, std::move(args), sp);
   }
 
+  std::string ensureFaAllocHelper(const std::string &origElemTy, uint32_t n, const HirSpan &sp) {
+    std::string loweredElem = rewriteTypeStrForLower(origElemTy, info);
+    std::string arrTy = "Array<" + loweredElem + ">";
+    std::string key = sanitizeVtId(origElemTy) + "_" + std::to_string(n);
+    std::string fnId = "vt_fa_alloc:" + key;
+    if (!createdHelpers.insert(fnId).second) return fnId;
+
+    HirFunction hf;
+    hf.id = fnId;
+    hf.name = "__fa_alloc_" + key;
+    hf.kind = "function";
+    hf.returnType = arrTy;
+    hf.span = sp;
+
+    auto emptyArr = std::make_unique<HirExpr>();
+    emptyArr->kind = "array_lit";
+    emptyArr->type = arrTy;
+    emptyArr->span = sp;
+    HirStmt va;
+    va.kind = "var";
+    va.name = "a";
+    va.type = arrTy;
+    va.mutableVar = true;
+    va.expr = std::move(emptyArr);
+    va.span = sp;
+    hf.body.push_back(std::move(va));
+
+    HirStmt vi;
+    vi.kind = "var";
+    vi.name = "i";
+    vi.type = "i32";
+    vi.mutableVar = true;
+    vi.expr = mkVtInt("i32", 0, sp);
+    vi.span = sp;
+    hf.body.push_back(std::move(vi));
+
+    HirStmt loop;
+    loop.kind = "while";
+    loop.span = sp;
+    loop.cond = mkVtBin("<", "bool", mkVtLocal("i", "i32", sp), mkVtInt("i32", n, sp), sp);
+    auto push = std::make_unique<HirExpr>();
+    push->kind = "arr_op";
+    push->op = "push";
+    push->type = "u32";
+    push->receiver = mkVtLocal("a", arrTy, sp);
+    push->args.push_back(makeVtZeroValueExpr(origElemTy, sp));
+    push->span = sp;
+    HirStmt ps;
+    ps.kind = "expr";
+    ps.expr = std::move(push);
+    ps.span = sp;
+    loop.body.push_back(std::move(ps));
+    auto inc = std::make_unique<HirExpr>();
+    inc->kind = "assign";
+    inc->op = "=";
+    inc->type = "i32";
+    inc->left = mkVtLocal("i", "i32", sp);
+    inc->right = mkVtBin("+", "i32", mkVtLocal("i", "i32", sp), mkVtInt("i32", 1, sp), sp);
+    inc->span = sp;
+    HirStmt is;
+    is.kind = "expr";
+    is.expr = std::move(inc);
+    is.span = sp;
+    loop.body.push_back(std::move(is));
+    hf.body.push_back(std::move(loop));
+    hf.body.push_back(mkVtReturn(mkVtLocal("a", arrTy, sp), sp));
+    helpers.push_back(std::move(hf));
+    return fnId;
+  }
+
+  std::unique_ptr<HirExpr> makeFaZeroInitExpr(const std::string &origElemTy, uint32_t n,
+                                              const HirSpan &sp) {
+    std::string loweredElem = rewriteTypeStrForLower(origElemTy, info);
+    std::string arrTy = "Array<" + loweredElem + ">";
+    if (n <= 32u) {
+      auto lit = std::make_unique<HirExpr>();
+      lit->kind = "array_lit";
+      lit->type = arrTy;
+      lit->span = sp;
+      lit->args.reserve(n);
+      for (uint32_t i = 0; i < n; ++i) lit->args.push_back(makeVtZeroValueExpr(origElemTy, sp));
+      return lit;
+    }
+    std::string fnId = ensureFaAllocHelper(origElemTy, n, sp);
+    return mkVtCall(fnId, "__fa_alloc_" + sanitizeVtId(origElemTy) + "_" + std::to_string(n), arrTy,
+                    {}, sp);
+  }
+
+  std::unique_ptr<HirExpr> makeVtZeroValueExpr(llvm::StringRef rawType, const HirSpan &sp) {
+    std::string s = stripNullish(rawType);
+    std::string elem;
+    uint32_t n = 0;
+    if (parseFixedArrayType(s, elem, n)) return makeFaZeroInitExpr(elem, n, sp);
+    if (const HirTypeDecl *td = prog.findType(s)) {
+      if (td->kind == "value" || td->kind == "component") {
+        auto obj = std::make_unique<HirExpr>();
+        obj->kind = "object_lit";
+        obj->type = td->id;
+        obj->span = sp;
+        for (const auto &f : td->fields) {
+          if (!f.isStatic) obj->props.push_back({f.name, makeVtZeroValueExpr(f.type, sp), false});
+        }
+        return obj;
+      }
+    }
+    return mkVtDefault(s, sp);
+  }
+
   void rewriteExpr(std::unique_ptr<HirExpr> &e, const std::string &expectedOrigType = "") {
     if (!e) return;
     const HirSpan sp = e->span;
 
-    if (e->kind == "prop_get" && e->name == "length" && e->receiver) {
+    if (((e->kind == "prop_get" && e->name == "length") ||
+         (e->kind == "arr_op" && e->op == "length")) && e->receiver) {
       std::string elem; uint32_t n = 0;
       if (parseFixedArrayType(stripNullish(e->receiver->type), elem, n)) {
         e = mkVtU32(n, sp);
@@ -609,6 +718,25 @@ struct ValueTypesRewriter {
       }
     }
 
+    if (e->kind == "object_lit") {
+      std::string origObjTy = stripNullish(e->type);
+      for (auto &p : e->props) rewriteExpr(p.value);
+      if (const HirTypeDecl *td = prog.findType(origObjTy)) {
+        std::set<std::string> present;
+        for (const auto &p : e->props) present.insert(p.key);
+        for (const auto &f : td->fields) {
+          if (f.isStatic || present.count(f.name)) continue;
+          std::string elem; uint32_t n = 0;
+          if (parseFixedArrayType(stripNullish(f.type), elem, n)) {
+            e->props.push_back({f.name, makeFaZeroInitExpr(elem, n, sp), false});
+          }
+        }
+      }
+      e->type = rewriteTypeStrForLower(e->type, info);
+      e->ownerType = rewriteTypeStrForLower(e->ownerType, info);
+      return;
+    }
+
     if (e->kind == "assign" && e->left && e->right) {
       std::string lt = e->left->type;
       rewriteExpr(e->left);
@@ -641,6 +769,11 @@ struct ValueTypesRewriter {
         if (s.expr) {
           rewriteExpr(s.expr, origTy);
           s.expr = coerceToUnionIfNeeded(std::move(s.expr), origTy, s.span);
+        } else {
+          std::string elem; uint32_t n = 0;
+          if (parseFixedArrayType(stripNullish(origTy), elem, n)) {
+            s.expr = makeFaZeroInitExpr(elem, n, s.span);
+          }
         }
         s.type = rewriteTypeStrForLower(s.type, info);
         continue;
@@ -766,6 +899,58 @@ bool lowerValueTypesInProgram(HirProgram &prog,
       if (!p.name.empty()) rw.varOrigTypes[p.name] = p.type;
     }
     rw.rewriteStmts(fn.body, origRetTypes[fi]);
+  }
+
+  // Synthesize pre-sized zero-initialized backing arrays for every FixedArray<T, N> field
+  // inside class/@component/@value constructors (runs after any leading `super_ctor`).
+  for (const auto &td : prog.types) {
+    std::vector<const HirField *> faFields;
+    for (const auto &f : td.fields) {
+      if (f.isStatic) continue;
+      std::string elem; uint32_t n = 0;
+      if (parseFixedArrayType(stripNullish(f.type), elem, n)) faFields.push_back(&f);
+    }
+    if (faFields.empty()) continue;
+    for (auto &fn : prog.functions) {
+      if (fn.kind != "constructor") continue;
+      const bool matches = (!td.constructorId.empty() && fn.id == td.constructorId) ||
+                           (!td.id.empty() && fn.ownerClass == td.id);
+      if (!matches) continue;
+      size_t insertPos = 0;
+      if (!fn.body.empty() && fn.body[0].kind == "expr" && fn.body[0].expr &&
+          fn.body[0].expr->kind == "super_ctor") {
+        insertPos = 1;
+      }
+      std::vector<HirStmt> inits;
+      inits.reserve(faFields.size());
+      for (const HirField *f : faFields) {
+        std::string elem; uint32_t n = 0;
+        parseFixedArrayType(stripNullish(f->type), elem, n);
+        std::string arrTy = "Array<" + rewriteTypeStrForLower(elem, info) + ">";
+        auto selfRef = std::make_unique<HirExpr>();
+        selfRef->kind = "this";
+        selfRef->type = td.id;
+        selfRef->span = fn.span;
+        auto pset = std::make_unique<HirExpr>();
+        pset->kind = "prop_set";
+        pset->op = "=";
+        pset->ownerType = td.id;
+        pset->name = f->name;
+        pset->fieldIndex = f->index;
+        pset->type = arrTy;
+        pset->receiver = std::move(selfRef);
+        pset->right = rw.makeFaZeroInitExpr(elem, n, fn.span);
+        pset->span = fn.span;
+        HirStmt st;
+        st.kind = "expr";
+        st.expr = std::move(pset);
+        st.span = fn.span;
+        inits.push_back(std::move(st));
+      }
+      fn.body.insert(fn.body.begin() + static_cast<ptrdiff_t>(insertPos),
+                     std::make_move_iterator(inits.begin()),
+                     std::make_move_iterator(inits.end()));
+    }
   }
 
   for (auto &td : prog.types) {

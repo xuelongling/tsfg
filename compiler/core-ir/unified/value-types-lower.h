@@ -103,6 +103,12 @@ bool parseFixedArrayRaw(llvm::StringRef t, std::string &elemOut, int64_t &lenOut
 bool computeValueTypeMetrics(llvm::StringRef rawType, const HirProgram &prog,
                              uint32_t &byteSizeOut, uint32_t &alignOut, uint32_t &leafCountOut);
 
+// Lookup FixedArray/fixed_blob layout metadata for a type field (survives HIR rewrite to Array<T>).
+const FixedArrayLayoutMeta *findFieldFixedArray(llvm::StringRef ownerTypeId,
+                                                llvm::StringRef fieldName,
+                                                llvm::StringRef fieldType,
+                                                const ValueTypesModuleInfo &info);
+
 // Enrich a `.tmeta` field object with `fixed_array`/`fixed_blob` descriptors if applicable.
 void enrichFieldJsonWithValueTypes(llvm::json::Object &fieldObj,
                                    llvm::StringRef ownerTypeId,
