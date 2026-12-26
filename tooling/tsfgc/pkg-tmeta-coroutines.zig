@@ -37,6 +37,26 @@ pub const CoroReloadTier = enum {
     tier3_incompatible,
 };
 
+pub const CoroReloadFallback = enum {
+    reset_modified,
+    trap,
+    cancel,
+};
+
+pub fn parseCoroReloadFallback(raw: []const u8) ?CoroReloadFallback {
+    if (std.mem.eql(u8, raw, "reset_modified")) return .reset_modified;
+    if (std.mem.eql(u8, raw, "trap")) return .trap;
+    if (std.mem.eql(u8, raw, "cancel")) return .cancel;
+    return null;
+}
+
+/// Parse optional `"coroReloadFallback"` from a `tsfg.project.json` object (default: `.reset_modified`).
+pub fn parseManifestCoroReloadFallback(mf: std.json.ObjectMap) !CoroReloadFallback {
+    const v = mf.get("coroReloadFallback") orelse return .reset_modified;
+    if (v != .string or v.string.len == 0) return error.InvalidCoroReloadFallback;
+    return parseCoroReloadFallback(v.string) orelse error.InvalidCoroReloadFallback;
+}
+
 pub const CoroStateRemap = struct {
     old_state_id: u16,
     new_state_id: u16,
@@ -491,4 +511,14 @@ test "pkg-tmeta-coroutines extracts, validates, serializes JCS, and classifies T
     ;
     const pres = try std.json.parseFromSlice(std.json.Value, a, bad_res, .{});
     try std.testing.expectError(error.InvalidTmetaCoroutine, extractCoroutinesAlloc(a, pres.value.object));
+
+    // Manifest `coroReloadFallback` defaults to reset_modified and parses trap/cancel strictly
+    const mf_def = try std.json.parseFromSlice(std.json.Value, a, "{}", .{});
+    try std.testing.expectEqual(CoroReloadFallback.reset_modified, try parseManifestCoroReloadFallback(mf_def.value.object));
+    const mf_trap = try std.json.parseFromSlice(std.json.Value, a, "{\"coroReloadFallback\":\"trap\"}", .{});
+    try std.testing.expectEqual(CoroReloadFallback.trap, try parseManifestCoroReloadFallback(mf_trap.value.object));
+    const mf_cancel = try std.json.parseFromSlice(std.json.Value, a, "{\"coroReloadFallback\":\"cancel\"}", .{});
+    try std.testing.expectEqual(CoroReloadFallback.cancel, try parseManifestCoroReloadFallback(mf_cancel.value.object));
+    const mf_bad = try std.json.parseFromSlice(std.json.Value, a, "{\"coroReloadFallback\":\"explode\"}", .{});
+    try std.testing.expectError(error.InvalidCoroReloadFallback, parseManifestCoroReloadFallback(mf_bad.value.object));
 }

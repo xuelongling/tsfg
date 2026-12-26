@@ -12,6 +12,7 @@ pub const isa_dispatch = @import("ecs/isa-dispatch.zig");
 pub const query_filters = @import("ecs/query-filters.zig");
 pub const command_buffer = @import("ecs/command-buffer.zig");
 pub const query_engine = @import("ecs/query-engine.zig");
+pub const coro_scheduler = @import("ecs/coro-scheduler.zig");
 
 // Core types & legacy fixed-schema ECS world
 pub const EcsError = legacy_world.EcsError;
@@ -106,8 +107,27 @@ pub const selectIsaForEnv = isa_dispatch.selectIsaForEnv;
 pub const resolveKernelSymbol = isa_dispatch.resolveKernelSymbol;
 pub const resolveKernelSymbolForIsa = isa_dispatch.resolveKernelSymbolForIsa;
 
+// Frame-driven stackless coroutine ABI & SoA/AoS ECS batch scheduler
+pub const CORO_STATE_CREATED = coro_scheduler.STATE_CREATED;
+pub const CORO_MAX_SUSPEND_STATE = coro_scheduler.MAX_SUSPEND_STATE;
+pub const CORO_STATE_RUNNING = coro_scheduler.STATE_RUNNING;
+pub const CORO_STATE_CANCELLED = coro_scheduler.STATE_CANCELLED;
+pub const CORO_STATE_COMPLETED = coro_scheduler.STATE_COMPLETED;
+pub const CORO_STATE_DONE = coro_scheduler.STATE_DONE;
+pub const CORO_STATE_FAULTED = coro_scheduler.STATE_FAULTED;
+pub const CoroWaitKind = coro_scheduler.WaitKind;
+pub const YieldWait = coro_scheduler.YieldWait;
+pub const CoroFrameHeader = coro_scheduler.CoroFrameHeader;
+pub const CoroFrameLayout = coro_scheduler.CoroFrameLayout;
+pub const CoroSignalEvent = coro_scheduler.SignalEvent;
+pub const CoroBatch = coro_scheduler.CoroBatch;
+pub const prefilterCoroReadyRows = coro_scheduler.prefilterReadyRows;
+pub const prefilterCoroDynamicChunk = coro_scheduler.prefilterDynamicChunk;
+pub const syncCoroDynamicChunkDirtyRows = coro_scheduler.syncDynamicChunkDirtyRows;
+
 test {
     _ = @import("ecs/isa-dispatch.zig");
+    _ = @import("ecs/coro-scheduler.zig");
     _ = @import("ecs/tests.zig");
     _ = @import("ecs/tests-e5.zig");
 }
