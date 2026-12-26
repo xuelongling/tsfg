@@ -2,6 +2,9 @@
 #include "unified-pipeline.h"
 #include "c-abi/aot-entry-emit.h"
 #include "unified/aot/aot-loop-simd.h"
+#include "unified/coro-liveness.h"
+#include "unified/coro-lower.h"
+#include "unified/coro-verify.h"
 #include "unified/hir-opt-sroa.h"
 #include "unified-bytecode.h"
 #include "unified-hir.h"
@@ -448,8 +451,31 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
     return 3;
   }
 
-  // 2b. Run Tier-4 Core-IR Mid-End `HirValueSroaAndFlatArrayPass` on non-SPIRV/ABI modes.
-  if (emitMode != "abi" && emitMode != "spirv") {
+  // 2a. Stackless coroutine verification & unified 5-step lowering (only when module uses coroutines).
+  CoroModuleInfo coroInfo;
+  const bool hasCoros = programHasCoroutines(prog);
+  if (hasCoros) {
+    if (!verifyCoroutines(prog, effects, verifyDiags)) {
+      for (const auto &d : verifyDiags) {
+        llvm::errs() << "[" << d.code << "] " << d.message;
+        if (!d.span.file.empty()) {
+          llvm::errs() << " (" << d.span.file << ":" << d.span.startLine << ":" << d.span.startCol << ")";
+        }
+        llvm::errs() << '\n';
+      }
+      return 3;
+    }
+    if (emitMode != "abi" && emitMode != "spirv") {
+      std::string coroErr;
+      if (!lowerCoroutinesInProgram(prog, effects, coroInfo, coroErr)) {
+        llvm::errs() << coroErr << '\n';
+        return 3;
+      }
+    }
+  }
+
+  // 2b. Run Tier-4 Core-IR Mid-End `HirValueSroaAndFlatArrayPass` on non-SPIRV/ABI non-coro modes.
+  if (emitMode != "abi" && emitMode != "spirv" && coroInfo.empty()) {
     HirSroaOptOptions sroaOpts;
     sroaOpts.allowClassMethodInlining = (!useHotCalls && optLevel >= 2);
     sroaOpts.allowGlobalLoopHoisting = true;
@@ -481,6 +507,7 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
     bcOpts.moduleIdOverride = moduleIdOverride;
     bcOpts.abiHashOverride = abiHashOverride;
     bcOpts.staticSchemaHashOverride = staticSchemaHashOverride;
+    bcOpts.coroInfo = coroInfo.empty() ? nullptr : &coroInfo;
 
     BytecodeEmitResult bcRes;
     std::string bcErr;
@@ -563,6 +590,7 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
       bcOpts.moduleIdOverride = moduleIdOverride;
       bcOpts.abiHashOverride = abiHashOverride;
       bcOpts.staticSchemaHashOverride = staticSchemaHashOverride;
+    bcOpts.coroInfo = coroInfo.empty() ? nullptr : &coroInfo;
       BytecodeEmitResult bcRes;
       std::string bcErr;
       if (!emitUnifiedBytecode(prog, effects, bcOpts, bcRes, bcErr)) {
@@ -616,6 +644,7 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
       bcOpts.moduleIdOverride = moduleIdOverride;
       bcOpts.abiHashOverride = abiHashOverride;
       bcOpts.staticSchemaHashOverride = staticSchemaHashOverride;
+    bcOpts.coroInfo = coroInfo.empty() ? nullptr : &coroInfo;
       BytecodeEmitResult bcRes;
       std::string bcErr;
       if (!emitUnifiedBytecode(prog, effects, bcOpts, bcRes, bcErr)) {
@@ -628,6 +657,7 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
   aotOpts.emitOnlyFnIds = emitOnlyFnIds;
   aotOpts.vmTierPackagePrefixes = vmTierPackagePrefixes;
   aotOpts.vmTierConcreteFns = vmTierConcreteFns;
+  aotOpts.coroInfo = coroInfo.empty() ? nullptr : &coroInfo;
 
   AotEmitResult aotRes;
   std::string aotErr;

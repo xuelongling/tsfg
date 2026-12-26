@@ -191,7 +191,7 @@ std::vector<std::string> FnLowerer::takeLoopLabels(const std::string &ownLabel) 
 }
 
 void FnLowerer::lowerStmt(const HirStmt &s) {
-  if (isTerminated()) return;
+  if (isTerminated() && s.kind != "coro_label") return;
   setCurrentDebugLoc(s.span);
   if (s.kind != "labeled" && !isLoopStmtKind(s.kind)) {
     pendingContinueLabels.clear();
@@ -693,6 +693,68 @@ void FnLowerer::lowerStmt(const HirStmt &s) {
     mb.b.setInsertionPointToStart(afterBlk);
     return;
   }
+  if (s.kind == "coro_label") {
+    mlir::Block *lblBlk = getOrCreateCoroBlock(s.label);
+    if (!isTerminated()) mlir::cf::BranchOp::create(mb.b, loc(), lblBlk);
+    mb.b.setInsertionPointToStart(lblBlk);
+    return;
+  }
+  if (s.kind == "coro_goto") {
+    mlir::cf::BranchOp::create(mb.b, loc(), getOrCreateCoroBlock(s.label));
+    return;
+  }
+  if (s.kind == "coro_cond_br") {
+    mlir::Value cond = toCondI1(lowerExpr(s.cond.get()));
+    if (!isTerminated()) {
+      mlir::cf::CondBranchOp::create(mb.b, loc(), cond,
+                                     getOrCreateCoroBlock(s.label),
+                                     getOrCreateCoroBlock(s.name));
+    }
+    return;
+  }
+  if (s.kind == "coro_trap") {
+    emitSetTrap(s.envSlot > 0 ? s.envSlot : RT_TRAP_INVALID_HANDLE);
+    return;
+  }
+  if (s.kind == "coro_env_load") {
+    BoxedVal envV = lowerExpr(s.expr.get());
+    if (ownEnvLocal.payPtr && !isTerminated()) {
+      storeSlot(ownEnvLocal, {mb.cI16(TAG_REF), envV.pay});
+    }
+    return;
+  }
+  if (s.kind == "coro_clone_env") {
+    emitCloneOwnEnv();
+    return;
+  }
+  if (s.kind == "coro_dispatch") {
+    BoxedVal discV = lowerExpr(s.expr.get());
+    if (isTerminated()) return;
+    mlir::Value disc32 = mb.payToI32(discV.pay);
+    auto *afterBlk = createBlock();
+    llvm::SmallVector<int32_t, 16> caseVals;
+    llvm::SmallVector<mlir::Block *, 16> caseBlocks;
+    llvm::SmallVector<mlir::ValueRange, 16> caseOperands;
+    for (const auto &c : s.cases) {
+      if (!c.test) continue;
+      caseVals.push_back(static_cast<int32_t>(parseInt64Val(c.test->intVal)));
+      caseBlocks.push_back(createBlock());
+      caseOperands.push_back({});
+    }
+    mlir::cf::SwitchOp::create(mb.b, loc(), disc32, afterBlk, mlir::ValueRange{},
+                               caseVals, caseBlocks, caseOperands);
+    size_t bi = 0;
+    for (const auto &c : s.cases) {
+      if (!c.test) continue;
+      mb.b.setInsertionPointToStart(caseBlocks[bi++]);
+      pushScope();
+      FnLowerer::lowerStmts(c.body);
+      popScope();
+      if (!isTerminated()) mlir::cf::BranchOp::create(mb.b, loc(), afterBlk);
+    }
+    mb.b.setInsertionPointToStart(afterBlk);
+    return;
+  }
   mb.error = "[unified-mlir-unsupported-stmt] unknown HIR stmt kind '" + s.kind + "'";
 }
 
@@ -947,7 +1009,10 @@ void FnLowerer::lowerStmts(const std::vector<HirStmt> &stmts) {
     }
 
     FnLowerer::lowerStmt(s);
-    if (isTerminated()) break;
+    if (isTerminated()) {
+      while (i + 1 < stmts.size() && stmts[i + 1].kind != "coro_label") ++i;
+      if (i + 1 >= stmts.size()) break;
+    }
 
     // (c) Scope-level `{dataPtr, len32}` binding for `const sp = arena.allocSpan<T>(...)`
     //     when NO subsequent statement in `stmts` can allocate/grow/rewind the scratch arena!
@@ -1241,7 +1306,7 @@ bool FnLowerer::build() {
 
   emitFuelCheck(1);
 
-  if (fn.needsEnv) {
+  if (fn.needsEnv && fn.id.rfind("coro_step:", 0) != 0) {
     uint32_t nSlots = static_cast<uint32_t>(std::max<size_t>(fn.ownEnvSlots.size(), 1));
     auto parentEnv = loadEnvArgPtr();
     auto envObj = mb.callRet("tsfg_rt_alloc_env", mb.ptrTy,

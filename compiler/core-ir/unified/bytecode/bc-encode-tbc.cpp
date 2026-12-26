@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "bc-builder.h"
+#include "coro-liveness.h"
 
 namespace tsfg::unified::bc {
 
@@ -1049,7 +1050,36 @@ bool emitUnifiedBytecodeImpl(const HirProgram &prog, const VerifiedEffects &effe
     });
   }
 
-  out.tmetaJson = llvm::json::Object{
+  llvm::json::Array corosArr;
+  if (opts.coroInfo && !opts.coroInfo->empty()) {
+    for (const auto &c : opts.coroInfo->coroutines) {
+      llvm::json::Array spsArr;
+      for (const auto &spMeta : c.suspendPoints) {
+        llvm::json::Array lsArr;
+        for (const auto &ls : spMeta.liveSlots) {
+          lsArr.push_back(llvm::json::Object{
+              {"name", ls.name},
+              {"slotOffset", static_cast<int64_t>(ls.slotOffset)},
+              {"type", ls.type},
+          });
+        }
+        spsArr.push_back(llvm::json::Object{
+            {"anchorKey", spMeta.anchorKey},
+            {"liveSlots", std::move(lsArr)},
+            {"stateId", static_cast<int64_t>(spMeta.stateId)},
+        });
+      }
+      corosArr.push_back(llvm::json::Object{
+          {"coroLayoutHash", c.coroLayoutHash},
+          {"isValueCoroutine", c.isValueCoroutine},
+          {"stateCount", static_cast<int64_t>(c.stateCount)},
+          {"stepFnId", c.stepFnId},
+          {"suspendPoints", std::move(spsArr)},
+      });
+    }
+  }
+
+  llvm::json::Object tmetaObj{
       {"family", "tsfg.unified-tmeta"},
       {"schemaVersion", "tsfg.hir.v1"},
       {"bytecodeVersion", static_cast<int64_t>(wireVer)},
@@ -1070,6 +1100,10 @@ bool emitUnifiedBytecodeImpl(const HirProgram &prog, const VerifiedEffects &effe
       {"ecsSystems", std::move(ecsArr)},
       {"gpuKernels", std::move(gpuArr)},
   };
+  if (!corosArr.empty()) {
+    tmetaObj["coroutines"] = std::move(corosArr);
+  }
+  out.tmetaJson = std::move(tmetaObj);
   return true;
 }
 

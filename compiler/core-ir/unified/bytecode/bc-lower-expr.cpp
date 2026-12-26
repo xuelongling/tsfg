@@ -823,6 +823,34 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
     emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
     return dst;
   }
+  if (e->kind == "coro_env_save") {
+    if (ownEnvReg != 0xFFFF) emit(OP_MOV, dst, ownEnvReg, 0, 0, sp);
+    else emit(OP_CONST_NULL, dst, 0, 0, 0, sp);
+    return dst;
+  }
+  if (e->kind == "coro_collection_entries") {
+    uint16_t iter = compileExpr(e->left.get());
+    if (mc.isV3) emit(OP_COLLECTION_ENTRIES, dst, iter, 0, e->boolVal ? 1 : 0, sp);
+    else emit(OP_MOV, dst, iter, 0, 0, sp);
+    return dst;
+  }
+  if (e->kind == "coro_bitcast_u32_f32") {
+    uint16_t src = compileExpr(e->left.get());
+    if (mc.isV3) emit(OP_CONV_SCALAR, dst, src, 0, 19, sp);
+    else emit(OP_MOV, dst, src, 0, 0, sp);
+    return dst;
+  }
+  if (e->kind == "coro_bitcast_f32_u32") {
+    uint16_t src = compileExpr(e->left.get());
+    if (mc.isV3) emit(OP_CONV_SCALAR, dst, src, 0, 18, sp);
+    else emit(OP_MOV, dst, src, 0, 0, sp);
+    return dst;
+  }
+  if (e->kind == "coro_get_type_id") {
+    uint16_t src = compileExpr(e->left.get());
+    emit(OP_GET_TYPE_ID, dst, src, 0, 0, sp);
+    return dst;
+  }
   error = "r05-bytecode-unsupported-expr: unknown HIR expr kind '" + e->kind + "'";
   emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
   return dst;
