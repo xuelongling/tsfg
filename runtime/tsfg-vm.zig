@@ -84,4 +84,5 @@ test {
     std.testing.refAllDecls(predecode);
     std.testing.refAllDecls(superinstructions);
     std.testing.refAllDecls(dispatch_super);
+    std.testing.refAllDecls(@import("vm/dispatch-fast.zig"));
 }
