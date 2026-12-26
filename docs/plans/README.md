@@ -28,7 +28,6 @@ docs/plans/
 | 专项 | 周期 | 当前阶段 | 入口 |
 | :--- | :--- | :--- | :--- |
 | tsfg `v1.0.0` 生产化收口与零拷贝 FFI（P2 + P3） | 2026-12 | Linux x64 全量验收与 Review & Fix 已同步 `origin/dev`（待异构补验归档） | [plan.md](active/2026-12-v1-p2-p3-roadmap/plan.md) / [progress.md](active/2026-12-v1-p2-p3-roadmap/progress.md) |
-| Zig `0.16.0 -> 0.17.1` 运行时与 CLI 工具链升级（Phase 0，`ECP 2026-0018`） | 2026-12 | Stage 1A 治理前置提交就绪（待 Commit 2 执行工具链升级与全仓迁移） | [plan.md](active/2026-12-zig-0-17-1-upgrade/plan.md) / [progress.md](active/2026-12-zig-0-17-1-upgrade/progress.md) |
 
 ## 已归档专项（Archive）
 
@@ -45,6 +44,7 @@ docs/plans/
 | tsfg 解释器/运行时性能攻坚与跨语言双基线 Benchmark（`P1`–`P9` + `B10`） | 2026-12-16 | Phase 0–4 全量验收通过：22 负载 × 16 目标 0 Checksum 偏差；VM 总 GeoMean `2.44x`（Game `4.09x`，10/22 超越 QuickJS），AOT 总 GeoMean `7.21x`（分配型 `199x–1,463x`） | [plan.md](archive/2026-12-vm-perf-and-cross-bench/plan.md) / [progress.md](archive/2026-12-vm-perf-and-cross-bench/progress.md) |
 | `tsfg-vm` 解释执行引擎深度优化与超越 LuaJIT `-joff`（Wave V1–V4 + opt-in Tier-0.5 `--stencil`） | 2026-12-25 | Wave V1–V4 全量验收通过：纯解释 `GM22` `27.441 -> 18.017 ms` (`1.523x`)，opt-in `--stencil` `GM21` `16.595 ms` 反超 `LuaJIT 2.1 -joff` (`18.007 ms`) **`1.085x`**（`GM22` `15.501 ms` / `1.770x`）；`opt-goals 80 -> 0`；L1i `30,224 B <= 32 KiB` | [plan.md](archive/2026-12-vm-surpass-luajit-interp/plan.md) / [progress.md](archive/2026-12-vm-surpass-luajit-interp/progress.md) |
 | tsfg P0–P1 核心特性演进与帧驱动无栈协程（ECS v3、值平面闭环、回滚数学与隔离舱，`ECP 2026-0017` / `ADR-0028`） | 2026-12-26 | Wave 0–4 全量验收通过：`tmeta 1.4.0` / `hir 0.15.0` / `abi 1.4.0`（`r05-bytecode 3.1.0` 零新操作码）；`runtime` `1,615/1,615`、`tsfgc` `60/60`、391 探针 `PASS 193 / WRONG 0 / BUG 0 / GAP 0`、`AOT vs VM 200/200`、18/18 隔离舱导出、L1i `30,587 B <= 32 KiB` | [plan.md](archive/2026-12-p0-p1-coroutines-ecs-v3/plan.md) / [progress.md](archive/2026-12-p0-p1-coroutines-ecs-v3/progress.md) |
+| Zig `0.16.0 -> 0.17.1` 运行时与 CLI 工具链升级（Phase 0，`ECP 2026-0018` / `ADR-0029`） | 2026-12-26 | 全量验收通过：`runtime` `1,651/1,651`、`tsfgc` `62/62`、Web/Wasm32 `24/24`（含 `3/3` 复现）、R00 `67/67`、加固/原生复现 `6/6`、`AOT vs VM 200/200`、`391` 探针零缺口、L1i `30,613 B <= 32 KiB`、性能抽检零退化 `> 5%` | [plan.md](archive/2026-12-zig-0-17-1-upgrade/plan.md) / [progress.md](archive/2026-12-zig-0-17-1-upgrade/progress.md) |
 
 完整归档索引见 [archive/README.md](archive/README.md)。
 
