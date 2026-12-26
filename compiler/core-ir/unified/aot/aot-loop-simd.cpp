@@ -5806,24 +5806,10 @@ void compactShadowFrameSlotsInFn(llvm::Function &F, bool allowColoring = false) 
   info.frameLenStore->setOperand(
       0, llvm::ConstantInt::get(info.frameLenStore->getValueOperand()->getType(), newBytes));
 
-  llvm::Instruction *gepInsertBefore = newFm->getNextNode();
-  while (gepInsertBefore && llvm::isa<llvm::AllocaInst>(gepInsertBefore)) {
-    gepInsertBefore = gepInsertBefore->getNextNode();
-  }
-  llvm::IRBuilder<> gb(gepInsertBefore ? gepInsertBefore : entry.getTerminator());
-  llvm::DenseMap<uint64_t, llvm::Value *> byteOffGepCache;
-  auto getNewPtr = [&](uint64_t byteOff) -> llvm::Value * {
-    if (byteOff == 0) return newFm;
-    auto it = byteOffGepCache.find(byteOff);
-    if (it != byteOffGepCache.end()) return it->second;
-    llvm::Value *g = gb.CreateInBoundsGEP(i8Ty, newFm, gb.getInt64(byteOff), "tsfg.cslot");
-    byteOffGepCache[byteOff] = g;
-    return g;
-  };
-
+  llvm::CallInst *newMemset = nullptr;
   if (!entryMemsets.empty()) {
     llvm::IRBuilder<> mb(entryMemsets[0]);
-    mb.CreateMemSet(newFm, mb.getInt8(0), newBytes, llvm::MaybeAlign(16));
+    newMemset = mb.CreateMemSet(newFm, mb.getInt8(0), newBytes, llvm::MaybeAlign(16));
     for (auto *msi : entryMemsets) msi->eraseFromParent();
   } else {
     llvm::Instruction *memsetPt = nullptr;
@@ -5833,8 +5819,19 @@ void compactShadowFrameSlotsInFn(llvm::Function &F, bool allowColoring = false) 
       break;
     }
     llvm::IRBuilder<> mb(memsetPt ? memsetPt : entry.getTerminator());
-    mb.CreateMemSet(newFm, mb.getInt8(0), newBytes, llvm::MaybeAlign(16));
+    newMemset = mb.CreateMemSet(newFm, mb.getInt8(0), newBytes, llvm::MaybeAlign(16));
   }
+
+  llvm::IRBuilder<> gb(newMemset);
+  llvm::DenseMap<uint64_t, llvm::Value *> byteOffGepCache;
+  auto getNewPtr = [&](uint64_t byteOff) -> llvm::Value * {
+    if (byteOff == 0) return newFm;
+    auto it = byteOffGepCache.find(byteOff);
+    if (it != byteOffGepCache.end()) return it->second;
+    llvm::Value *g = gb.CreateInBoundsGEP(i8Ty, newFm, gb.getInt64(byteOff), "tsfg.cslot");
+    byteOffGepCache[byteOff] = g;
+    return g;
+  };
 
   for (const auto &dg : dynSboGeps) {
     dg.gep->setOperand(0, getNewPtr(static_cast<uint64_t>(newSlotMap[dg.baseSlot]) * 16ULL));
@@ -5888,9 +5885,10 @@ void compactShadowFrameSlotsInFn(llvm::Function &F, bool allowColoring = false) 
   bool erasedChain = true;
   while (erasedChain) {
     erasedChain = false;
-    for (auto *pi : ptrChainInsts) {
+    for (auto *&pi : ptrChainInsts) {
       if (pi && pi->getParent() && pi->use_empty()) {
         pi->eraseFromParent();
+        pi = nullptr;
         erasedChain = true;
       }
     }

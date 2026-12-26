@@ -5,7 +5,10 @@
 #include "unified/coro-liveness.h"
 #include "unified/coro-lower.h"
 #include "unified/coro-verify.h"
+#include "unified/ecs-v3-lower.h"
 #include "unified/hir-opt-sroa.h"
+#include "unified/schema-codec-lower.h"
+#include "unified/value-types-lower.h"
 #include "unified-bytecode.h"
 #include "unified-mlir-aot.h"
 #include "unified-spirv.h"
@@ -144,26 +147,35 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
   std::set<std::string> vmTierConcreteFns;
   parseEmitFilterDirectives(opts.emit_only_fn_ids, emitOnly, vmTierPrefixes, vmTierConcreteFns);
 
-  // Run coroutine verification & unified lowering on a mutable copy (mirroring unified-pipeline.cpp),
-  // and run Tier-4 Core-IR Mid-End `HirValueSroaAndFlatArrayPass` only on non-coroutine modules
-  // (keeping `prog` intact for `SPIR-V` and respecting hot-reload call boundaries).
+  // Run coroutine / ECS v3 / Wave 2 value-type & schema-codec passes on a mutable copy
+  // (mirroring unified-pipeline.cpp), and run Tier-4 `HirValueSroaAndFlatArrayPass` only on non-P0/P1 modules.
   const bool allowClsInline = !useHotCalls && (optLevel >= 2 || !wantAotObj);
   HirProgram optProg = cloneHirProgram(prog);
+  auto joinDiags = [](const std::vector<HirDiagnostic> &ds, const char *fallback) -> std::string {
+    std::string msg;
+    for (const auto &d : ds) {
+      if (!msg.empty()) msg.push_back('\n');
+      msg += "[" + d.code + "] " + d.message;
+      if (!d.span.file.empty()) {
+        msg += " (" + d.span.file + ":" + std::to_string(d.span.startLine) + ":" +
+               std::to_string(d.span.startCol) + ")";
+      }
+    }
+    return msg.empty() ? std::string(fallback) : msg;
+  };
+  EcsV3ModuleInfo ecsV3Info;
+  if (programHasEcsV3(optProg)) {
+    std::vector<HirDiagnostic> ecsDiags;
+    if (!verifyAndLowerEcsV3(optProg, effects, ecsV3Info, ecsDiags)) {
+      outRes.errorUtf8 = joinDiags(ecsDiags, "[tsfg-ecs-v3] ECS v3 verification failed");
+      return TSFG_CORE_IR_ERR_VERIFY;
+    }
+  }
   CoroModuleInfo coroInfo;
   if (programHasCoroutines(optProg)) {
     std::vector<HirDiagnostic> coroDiags;
     if (!verifyCoroutines(optProg, effects, coroDiags)) {
-      std::string msg;
-      for (const auto &d : coroDiags) {
-        if (!msg.empty()) msg.push_back('\n');
-        msg += "[" + d.code + "] " + d.message;
-        if (!d.span.file.empty()) {
-          msg += " (" + d.span.file + ":" + std::to_string(d.span.startLine) + ":" +
-                 std::to_string(d.span.startCol) + ")";
-        }
-      }
-      if (msg.empty()) msg = "[tsfg-coro-verify] coroutine verification failed";
-      outRes.errorUtf8 = std::move(msg);
+      outRes.errorUtf8 = joinDiags(coroDiags, "[tsfg-coro-verify] coroutine verification failed");
       return TSFG_CORE_IR_ERR_VERIFY;
     }
     if (wantBytecode || wantTmeta || wantAotObj || wantAotEntry) {
@@ -174,7 +186,37 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
       }
     }
   }
-  if (coroInfo.empty()) {
+  ValueTypesModuleInfo valueTypesInfo;
+  bool usedSchemaCodec = false;
+  if (programHasValueTypesP0B(optProg)) {
+    std::vector<HirDiagnostic> vtDiags;
+    if (!collectAndVerifyValueTypes(optProg, valueTypesInfo, vtDiags)) {
+      outRes.errorUtf8 = joinDiags(vtDiags, "[tsfg-value-types] value type verification failed");
+      return TSFG_CORE_IR_ERR_VERIFY;
+    }
+  }
+  if (wantBytecode || wantTmeta || wantAotObj || wantAotEntry) {
+    if (programHasSchemaCodecOrViews(optProg)) {
+      usedSchemaCodec = true;
+      std::vector<HirDiagnostic> scDiags;
+      if (!verifyAndLowerSchemaCodecAndViews(optProg, valueTypesInfo, scDiags)) {
+        outRes.errorUtf8 = joinDiags(scDiags, "[tsfg-schema-codec] schema codec lowering failed");
+        return TSFG_CORE_IR_ERR_VERIFY;
+      }
+      if (!valueTypesInfo.empty()) {
+        std::vector<HirDiagnostic> vtRe;
+        (void)collectAndVerifyValueTypes(optProg, valueTypesInfo, vtRe);
+      }
+    }
+    if (!valueTypesInfo.empty()) {
+      std::vector<HirDiagnostic> vtDiags;
+      if (!lowerValueTypesInProgram(optProg, valueTypesInfo, vtDiags)) {
+        outRes.errorUtf8 = joinDiags(vtDiags, "[tsfg-value-types] value type lowering failed");
+        return TSFG_CORE_IR_ERR_EMIT;
+      }
+    }
+  }
+  if (coroInfo.empty() && valueTypesInfo.empty() && !usedSchemaCodec) {
     HirSroaOptOptions sroaOpts;
     sroaOpts.allowClassMethodInlining = allowClsInline;
     sroaOpts.allowGlobalLoopHoisting = true;
@@ -192,6 +234,8 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
     bcOpts.codeVersion = (opts.code_version == 0) ? 1ULL : static_cast<uint64_t>(opts.code_version);
     bcOpts.useHotCalls = useHotCalls;
     bcOpts.coroInfo = coroInfo.empty() ? nullptr : &coroInfo;
+    bcOpts.ecsV3Info = ecsV3Info.empty() ? nullptr : &ecsV3Info;
+    bcOpts.valueTypesInfo = valueTypesInfo.empty() ? nullptr : &valueTypesInfo;
     if (opts.module_id && opts.module_id[0] != '\0') {
       bcOpts.moduleIdOverride = opts.module_id;
     }

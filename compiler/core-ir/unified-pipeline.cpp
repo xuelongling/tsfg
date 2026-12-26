@@ -5,7 +5,10 @@
 #include "unified/coro-liveness.h"
 #include "unified/coro-lower.h"
 #include "unified/coro-verify.h"
+#include "unified/ecs-v3-lower.h"
 #include "unified/hir-opt-sroa.h"
+#include "unified/schema-codec-lower.h"
+#include "unified/value-types-lower.h"
 #include "unified-bytecode.h"
 #include "unified-hir.h"
 #include "unified-mlir-aot.h"
@@ -451,6 +454,21 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
     return 3;
   }
 
+  // 2a-pre. ECS v3 metadata validation & @stage topological sorting (`r10-system-cycle`).
+  EcsV3ModuleInfo ecsV3Info;
+  if (programHasEcsV3(prog)) {
+    if (!verifyAndLowerEcsV3(prog, effects, ecsV3Info, verifyDiags)) {
+      for (const auto &d : verifyDiags) {
+        llvm::errs() << "[" << d.code << "] " << d.message;
+        if (!d.span.file.empty()) {
+          llvm::errs() << " (" << d.span.file << ":" << d.span.startLine << ":" << d.span.startCol << ")";
+        }
+        llvm::errs() << '\n';
+      }
+      return 3;
+    }
+  }
+
   // 2a. Stackless coroutine verification & unified 5-step lowering (only when module uses coroutines).
   CoroModuleInfo coroInfo;
   const bool hasCoros = programHasCoroutines(prog);
@@ -474,8 +492,55 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
     }
   }
 
-  // 2b. Run Tier-4 Core-IR Mid-End `HirValueSroaAndFlatArrayPass` on non-SPIRV/ABI non-coro modes.
-  if (emitMode != "abi" && emitMode != "spirv" && coroInfo.empty()) {
+  // 2a-post. Wave 2 Value-Plane Closure (`FixedArray<T,N>`, `@value` tagged unions) & SchemaCodec/TypedViews.
+  ValueTypesModuleInfo valueTypesInfo;
+  bool usedSchemaCodec = false;
+  if (programHasValueTypesP0B(prog)) {
+    if (!collectAndVerifyValueTypes(prog, valueTypesInfo, verifyDiags)) {
+      for (const auto &d : verifyDiags) {
+        llvm::errs() << "[" << d.code << "] " << d.message;
+        if (!d.span.file.empty()) {
+          llvm::errs() << " (" << d.span.file << ":" << d.span.startLine << ":" << d.span.startCol << ")";
+        }
+        llvm::errs() << '\n';
+      }
+      return 3;
+    }
+  }
+  if (emitMode != "abi" && emitMode != "spirv") {
+    if (programHasSchemaCodecOrViews(prog)) {
+      usedSchemaCodec = true;
+      if (!verifyAndLowerSchemaCodecAndViews(prog, valueTypesInfo, verifyDiags)) {
+        for (const auto &d : verifyDiags) {
+          llvm::errs() << "[" << d.code << "] " << d.message;
+          if (!d.span.file.empty()) {
+            llvm::errs() << " (" << d.span.file << ":" << d.span.startLine << ":" << d.span.startCol << ")";
+          }
+          llvm::errs() << '\n';
+        }
+        return 3;
+      }
+      if (!valueTypesInfo.empty()) {
+        // Re-collect in case codec synthesis introduced FixedArray<T, N> locals.
+        (void)collectAndVerifyValueTypes(prog, valueTypesInfo, verifyDiags);
+      }
+    }
+    if (!valueTypesInfo.empty()) {
+      if (!lowerValueTypesInProgram(prog, valueTypesInfo, verifyDiags)) {
+        for (const auto &d : verifyDiags) {
+          llvm::errs() << "[" << d.code << "] " << d.message;
+          if (!d.span.file.empty()) {
+            llvm::errs() << " (" << d.span.file << ":" << d.span.startLine << ":" << d.span.startCol << ")";
+          }
+          llvm::errs() << '\n';
+        }
+        return 3;
+      }
+    }
+  }
+
+  // 2b. Run Tier-4 Core-IR Mid-End `HirValueSroaAndFlatArrayPass` on non-SPIRV/ABI non-P0/P1 modes.
+  if (emitMode != "abi" && emitMode != "spirv" && coroInfo.empty() && valueTypesInfo.empty() && !usedSchemaCodec) {
     HirSroaOptOptions sroaOpts;
     sroaOpts.allowClassMethodInlining = (!useHotCalls && optLevel >= 2);
     sroaOpts.allowGlobalLoopHoisting = true;
@@ -508,6 +573,8 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
     bcOpts.abiHashOverride = abiHashOverride;
     bcOpts.staticSchemaHashOverride = staticSchemaHashOverride;
     bcOpts.coroInfo = coroInfo.empty() ? nullptr : &coroInfo;
+    bcOpts.ecsV3Info = ecsV3Info.empty() ? nullptr : &ecsV3Info;
+    bcOpts.valueTypesInfo = valueTypesInfo.empty() ? nullptr : &valueTypesInfo;
 
     BytecodeEmitResult bcRes;
     std::string bcErr;
@@ -591,6 +658,8 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
       bcOpts.abiHashOverride = abiHashOverride;
       bcOpts.staticSchemaHashOverride = staticSchemaHashOverride;
     bcOpts.coroInfo = coroInfo.empty() ? nullptr : &coroInfo;
+    bcOpts.ecsV3Info = ecsV3Info.empty() ? nullptr : &ecsV3Info;
+    bcOpts.valueTypesInfo = valueTypesInfo.empty() ? nullptr : &valueTypesInfo;
       BytecodeEmitResult bcRes;
       std::string bcErr;
       if (!emitUnifiedBytecode(prog, effects, bcOpts, bcRes, bcErr)) {
@@ -645,6 +714,8 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
       bcOpts.abiHashOverride = abiHashOverride;
       bcOpts.staticSchemaHashOverride = staticSchemaHashOverride;
     bcOpts.coroInfo = coroInfo.empty() ? nullptr : &coroInfo;
+    bcOpts.ecsV3Info = ecsV3Info.empty() ? nullptr : &ecsV3Info;
+    bcOpts.valueTypesInfo = valueTypesInfo.empty() ? nullptr : &valueTypesInfo;
       BytecodeEmitResult bcRes;
       std::string bcErr;
       if (!emitUnifiedBytecode(prog, effects, bcOpts, bcRes, bcErr)) {
