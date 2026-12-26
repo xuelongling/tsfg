@@ -3,8 +3,8 @@
 //!
 //! Architecture:
 //!   - 5-GPR register-pinned signature `(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_rem: u64, fs: *LoopFrameState)`
-//!     mapped under `x86_64_preserve_none` to `%r12, %r13, %r14, %r15, %rdi` (leaving `%rax, %rcx, %rdx, %rsi, %rbx, %r8..%r11` + 16 XMMs free, zero callee-saved pushes).
-//!   - ~180 hot opcodes instantiate dedicated zero-frame leaf handlers (`<= 22,528 B` `.text` L1i budget,
+//!     mapped to SysV AMD64 `%rdi, %rsi, %rdx, %rcx, %r8`, leaving `%r9, %rax, %r10, %r11` (4 scratch GPRs) + 16 XMMs free.
+//!   - ~180 hot opcodes instantiate dedicated zero-frame leaf handlers (`<= 32,768 B` `.text` L1i budget,
 //!     ZERO `callq`, ZERO `push`/`pop` stack frames on every bytecode step) while all remaining medium/cold
 //!     opcodes share `noinline fn execColdDispatchArm` / `execColdPureArm`.
 //!   - 8-byte `Inst8` hot stream packs 8 instructions per 64-byte L1d cache line; multi-operand/IC metadata
@@ -1108,19 +1108,6 @@ fn execSuperLocalArithMovTail(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag,
     @call(TAIL_MOD, &execStateDeoptMidBlock, .{ ip, vals, tags, fuel_rem, fs });
 }
 
-fn execScratchSpanSetExtraTail(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_rem: u64, fs: *LoopFrameState) callconv(TAIL_CC) void {
-    @branchHint(.cold);
-    @setEvalBranchQuota(50_000);
-    @setRuntimeSafety(false);
-    const s16 = fs.side16_base[pcFromIp8(ip, fs.ops_base)];
-    if (s16.extra != 0 and helpers.execScratchSpanSetExtraMru(fs, vals, tags, s16)) {
-        const next_ip = ip + 1;
-        stencilOrTableFallthrough(next_ip, vals, tags, fuel_rem, fs);
-        return;
-    }
-    @call(TAIL_MOD, &execColdPureArm, .{ ip, vals, tags, fuel_rem, fs });
-}
-
 fn execFieldGetSlowTail(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_rem: u64, fs: *LoopFrameState) callconv(TAIL_CC) void {
     @branchHint(.cold);
     @setEvalBranchQuota(50_000);
@@ -1178,30 +1165,6 @@ fn execSuperArith2SlowTail(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fu
     @call(TAIL_MOD, DISPATCH_TABLE[next_ip[0].op], .{ next_ip, vals, tags, fuel_rem, fs });
 }
 
-fn execMapGetSlowTail(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_rem: u64, fs: *LoopFrameState) callconv(TAIL_CC) void {
-    @branchHint(.cold);
-    @setEvalBranchQuota(50_000);
-    @setRuntimeSafety(false);
-    if (helpers.execMapGetFirstBucket(vals, tags, ip[0])) {
-        const next_ip = ip + 1;
-        @call(TAIL_MOD, DISPATCH_TABLE[next_ip[0].op], .{ next_ip, vals, tags, fuel_rem, fs });
-        return;
-    }
-    @call(TAIL_MOD, &execColdPureArm, .{ ip, vals, tags, fuel_rem, fs });
-}
-
-fn execSetHasSlowTail(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_rem: u64, fs: *LoopFrameState) callconv(TAIL_CC) void {
-    @branchHint(.cold);
-    @setEvalBranchQuota(50_000);
-    @setRuntimeSafety(false);
-    if (helpers.execSetHasFirstBucket(vals, tags, ip[0])) {
-        const next_ip = ip + 1;
-        @call(TAIL_MOD, DISPATCH_TABLE[next_ip[0].op], .{ next_ip, vals, tags, fuel_rem, fs });
-        return;
-    }
-    @call(TAIL_MOD, &execColdPureArm, .{ ip, vals, tags, fuel_rem, fs });
-}
-
 fn execArraySwapSlowTail(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_rem: u64, fs: *LoopFrameState) callconv(TAIL_CC) void {
     @branchHint(.cold);
     @setEvalBranchQuota(50_000);
@@ -1239,23 +1202,6 @@ fn execArraySwapSlowTail(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel
                     }
                 }
             }
-        } else if (tags[ins.a] == .scratch_span) {
-            if (helpers.resolveScratchMruOrCache(fs, vals[ins.a])) |view| {
-                const ek = view.elem_kind;
-                if (view.is_mut != 0 and
-                    (ek == values.SCRATCH_ELEM_I32 or ek == values.SCRATCH_ELEM_U32 or ek == values.SCRATCH_ELEM_F32) and
-                    ii < view.len and jj < view.len)
-                {
-                    const pi = (view.ptr + @as(usize, ii) * 4)[0..4];
-                    const pj = (view.ptr + @as(usize, jj) * 4)[0..4];
-                    const tmp = std.mem.readInt(u32, pi, .little);
-                    std.mem.writeInt(u32, pi, std.mem.readInt(u32, pj, .little), .little);
-                    std.mem.writeInt(u32, pj, tmp, .little);
-                    const next_ip = ip + 1;
-                    @call(TAIL_MOD, DISPATCH_TABLE[next_ip[0].op], .{ next_ip, vals, tags, fuel_rem, fs });
-                    return;
-                }
-            }
         }
     }
     @call(TAIL_MOD, &execStateDeoptMidBlock, .{ ip, vals, tags, fuel_rem, fs });
@@ -1265,7 +1211,6 @@ inline fn dispatchCondBranch(
     take: bool,
     ip: [*]const Inst8,
     tgt_taken: usize,
-    tgt_fall: usize,
     vals: [*]u64,
     tags: [*]ValTag,
     fuel_rem: u64,
@@ -1274,54 +1219,372 @@ inline fn dispatchCondBranch(
     @setRuntimeSafety(false);
     const next_phys = fs.phys_ops + fs.blk_cost;
     fs.phys_ops = next_phys;
-    const tgt: usize = if (take) tgt_taken else tgt_fall;
-    const next_blk = fs.blocks[tgt];
-    if (next_phys + next_blk.phys_cost > fs.phys_limit) {
-        @branchHint(.unlikely);
-        fs.deopt_tgt_pc = tgt;
-        @call(TAIL_MOD, &execStateDeoptTgt, .{ ip, vals, tags, fuel_rem, fs });
-        return;
-    }
-    fs.blk_start = tgt;
-    fs.blk_cost = next_blk.phys_cost;
-    const nip = fs.ops_base + tgt;
     if (take) {
+        const next_blk = fs.blocks[tgt_taken];
+        if (next_phys + next_blk.phys_cost > fs.phys_limit) {
+            fs.deopt_tgt_pc = tgt_taken;
+            @call(TAIL_MOD, &execStateDeoptTgt, .{ ip, vals, tags, fuel_rem, fs });
+            return;
+        }
+        fs.blk_start = tgt_taken;
+        fs.blk_cost = next_blk.phys_cost;
+        const nip = fs.ops_base + tgt_taken;
         var next_fn = DISPATCH_TABLE[nip[0].op];
         if (comptime @import("builtin").target.cpu.arch == .x86_64) {
-            // Distinct asm templates prevent LLVM BranchFolding from tail-merging
-            // taken and fallthrough arms into cmov + single shared indirect jmp.
-            asm volatile ("# bt_taken"
-                : [fn_ptr] "+r" (next_fn),
-            );
+            asm volatile ("# bt_taken" : [fn_ptr] "+r" (next_fn));
         }
         @call(TAIL_MOD, next_fn, .{ nip, vals, tags, fuel_rem, fs });
         return;
     }
+    const tgt_fall = pcFromIp8(ip, fs.ops_base) + 1;
+    const next_blk = fs.blocks[tgt_fall];
+    if (next_phys + next_blk.phys_cost > fs.phys_limit) {
+        fs.deopt_tgt_pc = tgt_fall;
+        @call(TAIL_MOD, &execStateDeoptTgt, .{ ip, vals, tags, fuel_rem, fs });
+        return;
+    }
+    fs.blk_start = tgt_fall;
+    fs.blk_cost = next_blk.phys_cost;
+    const nip = ip + 1;
     var next_fn = DISPATCH_TABLE[nip[0].op];
     if (comptime @import("builtin").target.cpu.arch == .x86_64) {
-        asm volatile ("# bt_fall"
-            : [fn_ptr] "+r" (next_fn),
-        );
+        asm volatile ("# bt_fall" : [fn_ptr] "+r" (next_fn));
     }
     @call(TAIL_MOD, next_fn, .{ nip, vals, tags, fuel_rem, fs });
 }
 
-fn execMacroBranchLoopSlowTail(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_rem: u64, fs: *LoopFrameState) callconv(TAIL_CC) void {
+fn execGuardFnIdSlowTail(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_rem: u64, fs: *LoopFrameState) callconv(TAIL_CC) void {
+    @branchHint(.cold);
+    @setEvalBranchQuota(50_000);
+    @setRuntimeSafety(false);
+    const ins = ip[0];
+    const self = fs.vm;
+    if (ins.b == @intFromEnum(bc.GuardFnMode.val_tag)) {
+        if (@intFromEnum(tags[ins.a]) == @as(u8, @truncate(@as(u32, @bitCast(ins.imm32))))) {
+            const next_ip = ip + 1;
+            @call(TAIL_MOD, DISPATCH_TABLE[next_ip[0].op], .{ next_ip, vals, tags, fuel_rem, fs });
+            return;
+        }
+        @call(TAIL_MOD, &execStateDeoptGuard, .{ ip, vals, tags, fuel_rem, fs });
+        return;
+    }
+    if (self.code_version_epoch > 1) {
+        @call(TAIL_MOD, &execStateSlowOp, .{ ip, vals, tags, fuel_rem, fs });
+        return;
+    }
+    if (ins.b == @intFromEnum(bc.GuardFnMode.closure_fn_id)) {
+        if (self.hot_dispatch_hook == null and self.code_version_epoch == 1 and tags[ins.a] == .closure) {
+            if (ptrFromRaw(vals[ins.a])) |cl| if (!cl.isCompact() and cl.kind == .closure_obj and cl.aux_u32 == @as(u32, @bitCast(ins.imm32)) and cl.scalars.len >= 2 and cl.scalars[1] == @intFromPtr(fs.cur_mod)) {
+                const next_ip = ip + 1;
+                @call(TAIL_MOD, DISPATCH_TABLE[next_ip[0].op], .{ next_ip, vals, tags, fuel_rem, fs });
+                return;
+            };
+        }
+        @call(TAIL_MOD, &execStateDeoptGuard, .{ ip, vals, tags, fuel_rem, fs });
+        return;
+    }
+    @call(TAIL_MOD, &execStateSlowOp, .{ ip, vals, tags, fuel_rem, fs });
+}
+
+fn execMacroArithI32SlowTail(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_rem: u64, fs: *LoopFrameState) callconv(TAIL_CC) void {
+    @branchHint(.cold);
+    @setEvalBranchQuota(50_000);
+    @setRuntimeSafety(false);
+    const ins = ip[0];
+    const res = helpers.evalMacroArithI32Fast(vals, ins) orelse {
+        @call(TAIL_MOD, &execTrapShiftCold, .{ ip, vals, tags, fuel_rem, fs });
+        return;
+    };
+    writeDyn(vals, tags, ins.dst, .i32, @as(u32, @bitCast(res)));
+    const next_ip = ip + 1;
+    @call(TAIL_MOD, DISPATCH_TABLE[next_ip[0].op], .{ next_ip, vals, tags, fuel_rem, fs });
+}
+
+fn execSuperSubMulImmCold(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_rem: u64, fs: *LoopFrameState) callconv(TAIL_CC) void {
+    @branchHint(.cold);
+    @setEvalBranchQuota(50_000);
+    @setRuntimeSafety(false);
+    const ins = ip[0];
+    const s16 = fs.side16_base[pcFromIp8(ip, fs.ops_base)];
+    const av = rI32(vals, ins.a);
+    const res = switch (s16.extra & 3) { 0 => av -% ins.imm32, 1 => ins.imm32 -% av, else => av *% ins.imm32 };
+    if ((s16.extra & super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT) != 0 and res < 0) {
+        @call(TAIL_MOD, &execStateDeoptMidBlock, .{ ip, vals, tags, fuel_rem, fs });
+        return;
+    }
+    const out_tag: ValTag = if ((s16.extra & (super_mod.SUPER_ARITH_EXTRA_U32_OUT | super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT)) != 0) .u32 else .i32;
+    writeDyn(vals, tags, ins.dst, out_tag, @as(u32, @bitCast(res)));
+    const next_ip = ip + 1;
+    @call(TAIL_MOD, DISPATCH_TABLE[next_ip[0].op], .{ next_ip, vals, tags, fuel_rem, fs });
+}
+
+fn execSuperBrIfLtI32Cold(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_rem: u64, fs: *LoopFrameState) callconv(TAIL_CC) void {
+    @branchHint(.cold);
+    @setEvalBranchQuota(50_000);
+    @setRuntimeSafety(false);
+    const ins = ip[0];
+    const cond = rI32(vals, ins.a) < rI32(vals, ins.b);
+    if (ins.dst != NO_REG8) writeDyn(vals, tags, ins.dst, .bool, if (cond) 1 else 0);
+    dispatchCondBranch(cond, ip, @intCast(ins.imm32), vals, tags, fuel_rem, fs);
+}
+
+fn execSuperBrIfCmpCold(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_rem_in: u64, fs: *LoopFrameState) callconv(TAIL_CC) void {
+    @branchHint(.cold);
+    @setEvalBranchQuota(50_000);
+    @setRuntimeSafety(false);
+    var fuel_rem = fuel_rem_in;
+    const ins = ip[0];
+    const is_fuel = ins.op == @intFromEnum(Op.super_fuel_br_if_cmp);
+    if (is_fuel and fs.fuel_enabled) {
+        if (fuel_rem == 0) { @call(TAIL_MOD, &execTrapFuelCold, .{ ip, vals, tags, fuel_rem, fs }); return; }
+        fuel_rem -= 1;
+    }
+    const cur_pc = pcFromIp8(ip, fs.ops_base);
+    const s16 = fs.side16_base[cur_pc];
+    const kind: super_mod.CmpKind = @enumFromInt(@as(u8, @truncate(s16.extra & 0xFF)));
+    const cond: bool = switch (kind) {
+        .lt_i32 => rI32(vals, ins.a) < rI32(vals, ins.b),
+        .le_i32 => rI32(vals, ins.a) <= rI32(vals, ins.b),
+        .gt_i32 => rI32(vals, ins.a) > rI32(vals, ins.b),
+        .ge_i32 => rI32(vals, ins.a) >= rI32(vals, ins.b),
+        .lt_u32 => rU32(vals, ins.a) < rU32(vals, ins.b),
+        .le_u32 => rU32(vals, ins.a) <= rU32(vals, ins.b),
+        .gt_u32 => rU32(vals, ins.a) > rU32(vals, ins.b),
+        .ge_u32 => rU32(vals, ins.a) >= rU32(vals, ins.b),
+        else => {
+            if (is_fuel and fs.fuel_enabled) fuel_rem += 1;
+            @call(TAIL_MOD, &execColdDispatchArm, .{ ip, vals, tags, fuel_rem, fs });
+            return;
+        },
+    };
+    if (ins.dst != NO_REG8) writeDyn(vals, tags, ins.dst, .bool, if (cond) 1 else 0);
+    const take = if (((s16.extra >> 8) & 1) != 0) !cond else cond;
+    dispatchCondBranch(take, ip, @intCast(ins.imm32), vals, tags, fuel_rem, fs);
+}
+
+fn execSuperBrIfEqImmCold(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_rem: u64, fs: *LoopFrameState) callconv(TAIL_CC) void {
     @branchHint(.cold);
     @setEvalBranchQuota(50_000);
     @setRuntimeSafety(false);
     const cur_pc = pcFromIp8(ip, fs.ops_base);
     const s16 = fs.side16_base[cur_pc];
-    const sub: bc.MacroBranchLoop = @enumFromInt(bc.unpackMacroSub(s16.imm32));
-    const take: bool = switch (sub) {
-        .br_if_le_i32 => rI32(vals, s16.a) <= rI32(vals, s16.b),
-        .br_if_ge_i32 => rI32(vals, s16.a) >= rI32(vals, s16.b),
-        .br_if_gt_i32 => rI32(vals, s16.a) > rI32(vals, s16.b),
-        .br_if_eq_i32 => rI32(vals, s16.a) == rI32(vals, s16.b),
-        .br_if_ne_i32 => rI32(vals, s16.a) != rI32(vals, s16.b),
-        else => unreachable,
+    const eq = if ((s16.extra & 1) != 0)
+        (tags[s16.a] == .@"null")
+    else if ((s16.extra & 4) != 0)
+        (tags[s16.a] == .u32 and rU32(vals, s16.a) == s16.b)
+    else
+        (tags[s16.a] == .i32 and rI32(vals, s16.a) == @as(i32, @as(i16, @bitCast(s16.b))));
+    const take = if ((s16.extra & 2) != 0) !eq else eq;
+    dispatchCondBranch(take, ip, @intCast(s16.imm32), vals, tags, fuel_rem, fs);
+}
+
+fn execSuperForIncImmCold(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_rem_in: u64, fs: *LoopFrameState) callconv(TAIL_CC) void {
+    @branchHint(.cold);
+    @setEvalBranchQuota(50_000);
+    @setRuntimeSafety(false);
+    var fuel_rem = fuel_rem_in;
+    const s16 = fs.side16_base[pcFromIp8(ip, fs.ops_base)];
+    const is_u32 = ((s16.extra >> 30) & 1) != 0;
+    var cont = false;
+    if (is_u32) {
+        const next_u = rU32(vals, s16.dst) +% @as(u32, @intCast(@as(i32, @as(i16, @bitCast(s16.b)))));
+        writeDyn(vals, tags, s16.dst, .u32, next_u);
+        const bound_u: u32 = s16.a;
+        cont = if (((s16.extra >> 31) & 1) != 0)
+            (if (((s16.extra >> 14) & 1) != 0) next_u >= bound_u else next_u > bound_u)
+        else
+            (if (((s16.extra >> 14) & 1) != 0) next_u <= bound_u else next_u < bound_u);
+    } else {
+        const next_v = rI32(vals, s16.dst) +% @as(i32, @as(i16, @bitCast(s16.b)));
+        writeDyn(vals, tags, s16.dst, .i32, @as(u32, @bitCast(next_v)));
+        const bound_v: i32 = @as(i16, @bitCast(s16.a));
+        cont = if (((s16.extra >> 31) & 1) != 0)
+            (if (((s16.extra >> 14) & 1) != 0) next_v >= bound_v else next_v > bound_v)
+        else
+            (if (((s16.extra >> 14) & 1) != 0) next_v <= bound_v else next_v < bound_v);
+    }
+    if (fs.fuel_enabled and ((s16.extra >> 15) & 1) != 0) {
+        if (fuel_rem == 0) { @call(TAIL_MOD, &execTrapFuelCold, .{ ip, vals, tags, fuel_rem, fs }); return; }
+        fuel_rem -= 1;
+    }
+    const next_phys = fs.phys_ops + fs.blk_cost;
+    fs.phys_ops = next_phys;
+    const tgt: usize = if (cont) @intCast(s16.imm32) else @intCast((s16.extra >> 16) & 0x3FFF);
+    const next_blk = fs.blocks[tgt];
+    if (next_phys + next_blk.phys_cost > fs.phys_limit) { fs.deopt_tgt_pc = tgt; @call(TAIL_MOD, &execStateDeoptTgt, .{ ip, vals, tags, fuel_rem, fs }); return; }
+    fs.blk_start = tgt;
+    fs.blk_cost = next_blk.phys_cost;
+    const nip = fs.ops_base + tgt;
+    @call(TAIL_MOD, DISPATCH_TABLE[nip[0].op], .{ nip, vals, tags, fuel_rem, fs });
+}
+
+fn execSuperForIncLtCold(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_rem_in: u64, fs: *LoopFrameState) callconv(TAIL_CC) void {
+    @branchHint(.cold);
+    @setEvalBranchQuota(50_000);
+    @setRuntimeSafety(false);
+    var fuel_rem = fuel_rem_in;
+    const s16 = fs.side16_base[pcFromIp8(ip, fs.ops_base)];
+    const imm_u: u32 = @bitCast(s16.imm32);
+    if ((imm_u & super_mod.STRIDE_REG_BIT) != 0) {
+        @call(TAIL_MOD, &execColdDispatchArm, .{ ip, vals, tags, fuel_rem, fs });
+        return;
+    }
+    const body_pc: usize = @intCast(imm_u & 0x3FFF);
+    const is_u32 = ((s16.extra >> 30) & 1) != 0;
+    var cont = false;
+    if (is_u32) {
+        const tg = tags[s16.dst];
+        if (tg != .u32 and tg != .i32) { @call(TAIL_MOD, &execStateSlowOp, .{ ip, vals, tags, fuel_rem, fs }); return; }
+        const next_u = rU32(vals, s16.dst) +% @as(u32, @intCast(@as(i32, @as(i16, @bitCast(s16.b)))));
+        writeDyn(vals, tags, s16.dst, .u32, next_u);
+        const bound_u = rU32(vals, s16.a);
+        cont = if (((s16.extra >> 31) & 1) != 0)
+            (if (((s16.extra >> 14) & 1) != 0) next_u >= bound_u else next_u > bound_u)
+        else
+            (if (((s16.extra >> 14) & 1) != 0) next_u <= bound_u else next_u < bound_u);
+    } else {
+        const next_v = rI32(vals, s16.dst) +% @as(i16, @bitCast(s16.b));
+        writeDyn(vals, tags, s16.dst, .i32, @as(u32, @bitCast(next_v)));
+        const bound_v = rI32(vals, s16.a);
+        cont = if (((s16.extra >> 31) & 1) != 0)
+            (if (((s16.extra >> 14) & 1) != 0) next_v >= bound_v else next_v > bound_v)
+        else
+            (if (((s16.extra >> 14) & 1) != 0) next_v <= bound_v else next_v < bound_v);
+    }
+    if (fs.fuel_enabled and ((s16.extra >> 15) & 1) != 0) {
+        if (fuel_rem == 0) { @call(TAIL_MOD, &execTrapFuelCold, .{ ip, vals, tags, fuel_rem, fs }); return; }
+        fuel_rem -= 1;
+    }
+    const next_phys = fs.phys_ops + fs.blk_cost;
+    fs.phys_ops = next_phys;
+    const tgt: usize = if (cont) body_pc else @intCast((s16.extra >> 16) & 0x3FFF);
+    const next_blk = fs.blocks[tgt];
+    if (next_phys + next_blk.phys_cost > fs.phys_limit) { fs.deopt_tgt_pc = tgt; @call(TAIL_MOD, &execStateDeoptTgt, .{ ip, vals, tags, fuel_rem, fs }); return; }
+    fs.blk_start = tgt;
+    fs.blk_cost = next_blk.phys_cost;
+    const nip = fs.ops_base + tgt;
+    @call(TAIL_MOD, DISPATCH_TABLE[nip[0].op], .{ nip, vals, tags, fuel_rem, fs });
+}
+
+fn execCloneCompactLongCold(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_rem: u64, fs: *LoopFrameState) callconv(TAIL_CC) void {
+    @branchHint(.cold);
+    @setEvalBranchQuota(50_000);
+    @setRuntimeSafety(false);
+    const ins = ip[0];
+    if (tags[ins.a].isManagedRef()) {
+        const src_addr = vals[ins.a];
+        if (src_addr != 0) {
+            const sp: [*]const u64 = @ptrFromInt(src_addr);
+            const w0 = sp[0];
+            if ((w0 & gc_mod.COMPACT8_TAG_MASK) == gc_mod.COMPACT8_TAG_MASK) {
+                const shape: u8 = @truncate(w0 >> 24);
+                const words: usize = @max(@as(usize, 1), @as(usize, shape & 0x0F) + @as(usize, shape >> 4));
+                const ab: usize = 8 + words * 8;
+                const cur_addr = fs.nursery_cur;
+                const next_addr = cur_addr + ab;
+                if (next_addr <= fs.eff_nursery_limit) {
+                    const dp: [*]u64 = @ptrFromInt(cur_addr);
+                    dp[0] = w0 & 0xC000_0000_FF20_FFFF;
+                    var wi: usize = 1;
+                    while (wi <= words) : (wi += 1) dp[wi] = sp[wi];
+                    fs.nursery_cur = next_addr;
+                    const ylen = fs.young_len;
+                    fs.young_ptr[ylen] = @ptrFromInt(cur_addr);
+                    fs.young_len = ylen + 1;
+                    fs.fast_alloc_count +%= 1;
+                    vals[ins.dst] = cur_addr;
+                    tags[ins.dst] = tags[ins.a];
+                    const next_ip = ip + 1;
+                    @call(TAIL_MOD, DISPATCH_TABLE[next_ip[0].op], .{ next_ip, vals, tags, fuel_rem, fs });
+                    return;
+                }
+            }
+        }
+    }
+    @call(TAIL_MOD, &execColdDispatchArm, .{ ip, vals, tags, fuel_rem, fs });
+}
+
+fn execMapGetSlowTail(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_rem: u64, fs: *LoopFrameState) callconv(TAIL_CC) void {
+    @branchHint(.cold);
+    @setEvalBranchQuota(50_000);
+    @setRuntimeSafety(false);
+    if (helpers.execMapGetFirstBucket(vals, tags, ip[0])) {
+        const next_ip = ip + 1;
+        @call(TAIL_MOD, DISPATCH_TABLE[next_ip[0].op], .{ next_ip, vals, tags, fuel_rem, fs });
+        return;
+    }
+    @call(TAIL_MOD, &execColdPureArm, .{ ip, vals, tags, fuel_rem, fs });
+}
+
+fn execSetHasSlowTail(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_rem: u64, fs: *LoopFrameState) callconv(TAIL_CC) void {
+    @branchHint(.cold);
+    @setEvalBranchQuota(50_000);
+    @setRuntimeSafety(false);
+    if (helpers.execSetHasFirstBucket(vals, tags, ip[0])) {
+        const next_ip = ip + 1;
+        @call(TAIL_MOD, DISPATCH_TABLE[next_ip[0].op], .{ next_ip, vals, tags, fuel_rem, fs });
+        return;
+    }
+    @call(TAIL_MOD, &execColdPureArm, .{ ip, vals, tags, fuel_rem, fs });
+}
+
+fn execScratchSpanGetSlowTail(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_rem: u64, fs: *LoopFrameState) callconv(TAIL_CC) void {
+    @branchHint(.cold);
+    @setEvalBranchQuota(50_000);
+    @setRuntimeSafety(false);
+    if (helpers.execScratchSpanGetLeafMru(fs, vals, tags, fs.side16_base[pcFromIp8(ip, fs.ops_base)])) {
+        const next_ip = ip + 1;
+        @call(TAIL_MOD, DISPATCH_TABLE[next_ip[0].op], .{ next_ip, vals, tags, fuel_rem, fs });
+        return;
+    }
+    @call(TAIL_MOD, &execColdPureArm, .{ ip, vals, tags, fuel_rem, fs });
+}
+
+fn execScratchSpanSetSlowTail(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_rem: u64, fs: *LoopFrameState) callconv(TAIL_CC) void {
+    @branchHint(.cold);
+    @setEvalBranchQuota(50_000);
+    @setRuntimeSafety(false);
+    if (helpers.execScratchSpanSetLeafMru(fs, vals, tags, fs.side16_base[pcFromIp8(ip, fs.ops_base)])) {
+        const next_ip = ip + 1;
+        @call(TAIL_MOD, DISPATCH_TABLE[next_ip[0].op], .{ next_ip, vals, tags, fuel_rem, fs });
+        return;
+    }
+    @call(TAIL_MOD, &execScratchSpanSetExtraTail, .{ ip, vals, tags, fuel_rem, fs });
+}
+
+fn execArrayIcColdTail(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_rem: u64, fs: *LoopFrameState) callconv(TAIL_CC) void {
+    @branchHint(.cold);
+    @setEvalBranchQuota(50_000);
+    @setRuntimeSafety(false);
+    const ins = ip[0];
+    const ok = switch (ins.op) {
+        regtypes.OP_ARRAY_GET_IC => (tags[ins.b] == .i32 or tags[ins.b] == .u32) and
+            helpers.execArrayGetIcLeaf(fs.array_ics, @bitCast(ins.imm32), vals, tags, ins.a, rI32(vals, ins.b), ins.dst),
+        regtypes.OP_SUPER_SPAN_GET_CONST_IC => helpers.execArrayGetIcLeaf(fs.array_ics, fs.side16_base[pcFromIp8(ip, fs.ops_base)].extra, vals, tags, ins.a, ins.imm32, ins.dst),
+        regtypes.OP_ARRAY_SET_IC => (tags[ins.b] == .i32 or tags[ins.b] == .u32) and
+            helpers.execArraySetIcTightLeaf(&fs.vm.rt.gc, fs.array_ics, @bitCast(ins.imm32), vals, tags, ins.a, ins.b, ins.dst),
+        regtypes.OP_SUPER_SPAN_GET_ADD_IC => helpers.execSuperSpanGetAddIcLeaf(fs.array_ics, vals, tags, fs.side16_base[pcFromIp8(ip, fs.ops_base)]),
+        else => false,
     };
-    dispatchCondBranch(take, ip, s16.dst, cur_pc + 1, vals, tags, fuel_rem, fs);
+    if (ok) {
+        const next_ip = ip + 1;
+        @call(TAIL_MOD, DISPATCH_TABLE[next_ip[0].op], .{ next_ip, vals, tags, fuel_rem, fs });
+        return;
+    }
+    @call(TAIL_MOD, &execColdPureArm, .{ ip, vals, tags, fuel_rem, fs });
+}
+
+fn execScratchSpanSetExtraTail(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_rem: u64, fs: *LoopFrameState) callconv(TAIL_CC) void {
+    @branchHint(.cold);
+    @setEvalBranchQuota(50_000);
+    @setRuntimeSafety(false);
+    const s16 = fs.side16_base[pcFromIp8(ip, fs.ops_base)];
+    if (s16.extra != 0 and helpers.execScratchSpanSetExtraMru(fs, vals, tags, s16)) {
+        const next_ip = ip + 1;
+        stencilOrTableFallthrough(next_ip, vals, tags, fuel_rem, fs);
+        return;
+    }
+    @call(TAIL_MOD, &execColdPureArm, .{ ip, vals, tags, fuel_rem, fs });
 }
 
 fn execCallIntraFallbackCold(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_rem: u64, fs: *LoopFrameState) callconv(TAIL_CC) void {
@@ -2726,7 +2989,15 @@ inline fn execHotLeafArm(
                 if (fuel_rem == 0) { @call(TAIL_MOD, &execTrapFuelCold, .{ ip, vals, tags, fuel_rem, fs }); return; }
                 fuel_rem -= 1;
             }
-            dispatchCondBranch(cont, ip, @intCast(ins.imm32), pcFromIp8(ip, fs.ops_base) + 1, vals, tags, fuel_rem, fs);
+            const next_phys = fs.phys_ops + fs.blk_cost;
+            fs.phys_ops = next_phys;
+            const tgt: usize = if (cont) @intCast(ins.imm32) else pcFromIp8(ip, fs.ops_base) + 1;
+            const next_blk = fs.blocks[tgt];
+            if (next_phys + next_blk.phys_cost > fs.phys_limit) { fs.deopt_tgt_pc = tgt; @call(TAIL_MOD, &execStateDeoptTgt, .{ ip, vals, tags, fuel_rem, fs }); return; }
+            fs.blk_start = tgt;
+            fs.blk_cost = next_blk.phys_cost;
+            ip = fs.ops_base + tgt;
+            @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
             return;
         },
         regtypes.OP_SUPER_ADD_I32_IMM_SS => {
@@ -2751,6 +3022,7 @@ inline fn execHotLeafArm(
             return;
         },
         regtypes.OP_SUPER_ARITH2_SS => {
+            @setFloatMode(.strict);
             const s16 = fs.side16_base[pcFromIp8(ip, fs.ops_base)];
             const ak0: ArithKind = @enumFromInt(@as(u8, @truncate(s16.extra & 0xF)));
             const ak1: ArithKind = @enumFromInt(@as(u8, @truncate((s16.extra >> 4) & 0xF)));
@@ -2760,19 +3032,23 @@ inline fn execHotLeafArm(
             if (@intFromEnum(ak0) <= 2 and @intFromEnum(ak1) <= 2) {
                 const a = rI32(vals, s16.a);
                 const b = rI32(vals, s16.b);
-                const v0: i32 = switch (ak0) {
-                    .add_i32 => a +% b,
-                    .sub_i32 => a -% b,
-                    else => a *% b,
-                };
+                const v0: i32 = switch (ak0) { .add_i32 => a +% b, .sub_i32 => a -% b, else => a *% b };
                 const l1 = if (both_t0 or lhs_is_t0) v0 else rI32(vals, z_reg);
                 const r1 = if (both_t0 or !lhs_is_t0) v0 else rI32(vals, z_reg);
-                const v1: i32 = switch (ak1) {
-                    .add_i32 => l1 +% r1,
-                    .sub_i32 => l1 -% r1,
-                    else => l1 *% r1,
-                };
+                const v1: i32 = switch (ak1) { .add_i32 => l1 +% r1, .sub_i32 => l1 -% r1, else => l1 *% r1 };
                 vals[s16.dst] = @as(u32, @bitCast(v1));
+                ip += 1;
+                @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+                return;
+            }
+            if (@intFromEnum(ak0) >= 6 and @intFromEnum(ak1) >= 6) {
+                const a: f64 = @bitCast(vals[s16.a]);
+                const b: f64 = @bitCast(vals[s16.b]);
+                const v0: f64 = switch (ak0) { .add_f64 => a + b, .sub_f64 => a - b, else => a * b };
+                const l1 = if (both_t0 or lhs_is_t0) v0 else @as(f64, @bitCast(vals[z_reg]));
+                const r1 = if (both_t0 or !lhs_is_t0) v0 else @as(f64, @bitCast(vals[z_reg]));
+                const v1: f64 = switch (ak1) { .add_f64 => l1 + r1, .sub_f64 => l1 - r1, else => l1 * r1 };
+                helpers.storeStrictF64(vals, s16.dst, v1);
                 ip += 1;
                 @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
                 return;
@@ -2783,37 +3059,29 @@ inline fn execHotLeafArm(
         regtypes.OP_SUPER_LOCAL_ARITH_MOV_SS => {
             @setFloatMode(.strict);
             const s16 = fs.side16_base[pcFromIp8(ip, fs.ops_base)];
-            const kind: ArithKind = @enumFromInt(@as(u8, @truncate(s16.extra)));
-            switch (kind) {
-                .add_i32, .sub_i32, .mul_i32 => {
-                    const a = rI32(vals, s16.a);
-                    const b = rI32(vals, s16.b);
-                    const res: i32 = switch (kind) {
-                        .add_i32 => a +% b,
-                        .sub_i32 => a -% b,
-                        else => a *% b,
-                    };
-                    if ((s16.extra & super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT) != 0 and res < 0) {
-                        @branchHint(.unlikely);
-                        @call(TAIL_MOD, &execStateDeoptMidBlock, .{ ip, vals, tags, fuel_rem, fs });
-                        return;
-                    }
+            const chk_u32 = (s16.extra & super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT) != 0;
+            switch (@as(ArithKind, @enumFromInt(@as(u8, @truncate(s16.extra))))) {
+                .add_i32 => {
+                    const res = rI32(vals, s16.a) +% rI32(vals, s16.b);
+                    if (chk_u32 and res < 0) { @call(TAIL_MOD, &execStateDeoptMidBlock, .{ ip, vals, tags, fuel_rem, fs }); return; }
                     vals[s16.dst] = @as(u32, @bitCast(res));
                 },
-                .add_f64, .sub_f64, .mul_f64 => {
-                    const a: f64 = @bitCast(vals[s16.a]);
-                    const b: f64 = @bitCast(vals[s16.b]);
-                    const res: f64 = switch (kind) {
-                        .add_f64 => a + b,
-                        .sub_f64 => a - b,
-                        else => a * b,
-                    };
-                    helpers.storeStrictF64(vals, s16.dst, res);
+                .sub_i32 => {
+                    const res = rI32(vals, s16.a) -% rI32(vals, s16.b);
+                    if (chk_u32 and res < 0) { @call(TAIL_MOD, &execStateDeoptMidBlock, .{ ip, vals, tags, fuel_rem, fs }); return; }
+                    vals[s16.dst] = @as(u32, @bitCast(res));
                 },
-                .add_f32, .sub_f32, .mul_f32 => {
-                    @call(TAIL_MOD, &execSuperLocalArithMovTail, .{ ip, vals, tags, fuel_rem, fs });
-                    return;
+                .mul_i32 => {
+                    const res = rI32(vals, s16.a) *% rI32(vals, s16.b);
+                    if (chk_u32 and res < 0) { @call(TAIL_MOD, &execStateDeoptMidBlock, .{ ip, vals, tags, fuel_rem, fs }); return; }
+                    vals[s16.dst] = @as(u32, @bitCast(res));
                 },
+                .add_f32 => helpers.storeStrictF32(vals, s16.dst, rF32(vals, s16.a) + rF32(vals, s16.b)),
+                .sub_f32 => helpers.storeStrictF32(vals, s16.dst, rF32(vals, s16.a) - rF32(vals, s16.b)),
+                .mul_f32 => helpers.storeStrictF32(vals, s16.dst, rF32(vals, s16.a) * rF32(vals, s16.b)),
+                .add_f64 => helpers.storeStrictF64(vals, s16.dst, @as(f64, @bitCast(vals[s16.a])) + @as(f64, @bitCast(vals[s16.b]))),
+                .sub_f64 => helpers.storeStrictF64(vals, s16.dst, @as(f64, @bitCast(vals[s16.a])) - @as(f64, @bitCast(vals[s16.b]))),
+                .mul_f64 => helpers.storeStrictF64(vals, s16.dst, @as(f64, @bitCast(vals[s16.a])) * @as(f64, @bitCast(vals[s16.b]))),
             }
             ip += 1;
             @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
@@ -2821,42 +3089,74 @@ inline fn execHotLeafArm(
         },
         regtypes.OP_SUPER_FOR_INC_LT_BACKEDGE_SS => {
             const s16 = fs.side16_base[pcFromIp8(ip, fs.ops_base)];
-            if (((s16.extra >> 30) & 1) != 0) {
-                @call(TAIL_MOD, &execColdPureArm, .{ ip, vals, tags, fuel_rem, fs });
-                return;
+            const is_u32 = ((s16.extra >> 30) & 1) != 0;
+            var cont = false;
+            if (is_u32) {
+                const next_u = rU32(vals, s16.dst) +% @as(u32, @intCast(@as(i32, @as(i16, @bitCast(s16.b)))));
+                vals[s16.dst] = next_u;
+                const bound_u = rU32(vals, s16.a);
+                cont = if (((s16.extra >> 31) & 1) != 0)
+                    (if (((s16.extra >> 14) & 1) != 0) next_u >= bound_u else next_u > bound_u)
+                else
+                    (if (((s16.extra >> 14) & 1) != 0) next_u <= bound_u else next_u < bound_u);
+            } else {
+                const next_v = rI32(vals, s16.dst) +% @as(i32, @as(i16, @bitCast(s16.b)));
+                vals[s16.dst] = @as(u32, @bitCast(next_v));
+                const bound_v = rI32(vals, s16.a);
+                cont = if (((s16.extra >> 31) & 1) != 0)
+                    (if (((s16.extra >> 14) & 1) != 0) next_v >= bound_v else next_v > bound_v)
+                else
+                    (if (((s16.extra >> 14) & 1) != 0) next_v <= bound_v else next_v < bound_v);
             }
-            const next_v = rI32(vals, s16.dst) +% @as(i32, @as(i16, @bitCast(s16.b)));
-            vals[s16.dst] = @as(u32, @bitCast(next_v));
-            const bound_v = rI32(vals, s16.a);
-            const cont = if (((s16.extra >> 31) & 1) != 0)
-                (if (((s16.extra >> 14) & 1) != 0) next_v >= bound_v else next_v > bound_v)
-            else
-                (if (((s16.extra >> 14) & 1) != 0) next_v <= bound_v else next_v < bound_v);
             if (fs.fuel_enabled and ((s16.extra >> 15) & 1) != 0) {
                 if (fuel_rem == 0) { @call(TAIL_MOD, &execTrapFuelCold, .{ ip, vals, tags, fuel_rem, fs }); return; }
                 fuel_rem -= 1;
             }
-            dispatchCondBranch(cont, ip, @intCast(s16.imm32), @intCast((s16.extra >> 16) & 0x3FFF), vals, tags, fuel_rem, fs);
+            const next_phys = fs.phys_ops + fs.blk_cost;
+            fs.phys_ops = next_phys;
+            const tgt: usize = if (cont) @intCast(s16.imm32) else @intCast((s16.extra >> 16) & 0x3FFF);
+            const next_blk = fs.blocks[tgt];
+            if (next_phys + next_blk.phys_cost > fs.phys_limit) { fs.deopt_tgt_pc = tgt; @call(TAIL_MOD, &execStateDeoptTgt, .{ ip, vals, tags, fuel_rem, fs }); return; }
+            fs.blk_start = tgt;
+            fs.blk_cost = next_blk.phys_cost;
+            ip = fs.ops_base + tgt;
+            @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
             return;
         },
         regtypes.OP_SUPER_FOR_INC_IMM_BACKEDGE_SS => {
             const s16 = fs.side16_base[pcFromIp8(ip, fs.ops_base)];
-            if (((s16.extra >> 30) & 1) != 0) {
-                @call(TAIL_MOD, &execColdPureArm, .{ ip, vals, tags, fuel_rem, fs });
-                return;
+            const is_u32 = ((s16.extra >> 30) & 1) != 0;
+            var cont = false;
+            if (is_u32) {
+                const next_u = rU32(vals, s16.dst) +% @as(u32, @intCast(@as(i32, @as(i16, @bitCast(s16.b)))));
+                vals[s16.dst] = next_u;
+                const bound_u: u32 = s16.a;
+                cont = if (((s16.extra >> 31) & 1) != 0)
+                    (if (((s16.extra >> 14) & 1) != 0) next_u >= bound_u else next_u > bound_u)
+                else
+                    (if (((s16.extra >> 14) & 1) != 0) next_u <= bound_u else next_u < bound_u);
+            } else {
+                const next_v = rI32(vals, s16.dst) +% @as(i32, @as(i16, @bitCast(s16.b)));
+                vals[s16.dst] = @as(u32, @bitCast(next_v));
+                const bound_v: i32 = @as(i16, @bitCast(s16.a));
+                cont = if (((s16.extra >> 31) & 1) != 0)
+                    (if (((s16.extra >> 14) & 1) != 0) next_v >= bound_v else next_v > bound_v)
+                else
+                    (if (((s16.extra >> 14) & 1) != 0) next_v <= bound_v else next_v < bound_v);
             }
-            const next_v = rI32(vals, s16.dst) +% @as(i32, @as(i16, @bitCast(s16.b)));
-            vals[s16.dst] = @as(u32, @bitCast(next_v));
-            const bound_v: i32 = @as(i16, @bitCast(s16.a));
-            const cont = if (((s16.extra >> 31) & 1) != 0)
-                (if (((s16.extra >> 14) & 1) != 0) next_v >= bound_v else next_v > bound_v)
-            else
-                (if (((s16.extra >> 14) & 1) != 0) next_v <= bound_v else next_v < bound_v);
             if (fs.fuel_enabled and ((s16.extra >> 15) & 1) != 0) {
                 if (fuel_rem == 0) { @call(TAIL_MOD, &execTrapFuelCold, .{ ip, vals, tags, fuel_rem, fs }); return; }
                 fuel_rem -= 1;
             }
-            dispatchCondBranch(cont, ip, @intCast(s16.imm32), @intCast((s16.extra >> 16) & 0x3FFF), vals, tags, fuel_rem, fs);
+            const next_phys = fs.phys_ops + fs.blk_cost;
+            fs.phys_ops = next_phys;
+            const tgt: usize = if (cont) @intCast(s16.imm32) else @intCast((s16.extra >> 16) & 0x3FFF);
+            const next_blk = fs.blocks[tgt];
+            if (next_phys + next_blk.phys_cost > fs.phys_limit) { fs.deopt_tgt_pc = tgt; @call(TAIL_MOD, &execStateDeoptTgt, .{ ip, vals, tags, fuel_rem, fs }); return; }
+            fs.blk_start = tgt;
+            fs.blk_cost = next_blk.phys_cost;
+            ip = fs.ops_base + tgt;
+            @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
             return;
         },
         regtypes.OP_MACRO_ARITH_I32_SS => {
@@ -2946,14 +3246,18 @@ inline fn execHotLeafArm(
         },
         regtypes.OP_ARRAY_SWAP_I32_IC => {
             const ins = ip[0];
-            if (ins.imm32 == 0 and (tags[ins.b] == .i32 or tags[ins.b] == .u32) and (tags[ins.dst] == .i32 or tags[ins.dst] == .u32)) {
+            if ((tags[ins.b] == .i32 or tags[ins.b] == .u32) and (tags[ins.dst] == .i32 or tags[ins.dst] == .u32)) {
                 const ii: u32 = @bitCast(rI32(vals, ins.b));
                 const jj: u32 = @bitCast(rI32(vals, ins.dst));
-                if (tags[ins.a] == .array) {
-                    if (ptrFromRaw(vals[ins.a])) |arr| {
-                        if (!arr.isCompact() and arr.kind == .array_backing and (arr.aux_u64 == 6 or arr.aux_u64 == 7) and ii < arr.aux_u32 and jj < arr.aux_u32) {
-                            const pi = (arr.bytes.ptr + @as(usize, ii) * 4)[0..4];
-                            const pj = (arr.bytes.ptr + @as(usize, jj) * 4)[0..4];
+                if (ins.imm32 != 0 and ins.imm32 != 2 and ins.imm32 != 3 and tags[ins.a] == .scratch_span) {
+                    if (helpers.resolveScratchMruOrCache(fs, vals[ins.a])) |view| {
+                        const ek = view.elem_kind;
+                        if (view.is_mut != 0 and
+                            (ek == values.SCRATCH_ELEM_I32 or ek == values.SCRATCH_ELEM_U32 or ek == values.SCRATCH_ELEM_F32) and
+                            ii < view.len and jj < view.len)
+                        {
+                            const pi = (view.ptr + @as(usize, ii) * 4)[0..4];
+                            const pj = (view.ptr + @as(usize, jj) * 4)[0..4];
                             const tmp = std.mem.readInt(u32, pi, .little);
                             std.mem.writeInt(u32, pi, std.mem.readInt(u32, pj, .little), .little);
                             std.mem.writeInt(u32, pj, tmp, .little);
@@ -3022,7 +3326,7 @@ inline fn execHotLeafArm(
             const ins = ip[0];
             const is_null = tags[ins.a] == .@"null";
             const take = if (opc == regtypes.OP_BR_IF_NOT_NULL_FAST) !is_null else is_null;
-            dispatchCondBranch(take, ip, @intCast(ins.imm32), pcFromIp8(ip, fs.ops_base) + 1, vals, tags, fuel_rem, fs);
+            dispatchCondBranch(take, ip, @intCast(ins.imm32), vals, tags, fuel_rem, fs);
             return;
         },
         regtypes.OP_SCRATCH_GET_SS => {
@@ -3042,6 +3346,18 @@ inline fn execHotLeafArm(
                         }
                         if (ek == values.SCRATCH_ELEM_F64 or ek == values.SCRATCH_ELEM_I64 or ek == values.SCRATCH_ELEM_U64) {
                             vals[ins.dst] = std.mem.readInt(u64, (view.ptr + i * 8)[0..8], .little);
+                            ip += 1;
+                            @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+                            return;
+                        }
+                        if (ek == values.SCRATCH_ELEM_U8) {
+                            vals[ins.dst] = view.ptr[i];
+                            ip += 1;
+                            @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+                            return;
+                        }
+                        if (ek == values.SCRATCH_ELEM_BOOL) {
+                            vals[ins.dst] = if (view.ptr[i] != 0) 1 else 0;
                             ip += 1;
                             @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
                             return;
@@ -3085,6 +3401,14 @@ inline fn execHotLeafArm(
                             @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
                             return;
                         }
+                        if (ek == values.SCRATCH_ELEM_U8 and
+                            (vt_b == @intFromEnum(ValTag.i32) or vt_b == @intFromEnum(ValTag.u32)))
+                        {
+                            view.ptr[i] = @truncate(vals[ins.dst]);
+                            ip += 1;
+                            @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+                            return;
+                        }
                     }
                 }
             }
@@ -3104,7 +3428,7 @@ inline fn execHotLeafArm(
             return;
         },
 
-        // --- Monomorphic Per-Site Array IC Leaf Opcodes (tight `.array` {6, 11, 8} fast path; rare kinds/spans bail cold) ---
+        // --- Monomorphic Per-Site Array IC Leaf Opcodes (`.array`/`.span` typed fast path; boxed/ref/rare bail cold) ---
         regtypes.OP_ARRAY_GET_IC => {
             const ins = ip[0];
             if (tags[ins.a] == .array and (tags[ins.b] == .i32 or tags[ins.b] == .u32)) {
@@ -3113,8 +3437,8 @@ inline fn execHotLeafArm(
                     const cached = fs.array_ics[@as(u32, @bitCast(ins.imm32))];
                     if (!arr.isCompact() and arr.kind == .array_backing and idx_u < arr.aux_u32 and arr.aux_u64 == cached) {
                         const i: usize = idx_u;
-                        if (cached == 6 or cached == 8) {
-                            writeDyn(vals, tags, ins.dst, if (cached == 6) .i32 else .f32, std.mem.readInt(u32, (arr.bytes.ptr + i * 4)[0..4], .little));
+                        if (cached == 6 or cached == 7 or cached == 8) {
+                            writeDyn(vals, tags, ins.dst, if (cached == 6) .i32 else if (cached == 7) .u32 else .f32, std.mem.readInt(u32, (arr.bytes.ptr + i * 4)[0..4], .little));
                             ip += 1;
                             @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
                             return;
@@ -3128,20 +3452,19 @@ inline fn execHotLeafArm(
                     }
                 }
             }
-            @call(TAIL_MOD, &execColdPureArm, .{ ip, vals, tags, fuel_rem, fs });
+            @call(TAIL_MOD, &execArrayIcColdTail, .{ ip, vals, tags, fuel_rem, fs });
             return;
         },
         regtypes.OP_SUPER_SPAN_GET_CONST_IC => {
             const ins = ip[0];
             if (tags[ins.a] == .array and ins.imm32 >= 0) {
                 if (ptrFromRaw(vals[ins.a])) |arr| {
-                    const s16 = fs.side16_base[pcFromIp8(ip, fs.ops_base)];
                     const idx_u: u32 = @intCast(ins.imm32);
-                    const cached = fs.array_ics[s16.extra];
+                    const cached = fs.array_ics[fs.side16_base[pcFromIp8(ip, fs.ops_base)].extra];
                     if (!arr.isCompact() and arr.kind == .array_backing and idx_u < arr.aux_u32 and arr.aux_u64 == cached) {
                         const i: usize = idx_u;
-                        if (cached == 6 or cached == 8) {
-                            writeDyn(vals, tags, ins.dst, if (cached == 6) .i32 else .f32, std.mem.readInt(u32, (arr.bytes.ptr + i * 4)[0..4], .little));
+                        if (cached == 6 or cached == 7 or cached == 8) {
+                            writeDyn(vals, tags, ins.dst, if (cached == 6) .i32 else if (cached == 7) .u32 else .f32, std.mem.readInt(u32, (arr.bytes.ptr + i * 4)[0..4], .little));
                             ip += 1;
                             @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
                             return;
@@ -3155,7 +3478,7 @@ inline fn execHotLeafArm(
                     }
                 }
             }
-            @call(TAIL_MOD, &execColdPureArm, .{ ip, vals, tags, fuel_rem, fs });
+            @call(TAIL_MOD, &execArrayIcColdTail, .{ ip, vals, tags, fuel_rem, fs });
             return;
         },
         regtypes.OP_ARRAY_SET_IC => {
@@ -3184,7 +3507,7 @@ inline fn execHotLeafArm(
                     }
                 }
             }
-            @call(TAIL_MOD, &execColdPureArm, .{ ip, vals, tags, fuel_rem, fs });
+            @call(TAIL_MOD, &execArrayIcColdTail, .{ ip, vals, tags, fuel_rem, fs });
             return;
         },
         regtypes.OP_SUPER_SPAN_GET_ADD_IC => {
@@ -3217,7 +3540,7 @@ inline fn execHotLeafArm(
                     }
                 }
             }
-            @call(TAIL_MOD, &execColdPureArm, .{ ip, vals, tags, fuel_rem, fs });
+            @call(TAIL_MOD, &execArrayIcColdTail, .{ ip, vals, tags, fuel_rem, fs });
             return;
         },
 
@@ -3228,12 +3551,18 @@ inline fn execHotLeafArm(
             const ab: usize = desc.alloc_bytes;
             const cur_addr = fs.nursery_cur;
             const next_addr = cur_addr + ab;
-            if (ab <= 32 and next_addr <= fs.eff_nursery_limit) {
+            if (ab <= 64 and next_addr <= fs.eff_nursery_limit) {
                 const p: [*]u64 = @ptrFromInt(cur_addr);
                 p[0] = desc.header_word;
                 p[1] = 0;
                 if (ab >= 24) p[2] = 0;
-                if (ab >= 32) p[3] = 0;
+                if (ab > 24) {
+                    p[3] = 0;
+                    if (ab >= 40) p[4] = 0;
+                    if (ab >= 48) p[5] = 0;
+                    if (ab >= 56) p[6] = 0;
+                    if (ab >= 64) p[7] = 0;
+                }
                 fs.nursery_cur = next_addr;
                 const ylen = fs.young_len;
                 fs.young_ptr[ylen] = @ptrFromInt(cur_addr);
@@ -3249,38 +3578,7 @@ inline fn execHotLeafArm(
             return;
         },
         regtypes.OP_CLONE_COMPACT8_FAST => {
-            const ins = ip[0];
-            if (tags[ins.a].isManagedRef()) {
-                const src_addr = vals[ins.a];
-                if (src_addr != 0) {
-                    const sp: [*]const u64 = @ptrFromInt(src_addr);
-                    const w0 = sp[0];
-                    if ((w0 & gc_mod.COMPACT8_TAG_MASK) == gc_mod.COMPACT8_TAG_MASK) {
-                        const shape: u8 = @truncate(w0 >> 24);
-                        const words: usize = @max(@as(usize, 1), @as(usize, shape & 0x0F) + @as(usize, shape >> 4));
-                        const ab: usize = 8 + words * 8;
-                        const cur_addr = fs.nursery_cur;
-                        const next_addr = cur_addr + ab;
-                        if (words <= 3 and next_addr <= fs.eff_nursery_limit) {
-                            const dp: [*]u64 = @ptrFromInt(cur_addr);
-                            dp[0] = w0 & 0xC000_0000_FF20_FFFF;
-                            var wi: usize = 1;
-                            while (wi <= words) : (wi += 1) dp[wi] = sp[wi];
-                            fs.nursery_cur = next_addr;
-                            const ylen = fs.young_len;
-                            fs.young_ptr[ylen] = @ptrFromInt(cur_addr);
-                            fs.young_len = ylen + 1;
-                            fs.fast_alloc_count +%= 1;
-                            vals[ins.dst] = cur_addr;
-                            tags[ins.dst] = tags[ins.a];
-                            ip += 1;
-                            @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
-                            return;
-                        }
-                    }
-                }
-            }
-            @call(TAIL_MOD, &execColdDispatchArm, .{ ip, vals, tags, fuel_rem, fs });
+            @call(TAIL_MOD, &execCloneCompactLongCold, .{ ip, vals, tags, fuel_rem, fs });
             return;
         },
         regtypes.OP_FIELD_GET_COMPACT_SCALAR => {
@@ -3464,7 +3762,7 @@ inline fn execHotLeafArm(
         },
         @intFromEnum(Op.cond_br) => {
             const ins = ip[0];
-            dispatchCondBranch(vals[ins.a] != 0, ip, @intCast(ins.imm32), pcFromIp8(ip, fs.ops_base) + 1, vals, tags, fuel_rem, fs);
+            dispatchCondBranch(vals[ins.a] != 0, ip, @intCast(ins.imm32), vals, tags, fuel_rem, fs);
             return;
         },
         @intFromEnum(Op.ret) => {
@@ -3524,9 +3822,17 @@ inline fn execHotLeafArm(
         },
         @intFromEnum(Op.array_len) => {
             const ins = ip[0];
-            if (tags[ins.a] == .array) {
+            const t = tags[ins.a];
+            if (t == .array) {
                 if (ptrFromRaw(vals[ins.a])) |obj| if (!obj.isCompact() and obj.kind == .array_backing) {
                     writeDyn(vals, tags, ins.dst, .u32, obj.aux_u32);
+                    ip += 1;
+                    @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+                    return;
+                };
+            } else if (t == .span) {
+                if (ptrFromRaw(vals[ins.a])) |sp| if (!sp.isCompact() and sp.kind == .span_obj and sp.scalars.len >= 2 and (sp.scalars[1] & 1) != 0) {
+                    writeDyn(vals, tags, ins.dst, .u32, @as(u32, @truncate(sp.scalars[0] >> 32)));
                     ip += 1;
                     @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
                     return;
@@ -3545,65 +3851,74 @@ inline fn execHotLeafArm(
                     if (idx_u < view.len) {
                         const i: usize = idx_u;
                         const ek = view.elem_kind;
+                        var out_bits: u64 = 0;
+                        var out_tag: ValTag = .i32;
                         if (ek == values.SCRATCH_ELEM_F64) {
-                            const bits = std.mem.readInt(u64, (view.ptr + i * 8)[0..8], .little);
-                            if ((s16.extra & 1) != 0) vals[s16.dst] = bits else writeDyn(vals, tags, s16.dst, .f64, bits);
-                            ip += 1;
-                            @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+                            out_bits = std.mem.readInt(u64, (view.ptr + i * 8)[0..8], .little);
+                            out_tag = .f64;
+                        } else if (ek == values.SCRATCH_ELEM_I32 or ek == values.SCRATCH_ELEM_U32 or ek == values.SCRATCH_ELEM_F32) {
+                            out_bits = std.mem.readInt(u32, (view.ptr + i * 4)[0..4], .little);
+                            out_tag = if (ek == values.SCRATCH_ELEM_I32) .i32 else if (ek == values.SCRATCH_ELEM_U32) .u32 else .f32;
+                        } else if (ek == values.SCRATCH_ELEM_U8) {
+                            out_bits = view.ptr[i];
+                            out_tag = .u32;
+                        } else {
+                            @call(TAIL_MOD, &execScratchSpanGetSlowTail, .{ ip, vals, tags, fuel_rem, fs });
                             return;
                         }
-                        if (ek == values.SCRATCH_ELEM_I32 or ek == values.SCRATCH_ELEM_F32) {
-                            const bits = std.mem.readInt(u32, (view.ptr + i * 4)[0..4], .little);
-                            if ((s16.extra & 1) != 0) vals[s16.dst] = bits else writeDyn(vals, tags, s16.dst, if (ek == values.SCRATCH_ELEM_I32) .i32 else .f32, bits);
-                            ip += 1;
-                            @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
-                            return;
-                        }
+                        vals[s16.dst] = out_bits;
+                        if ((s16.extra & 1) == 0) tags[s16.dst] = out_tag;
+                        ip += 1;
+                        @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+                        return;
                     }
                 }
             }
-            @call(TAIL_MOD, &execColdPureArm, .{ ip, vals, tags, fuel_rem, fs });
+            @call(TAIL_MOD, &execScratchSpanGetSlowTail, .{ ip, vals, tags, fuel_rem, fs });
             return;
         },
         @intFromEnum(Op.scratch_span_set) => {
             const s16 = fs.side16_base[pcFromIp8(ip, fs.ops_base)];
-            if (tags[s16.a] == .scratch_span and s16.extra == 0 and (tags[s16.b] == .i32 or tags[s16.b] == .u32)) {
+            if (tags[s16.a] == .scratch_span and (tags[s16.b] == .i32 or tags[s16.b] == .u32)) {
                 if (helpers.resolveScratchLeafHit(fs.vm, fs.sc_epoch, vals[s16.a])) |view| {
                     const idx_u: u32 = @bitCast(rI32(vals, s16.b));
                     if (view.is_mut != 0 and idx_u < view.len) {
                         const i: usize = idx_u;
-                        const vt = tags[s16.dst];
-                        if (view.elem_kind == values.SCRATCH_ELEM_I32 and (vt == .i32 or vt == .u32)) {
-                            std.mem.writeInt(u32, (view.ptr + i * 4)[0..4], @truncate(vals[s16.dst]), .little);
-                            ip += 1;
-                            @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
-                            return;
-                        }
-                        if (view.elem_kind == values.SCRATCH_ELEM_F64 and vt == .f64) {
-                            const raw = vals[s16.dst];
-                            const d: f64 = @bitCast(raw);
-                            std.mem.writeInt(u64, (view.ptr + i * 8)[0..8], if (d != d) types.CANON_NAN_F64 else raw, .little);
-                            ip += 1;
-                            @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
-                            return;
+                        const ek = view.elem_kind;
+                        if (s16.extra == super_mod.SCRATCH_SET_EXTRA_IMM_INT) {
+                            const raw32: u32 = @bitCast(s16.imm32);
+                            if (ek == values.SCRATCH_ELEM_U8 or ek == values.SCRATCH_ELEM_I8) {
+                                view.ptr[i] = @truncate(raw32);
+                                ip += 1; @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs }); return;
+                            }
+                            if (ek == values.SCRATCH_ELEM_I32 or ek == values.SCRATCH_ELEM_U32) {
+                                std.mem.writeInt(u32, (view.ptr + i * 4)[0..4], raw32, .little);
+                                ip += 1; @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs }); return;
+                            }
+                        } else if (s16.extra == 0 or s16.extra == super_mod.SCRATCH_SET_EXTRA_FUSED_IDX) {
+                            const vt = tags[s16.dst];
+                            if ((ek == values.SCRATCH_ELEM_I32 or ek == values.SCRATCH_ELEM_U32) and (vt == .i32 or vt == .u32)) {
+                                std.mem.writeInt(u32, (view.ptr + i * 4)[0..4], @truncate(vals[s16.dst]), .little);
+                                ip += 1; @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs }); return;
+                            }
+                            if (ek == values.SCRATCH_ELEM_F64 and vt == .f64) {
+                                const raw = vals[s16.dst];
+                                const d: f64 = @bitCast(raw);
+                                std.mem.writeInt(u64, (view.ptr + i * 8)[0..8], if (d != d) types.CANON_NAN_F64 else raw, .little);
+                                ip += 1; @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs }); return;
+                            }
+                            if (ek == values.SCRATCH_ELEM_U8 and (vt == .i32 or vt == .u32)) {
+                                view.ptr[i] = @truncate(vals[s16.dst]);
+                                ip += 1; @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs }); return;
+                            }
                         }
                     }
                 }
             }
-            @call(TAIL_MOD, &execScratchSpanSetExtraTail, .{ ip, vals, tags, fuel_rem, fs });
+            @call(TAIL_MOD, &execScratchSpanSetSlowTail, .{ ip, vals, tags, fuel_rem, fs });
             return;
         },
         @intFromEnum(Op.str_char_code_at) => {
-            const ins = ip[0];
-            if (tags[ins.a] == .string) if (ptrFromRaw(vals[ins.a])) |sobj| if (!sobj.isCompact() and sobj.kind == .string_obj and sobj.bytes.len == sobj.aux_u32) {
-                const idx_i = rI32(vals, ins.b);
-                if (idx_i >= 0 and @as(usize, @intCast(idx_i)) < sobj.bytes.len) {
-                    writeDyn(vals, tags, ins.dst, .i32, sobj.bytes[@intCast(idx_i)]);
-                    ip += 1;
-                    @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
-                    return;
-                }
-            };
             @call(TAIL_MOD, &execStateSlowOp, .{ ip, vals, tags, fuel_rem, fs });
             return;
         },
@@ -3666,7 +3981,7 @@ inline fn execHotLeafArm(
                 regtypes.OP_BR_IF_EQ_I32_FAST, regtypes.OP_FUEL_BR_IF_EQ_I32_FAST => av == bv,
                 else => av != bv,
             };
-            dispatchCondBranch(take, ip, @intCast(ins.imm32), pcFromIp8(ip, fs.ops_base) + 1, vals, tags, fuel_rem, fs);
+            dispatchCondBranch(take, ip, @intCast(ins.imm32), vals, tags, fuel_rem, fs);
             return;
         },
         regtypes.OP_FOR_INC_STRIDE_LT_I32_SS, regtypes.OP_FUEL_FOR_INC_STRIDE_LT_I32_SS => {
@@ -3683,7 +3998,15 @@ inline fn execHotLeafArm(
                 if (fuel_rem == 0) { @call(TAIL_MOD, &execTrapFuelCold, .{ ip, vals, tags, fuel_rem, fs }); return; }
                 fuel_rem -= 1;
             }
-            dispatchCondBranch(cont, ip, @intCast(ins.imm32), @intCast((s16.extra >> 16) & 0x3FFF), vals, tags, fuel_rem, fs);
+            const next_phys = fs.phys_ops + fs.blk_cost;
+            fs.phys_ops = next_phys;
+            const tgt: usize = if (cont) @intCast(ins.imm32) else @intCast((s16.extra >> 16) & 0x3FFF);
+            const next_blk = fs.blocks[tgt];
+            if (next_phys + next_blk.phys_cost > fs.phys_limit) { fs.deopt_tgt_pc = tgt; @call(TAIL_MOD, &execStateDeoptTgt, .{ ip, vals, tags, fuel_rem, fs }); return; }
+            fs.blk_start = tgt;
+            fs.blk_cost = next_blk.phys_cost;
+            ip = fs.ops_base + tgt;
+            @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
             return;
         },
         regtypes.OP_FMUL_FADD_F64_SS, regtypes.OP_FMUL_FSUB_F64_SS => {
@@ -3726,7 +4049,7 @@ inline fn execHotLeafArm(
             }
             const lt = @as(f64, @bitCast(vals[ins.a])) < @as(f64, @bitCast(vals[ins.b]));
             const take = if (opc == regtypes.OP_BR_IF_NLT_F64_SS or opc == regtypes.OP_FUEL_BR_IF_NLT_F64_SS) !lt else lt;
-            dispatchCondBranch(take, ip, @intCast(ins.imm32), pcFromIp8(ip, fs.ops_base) + 1, vals, tags, fuel_rem, fs);
+            dispatchCondBranch(take, ip, @intCast(ins.imm32), vals, tags, fuel_rem, fs);
             return;
         },
         regtypes.OP_BR_IF_LT_F32_SS,
@@ -3753,7 +4076,7 @@ inline fn execHotLeafArm(
                 regtypes.OP_BR_IF_LE_F32_SS, regtypes.OP_FUEL_BR_IF_LE_F32_SS => fa <= fb,
                 else => !(fa <= fb),
             };
-            dispatchCondBranch(take, ip, @intCast(ins.imm32), pcFromIp8(ip, fs.ops_base) + 1, vals, tags, fuel_rem, fs);
+            dispatchCondBranch(take, ip, @intCast(ins.imm32), vals, tags, fuel_rem, fs);
             return;
         },
         regtypes.OP_BR_IF_LE_F64_SS,
@@ -3768,7 +4091,7 @@ inline fn execHotLeafArm(
             }
             const le = @as(f64, @bitCast(vals[ins.a])) <= @as(f64, @bitCast(vals[ins.b]));
             const take = if (opc == regtypes.OP_BR_IF_NLE_F64_SS or opc == regtypes.OP_FUEL_BR_IF_NLE_F64_SS) !le else le;
-            dispatchCondBranch(take, ip, @intCast(ins.imm32), pcFromIp8(ip, fs.ops_base) + 1, vals, tags, fuel_rem, fs);
+            dispatchCondBranch(take, ip, @intCast(ins.imm32), vals, tags, fuel_rem, fs);
             return;
         },
         regtypes.OP_BR_IF_LT_U32_FAST,
@@ -3784,7 +4107,7 @@ inline fn execHotLeafArm(
             const av = rU32(vals, ins.a);
             const bv = rU32(vals, ins.b);
             const take = if (opc == regtypes.OP_BR_IF_LE_U32_FAST or opc == regtypes.OP_FUEL_BR_IF_LE_U32_FAST) av <= bv else av < bv;
-            dispatchCondBranch(take, ip, @intCast(ins.imm32), pcFromIp8(ip, fs.ops_base) + 1, vals, tags, fuel_rem, fs);
+            dispatchCondBranch(take, ip, @intCast(ins.imm32), vals, tags, fuel_rem, fs);
             return;
         },
         @intFromEnum(Op.super_field_get_ic_arith) => {
@@ -3816,18 +4139,25 @@ inline fn execHotLeafArm(
         @intFromEnum(Op.global_set) => {
             const ins = ip[0];
             const self = fs.vm;
-            const tg = tags[ins.a];
-            if (self.shared_globals == null and !tg.isManagedRef()) {
+            if (self.shared_globals == null) {
                 const slot: usize = @intCast(ins.imm32);
-                self.globals[slot].tag = tg;
-                self.globals[slot].payload = vals[ins.a];
-                self.globals[slot].obj_ptr = null;
+                const tg = tags[ins.a];
+                if (tg.isManagedRef()) {
+                    const p = ptrFromRaw(vals[ins.a]);
+                    self.globals[slot].tag = tg;
+                    self.globals[slot].payload = if (p) |o| o.getExistingStableId() else 0;
+                    self.globals[slot].obj_ptr = p;
+                } else {
+                    self.globals[slot].tag = tg;
+                    self.globals[slot].payload = vals[ins.a];
+                    self.globals[slot].obj_ptr = null;
+                }
                 self.global_init[slot] = true;
                 ip += 1;
                 @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
                 return;
             }
-            @call(TAIL_MOD, &execColdDispatchArm, .{ ip, vals, tags, fuel_rem, fs });
+            @call(TAIL_MOD, &execStateSlowOp, .{ ip, vals, tags, fuel_rem, fs });
             return;
         },
         @intFromEnum(Op.call_direct), @intFromEnum(Op.call_method) => {
@@ -3854,24 +4184,22 @@ inline fn execHotLeafArm(
         @intFromEnum(Op.call_vtable) => {
             const ins = ip[0];
             const self = fs.vm;
-            if (self.hot_dispatch_hook == null and fs.cur_mod == self.mod and self.code_version_epoch == 1 and ins.imm32 >= 0 and helpers.isManagedRefTagFast(tags[ins.a])) {
+            if (self.hot_dispatch_hook == null and fs.cur_mod == self.mod and self.code_version_epoch == 1 and ins.imm32 >= 0 and tags[ins.a].isManagedRef()) {
                 if (ptrFromRaw(vals[ins.a])) |recv| {
-                    if (recv.isCompact8()) {
-                        const ic_idx: usize = @intCast(ins.imm32);
-                        if (ic_idx < self.call_frames.vtable_ics.len) {
-                            if (self.call_frames.vtable_ics[ic_idx].lookupFast(1, recv.asCompact8Const().type_id)) |target_idx| {
-                                fs.callee_mod = self.mod;
-                                fs.callee_idx = target_idx;
-                                fs.hot_slot = 0xFFFF_FFFF;
-                                fs.arg_base = ins.a;
-                                fs.argc = ins.b;
-                                fs.dst = ins.dst;
-                                fs.overlap = false;
-                                fs.prepend_env = false;
-                                fs.env_obj = null;
-                                @call(TAIL_MOD, &execStateCallPush, .{ ip, vals, tags, fuel_rem, fs });
-                                return;
-                            }
+                    const ic_idx: usize = @intCast(ins.imm32);
+                    if (ic_idx < self.call_frames.vtable_ics.len) {
+                        if (self.call_frames.vtable_ics[ic_idx].lookupFast(1, helpers.readObjTypeIdFast(recv))) |target_idx| {
+                            fs.callee_mod = self.mod;
+                            fs.callee_idx = target_idx;
+                            fs.hot_slot = 0xFFFF_FFFF;
+                            fs.arg_base = ins.a;
+                            fs.argc = ins.b;
+                            fs.dst = ins.dst;
+                            fs.overlap = false;
+                            fs.prepend_env = false;
+                            fs.env_obj = null;
+                            @call(TAIL_MOD, &execStateCallPush, .{ ip, vals, tags, fuel_rem, fs });
+                            return;
                         }
                     }
                 }
@@ -3891,15 +4219,7 @@ inline fn execHotLeafArm(
             return;
         },
         @intFromEnum(Op.super_sub_mul_i32_imm) => {
-            const ins = ip[0];
-            const s16 = fs.side16_base[pcFromIp8(ip, fs.ops_base)];
-            const av = rI32(vals, ins.a);
-            const res = switch (s16.extra & 3) { 0 => av -% ins.imm32, 1 => ins.imm32 -% av, else => av *% ins.imm32 };
-            if ((s16.extra & super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT) != 0 and res < 0) { @call(TAIL_MOD, &execStateDeoptMidBlock, .{ ip, vals, tags, fuel_rem, fs }); return; }
-            const out_tag: ValTag = if ((s16.extra & (super_mod.SUPER_ARITH_EXTRA_U32_OUT | super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT)) != 0) .u32 else .i32;
-            writeDyn(vals, tags, ins.dst, out_tag, @as(u32, @bitCast(res)));
-            ip += 1;
-            @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+            @call(TAIL_MOD, &execSuperSubMulImmCold, .{ ip, vals, tags, fuel_rem, fs });
             return;
         },
         @intFromEnum(Op.super_local_arith_mov) => {
@@ -3907,96 +4227,38 @@ inline fn execHotLeafArm(
             return;
         },
         @intFromEnum(Op.super_br_if_lt_i32) => {
-            const ins = ip[0];
-            const cond = rI32(vals, ins.a) < rI32(vals, ins.b);
-            if (ins.dst != NO_REG8) writeDyn(vals, tags, ins.dst, .bool, if (cond) 1 else 0);
-            dispatchCondBranch(cond, ip, @intCast(ins.imm32), pcFromIp8(ip, fs.ops_base) + 1, vals, tags, fuel_rem, fs);
+            @call(TAIL_MOD, &execSuperBrIfLtI32Cold, .{ ip, vals, tags, fuel_rem, fs });
             return;
         },
         @intFromEnum(Op.super_br_if_cmp_i32), @intFromEnum(Op.super_fuel_br_if_cmp) => {
-            const ins = ip[0];
-            if (opc == @intFromEnum(Op.super_fuel_br_if_cmp) and fs.fuel_enabled) {
-                if (fuel_rem == 0) { @call(TAIL_MOD, &execTrapFuelCold, .{ ip, vals, tags, fuel_rem, fs }); return; }
-                fuel_rem -= 1;
-            }
-            const cur_pc = pcFromIp8(ip, fs.ops_base);
-            const s16 = fs.side16_base[cur_pc];
-            const kind: super_mod.CmpKind = @enumFromInt(@as(u8, @truncate(s16.extra & 0xFF)));
-            const cond: bool = switch (kind) {
-                .lt_i32 => rI32(vals, ins.a) < rI32(vals, ins.b),
-                .le_i32 => rI32(vals, ins.a) <= rI32(vals, ins.b),
-                .gt_i32 => rI32(vals, ins.a) > rI32(vals, ins.b),
-                .ge_i32 => rI32(vals, ins.a) >= rI32(vals, ins.b),
-                .lt_u32 => rU32(vals, ins.a) < rU32(vals, ins.b),
-                .le_u32 => rU32(vals, ins.a) <= rU32(vals, ins.b),
-                .gt_u32 => rU32(vals, ins.a) > rU32(vals, ins.b),
-                .ge_u32 => rU32(vals, ins.a) >= rU32(vals, ins.b),
-                .lt_f64, .le_f64, .gt_f64, .ge_f64 => if ((s16.extra & regtypes.CMP_EXTRA_STATIC_F64) != 0) blk: {
-                    const fa: f64 = @bitCast(vals[ins.a]);
-                    const fb: f64 = @bitCast(vals[ins.b]);
-                    break :blk switch (kind) {
-                        .lt_f64 => fa < fb,
-                        .le_f64 => fa <= fb,
-                        .gt_f64 => fa > fb,
-                        else => fa >= fb,
-                    };
-                } else {
-                    if (opc == @intFromEnum(Op.super_fuel_br_if_cmp) and fs.fuel_enabled) fuel_rem += 1;
-                    @call(TAIL_MOD, &execColdDispatchArm, .{ ip, vals, tags, fuel_rem, fs });
-                    return;
-                },
-                else => {
-                    if (opc == @intFromEnum(Op.super_fuel_br_if_cmp) and fs.fuel_enabled) fuel_rem += 1;
-                    @call(TAIL_MOD, &execColdDispatchArm, .{ ip, vals, tags, fuel_rem, fs });
-                    return;
-                },
-            };
-            if (ins.dst != NO_REG8) writeDyn(vals, tags, ins.dst, .bool, if (cond) 1 else 0);
-            const take = if (((s16.extra >> 8) & 1) != 0) !cond else cond;
-            dispatchCondBranch(take, ip, @intCast(ins.imm32), cur_pc + 1, vals, tags, fuel_rem, fs);
+            @call(TAIL_MOD, &execSuperBrIfCmpCold, .{ ip, vals, tags, fuel_rem, fs });
             return;
         },
         @intFromEnum(Op.guard_fn_id) => {
             const ins = ip[0];
             const self = fs.vm;
-            if (ins.b == @intFromEnum(bc.GuardFnMode.val_tag)) {
-                if (@intFromEnum(tags[ins.a]) == @as(u8, @truncate(@as(u32, @bitCast(ins.imm32))))) {
+            if (self.code_version_epoch == 1 and self.hot_dispatch_hook == null) {
+                if (ins.b == @intFromEnum(bc.GuardFnMode.direct_fn_unpatched)) {
                     ip += 1;
                     @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
                     return;
                 }
-                @call(TAIL_MOD, &execStateDeoptGuard, .{ ip, vals, tags, fuel_rem, fs });
-                return;
-            }
-            if (ins.b == @intFromEnum(bc.GuardFnMode.direct_fn_unpatched) and self.code_version_epoch == 1) {
-                if (self.hot_dispatch_hook == null) {
-                    ip += 1;
-                    @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
-                    return;
-                }
-                @call(TAIL_MOD, &execStateDeoptGuard, .{ ip, vals, tags, fuel_rem, fs });
-                return;
-            }
-            @call(TAIL_MOD, &execStateSlowOp, .{ ip, vals, tags, fuel_rem, fs });
-            return;
-        },
-        @intFromEnum(Op.guard_shape) => {
-            const ins = ip[0];
-            if (helpers.isManagedRefTagFast(tags[ins.a])) {
-                if (ptrFromRaw(vals[ins.a])) |obj| {
-                    if (obj.isCompact8()) {
-                        const c8 = obj.asCompact8Const();
-                        const shape_ok = ins.b == 0 or (@as(usize, c8.getNumScalars()) + @as(usize, c8.getNumEdges()) >= ins.b);
-                        if (c8.type_id == @as(u32, @bitCast(ins.imm32)) and shape_ok) {
+                if (ins.b == @intFromEnum(bc.GuardFnMode.vtable_type_id)) {
+                    if (helpers.isManagedRefTagFast(tags[ins.a])) {
+                        if (ptrFromRaw(vals[ins.a])) |obj| if (helpers.readObjTypeIdFast(obj) == @as(u64, @as(u32, @bitCast(ins.imm32)))) {
                             ip += 1;
                             @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
                             return;
-                        }
-                        @call(TAIL_MOD, &execStateDeoptGuard, .{ ip, vals, tags, fuel_rem, fs });
-                        return;
+                        };
                     }
+                    @call(TAIL_MOD, &execStateDeoptGuard, .{ ip, vals, tags, fuel_rem, fs });
+                    return;
                 }
             }
+            @call(TAIL_MOD, &execGuardFnIdSlowTail, .{ ip, vals, tags, fuel_rem, fs });
+            return;
+        },
+        @intFromEnum(Op.guard_shape) => {
             @call(TAIL_MOD, &execStateSlowOp, .{ ip, vals, tags, fuel_rem, fs });
             return;
         },
@@ -4090,101 +4352,36 @@ inline fn execHotLeafArm(
             return;
         },
         @intFromEnum(Op.array_push) => {
-            const ins = ip[0];
-            if (tags[ins.a] == .array) {
-                if (ptrFromRaw(vals[ins.a])) |arr| {
-                    if (!arr.isCompact() and arr.kind == .array_backing and arr.aux_u32_2 == 0) {
-                        const len: usize = arr.aux_u32;
-                        const vt = tags[ins.b];
-                        const k = arr.aux_u64;
-                        if ((k == 6 or k == 7) and (vt == .i32 or vt == .u32) and (len + 1) * 4 <= arr.bytes.len) {
-                            std.mem.writeInt(u32, (arr.bytes.ptr + len * 4)[0..4], @truncate(vals[ins.b]), .little);
-                            const nl: u32 = @intCast(len + 1);
-                            arr.aux_u32 = nl;
-                            writeDyn(vals, tags, ins.dst, .u32, nl);
-                            ip += 1;
-                            @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
-                            return;
-                        }
-                        if (k == 11 and vt == .f64 and (len + 1) * 8 <= arr.bytes.len) {
-                            const raw = vals[ins.b];
-                            const d: f64 = @bitCast(raw);
-                            std.mem.writeInt(u64, (arr.bytes.ptr + len * 8)[0..8], if (d != d) types.CANON_NAN_F64 else raw, .little);
-                            const nl: u32 = @intCast(len + 1);
-                            arr.aux_u32 = nl;
-                            writeDyn(vals, tags, ins.dst, .u32, nl);
-                            ip += 1;
-                            @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
-                            return;
-                        }
-                    }
-                }
+            if (helpers.execArrayPushTypedLeaf(&fs.vm.rt.gc, vals, tags, ip[0])) {
+                ip += 1;
+                @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
+                return;
             }
             @call(TAIL_MOD, &execColdDispatchArm, .{ ip, vals, tags, fuel_rem, fs });
             return;
         },
         @intFromEnum(Op.super_br_if_eq_imm) => {
-            const cur_pc = pcFromIp8(ip, fs.ops_base);
-            const s16 = fs.side16_base[cur_pc];
-            const eq = if ((s16.extra & 1) != 0)
-                (tags[s16.a] == .@"null")
-            else if ((s16.extra & 4) != 0)
-                (tags[s16.a] == .u32 and rU32(vals, s16.a) == s16.b)
-            else
-                (tags[s16.a] == .i32 and rI32(vals, s16.a) == @as(i32, @as(i16, @bitCast(s16.b))));
-            const take = if ((s16.extra & 2) != 0) !eq else eq;
-            dispatchCondBranch(take, ip, @intCast(s16.imm32), cur_pc + 1, vals, tags, fuel_rem, fs);
+            @call(TAIL_MOD, &execSuperBrIfEqImmCold, .{ ip, vals, tags, fuel_rem, fs });
             return;
         },
         @intFromEnum(Op.super_for_inc_imm_backedge) => {
-            const s16 = fs.side16_base[pcFromIp8(ip, fs.ops_base)];
-            if (((s16.extra >> 30) & 1) != 0) {
-                @call(TAIL_MOD, &execColdDispatchArm, .{ ip, vals, tags, fuel_rem, fs });
-                return;
-            }
-            const next_v = rI32(vals, s16.dst) +% @as(i32, @as(i16, @bitCast(s16.b)));
-            writeDyn(vals, tags, s16.dst, .i32, @as(u32, @bitCast(next_v)));
-            const bound_v: i32 = @as(i16, @bitCast(s16.a));
-            const cont = if (((s16.extra >> 31) & 1) != 0)
-                (if (((s16.extra >> 14) & 1) != 0) next_v >= bound_v else next_v > bound_v)
-            else
-                (if (((s16.extra >> 14) & 1) != 0) next_v <= bound_v else next_v < bound_v);
-            if (fs.fuel_enabled and ((s16.extra >> 15) & 1) != 0) {
-                if (fuel_rem == 0) { @call(TAIL_MOD, &execTrapFuelCold, .{ ip, vals, tags, fuel_rem, fs }); return; }
-                fuel_rem -= 1;
-            }
-            dispatchCondBranch(cont, ip, @intCast(s16.imm32), @intCast((s16.extra >> 16) & 0x3FFF), vals, tags, fuel_rem, fs);
+            @call(TAIL_MOD, &execSuperForIncImmCold, .{ ip, vals, tags, fuel_rem, fs });
             return;
         },
         @intFromEnum(Op.super_for_inc_lt_backedge) => {
-            const s16 = fs.side16_base[pcFromIp8(ip, fs.ops_base)];
-            const imm_u: u32 = @bitCast(s16.imm32);
-            const is_stride_reg = (imm_u & super_mod.STRIDE_REG_BIT) != 0;
-            if (is_stride_reg or ((s16.extra >> 30) & 1) != 0) {
-                @call(TAIL_MOD, &execColdDispatchArm, .{ ip, vals, tags, fuel_rem, fs });
-                return;
-            }
-            const body_pc: usize = @intCast(imm_u & 0x3FFF);
-            const next_v = rI32(vals, s16.dst) +% @as(i16, @bitCast(s16.b));
-            writeDyn(vals, tags, s16.dst, .i32, @as(u32, @bitCast(next_v)));
-            const bound_v = rI32(vals, s16.a);
-            const cont = if (((s16.extra >> 31) & 1) != 0)
-                (if (((s16.extra >> 14) & 1) != 0) next_v >= bound_v else next_v > bound_v)
-            else
-                (if (((s16.extra >> 14) & 1) != 0) next_v <= bound_v else next_v < bound_v);
-            if (fs.fuel_enabled and ((s16.extra >> 15) & 1) != 0) {
-                if (fuel_rem == 0) { @call(TAIL_MOD, &execTrapFuelCold, .{ ip, vals, tags, fuel_rem, fs }); return; }
-                fuel_rem -= 1;
-            }
-            dispatchCondBranch(cont, ip, body_pc, @intCast((s16.extra >> 16) & 0x3FFF), vals, tags, fuel_rem, fs);
+            @call(TAIL_MOD, &execSuperForIncLtCold, .{ ip, vals, tags, fuel_rem, fs });
             return;
         },
         @intFromEnum(Op.macro_branch_loop) => {
             const cur_pc = pcFromIp8(ip, fs.ops_base);
             const s16 = fs.side16_base[cur_pc];
-            const sub: bc.MacroBranchLoop = @enumFromInt(bc.unpackMacroSub(s16.imm32));
-            const take: bool = switch (sub) {
+            const take = switch (@as(bc.MacroBranchLoop, @enumFromInt(bc.unpackMacroSub(s16.imm32)))) {
                 .br_if_lt_i32 => rI32(vals, s16.a) < rI32(vals, s16.b),
+                .br_if_le_i32 => rI32(vals, s16.a) <= rI32(vals, s16.b),
+                .br_if_ge_i32 => rI32(vals, s16.a) >= rI32(vals, s16.b),
+                .br_if_gt_i32 => rI32(vals, s16.a) > rI32(vals, s16.b),
+                .br_if_eq_i32 => rI32(vals, s16.a) == rI32(vals, s16.b),
+                .br_if_ne_i32 => rI32(vals, s16.a) != rI32(vals, s16.b),
                 .br_if_lt_imm_i32 => rI32(vals, s16.a) < bc.unpackMacroImm29(s16.imm32),
                 .fuel_inc_lt_br_i32 => blk: {
                     if (fs.fuel_enabled) {
@@ -4195,63 +4392,27 @@ inline fn execHotLeafArm(
                     writeDyn(vals, tags, s16.a, .i32, @as(u32, @bitCast(next_v)));
                     break :blk next_v < rI32(vals, s16.b);
                 },
-                else => {
-                    @call(TAIL_MOD, &execMacroBranchLoopSlowTail, .{ ip, vals, tags, fuel_rem, fs });
-                    return;
-                },
             };
-            dispatchCondBranch(take, ip, s16.dst, cur_pc + 1, vals, tags, fuel_rem, fs);
-            return;
-        },
-        @intFromEnum(Op.macro_arith_i32) => {
-            const ins = ip[0];
-            const res = helpers.evalMacroArithI32Fast(vals, ins) orelse { @call(TAIL_MOD, &execTrapShiftCold, .{ ip, vals, tags, fuel_rem, fs }); return; };
-            writeDyn(vals, tags, ins.dst, .i32, @as(u32, @bitCast(res)));
-            ip += 1;
+            const next_phys = fs.phys_ops + fs.blk_cost;
+            fs.phys_ops = next_phys;
+            const tgt: usize = if (take) s16.dst else cur_pc + 1;
+            const next_blk = fs.blocks[tgt];
+            if (next_phys + next_blk.phys_cost > fs.phys_limit) { fs.deopt_tgt_pc = tgt; @call(TAIL_MOD, &execStateDeoptTgt, .{ ip, vals, tags, fuel_rem, fs }); return; }
+            fs.blk_start = tgt;
+            fs.blk_cost = next_blk.phys_cost;
+            ip = fs.ops_base + tgt;
             @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
             return;
         },
+        @intFromEnum(Op.macro_arith_i32) => {
+            @call(TAIL_MOD, &execMacroArithI32SlowTail, .{ ip, vals, tags, fuel_rem, fs });
+            return;
+        },
         @intFromEnum(Op.macro_arith_f32) => {
-            @setFloatMode(.strict);
-            const s16 = fs.side16_base[pcFromIp8(ip, fs.ops_base)];
-            const sub: bc.MacroArithF32 = @enumFromInt(bc.unpackMacroSub(s16.imm32));
-            if ((s16.extra & regtypes.MACRO_EXTRA_STATIC_DST) != 0) {
-                const av = rF32(vals, s16.a);
-                const bv = rF32(vals, s16.b);
-                const res: f32 = switch (sub) {
-                    .madd_f32 => (av * bv) + rF32(vals, bc.unpackMacroRegC(s16.imm32)),
-                    .msub_f32 => (av * bv) - rF32(vals, bc.unpackMacroRegC(s16.imm32)),
-                    .nmadd_f32 => rF32(vals, bc.unpackMacroRegC(s16.imm32)) - (av * bv),
-                    .square_add_f32 => (av * av) + (bv * bv),
-                    else => { @call(TAIL_MOD, &execMacroArithF32SlowTail, .{ ip, vals, tags, fuel_rem, fs }); return; },
-                };
-                helpers.storeStrictF32(vals, s16.dst, res);
-                ip += 1;
-                @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
-                return;
-            }
             @call(TAIL_MOD, &execMacroArithF32SlowTail, .{ ip, vals, tags, fuel_rem, fs });
             return;
         },
         @intFromEnum(Op.macro_arith_f64) => {
-            @setFloatMode(.strict);
-            const s16 = fs.side16_base[pcFromIp8(ip, fs.ops_base)];
-            if ((s16.extra & regtypes.MACRO_EXTRA_STATIC_F64_ALL) != 0) {
-                const sub: bc.MacroArithF64 = @enumFromInt(bc.unpackMacroSub(s16.imm32));
-                const av: f64 = @bitCast(vals[s16.a]);
-                const bv: f64 = @bitCast(vals[s16.b]);
-                const res: f64 = switch (sub) {
-                    .madd_f64 => (av * bv) + @as(f64, @bitCast(vals[bc.unpackMacroRegC(s16.imm32)])),
-                    .msub_f64 => (av * bv) - @as(f64, @bitCast(vals[bc.unpackMacroRegC(s16.imm32)])),
-                    .nmadd_f64 => @as(f64, @bitCast(vals[bc.unpackMacroRegC(s16.imm32)])) - (av * bv),
-                    .square_add_f64 => (av * av) + (bv * bv),
-                    else => { @call(TAIL_MOD, &execMacroArithF64SlowTail, .{ ip, vals, tags, fuel_rem, fs }); return; },
-                };
-                helpers.storeStrictF64(vals, s16.dst, res);
-                ip += 1;
-                @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, vals, tags, fuel_rem, fs });
-                return;
-            }
             @call(TAIL_MOD, &execMacroArithF64SlowTail, .{ ip, vals, tags, fuel_rem, fs });
             return;
         },
@@ -5125,9 +5286,6 @@ inline fn next_pc_u16(next_pc: usize) u16 {
     return @intCast(next_pc);
 }
 
-// x86_64_preserve_none pinned parameter registers (empirically verified on Win64 & Linux, Zig 0.17.1 / LLVM 22.1.8):
-//   ip=%r12, vals=%r13, tags=%r14, fuel_rem=%r15, fs=%rdi
-// Free scratch GPRs: %rax, %rcx, %rdx, %rsi, %rbx, %r8, %r9, %r10, %r11.
 const R_RAX: u8 = 0;
 const R_CL_SCRATCH: u8 = 1; // %rcx / %cl free scratch (no longer holds fuel_rem)
 const R_FS: u8 = 7; // %rdi (param 4)
