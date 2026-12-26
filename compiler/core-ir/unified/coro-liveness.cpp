@@ -281,6 +281,10 @@ void coroCollectStmtReadsWrites(const HirStmt &s, std::set<std::string> &reads,
     collectReadsWritesExpr(s.cond.get(), reads, writes, false);
     return;
   }
+  if (s.kind == "coro_set_exc_state" || s.kind == "coro_label" || s.kind == "coro_goto" ||
+      s.kind == "coro_trap" || s.kind == "coro_clone_env") {
+    return;
+  }
   if (s.kind == "coro_dispatch" || s.kind == "switch") {
     collectReadsWritesExpr(s.expr.get(), reads, writes, false);
     for (const auto &c : s.cases) {
@@ -436,10 +440,11 @@ bool computeCoroLivenessAndLayout(const HirProgram &prog,
     auto &ls = liveVarsAtState[blk.stateId];
     if (blk.resumeBlock < numBlocks) {
       for (const auto &v : liveIn[blk.resumeBlock]) {
-        if (v == blk.resumeVar) continue;
         if (!cfg.varTypes.count(v) && !paramNames.count(v)) continue;
-        ls.insert(v);
         persistVars.insert(v);
+        if (v != blk.resumeVar) {
+          ls.insert(v);
+        }
       }
     }
     for (const auto &fe : blk.finallyChain) {
@@ -452,6 +457,13 @@ bool computeCoroLivenessAndLayout(const HirProgram &prog,
           persistVars.insert(v);
         }
       }
+    }
+  }
+  // Persist catch variables referenced inside catch blocks of try/catch across yield.
+  for (const auto &th : cfg.tryHandlers) {
+    if (th.hasCatch && !th.catchVar.empty() && th.catchBlock < numBlocks &&
+        liveIn[th.catchBlock].count(th.catchVar)) {
+      persistVars.insert(th.catchVar);
     }
   }
   // Parameters used anywhere in the body must persist from factory construction (`state = 0`).
@@ -503,16 +515,23 @@ bool computeCoroLivenessAndLayout(const HirProgram &prog,
     bucketOfVar[v] = isRef ? "ref" : valueBucketKey(ty, prog);
   }
 
-  // Build interference edges: two variables interfere if live at the same suspend point
-  // OR both are parameters (all live simultaneously at state 0 when factory returns).
+  // Build interference edges:
+  // 1) Variables simultaneously live at the same suspend point.
+  // 2) All persistent parameters (simultaneously live at state 0 when factory returns).
+  // 3) Full backward intra-block live-range interference (plus suspend resumeVar write edge & catchVar entry edge).
+  auto addInterfere = [&](const std::string &a, const std::string &b) {
+    if (a == b) return;
+    auto ia = bucketOfVar.find(a);
+    auto ib = bucketOfVar.find(b);
+    if (ia == bucketOfVar.end() || ib == bucketOfVar.end() || ia->second != ib->second) return;
+    interfere[a].insert(b);
+    interfere[b].insert(a);
+  };
   for (const auto &kv : liveVarsAtState) {
     std::vector<std::string> lv(kv.second.begin(), kv.second.end());
     for (size_t i = 0; i < lv.size(); ++i) {
       for (size_t j = i + 1; j < lv.size(); ++j) {
-        if (bucketOfVar[lv[i]] == bucketOfVar[lv[j]]) {
-          interfere[lv[i]].insert(lv[j]);
-          interfere[lv[j]].insert(lv[i]);
-        }
+        addInterfere(lv[i], lv[j]);
       }
     }
   }
@@ -522,10 +541,69 @@ bool computeCoroLivenessAndLayout(const HirProgram &prog,
   }
   for (size_t i = 0; i < persistParams.size(); ++i) {
     for (size_t j = i + 1; j < persistParams.size(); ++j) {
-      if (bucketOfVar[persistParams[i]] == bucketOfVar[persistParams[j]]) {
-        interfere[persistParams[i]].insert(persistParams[j]);
-        interfere[persistParams[j]].insert(persistParams[i]);
+      addInterfere(persistParams[i], persistParams[j]);
+    }
+  }
+  for (const auto &th : cfg.tryHandlers) {
+    if (th.hasCatch && !th.catchVar.empty() && th.catchBlock < numBlocks) {
+      for (const auto &v : liveIn[th.catchBlock]) addInterfere(th.catchVar, v);
+    }
+  }
+  for (size_t bi = 0; bi < numBlocks; ++bi) {
+    const auto &blk = cfg.blocks[bi];
+    std::set<std::string> curLive = liveOut[bi];
+    auto addExprLive = [&](const HirExpr *e) {
+      std::set<std::string> r;
+      coroCollectExprReads(e, r);
+      curLive.insert(r.begin(), r.end());
+    };
+    auto addFinLive = [&]() {
+      for (const auto &fe : blk.finallyChain) {
+        for (const auto &fs : fe.stmts) {
+          std::set<std::string> r, w;
+          coroCollectStmtReadsWrites(fs, r, w);
+          curLive.insert(r.begin(), r.end());
+        }
       }
+    };
+    switch (blk.term) {
+    case CoroTermKind::Suspend:
+      if (!blk.resumeVar.empty() && blk.resumeBlock < numBlocks) {
+        for (const auto &v : liveIn[blk.resumeBlock]) addInterfere(blk.resumeVar, v);
+        curLive.erase(blk.resumeVar);
+      }
+      addFinLive();
+      addExprLive(blk.waitExpr.get());
+      break;
+    case CoroTermKind::CondBr:
+      addExprLive(blk.cond.get());
+      break;
+    case CoroTermKind::SwitchBr:
+      addExprLive(blk.disc.get());
+      for (const auto &c : blk.switchCases) addExprLive(c.test.get());
+      break;
+    case CoroTermKind::Return:
+    case CoroTermKind::Throw:
+      addFinLive();
+      addExprLive(blk.valueExpr.get());
+      break;
+    default:
+      break;
+    }
+    for (size_t si = blk.stmts.size(); si-- > 0;) {
+      const auto &st = blk.stmts[si];
+      std::set<std::string> r, w;
+      coroCollectStmtReadsWrites(st, r, w);
+      const bool compoundStmt = (st.kind != "var" && st.kind != "expr");
+      for (const auto &defV : w) {
+        for (const auto &lvV : curLive) addInterfere(defV, lvV);
+        if (compoundStmt) {
+          for (const auto &rv : r) addInterfere(defV, rv);
+          for (const auto &wv : w) addInterfere(defV, wv);
+        }
+      }
+      for (const auto &defV : w) curLive.erase(defV);
+      curLive.insert(r.begin(), r.end());
     }
   }
 

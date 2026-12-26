@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MIT
 #include "coro-lower.h"
+#include "coro-lower-calls.h"
 #include "coro-lower-cfg.h"
 #include "coro-verify.h"
 #include <algorithm>
-#include <cmath>
-#include <cstring>
 #include <functional>
 #include <map>
 #include <set>
-#include <sstream>
+#include <string>
+#include <vector>
 
 namespace tsfg::unified {
 
@@ -16,7 +16,6 @@ namespace {
 
 using namespace coro_detail;
 
-// Rewrite references to persistent coroutine variables into `frame.<slot>` accesses.
 void rewritePersistentVarsInExpr(std::unique_ptr<HirExpr> &e,
                                  const std::map<std::string, int32_t> &varToFieldIdx,
                                  const std::string &frameTypeName,
@@ -112,17 +111,24 @@ void emitWaitHeaderWrites(std::vector<HirStmt> &out, const HirExpr *waitExpr,
   std::unique_ptr<HirExpr> argU32 = mkU32(0, sp), sigMask;
   if (waitExpr && waitExpr->kind == "call") {
     const std::string &tgt = waitExpr->target;
-    if (tgt == "builtin:waitNextTick") { kind = kCoroWaitNextTick; }
-    else if (tgt == "builtin:waitTicks") {
+    if (tgt == "builtin:waitNextTick") {
+      kind = kCoroWaitNextTick;
+    } else if (tgt == "builtin:waitTicks") {
       kind = kCoroWaitTicks;
       if (!waitExpr->args.empty()) argU32 = cloneE(waitExpr->args[0].get());
     } else if (tgt == "builtin:waitFixedSeconds") {
       kind = kCoroWaitFixedSec;
       if (!waitExpr->args.empty()) {
         auto hz = std::make_unique<HirExpr>();
-        hz->kind = "float_lit"; hz->type = "f32"; hz->floatVal = "60.0"; hz->span = sp;
+        hz->kind = "float_lit";
+        hz->type = "f32";
+        hz->floatVal = "60.0";
+        hz->span = sp;
         auto ceilCall = std::make_unique<HirExpr>();
-        ceilCall->kind = "math_op"; ceilCall->op = "ceil"; ceilCall->type = "f64"; ceilCall->span = sp;
+        ceilCall->kind = "math_op";
+        ceilCall->op = "ceil";
+        ceilCall->type = "f64";
+        ceilCall->span = sp;
         ceilCall->args.push_back(mkBin("*", "f32", cloneE(waitExpr->args[0].get()), std::move(hz), sp));
         argU32 = mkConv("u32", "checked", std::move(ceilCall), sp);
       }
@@ -180,293 +186,116 @@ void updateClosureParentId(std::vector<HirFunction> &fns, const std::string &old
   }
 }
 
-std::unique_ptr<HirExpr> mkEmptyFloat32(const HirSpan &sp) {
-  auto f = std::make_unique<HirExpr>();
-  f->kind = "float_lit"; f->type = "f32"; f->floatVal = "0.0"; f->span = sp;
-  return f;
+void emitNullAllRefSlots(std::vector<HirStmt> &out, const CoroLivenessResult &lv,
+                         const std::string &frameParam, const std::string &frameTypeName,
+                         const HirSpan &sp) {
+  for (const auto &sl : lv.slots) {
+    if (sl.isRef) {
+      out.push_back(mkPropSetStmt(mkLocal(frameParam, frameTypeName, sp), frameTypeName,
+                                  sl.fieldName, sl.fieldIndex, sl.type, mkNull(sp), sp));
+    }
+  }
 }
+
+void emitSetExcStateStmt(std::vector<HirStmt> &out, const CoroLivenessResult &lv,
+                         const std::string &frameParam, const std::string &frameTypeName,
+                         int32_t excId, const HirSpan &sp) {
+  if (!lv.hasExcState || lv.excStateFieldIdx < 0) return;
+  out.push_back(mkPropSetStmt(mkLocal(frameParam, frameTypeName, sp), frameTypeName,
+                              kCoroExcStateSlotName, lv.excStateFieldIdx, "i32",
+                              mkI32(excId, sp), sp));
+}
+
 struct CoroLowerState {
   HirProgram &prog;
   CoroModuleInfo &info;
+  std::map<std::string, std::string> origReturnTypeByFnId;
   std::map<std::string, uint64_t> frameBytesByFnId;
   std::map<std::string, uint64_t> frameAlignByFnId;
+  std::map<std::string, FormBInlineTemplate> formBTemplates;
   int32_t nextTypeId = 1000;
   std::vector<HirFunction> synthesizedFns;
   std::vector<HirTypeDecl> synthesizedTypes;
 
-  std::unique_ptr<HirExpr> rewriteWaitExpr(std::unique_ptr<HirExpr> e) {
-    const HirSpan sp = e->span;
-    auto yw = std::make_unique<HirExpr>();
-    yw->kind = "object_lit"; yw->type = "YieldWait"; yw->span = sp;
-    uint8_t k = kCoroWaitNextTick;
-    std::unique_ptr<HirExpr> u = mkU32(0, sp), f = mkEmptyFloat32(sp);
-    if (e->target == "builtin:waitTicks" && !e->args.empty()) { k = kCoroWaitTicks; u = std::move(e->args[0]); }
-    else if (e->target == "builtin:waitFixedSeconds" && !e->args.empty()) { k = kCoroWaitFixedSec; f = std::move(e->args[0]); }
-    else if (e->target == "builtin:waitSignal" && !e->args.empty()) { k = kCoroWaitSignal; u = std::move(e->args[0]); }
-    else if (e->target == "builtin:waitTicksOrSignal") {
-      k = kCoroWaitTicksOrSignal;
-      if (e->args.size() >= 1) u = std::move(e->args[0]);
-      if (e->args.size() >= 2) f = mkBitcast("coro_bitcast_u32_f32", "f32", std::move(e->args[1]), sp);
-    }
-    yw->props.push_back({"kind", mkU32(k, sp), false});
-    yw->props.push_back({"argU32", std::move(u), false});
-    yw->props.push_back({"argF32", std::move(f), false});
-    return yw;
+  void lookupSubCoroSig(const std::string &subFnId, std::string &retTyOut,
+                        std::string &inTyOut, bool &isVoidOut) const {
+    retTyOut = "unknown";
+    inTyOut = "u32";
+    isVoidOut = false;
+    auto it = origReturnTypeByFnId.find(subFnId);
+    if (it == origReturnTypeByFnId.end()) return;
+    std::string yT, rT, nT;
+    parseCoroTypeArgs(stripNullish(it->second), yT, rT, nT);
+    isVoidOut = (rT == "void");
+    retTyOut = isVoidOut ? "bool" : (rT.empty() ? "unknown" : rT);
+    inTyOut = (nT == "void" || nT.empty()) ? "u32" : nT;
   }
 
-  struct StepVarInfo {
-    std::string coroVar;
-    std::string retTy;
-    std::string doneVar;
-  };
+  // Attach union-shared inline subframe fields on a Form B caller `HirTypeDecl` for every
+  // `yield*` delegate state targeting an already-lowered Form B callee.
+  void attachFormBInlineSubframes(
+      const CoroCfg &cfg, HirTypeDecl &ftd,
+      std::map<uint16_t, std::map<int32_t, int32_t>> &subFieldMapByState) {
+    bool hasHdr = false;
+    int32_t hdrIdx[4] = {-1, -1, -1, -1};
+    std::map<std::string, std::vector<int32_t>> poolByType;
 
-  void rewriteCallSitesInExpr(std::unique_ptr<HirExpr> &e,
-                              const std::map<std::string, std::string> &coroVarTargets,
-                              const std::map<std::string, StepVarInfo> &stepVars) {
-    if (!e) return;
-    const HirSpan sp = e->span;
-    // Unwrap zero-alloc `CoroStep<Y, R>` property accesses (`step.done`, `step.returned`, `step.yielded.*`).
-    if (e->kind == "prop_get" && e->receiver && e->receiver->kind == "local") {
-      auto sit = stepVars.find(e->receiver->name);
-      if (sit != stepVars.end()) {
-        if (e->name == "returned") {
-          e = mkLocal(e->receiver->name, sit->second.retTy, sp);
-          return;
-        }
-        if (e->name == "done") {
-          e = mkLocal(sit->second.doneVar, "bool", sp);
-          return;
-        }
+    auto nextFieldIdx = [&]() { return static_cast<int32_t>(ftd.fields.size()); };
+    auto ensureHdr = [&]() {
+      if (hasHdr) return;
+      hasHdr = true;
+      const char *names[4] = {"__coro_sub_hdr_state", "__coro_sub_hdr_waitKind",
+                              "__coro_sub_hdr_coroFlags", "__coro_sub_hdr_wakeParam"};
+      const char *types[4] = {"u16", "u8", "u8", "u32"};
+      for (int i = 0; i < 4; ++i) {
+        hdrIdx[i] = nextFieldIdx();
+        ftd.fields.push_back({names[i], types[i], hdrIdx[i], false, false, false, nullptr});
       }
-    }
-    if (e->kind == "prop_get" && e->receiver && e->receiver->kind == "prop_get" &&
-        e->receiver->name == "yielded" && e->receiver->receiver &&
-        e->receiver->receiver->kind == "local") {
-      auto sit = stepVars.find(e->receiver->receiver->name);
-      if (sit != stepVars.end()) {
-        if (e->name == "kind") {
-          e = mkPropGet(mkLocal(sit->second.coroVar, "", sp), "", "waitKind", kCoroFieldWaitKind, "u8", sp);
-          return;
-        }
-        if (e->name == "argU32") {
-          e = mkPropGet(mkLocal(sit->second.coroVar, "", sp), "", "wakeParam", kCoroFieldWakeParam, "u32", sp);
-          return;
-        }
-      }
-    }
-    if (e->receiver) rewriteCallSitesInExpr(e->receiver, coroVarTargets, stepVars);
-    if (e->left) rewriteCallSitesInExpr(e->left, coroVarTargets, stepVars);
-    if (e->right) rewriteCallSitesInExpr(e->right, coroVarTargets, stepVars);
-    if (e->cond) rewriteCallSitesInExpr(e->cond, coroVarTargets, stepVars);
-    if (e->thenExpr) rewriteCallSitesInExpr(e->thenExpr, coroVarTargets, stepVars);
-    if (e->elseExpr) rewriteCallSitesInExpr(e->elseExpr, coroVarTargets, stepVars);
-    for (auto &a : e->args) rewriteCallSitesInExpr(a, coroVarTargets, stepVars);
-    for (auto &p : e->props) rewriteCallSitesInExpr(p.value, coroVarTargets, stepVars);
-
-    if (e->kind == "call" && llvm::StringRef(e->target).starts_with("builtin:wait")) {
-      e = rewriteWaitExpr(std::move(e));
-      return;
-    }
-    if (e->kind == "prop_get" &&
-        llvm::StringRef(stripNullish(e->ownerType)).starts_with("Coroutine<")) {
-      if (e->name == "state") {
-        e->fieldIndex = kCoroFieldState;
-        e->ownerType = "";
-        e->type = "u16";
-        return;
-      }
-      if (e->name == "isDone") {
-        auto st = mkPropGet(std::move(e->receiver), "", "state", kCoroFieldState, "u16", sp);
-        e = mkBin(">=", "bool", mkConv("u32", "wrap", std::move(st), sp), mkU32(kCoroStateCancelled, sp), sp);
-        return;
-      }
-    }
-    auto resolveTargetStepFn = [&](const HirExpr *recv) -> std::string {
-      if (recv && recv->kind == "local") {
-        auto it = coroVarTargets.find(recv->name);
-        if (it != coroVarTargets.end()) {
-          auto sit = info.stepFnIdByCoroFnId.find(it->second);
-          if (sit != info.stepFnIdByCoroFnId.end()) return sit->second;
-        }
-      }
-      if (info.coroutines.size() == 1) return info.coroutines[0].stepFnId;
-      return info.dynStepFnId;
     };
-    if (e->kind == "method_call" &&
-        llvm::StringRef(stripNullish(e->ownerType)).starts_with("Coroutine<")) {
-      std::string stepId = resolveTargetStepFn(e->receiver.get());
-      if (stepId.empty()) return;
-      if (e->op == "cancel") {
-        std::vector<std::unique_ptr<HirExpr>> args;
-        args.push_back(std::move(e->receiver));
-        args.push_back(mkUndef(sp));
-        args.push_back(mkU32(kCoroActionCancel, sp));
-        e = mkCall(stepId, stepId, "void", std::move(args), sp);
-        return;
-      }
-      if (e->op == "stepRaw") {
-        std::string yT, rT, nT;
-        parseCoroTypeArgs(stripNullish(e->ownerType), yT, rT, nT);
-        std::vector<std::unique_ptr<HirExpr>> args;
-        args.push_back(std::move(e->receiver));
-        args.push_back(!e->args.empty() ? std::move(e->args[0]) : mkUndef(sp));
-        args.push_back(mkU32(kCoroActionResume, sp));
-        e = mkCall(stepId, stepId, rT == "void" ? "bool" : rT, std::move(args), sp);
-        return;
-      }
-      if (e->op == "tickIfReady") {
-        std::string yT, rT, nT;
-        parseCoroTypeArgs(stripNullish(e->ownerType), yT, rT, nT);
-        std::string tickId = (stepId.rfind("coro_step:", 0) == 0)
-                                 ? ("coro_tick:" + stepId.substr(10))
-                                 : info.dynStepFnId;
-        std::vector<std::unique_ptr<HirExpr>> args;
-        args.push_back(std::move(e->receiver));
-        if (tickId.rfind("coro_tick:", 0) == 0) {
-          args.push_back(e->args.size() >= 1 ? std::move(e->args[0]) : mkU32(0, sp));
-          args.push_back(e->args.size() >= 2 ? std::move(e->args[1]) : mkUndef(sp));
-        } else {
-          args.push_back(e->args.size() >= 2 ? std::move(e->args[1]) : mkUndef(sp));
-          args.push_back(mkU32(kCoroActionResume, sp));
+
+    for (const auto &blk : cfg.blocks) {
+      if (blk.term != CoroTermKind::Suspend || !blk.isDelegate) continue;
+      auto tit = formBTemplates.find(blk.subCoroFnId);
+      if (tit == formBTemplates.end()) continue;
+      ensureHdr();
+      auto &fmap = subFieldMapByState[blk.stateId];
+      for (int i = 0; i < 4; ++i) fmap[i] = hdrIdx[i];
+
+      std::map<std::string, size_t> usedPerType;
+      for (const auto &cf : tit->second.fields) {
+        if (cf.index < 4) continue;
+        std::string key = cf.type;
+        auto &pool = poolByType[key];
+        size_t pos = usedPerType[key]++;
+        if (pos >= pool.size()) {
+          int32_t fi = nextFieldIdx();
+          ftd.fields.push_back({"__coro_sub_" + sanitizeId(key) + "_" + std::to_string(pos),
+                                cf.type, fi, false, false, false, nullptr});
+          pool.push_back(fi);
         }
-        e = mkCall(tickId, tickId, rT == "void" ? "bool" : rT, std::move(args), sp);
-        return;
+        fmap[cf.index] = pool[pos];
       }
-    }
-    if (e->kind == "call" && e->target == "builtin:stepCoro" && !e->args.empty()) {
-      std::string stepId = resolveTargetStepFn(e->args[0].get());
-      if (stepId.empty()) return;
-      std::string yT, rT, nT;
-      parseCoroTypeArgs(stripNullish(e->args[0]->type), yT, rT, nT);
-      std::string tickId = (stepId.rfind("coro_step:", 0) == 0)
-                               ? ("coro_tick:" + stepId.substr(10))
-                               : info.dynStepFnId;
-      std::vector<std::unique_ptr<HirExpr>> args;
-      args.push_back(std::move(e->args[0]));
-      if (tickId.rfind("coro_tick:", 0) == 0) {
-        args.push_back(e->args.size() >= 2 ? std::move(e->args[1]) : mkU32(0, sp));
-        args.push_back(e->args.size() >= 3 ? std::move(e->args[2]) : mkUndef(sp));
-      } else {
-        args.push_back(e->args.size() >= 3 ? std::move(e->args[2]) : mkUndef(sp));
-        args.push_back(mkU32(kCoroActionResume, sp));
-      }
-      e = mkCall(tickId, tickId, rT == "void" ? "bool" : rT, std::move(args), sp);
-      return;
     }
   }
 
-  void rewriteCallSitesInStmts(std::vector<HirStmt> &stmts,
-                               std::map<std::string, std::string> &coroVarTargets,
-                               std::map<std::string, StepVarInfo> &stepVars) {
-    std::vector<HirStmt> out;
-    out.reserve(stmts.size());
-    for (auto &s : stmts) {
-      if (s.kind == "var" && s.expr && s.expr->kind == "call" &&
-          info.coroFnIds.count(s.expr->target)) {
-        coroVarTargets[s.name] = s.expr->target;
-        auto fit = info.frameTypeIdByCoroFnId.find(s.expr->target);
-        if (fit != info.frameTypeIdByCoroFnId.end()) {
-          for (const auto &td : prog.types) {
-            if (td.id == fit->second) { s.type = td.name; break; }
-          }
-        }
-      }
-      bool isStepDecl = false;
-      std::string stepCoroVar;
-      std::string stepRetTy;
-      if (s.kind == "var" && s.expr) {
-        if (s.expr->kind == "method_call" &&
-            (s.expr->op == "stepRaw" || s.expr->op == "tickIfReady") &&
-            llvm::StringRef(stripNullish(s.expr->ownerType)).starts_with("Coroutine<") &&
-            s.expr->receiver && s.expr->receiver->kind == "local") {
-          std::string yT, rT, nT;
-          parseCoroTypeArgs(stripNullish(s.expr->ownerType), yT, rT, nT);
-          isStepDecl = true;
-          stepCoroVar = s.expr->receiver->name;
-          stepRetTy = (rT == "void") ? "bool" : rT;
-        } else if (s.expr->kind == "call" && s.expr->target == "builtin:stepCoro" &&
-                   !s.expr->args.empty() && s.expr->args[0] && s.expr->args[0]->kind == "local") {
-          std::string yT, rT, nT;
-          parseCoroTypeArgs(stripNullish(s.expr->args[0]->type), yT, rT, nT);
-          isStepDecl = true;
-          stepCoroVar = s.expr->args[0]->name;
-          stepRetTy = (rT == "void") ? "bool" : rT;
-        }
-      }
-      rewriteCallSitesInExpr(s.expr, coroVarTargets, stepVars);
-      rewriteCallSitesInExpr(s.cond, coroVarTargets, stepVars);
-      rewriteCallSitesInExpr(s.update, coroVarTargets, stepVars);
-      if (s.init) {
-        std::vector<HirStmt> tmp;
-        tmp.push_back(std::move(*s.init));
-        rewriteCallSitesInStmts(tmp, coroVarTargets, stepVars);
-        *s.init = std::move(tmp[0]);
-      }
-      rewriteCallSitesInStmts(s.thenStmts, coroVarTargets, stepVars);
-      rewriteCallSitesInStmts(s.elseStmts, coroVarTargets, stepVars);
-      rewriteCallSitesInStmts(s.body, coroVarTargets, stepVars);
-      for (auto &c : s.cases) {
-        rewriteCallSitesInExpr(c.test, coroVarTargets, stepVars);
-        rewriteCallSitesInStmts(c.body, coroVarTargets, stepVars);
-      }
-      rewriteCallSitesInStmts(s.catchBody, coroVarTargets, stepVars);
-      rewriteCallSitesInStmts(s.finallyBody, coroVarTargets, stepVars);
-      HirSpan sp = s.span;
-      std::string vName = s.name;
-      if (isStepDecl) s.type = stepRetTy;
-      out.push_back(std::move(s));
-      if (isStepDecl) {
-        std::string doneName = "__coro_done_" + vName;
-        auto stExpr = mkPropGet(mkLocal(stepCoroVar, "", sp), "", "state", kCoroFieldState, "u16", sp);
-        out.push_back(mkVar(doneName, "bool", false,
-                            mkBin(">=", "bool", mkConv("u32", "wrap", std::move(stExpr), sp),
-                                  mkU32(kCoroStateCancelled, sp), sp), sp));
-        stepVars[vName] = {stepCoroVar, stepRetTy, doneName};
-      }
-    }
-    stmts = std::move(out);
-  }
-
-  void buildDynDispatcher() {
-    std::vector<const CoroReflectionMeta *> managed;
-    for (const auto &c : info.coroutines) {
-      if (!c.isValueCoroutine) managed.push_back(&c);
-    }
-    if (managed.empty()) return;
-    HirFunction disp;
-    disp.id = "coro_dyn_step";
-    disp.name = "__coro_dyn_step";
-    disp.kind = "function";
-    disp.returnType = "unknown";
-    disp.params.push_back({"frame", "unknown", false, false, -1, nullptr});
-    disp.params.push_back({"input", "unknown", false, false, -1, nullptr});
-    disp.params.push_back({"action", "u32", false, false, -1, nullptr});
-    HirSpan sp;
-    for (const auto *cm : managed) {
-      const HirTypeDecl *ftd = nullptr;
-      for (const auto &td : synthesizedTypes) {
-        if (td.id == cm->frameTypeId) { ftd = &td; break; }
-      }
-      if (!ftd) continue;
-      auto tidCall = std::make_unique<HirExpr>();
-      tidCall->kind = "coro_get_type_id";
-      tidCall->type = "i32";
-      tidCall->left = mkLocal("frame", "unknown", sp);
-      tidCall->span = sp;
-      HirStmt br;
-      br.kind = "if";
-      br.cond = mkBin("===", "bool", std::move(tidCall), mkI32(ftd->numericTypeId, sp), sp);
-      std::vector<std::unique_ptr<HirExpr>> cArgs;
-      cArgs.push_back(mkLocal("frame", cm->frameTypeName, sp));
-      cArgs.push_back(mkLocal("input", "unknown", sp));
-      cArgs.push_back(mkLocal("action", "u32", sp));
-      br.thenStmts.push_back(mkReturn(mkCall(cm->stepFnId, cm->stepFnId, "unknown", std::move(cArgs), sp), sp));
-      disp.body.push_back(std::move(br));
-      disp.directCalls.push_back(cm->stepFnId);
-    }
-    disp.body.push_back(mkReturn(mkUndef(sp), sp));
-    info.dynStepFnId = disp.id;
-    synthesizedFns.push_back(std::move(disp));
+  void emitSubFieldCopyToParent(std::vector<HirStmt> &out,
+                                const FormBInlineTemplate &subTpl,
+                                const std::map<int32_t, int32_t> &fmap,
+                                const std::string &frameParam,
+                                const std::string &frameTypeName,
+                                const HirSpan &sp) {
+    auto rdSub = [&](int32_t childIdx, const std::string &ty) {
+      int32_t pi = fmap.at(childIdx);
+      return mkPropGet(mkLocal(frameParam, frameTypeName, sp), frameTypeName,
+                       "__slot_" + std::to_string(pi), pi, ty, sp);
+    };
+    out.push_back(mkPropSetStmt(mkLocal(frameParam, frameTypeName, sp), frameTypeName,
+                                "waitKind", kCoroFieldWaitKind, "u8",
+                                rdSub(kCoroFieldWaitKind, "u8"), sp));
+    out.push_back(mkPropSetStmt(mkLocal(frameParam, frameTypeName, sp), frameTypeName,
+                                "wakeParam", kCoroFieldWakeParam, "u32",
+                                rdSub(kCoroFieldWakeParam, "u32"), sp));
+    (void)subTpl;
   }
 
   bool lowerOneCoroutine(HirFunction &fn, std::string &errorOut) {
@@ -531,7 +360,11 @@ struct CoroLowerState {
     for (const auto &sl : lv.slots) {
       ftd.fields.push_back({sl.fieldName, sl.type, sl.fieldIndex, false, false, false, nullptr});
     }
-    synthesizedTypes.push_back(std::move(ftd));
+
+    std::map<uint16_t, std::map<int32_t, int32_t>> subFieldMapByState;
+    if (isVal && cfg.hasDelegate) {
+      attachFormBInlineSubframes(cfg, ftd, subFieldMapByState);
+    }
 
     // Record `.tmeta 1.4.0` reflection metadata.
     CoroReflectionMeta meta;
@@ -574,6 +407,7 @@ struct CoroLowerState {
     const std::string actionParam = "__coro_action";
     const std::string prevStateVar = "__coro_prev_state";
     const std::string stepRetTy = (rT == "void") ? "bool" : rT;
+    const std::string inputTy = (nT == "void" || nT.empty()) ? "u32" : nT;
 
     HirFunction stepFn;
     stepFn.id = stepId;
@@ -586,37 +420,33 @@ struct CoroLowerState {
     stepFn.ownEnvSlots = fn.ownEnvSlots;
     stepFn.span = sp;
     stepFn.params.push_back({frameParam, frameTypeName, false, false, -1, nullptr});
-    stepFn.params.push_back({inputParam, nT == "void" ? "u32" : nT, false, false, -1, nullptr});
+    stepFn.params.push_back({inputParam, inputTy, false, false, -1, nullptr});
     stepFn.params.push_back({actionParam, "u32", false, false, -1, nullptr});
 
     updateClosureParentId(prog.functions, fn.id, stepId);
 
     auto &sb = stepFn.body;
-    // prevState = frame.state
     sb.push_back(mkVar(prevStateVar, "i32", false,
                        mkConv("i32", "wrap",
                               mkPropGet(mkLocal(frameParam, frameTypeName, sp), frameTypeName,
                                         "state", kCoroFieldState, "u16", sp), sp), sp));
     // Re-entrancy self-lock guard: STATE_RUNNING (65532) -> TSFG_TRAP_BORROW_CONFLICT (5)
     {
-      HirStmt g;
-      g.kind = "if";
+      HirStmt g; g.kind = "if";
       g.cond = mkBin("===", "bool", mkLocal(prevStateVar, "i32", sp), mkI32(kCoroStateRunning, sp), sp);
       g.thenStmts.push_back(mkCoroTrap(5, sp));
       sb.push_back(std::move(g));
     }
     // Faulted guard: STATE_FAULTED (65535) -> TSFG_TRAP_INVALID_HANDLE (13)
     {
-      HirStmt g;
-      g.kind = "if";
+      HirStmt g; g.kind = "if";
       g.cond = mkBin("===", "bool", mkLocal(prevStateVar, "i32", sp), mkI32(kCoroStateFaulted, sp), sp);
       g.thenStmts.push_back(mkCoroTrap(13, sp));
       sb.push_back(std::move(g));
     }
     // Terminal guard: Cancelled / Completed -> idempotent return
     {
-      HirStmt g;
-      g.kind = "if";
+      HirStmt g; g.kind = "if";
       g.cond = mkBin(">=", "bool", mkLocal(prevStateVar, "i32", sp), mkI32(kCoroStateCancelled, sp), sp);
       g.thenStmts.push_back(mkReturn(rT == "void" ? mkBool(true, sp) : mkDefaultVal(rT, sp), sp));
       sb.push_back(std::move(g));
@@ -624,8 +454,6 @@ struct CoroLowerState {
     // Acquire running lock (`frame.state = STATE_RUNNING = 65532`).
     sb.push_back(mkPropSetStmt(mkLocal(frameParam, frameTypeName, sp), frameTypeName,
                                "state", kCoroFieldState, "u16", mkU32(kCoroStateRunning, sp), sp));
-
-    // Restore persisted ownEnvLocal before resuming (keeps `freshEnv` clones coherent across yields!).
     if (lv.hasOwnEnv && lv.ownEnvFieldIdx >= 0) {
       HirStmt loadEnv;
       loadEnv.kind = "coro_env_load";
@@ -635,8 +463,85 @@ struct CoroLowerState {
       sb.push_back(std::move(loadEnv));
     }
 
-    // Build `coro_dispatch` switch (balanced binary jump tree in BC, LLVM SwitchInst in AOT!).
     auto blkLabel = [](uint32_t id) { return "coro_b" + std::to_string(id); };
+    const bool useExcTrampoline = cfg.hasTryAcrossYield && !isVal && lv.hasExcState && lv.excStateFieldIdx >= 0;
+
+    // Emit into `bodyOut` (which is `try.body` when `useExcTrampoline`, else `stepFn.body`).
+    std::vector<HirStmt> innerBody;
+    auto findDelegateFieldIdx = [&](uint16_t stateId) -> int32_t {
+      auto dit = lv.delegateFieldByState.find(stateId);
+      if (dit == lv.delegateFieldByState.end()) return -1;
+      for (const auto &sl : lv.slots) {
+        if (sl.fieldName == dit->second) return sl.fieldIndex;
+      }
+      return -1;
+    };
+
+    auto makeSubAccessors = [&](uint16_t stateId) -> std::pair<CoroFieldGetFn, CoroFieldSetFn> {
+      const auto &fmap = subFieldMapByState.at(stateId);
+      CoroFieldGetFn g = [frameParam, frameTypeName, fmap](int32_t childIdx, const std::string &ty, const HirSpan &s) {
+        int32_t pi = fmap.at(childIdx);
+        return mkPropGet(mkLocal(frameParam, frameTypeName, s), frameTypeName,
+                         "__slot_" + std::to_string(pi), pi, ty, s);
+      };
+      CoroFieldSetFn st = [frameParam, frameTypeName, fmap](int32_t childIdx, const std::string &ty,
+                                                            std::unique_ptr<HirExpr> val, const HirSpan &s) {
+        int32_t pi = fmap.at(childIdx);
+        return mkPropSetStmt(mkLocal(frameParam, frameTypeName, s), frameTypeName,
+                             "__slot_" + std::to_string(pi), pi, ty, std::move(val), s);
+      };
+      return {g, st};
+    };
+
+    if (useExcTrampoline) {
+      HirStmt excIf;
+      excIf.kind = "if";
+      excIf.cond = mkLocal("__coro_is_throwing", "bool", sp);
+      excIf.span = sp;
+      excIf.thenStmts.push_back(mkAssign("__coro_is_throwing", "bool", mkBool(false, sp), sp));
+      excIf.thenStmts.push_back(mkVar("__coro_es", "i32", false,
+          mkPropGet(mkLocal(frameParam, frameTypeName, sp), frameTypeName,
+                    kCoroExcStateSlotName, lv.excStateFieldIdx, "i32", sp), sp));
+      for (const auto &th : cfg.tryHandlers) {
+        HirStmt br;
+        br.kind = "if";
+        br.cond = mkBin("===", "bool", mkLocal("__coro_es", "i32", sp),
+                        mkI32(static_cast<int32_t>(th.tryId), sp), sp);
+        emitSetExcStateStmt(br.thenStmts, lv, frameParam, frameTypeName,
+                            static_cast<int32_t>(th.outerTryId), sp);
+        if (th.hasCatch) {
+          if (!th.catchVar.empty()) {
+            auto cit = lv.varToFieldIndex.find(th.catchVar);
+            if (cit != lv.varToFieldIndex.end()) {
+              br.thenStmts.push_back(mkPropSetStmt(
+                  mkLocal(frameParam, frameTypeName, sp), frameTypeName,
+                  "__slot_" + std::to_string(cit->second), cit->second,
+                  th.catchType.empty() ? "unknown" : th.catchType,
+                  mkLocal("__coro_pending_exc", "unknown", sp), sp));
+            }
+          }
+          br.thenStmts.push_back(mkCoroGoto(blkLabel(th.catchBlock), sp));
+        } else {
+          auto finStmts = cloneSL(th.finallyStmts);
+          rewritePersistentVarsInStmts(finStmts, lv.varToFieldIndex, frameTypeName, cfg.varTypes, frameParam);
+          for (auto &fs : finStmts) br.thenStmts.push_back(std::move(fs));
+          HirStmt rethrow;
+          rethrow.kind = "throw";
+          rethrow.expr = mkLocal("__coro_pending_exc", "unknown", sp);
+          rethrow.span = sp;
+          br.thenStmts.push_back(std::move(rethrow));
+        }
+        excIf.thenStmts.push_back(std::move(br));
+      }
+      // If `excState` didn't match any handler (0), throw back to catch outside.
+      HirStmt unc;
+      unc.kind = "throw";
+      unc.expr = mkLocal("__coro_pending_exc", "unknown", sp);
+      unc.span = sp;
+      excIf.thenStmts.push_back(std::move(unc));
+      innerBody.push_back(std::move(excIf));
+    }
+
     HirStmt disp;
     disp.kind = "coro_dispatch";
     disp.expr = mkLocal(prevStateVar, "i32", sp);
@@ -648,6 +553,7 @@ struct CoroLowerState {
       c0.body.push_back(mkCoroGoto(blkLabel(cfg.entryBlock), sp));
       disp.cases.push_back(std::move(c0));
     }
+
     for (const auto &blk : cfg.blocks) {
       if (blk.term != CoroTermKind::Suspend) continue;
       HirSwitchCase ck;
@@ -660,30 +566,34 @@ struct CoroLowerState {
       cancelIf.cond = mkBin("===", "bool", mkLocal(actionParam, "u32", blk.span),
                             mkU32(kCoroActionCancel, blk.span), blk.span);
       cancelIf.span = blk.span;
-      if (blk.isDelegate && !isVal) {
-        auto dit = lv.delegateFieldByState.find(blk.stateId);
-        if (dit != lv.delegateFieldByState.end()) {
-          int32_t dfIdx = -1;
-          for (const auto &sl : lv.slots) {
-            if (sl.fieldName == dit->second) { dfIdx = sl.fieldIndex; break; }
+      if (blk.isDelegate && !blk.subCoroFnId.empty()) {
+        if (!isVal) {
+          int32_t dfIdx = findDelegateFieldIdx(blk.stateId);
+          auto sit = info.stepFnIdByCoroFnId.find(blk.subCoroFnId);
+          if (dfIdx >= 0 && sit != info.stepFnIdByCoroFnId.end()) {
+            std::string subRetTy, subInTy;
+            bool subVoid = false;
+            lookupSubCoroSig(blk.subCoroFnId, subRetTy, subInTy, subVoid);
+            auto dfName = lv.delegateFieldByState[blk.stateId];
+            std::vector<std::unique_ptr<HirExpr>> cArgs;
+            cArgs.push_back(mkPropGet(mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
+                                      dfName, dfIdx, "unknown", blk.span));
+            cArgs.push_back(mkDefaultVal(subInTy, blk.span));
+            cArgs.push_back(mkU32(kCoroActionCancel, blk.span));
+            HirStmt cs; cs.kind = "expr";
+            cs.expr = mkCall(sit->second, sit->second, subRetTy, std::move(cArgs), blk.span);
+            cancelIf.thenStmts.push_back(std::move(cs));
+            cancelIf.thenStmts.push_back(mkPropSetStmt(
+                mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
+                dfName, dfIdx, "unknown", mkNull(blk.span), blk.span));
           }
-          if (dfIdx >= 0 && !blk.subCoroFnId.empty()) {
-            auto sit = info.stepFnIdByCoroFnId.find(blk.subCoroFnId);
-            if (sit != info.stepFnIdByCoroFnId.end()) {
-              std::vector<std::unique_ptr<HirExpr>> cArgs;
-              cArgs.push_back(mkPropGet(mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
-                                        dit->second, dfIdx, "unknown", blk.span));
-              cArgs.push_back(mkUndef(blk.span));
-              cArgs.push_back(mkU32(kCoroActionCancel, blk.span));
-              HirStmt cs;
-              cs.kind = "expr";
-              cs.expr = mkCall(sit->second, sit->second, "void", std::move(cArgs), blk.span);
-              cancelIf.thenStmts.push_back(std::move(cs));
-              cancelIf.thenStmts.push_back(mkPropSetStmt(
-                  mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
-                  dit->second, dfIdx, "unknown", mkNull(blk.span), blk.span));
-            }
-          }
+        } else if (formBTemplates.count(blk.subCoroFnId) && subFieldMapByState.count(blk.stateId)) {
+          const auto &subTpl = formBTemplates.at(blk.subCoroFnId);
+          auto [sg, ss] = makeSubAccessors(blk.stateId);
+          emitInlineFormBStep(subTpl, "sub_can_" + std::to_string(blk.stateId) + "_",
+                              "__coro_sub_can_" + std::to_string(blk.stateId), true,
+                              sg, ss, mkDefaultVal(subTpl.inputType, blk.span),
+                              kCoroActionCancel, blk.span, cancelIf.thenStmts);
         }
       }
       if (!blk.finallyChain.empty()) {
@@ -691,53 +601,80 @@ struct CoroLowerState {
             mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
             "coroFlags", kCoroFieldFlags, "u8", mkU32(kCoroFlagInFinally, blk.span), blk.span));
         for (size_t fi = blk.finallyChain.size(); fi-- > 0;) {
+          emitSetExcStateStmt(cancelIf.thenStmts, lv, frameParam, frameTypeName,
+                              static_cast<int32_t>(blk.finallyChain[fi].outerTryId), blk.span);
           auto finStmts = cloneSL(blk.finallyChain[fi].stmts);
           rewritePersistentVarsInStmts(finStmts, lv.varToFieldIndex, frameTypeName, cfg.varTypes, frameParam);
           for (auto &fs : finStmts) cancelIf.thenStmts.push_back(std::move(fs));
         }
       }
-      for (const auto &sl : lv.slots) {
-        if (sl.isRef) {
-          cancelIf.thenStmts.push_back(mkPropSetStmt(
-              mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
-              sl.fieldName, sl.fieldIndex, sl.type, mkNull(blk.span), blk.span));
-        }
-      }
+      emitNullAllRefSlots(cancelIf.thenStmts, lv, frameParam, frameTypeName, blk.span);
       cancelIf.thenStmts.push_back(mkPropSetStmt(
           mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
           "state", kCoroFieldState, "u16", mkU32(kCoroStateCancelled, blk.span), blk.span));
       cancelIf.thenStmts.push_back(mkReturn(rT == "void" ? mkBool(true, blk.span) : mkDefaultVal(rT, blk.span), blk.span));
       ck.body.push_back(std::move(cancelIf));
 
-      // Resume path: for `yield*` delegates, forward step to sub-coroutine and only advance
-      // parent when sub-coroutine reaches terminal state (`>= 65533`).
-      if (blk.isDelegate && !isVal && !blk.subCoroFnId.empty()) {
-        auto dit = lv.delegateFieldByState.find(blk.stateId);
-        auto sit = info.stepFnIdByCoroFnId.find(blk.subCoroFnId);
-        int32_t dfIdx = -1;
-        if (dit != lv.delegateFieldByState.end()) {
-          for (const auto &sl : lv.slots) {
-            if (sl.fieldName == dit->second) { dfIdx = sl.fieldIndex; break; }
+      // Resume path for `yield*` delegates (both Form A and Form B!).
+      if (blk.isDelegate && !blk.subCoroFnId.empty()) {
+        if (!isVal) {
+          int32_t dfIdx = findDelegateFieldIdx(blk.stateId);
+          auto sit = info.stepFnIdByCoroFnId.find(blk.subCoroFnId);
+          if (dfIdx >= 0 && sit != info.stepFnIdByCoroFnId.end()) {
+            std::string subRetTy, subInTy;
+            bool subVoid = false;
+            lookupSubCoroSig(blk.subCoroFnId, subRetTy, subInTy, subVoid);
+            auto dfName = lv.delegateFieldByState[blk.stateId];
+            std::vector<std::unique_ptr<HirExpr>> sArgs;
+            sArgs.push_back(mkPropGet(mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
+                                      dfName, dfIdx, "unknown", blk.span));
+            sArgs.push_back(mkLocal(inputParam, inputTy, blk.span));
+            sArgs.push_back(mkU32(kCoroActionResume, blk.span));
+            ck.body.push_back(mkVar("__coro_sub_res", subRetTy, false,
+                                    mkCall(sit->second, sit->second, subRetTy, std::move(sArgs), blk.span),
+                                    blk.span));
+            auto subState = mkPropGet(
+                mkPropGet(mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
+                          dfName, dfIdx, "unknown", blk.span),
+                "", "state", kCoroFieldState, "u16", blk.span);
+            HirStmt stillPending; stillPending.kind = "if";
+            stillPending.cond = mkBin("<", "bool", mkConv("u32", "wrap", std::move(subState), blk.span),
+                                      mkU32(kCoroStateCancelled, blk.span), blk.span);
+            stillPending.thenStmts.push_back(mkPropSetStmt(
+                mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
+                "state", kCoroFieldState, "u16", mkU32(blk.stateId, blk.span), blk.span));
+            stillPending.thenStmts.push_back(mkReturn(
+                rT == "void" ? mkBool(false, blk.span) : mkDefaultVal(rT, blk.span), blk.span));
+            ck.body.push_back(std::move(stillPending));
+            if (!blk.resumeVar.empty()) {
+              auto vit = lv.varToFieldIndex.find(blk.resumeVar);
+              if (vit != lv.varToFieldIndex.end()) {
+                ck.body.push_back(mkPropSetStmt(
+                    mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
+                    "__slot_" + std::to_string(vit->second), vit->second,
+                    subRetTy, mkLocal("__coro_sub_res", subRetTy, blk.span), blk.span));
+              }
+            }
+            ck.body.push_back(mkPropSetStmt(
+                mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
+                dfName, dfIdx, "unknown", mkNull(blk.span), blk.span));
+            ck.body.push_back(mkCoroGoto(blkLabel(blk.resumeBlock), blk.span));
+            disp.cases.push_back(std::move(ck));
+            continue;
           }
-        }
-        if (dfIdx >= 0 && sit != info.stepFnIdByCoroFnId.end()) {
-          std::vector<std::unique_ptr<HirExpr>> sArgs;
-          sArgs.push_back(mkPropGet(mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
-                                    dit->second, dfIdx, "unknown", blk.span));
-          sArgs.push_back(mkLocal(inputParam, nT == "void" ? "u32" : nT, blk.span));
-          sArgs.push_back(mkU32(kCoroActionResume, blk.span));
-          std::string subResTy = blk.resumeVarType.empty() ? "unknown" : blk.resumeVarType;
-          ck.body.push_back(mkVar("__coro_sub_res", subResTy, false,
-                                  mkCall(sit->second, sit->second, subResTy, std::move(sArgs), blk.span),
-                                  blk.span));
-          auto subState = mkPropGet(
-              mkPropGet(mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
-                        dit->second, dfIdx, "unknown", blk.span),
-              "", "state", kCoroFieldState, "u16", blk.span);
-          HirStmt stillPending;
-          stillPending.kind = "if";
+        } else if (formBTemplates.count(blk.subCoroFnId) && subFieldMapByState.count(blk.stateId)) {
+          const auto &subTpl = formBTemplates.at(blk.subCoroFnId);
+          auto [sg, ss] = makeSubAccessors(blk.stateId);
+          std::string resVar = "__coro_sub_res_" + std::to_string(blk.stateId);
+          emitInlineFormBStep(subTpl, "sub_res_" + std::to_string(blk.stateId) + "_",
+                              resVar, true, sg, ss, mkLocal(inputParam, inputTy, blk.span),
+                              kCoroActionResume, blk.span, ck.body);
+          auto subState = sg(kCoroFieldState, "u16", blk.span);
+          HirStmt stillPending; stillPending.kind = "if";
           stillPending.cond = mkBin("<", "bool", mkConv("u32", "wrap", std::move(subState), blk.span),
                                     mkU32(kCoroStateCancelled, blk.span), blk.span);
+          emitSubFieldCopyToParent(stillPending.thenStmts, subTpl, subFieldMapByState.at(blk.stateId),
+                                   frameParam, frameTypeName, blk.span);
           stillPending.thenStmts.push_back(mkPropSetStmt(
               mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
               "state", kCoroFieldState, "u16", mkU32(blk.stateId, blk.span), blk.span));
@@ -750,17 +687,15 @@ struct CoroLowerState {
               ck.body.push_back(mkPropSetStmt(
                   mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
                   "__slot_" + std::to_string(vit->second), vit->second,
-                  subResTy, mkLocal("__coro_sub_res", subResTy, blk.span), blk.span));
+                  subTpl.retType, mkLocal(resVar, subTpl.retType, blk.span), blk.span));
             }
           }
-          ck.body.push_back(mkPropSetStmt(
-              mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
-              dit->second, dfIdx, "unknown", mkNull(blk.span), blk.span));
           ck.body.push_back(mkCoroGoto(blkLabel(blk.resumeBlock), blk.span));
           disp.cases.push_back(std::move(ck));
           continue;
         }
       }
+
       // Standard resume path: deliver `input` to `resumeVar` if live, then jump to `resumeBlock`.
       if (!blk.resumeVar.empty()) {
         auto vit = lv.varToFieldIndex.find(blk.resumeVar);
@@ -768,284 +703,301 @@ struct CoroLowerState {
           ck.body.push_back(mkPropSetStmt(
               mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
               "__slot_" + std::to_string(vit->second), vit->second,
-              blk.resumeVarType.empty() ? nT : blk.resumeVarType,
-              mkLocal(inputParam, nT == "void" ? "u32" : nT, blk.span), blk.span));
+              blk.resumeVarType.empty() ? inputTy : blk.resumeVarType,
+              mkLocal(inputParam, inputTy, blk.span), blk.span));
         }
       }
       ck.body.push_back(mkCoroGoto(blkLabel(blk.resumeBlock), blk.span));
       disp.cases.push_back(std::move(ck));
     }
-    sb.push_back(std::move(disp));
+    innerBody.push_back(std::move(disp));
 
-    // Emit flattened CFG blocks with exact loop fuel ticks, dead RefSlot nulling, and env save.
+    // Emit flattened CFG blocks with exact loop fuel ticks, exc state updates, dead RefSlot nulling, env save.
     for (auto &blk : cfg.blocks) {
-      sb.push_back(mkCoroLabel(blkLabel(blk.id), blk.span));
+      innerBody.push_back(mkCoroLabel(blkLabel(blk.id), blk.span));
       if (blk.isLoopHeader) {
-        HirStmt ft;
-        ft.kind = "fuel_tick";
-        ft.span = blk.span;
-        sb.push_back(std::move(ft));
+        HirStmt ft; ft.kind = "fuel_tick"; ft.span = blk.span;
+        innerBody.push_back(std::move(ft));
       }
       rewritePersistentVarsInStmts(blk.stmts, lv.varToFieldIndex, frameTypeName, cfg.varTypes, frameParam);
       for (auto &st : blk.stmts) {
-        if (st.kind == "coro_clone_env") {
-          st.kind = "coro_clone_env";
-          sb.push_back(std::move(st));
+        if (st.kind == "coro_set_exc_state") {
+          emitSetExcStateStmt(innerBody, lv, frameParam, frameTypeName, st.envSlot, st.span);
           continue;
         }
-        sb.push_back(std::move(st));
+        innerBody.push_back(std::move(st));
       }
       switch (blk.term) {
       case CoroTermKind::Goto:
-        sb.push_back(mkCoroGoto(blkLabel(blk.targetBlock), blk.span));
+        innerBody.push_back(mkCoroGoto(blkLabel(blk.targetBlock), blk.span));
         break;
-      case CoroTermKind::CondBr: {
+      case CoroTermKind::CondBr:
         rewritePersistentVarsInExpr(blk.cond, lv.varToFieldIndex, frameTypeName, cfg.varTypes, frameParam);
-        sb.push_back(mkCoroCondBr(std::move(blk.cond), blkLabel(blk.thenBlock), blkLabel(blk.elseBlock), blk.span));
+        innerBody.push_back(mkCoroCondBr(std::move(blk.cond), blkLabel(blk.thenBlock), blkLabel(blk.elseBlock), blk.span));
         break;
-      }
       case CoroTermKind::SwitchBr: {
         rewritePersistentVarsInExpr(blk.disc, lv.varToFieldIndex, frameTypeName, cfg.varTypes, frameParam);
-        HirStmt sw;
-        sw.kind = "switch";
-        sw.expr = std::move(blk.disc);
-        sw.span = blk.span;
+        HirStmt sw; sw.kind = "switch"; sw.expr = std::move(blk.disc); sw.span = blk.span;
         for (auto &sc : blk.switchCases) {
           rewritePersistentVarsInExpr(sc.test, lv.varToFieldIndex, frameTypeName, cfg.varTypes, frameParam);
-          HirSwitchCase nc;
-          nc.test = std::move(sc.test);
-          nc.span = sc.span;
+          HirSwitchCase nc; nc.test = std::move(sc.test); nc.span = sc.span;
           nc.body.push_back(mkCoroGoto(blkLabel(sc.targetBlock), sc.span));
           sw.cases.push_back(std::move(nc));
         }
-        HirSwitchCase dc;
-        dc.test = nullptr;
-        dc.span = blk.span;
+        HirSwitchCase dc; dc.test = nullptr; dc.span = blk.span;
         dc.body.push_back(mkCoroGoto(blkLabel(blk.defaultBlock), blk.span));
         sw.cases.push_back(std::move(dc));
-        sb.push_back(std::move(sw));
+        innerBody.push_back(std::move(sw));
         break;
       }
       case CoroTermKind::Suspend: {
         rewritePersistentVarsInExpr(blk.waitExpr, lv.varToFieldIndex, frameTypeName, cfg.varTypes, frameParam);
-        if (blk.isDelegate && !isVal) {
-          auto dit = lv.delegateFieldByState.find(blk.stateId);
-          int32_t dfIdx = -1;
-          if (dit != lv.delegateFieldByState.end()) {
-            for (const auto &sl : lv.slots) {
-              if (sl.fieldName == dit->second) { dfIdx = sl.fieldIndex; break; }
+        bool didDelegate = false;
+        if (blk.isDelegate && !blk.subCoroFnId.empty()) {
+          if (!isVal) {
+            int32_t dfIdx = findDelegateFieldIdx(blk.stateId);
+            auto sit = info.stepFnIdByCoroFnId.find(blk.subCoroFnId);
+            if (dfIdx >= 0 && blk.waitExpr && sit != info.stepFnIdByCoroFnId.end()) {
+              didDelegate = true;
+              std::string subRetTy, subInTy;
+              bool subVoid = false;
+              lookupSubCoroSig(blk.subCoroFnId, subRetTy, subInTy, subVoid);
+              auto dfName = lv.delegateFieldByState[blk.stateId];
+              innerBody.push_back(mkPropSetStmt(mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
+                                                dfName, dfIdx, "unknown", std::move(blk.waitExpr), blk.span));
+              // Immediately step sub-coroutine once on initial entry so `yield*` enters leaf synchronously!
+              std::vector<std::unique_ptr<HirExpr>> iArgs;
+              iArgs.push_back(mkPropGet(mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
+                                        dfName, dfIdx, "unknown", blk.span));
+              iArgs.push_back(mkDefaultVal(subInTy, blk.span));
+              iArgs.push_back(mkU32(kCoroActionResume, blk.span));
+              std::string initRes = "__coro_sub_i_" + std::to_string(blk.stateId);
+              innerBody.push_back(mkVar(initRes, subRetTy, false,
+                                        mkCall(sit->second, sit->second, subRetTy, std::move(iArgs), blk.span),
+                                        blk.span));
+              auto subState = mkPropGet(
+                  mkPropGet(mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
+                            dfName, dfIdx, "unknown", blk.span),
+                  "", "state", kCoroFieldState, "u16", blk.span);
+              HirStmt doneFast; doneFast.kind = "if";
+              doneFast.cond = mkBin(">=", "bool", mkConv("u32", "wrap", std::move(subState), blk.span),
+                                    mkU32(kCoroStateCancelled, blk.span), blk.span);
+              if (!blk.resumeVar.empty()) {
+                auto vit = lv.varToFieldIndex.find(blk.resumeVar);
+                if (vit != lv.varToFieldIndex.end()) {
+                  doneFast.thenStmts.push_back(mkPropSetStmt(
+                      mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
+                      "__slot_" + std::to_string(vit->second), vit->second,
+                      subRetTy, mkLocal(initRes, subRetTy, blk.span), blk.span));
+                }
+              }
+              doneFast.thenStmts.push_back(mkPropSetStmt(
+                  mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
+                  dfName, dfIdx, "unknown", mkNull(blk.span), blk.span));
+              doneFast.thenStmts.push_back(mkCoroGoto(blkLabel(blk.resumeBlock), blk.span));
+              innerBody.push_back(std::move(doneFast));
+              innerBody.push_back(mkPropSetStmt(mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
+                                                "waitKind", kCoroFieldWaitKind, "u8",
+                                                mkU32(kCoroWaitSubCoroDone, blk.span), blk.span));
             }
+          } else if (formBTemplates.count(blk.subCoroFnId) && subFieldMapByState.count(blk.stateId)) {
+            didDelegate = true;
+            const auto &subTpl = formBTemplates.at(blk.subCoroFnId);
+            const auto &fmap = subFieldMapByState.at(blk.stateId);
+            auto [sg, ss] = makeSubAccessors(blk.stateId);
+            // Zero child header & copy delegate arguments directly into inline subframe slots.
+            innerBody.push_back(ss(kCoroFieldState, "u16", mkU32(kCoroStateCreated, blk.span), blk.span));
+            innerBody.push_back(ss(kCoroFieldWaitKind, "u8", mkU32(kCoroWaitNextTick, blk.span), blk.span));
+            innerBody.push_back(ss(kCoroFieldFlags, "u8", mkU32(0, blk.span), blk.span));
+            innerBody.push_back(ss(kCoroFieldWakeParam, "u32", mkU32(0, blk.span), blk.span));
+            if (const HirFunction *subOrig = prog.findFunction(blk.subCoroFnId);
+                subOrig && blk.waitExpr && blk.waitExpr->kind == "call") {
+              size_t ap = 0;
+              for (const auto &p : subOrig->params) {
+                if (p.captured) continue;
+                auto argE = ap < blk.waitExpr->args.size() ? std::move(blk.waitExpr->args[ap])
+                                                           : mkDefaultVal(p.type, blk.span);
+                ++ap;
+                auto pit = subTpl.paramFieldIdx.find(p.name);
+                if (pit != subTpl.paramFieldIdx.end()) {
+                  innerBody.push_back(ss(pit->second, p.type, std::move(argE), blk.span));
+                }
+              }
+            }
+            std::string initRes = "__coro_sub_i_" + std::to_string(blk.stateId);
+            emitInlineFormBStep(subTpl, "sub_init_" + std::to_string(blk.stateId) + "_",
+                                initRes, true, sg, ss, mkDefaultVal(subTpl.inputType, blk.span),
+                                kCoroActionResume, blk.span, innerBody);
+            auto subState = sg(kCoroFieldState, "u16", blk.span);
+            HirStmt doneFast; doneFast.kind = "if";
+            doneFast.cond = mkBin(">=", "bool", mkConv("u32", "wrap", std::move(subState), blk.span),
+                                  mkU32(kCoroStateCancelled, blk.span), blk.span);
+            if (!blk.resumeVar.empty()) {
+              auto vit = lv.varToFieldIndex.find(blk.resumeVar);
+              if (vit != lv.varToFieldIndex.end()) {
+                doneFast.thenStmts.push_back(mkPropSetStmt(
+                    mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
+                    "__slot_" + std::to_string(vit->second), vit->second,
+                    subTpl.retType, mkLocal(initRes, subTpl.retType, blk.span), blk.span));
+              }
+            }
+            doneFast.thenStmts.push_back(mkCoroGoto(blkLabel(blk.resumeBlock), blk.span));
+            innerBody.push_back(std::move(doneFast));
+            emitSubFieldCopyToParent(innerBody, subTpl, fmap, frameParam, frameTypeName, blk.span);
           }
-          if (dfIdx >= 0 && blk.waitExpr) {
-            sb.push_back(mkPropSetStmt(mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
-                                       dit->second, dfIdx, "unknown", std::move(blk.waitExpr), blk.span));
-          }
-          sb.push_back(mkPropSetStmt(mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
-                                     "waitKind", kCoroFieldWaitKind, "u8", mkU32(kCoroWaitSubCoroDone, blk.span), blk.span));
-        } else {
-          emitWaitHeaderWrites(sb, blk.waitExpr.get(), frameParam, frameTypeName, lv.signalMaskFieldIdx, blk.span);
+        }
+        if (!didDelegate) {
+          emitWaitHeaderWrites(innerBody, blk.waitExpr.get(), frameParam, frameTypeName, lv.signalMaskFieldIdx, blk.span);
         }
         if (lv.hasOwnEnv && lv.ownEnvFieldIdx >= 0) {
           auto saveE = std::make_unique<HirExpr>();
           saveE->kind = "coro_env_save";
           saveE->type = kCoroEnvRefTypeName;
           saveE->span = blk.span;
-          sb.push_back(mkPropSetStmt(mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
-                                     kCoroOwnEnvSlotName, lv.ownEnvFieldIdx, kCoroEnvRefTypeName,
-                                     std::move(saveE), blk.span));
+          innerBody.push_back(mkPropSetStmt(mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
+                                            kCoroOwnEnvSlotName, lv.ownEnvFieldIdx, kCoroEnvRefTypeName,
+                                            std::move(saveE), blk.span));
         }
         // GC liveness hygiene: null every RefSlot not live across suspend point `k`.
         if (blk.stateId < lv.deadRefFieldIndicesAtSuspend.size()) {
           for (int32_t deadIdx : lv.deadRefFieldIndicesAtSuspend[blk.stateId]) {
-            sb.push_back(mkPropSetStmt(mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
-                                       "__dead_ref_" + std::to_string(deadIdx), deadIdx,
-                                       "unknown", mkNull(blk.span), blk.span));
+            innerBody.push_back(mkPropSetStmt(mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
+                                              "__dead_ref_" + std::to_string(deadIdx), deadIdx,
+                                              "unknown", mkNull(blk.span), blk.span));
           }
         }
         uint8_t baseFlags = static_cast<uint8_t>(
             (lv.refSlotCount > 0 ? kCoroFlagHasRefSlots : 0) |
             (lv.hasSignalMask ? kCoroFlagHasSignalMask : 0));
-        sb.push_back(mkPropSetStmt(mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
-                                   "coroFlags", kCoroFieldFlags, "u8", mkU32(baseFlags, blk.span), blk.span));
-        sb.push_back(mkPropSetStmt(mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
-                                   "state", kCoroFieldState, "u16", mkU32(blk.stateId, blk.span), blk.span));
-        sb.push_back(mkReturn(rT == "void" ? mkBool(false, blk.span) : mkDefaultVal(rT, blk.span), blk.span));
+        innerBody.push_back(mkPropSetStmt(mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
+                                          "coroFlags", kCoroFieldFlags, "u8", mkU32(baseFlags, blk.span), blk.span));
+        innerBody.push_back(mkPropSetStmt(mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
+                                          "state", kCoroFieldState, "u16", mkU32(blk.stateId, blk.span), blk.span));
+        innerBody.push_back(mkReturn(rT == "void" ? mkBool(false, blk.span) : mkDefaultVal(rT, blk.span), blk.span));
         break;
       }
       case CoroTermKind::Return: {
+        // Bug 3 fix: evaluate `valueExpr` FIRST (while all RefSlots are live),
+        // then run `finallyChain` (while RefSlots are still live), then null RefSlots, set COMPLETED, return!
         rewritePersistentVarsInExpr(blk.valueExpr, lv.varToFieldIndex, frameTypeName, cfg.varTypes, frameParam);
-        for (size_t fi = blk.finallyChain.size(); fi-- > 0;) {
-          auto finStmts = cloneSL(blk.finallyChain[fi].stmts);
-          rewritePersistentVarsInStmts(finStmts, lv.varToFieldIndex, frameTypeName, cfg.varTypes, frameParam);
-          for (auto &fs : finStmts) sb.push_back(std::move(fs));
+        const std::string retTmp = "__coro_ret_" + std::to_string(blk.id);
+        if (rT != "void") {
+          innerBody.push_back(mkVar(retTmp, rT, false,
+                                    blk.valueExpr ? std::move(blk.valueExpr) : mkDefaultVal(rT, blk.span),
+                                    blk.span));
         }
-        for (const auto &sl : lv.slots) {
-          if (sl.isRef) {
-            sb.push_back(mkPropSetStmt(mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
-                                       sl.fieldName, sl.fieldIndex, sl.type, mkNull(blk.span), blk.span));
+        if (!blk.finallyChain.empty()) {
+          innerBody.push_back(mkPropSetStmt(
+              mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
+              "coroFlags", kCoroFieldFlags, "u8", mkU32(kCoroFlagInFinally, blk.span), blk.span));
+          for (size_t fi = blk.finallyChain.size(); fi-- > 0;) {
+            emitSetExcStateStmt(innerBody, lv, frameParam, frameTypeName,
+                                static_cast<int32_t>(blk.finallyChain[fi].outerTryId), blk.span);
+            auto finStmts = cloneSL(blk.finallyChain[fi].stmts);
+            rewritePersistentVarsInStmts(finStmts, lv.varToFieldIndex, frameTypeName, cfg.varTypes, frameParam);
+            for (auto &fs : finStmts) innerBody.push_back(std::move(fs));
           }
         }
-        sb.push_back(mkPropSetStmt(mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
-                                   "state", kCoroFieldState, "u16", mkU32(kCoroStateCompleted, blk.span), blk.span));
-        sb.push_back(mkReturn(rT == "void" ? mkBool(true, blk.span)
-                                           : (blk.valueExpr ? std::move(blk.valueExpr) : mkDefaultVal(rT, blk.span)),
-                              blk.span));
+        emitNullAllRefSlots(innerBody, lv, frameParam, frameTypeName, blk.span);
+        innerBody.push_back(mkPropSetStmt(mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
+                                          "state", kCoroFieldState, "u16", mkU32(kCoroStateCompleted, blk.span), blk.span));
+        innerBody.push_back(mkReturn(rT == "void" ? mkBool(true, blk.span) : mkLocal(retTmp, rT, blk.span), blk.span));
         break;
       }
       case CoroTermKind::Throw: {
+        // Bug 3 fix: evaluate `valueExpr` FIRST before nulling RefSlots!
         rewritePersistentVarsInExpr(blk.valueExpr, lv.varToFieldIndex, frameTypeName, cfg.varTypes, frameParam);
-        for (const auto &sl : lv.slots) {
-          if (sl.isRef) {
-            sb.push_back(mkPropSetStmt(mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
-                                       sl.fieldName, sl.fieldIndex, sl.type, mkNull(blk.span), blk.span));
-          }
+        const std::string thTmp = "__coro_throw_" + std::to_string(blk.id);
+        innerBody.push_back(mkVar(thTmp, "unknown", false,
+                                  blk.valueExpr ? std::move(blk.valueExpr) : mkUndef(blk.span),
+                                  blk.span));
+        if (!useExcTrampoline) {
+          emitNullAllRefSlots(innerBody, lv, frameParam, frameTypeName, blk.span);
+          innerBody.push_back(mkPropSetStmt(mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
+                                            "state", kCoroFieldState, "u16", mkU32(kCoroStateFaulted, blk.span), blk.span));
         }
-        sb.push_back(mkPropSetStmt(mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
-                                   "state", kCoroFieldState, "u16", mkU32(kCoroStateFaulted, blk.span), blk.span));
-        HirStmt ts;
-        ts.kind = "throw";
-        ts.expr = blk.valueExpr ? std::move(blk.valueExpr) : mkUndef(blk.span);
-        ts.span = blk.span;
-        sb.push_back(std::move(ts));
+        HirStmt ts; ts.kind = "throw"; ts.expr = mkLocal(thTmp, "unknown", blk.span); ts.span = blk.span;
+        innerBody.push_back(std::move(ts));
         break;
       }
       case CoroTermKind::None:
-        sb.push_back(mkPropSetStmt(mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
-                                   "state", kCoroFieldState, "u16", mkU32(kCoroStateCompleted, blk.span), blk.span));
-        sb.push_back(mkReturn(rT == "void" ? mkBool(true, blk.span) : mkDefaultVal(rT, blk.span), blk.span));
+        emitNullAllRefSlots(innerBody, lv, frameParam, frameTypeName, blk.span);
+        innerBody.push_back(mkPropSetStmt(mkLocal(frameParam, frameTypeName, blk.span), frameTypeName,
+                                          "state", kCoroFieldState, "u16", mkU32(kCoroStateCompleted, blk.span), blk.span));
+        innerBody.push_back(mkReturn(rT == "void" ? mkBool(true, blk.span) : mkDefaultVal(rT, blk.span), blk.span));
         break;
       }
     }
 
-    // Wrap Form A step body with `try/catch` only when a managed throw could escape across `yield`.
-    if (cfg.hasTryAcrossYield && !isVal) {
-      stepFn.directCalls.push_back(stepId); // self metadata intact
+    if (useExcTrampoline) {
+      sb.push_back(mkVar("__coro_pending_exc", "unknown", true, mkUndef(sp), sp));
+      sb.push_back(mkVar("__coro_is_throwing", "bool", true, mkBool(false, sp), sp));
+      sb.push_back(mkCoroLabel("coro_trampoline", sp));
+      HirStmt tw;
+      tw.kind = "try";
+      tw.hasCatch = true;
+      tw.catchVar = "__coro_exc";
+      tw.catchType = "unknown";
+      tw.span = sp;
+      tw.body = std::move(innerBody);
+      tw.catchBody.push_back(mkVar("__coro_ces", "i32", false,
+          mkPropGet(mkLocal(frameParam, frameTypeName, sp), frameTypeName,
+                    kCoroExcStateSlotName, lv.excStateFieldIdx, "i32", sp), sp));
+      {
+        HirStmt unc; unc.kind = "if";
+        unc.cond = mkBin("===", "bool", mkLocal("__coro_ces", "i32", sp), mkI32(0, sp), sp);
+        emitNullAllRefSlots(unc.thenStmts, lv, frameParam, frameTypeName, sp);
+        unc.thenStmts.push_back(mkPropSetStmt(mkLocal(frameParam, frameTypeName, sp), frameTypeName,
+                                              "state", kCoroFieldState, "u16", mkU32(kCoroStateFaulted, sp), sp));
+        HirStmt rt; rt.kind = "throw"; rt.expr = mkLocal("__coro_exc", "unknown", sp); rt.span = sp;
+        unc.thenStmts.push_back(std::move(rt));
+        tw.catchBody.push_back(std::move(unc));
+      }
+      tw.catchBody.push_back(mkAssign("__coro_pending_exc", "unknown", mkLocal("__coro_exc", "unknown", sp), sp));
+      tw.catchBody.push_back(mkAssign("__coro_is_throwing", "bool", mkBool(true, sp), sp));
+      {
+        HirStmt ft; ft.kind = "fuel_tick"; ft.span = sp;
+        tw.catchBody.push_back(std::move(ft));
+      }
+      tw.catchBody.push_back(mkCoroGoto("coro_trampoline", sp));
+      sb.push_back(std::move(tw));
+    } else {
+      for (auto &s : innerBody) sb.push_back(std::move(s));
     }
 
+    if (isVal) {
+      FormBInlineTemplate tpl;
+      tpl.fnId = fn.id;
+      tpl.frameTypeId = frameTypeId;
+      tpl.frameTypeName = frameTypeName;
+      tpl.frameParam = frameParam;
+      tpl.inputParam = inputParam;
+      tpl.actionParam = actionParam;
+      tpl.inputType = inputTy;
+      tpl.retType = stepRetTy;
+      tpl.isVoidRet = (rT == "void");
+      tpl.hasSignalMask = lv.hasSignalMask;
+      tpl.signalMaskFieldIdx = lv.signalMaskFieldIdx;
+      tpl.fields.reserve(ftd.fields.size());
+      for (const auto &f : ftd.fields) {
+        tpl.fields.push_back({f.name, f.type, f.index, f.readonly, f.optional, f.isStatic, nullptr});
+      }
+      for (const auto &p : fn.params) {
+        if (p.captured) continue;
+        auto pit = lv.varToFieldIndex.find(p.name);
+        if (pit != lv.varToFieldIndex.end()) tpl.paramFieldIdx[p.name] = pit->second;
+      }
+      tpl.stepBody = cloneSL(stepFn.body);
+      formBTemplates[fn.id] = std::move(tpl);
+    }
+
+    synthesizedTypes.push_back(std::move(ftd));
     synthesizedFns.push_back(std::move(stepFn));
 
     // Step 5a-bis: Synthesize wrap-safe `__coro_tick_<name>(frame, currentTick, input)`.
-    {
-      const std::string tickId = "coro_tick:" + fn.id;
-      const std::string tickName = "__coro_tick_" + sanitizeId(fn.name);
-      HirFunction tickFn;
-      tickFn.id = tickId;
-      tickFn.name = tickName;
-      tickFn.kind = "function";
-      tickFn.modulePath = fn.modulePath;
-      tickFn.returnType = stepRetTy;
-      tickFn.span = sp;
-      tickFn.params.push_back({frameParam, frameTypeName, false, false, -1, nullptr});
-      tickFn.params.push_back({"__coro_tick", "u32", false, false, -1, nullptr});
-      tickFn.params.push_back({inputParam, nT == "void" ? "u32" : nT, false, false, -1, nullptr});
-      tickFn.directCalls.push_back(stepId);
-      auto &tb = tickFn.body;
-      auto stRead = [&]() {
-        return mkConv("u32", "wrap",
-                      mkPropGet(mkLocal(frameParam, frameTypeName, sp), frameTypeName,
-                                "state", kCoroFieldState, "u16", sp), sp);
-      };
-      tb.push_back(mkVar("__coro_st", "u32", false, stRead(), sp));
-      {
-        HirStmt g; g.kind = "if";
-        g.cond = mkBin("===", "bool", mkLocal("__coro_st", "u32", sp), mkU32(kCoroStateRunning, sp), sp);
-        g.thenStmts.push_back(mkCoroTrap(5, sp));
-        tb.push_back(std::move(g));
-      }
-      {
-        HirStmt g; g.kind = "if";
-        g.cond = mkBin("===", "bool", mkLocal("__coro_st", "u32", sp), mkU32(kCoroStateFaulted, sp), sp);
-        g.thenStmts.push_back(mkCoroTrap(13, sp));
-        tb.push_back(std::move(g));
-      }
-      {
-        HirStmt g; g.kind = "if";
-        g.cond = mkBin(">=", "bool", mkLocal("__coro_st", "u32", sp), mkU32(kCoroStateCancelled, sp), sp);
-        g.thenStmts.push_back(mkReturn(rT == "void" ? mkBool(true, sp) : mkDefaultVal(rT, sp), sp));
-        tb.push_back(std::move(g));
-      }
-      // Wrap-safe two's-complement wake check when suspended (`st > 0`).
-      tb.push_back(mkVar("__coro_ready", "bool", true, mkBool(true, sp), sp));
-      {
-        HirStmt susp; susp.kind = "if";
-        susp.cond = mkBin(">", "bool", mkLocal("__coro_st", "u32", sp), mkU32(0, sp), sp);
-        susp.thenStmts.push_back(mkVar("__coro_wk", "u32", false,
-            mkConv("u32", "wrap", mkPropGet(mkLocal(frameParam, frameTypeName, sp), frameTypeName,
-                                            "waitKind", kCoroFieldWaitKind, "u8", sp), sp), sp));
-        susp.thenStmts.push_back(mkVar("__coro_wp", "u32", false,
-            mkPropGet(mkLocal(frameParam, frameTypeName, sp), frameTypeName,
-                      "wakeParam", kCoroFieldWakeParam, "u32", sp), sp));
-        auto diffI32 = mkConv("i32", "reinterpret",
-            mkBin("-", "u32", mkLocal("__coro_wp", "u32", sp), mkLocal("__coro_tick", "u32", sp), sp), sp);
-        auto tickReady = mkBin("<=", "bool", std::move(diffI32), mkI32(0, sp), sp);
-        HirStmt byTick; byTick.kind = "if";
-        byTick.cond = mkBin("<=", "bool", mkLocal("__coro_wk", "u32", sp), mkU32(kCoroWaitFixedSec, sp), sp);
-        byTick.thenStmts.push_back(mkAssign("__coro_ready", "bool", cloneE(tickReady.get()), sp));
-        if (nT == "u32" || nT == "i32") {
-          auto inU32 = (nT == "u32") ? mkLocal(inputParam, "u32", sp)
-                                     : mkConv("u32", "reinterpret", mkLocal(inputParam, "i32", sp), sp);
-          HirStmt bySig; bySig.kind = "if";
-          bySig.cond = mkBin("===", "bool", mkLocal("__coro_wk", "u32", sp), mkU32(kCoroWaitSignal, sp), sp);
-          bySig.thenStmts.push_back(mkAssign("__coro_ready", "bool",
-              mkBin("===", "bool", cloneE(inU32.get()), mkLocal("__coro_wp", "u32", sp), sp), sp));
-          if (lv.hasSignalMask && lv.signalMaskFieldIdx >= 0) {
-            HirStmt byBoth; byBoth.kind = "if";
-            byBoth.cond = mkBin("===", "bool", mkLocal("__coro_wk", "u32", sp), mkU32(kCoroWaitTicksOrSignal, sp), sp);
-            auto maskRead = mkPropGet(mkLocal(frameParam, frameTypeName, sp), frameTypeName,
-                                      kCoroSignalMaskSlotName, lv.signalMaskFieldIdx, "u32", sp);
-            auto sigHit = mkBin("!==", "bool", mkBin("&", "u32", std::move(inU32), std::move(maskRead), sp),
-                                mkU32(0, sp), sp);
-            byBoth.thenStmts.push_back(mkAssign("__coro_ready", "bool",
-                mkBin("||", "bool", std::move(tickReady), std::move(sigHit), sp), sp));
-            bySig.elseStmts.push_back(std::move(byBoth));
-          }
-          byTick.elseStmts.push_back(std::move(bySig));
-        }
-        susp.thenStmts.push_back(std::move(byTick));
-        tb.push_back(std::move(susp));
-      }
-      {
-        HirStmt notR; notR.kind = "if";
-        auto neg = std::make_unique<HirExpr>();
-        neg->kind = "unary"; neg->op = "!"; neg->type = "bool";
-        neg->left = mkLocal("__coro_ready", "bool", sp); neg->span = sp;
-        notR.cond = std::move(neg);
-        notR.thenStmts.push_back(mkReturn(rT == "void" ? mkBool(false, sp) : mkDefaultVal(rT, sp), sp));
-        tb.push_back(std::move(notR));
-      }
-      std::vector<std::unique_ptr<HirExpr>> cArgs;
-      cArgs.push_back(mkLocal(frameParam, frameTypeName, sp));
-      cArgs.push_back(mkLocal(inputParam, nT == "void" ? "u32" : nT, sp));
-      cArgs.push_back(mkU32(kCoroActionResume, sp));
-      tb.push_back(mkVar("__coro_out", stepRetTy, false,
-                         mkCall(stepId, stepId, stepRetTy, std::move(cArgs), sp), sp));
-      // Convert relative wait ticks into wrap-safe target `wake_tick = currentTick + max(1, ticks)`.
-      {
-        HirStmt upd; upd.kind = "if";
-        upd.cond = mkBin("<", "bool", stRead(), mkU32(kCoroStateCancelled, sp), sp);
-        upd.thenStmts.push_back(mkVar("__coro_nwk", "u32", false,
-            mkConv("u32", "wrap", mkPropGet(mkLocal(frameParam, frameTypeName, sp), frameTypeName,
-                                            "waitKind", kCoroFieldWaitKind, "u8", sp), sp), sp));
-        auto isTickWait = mkBin("||", "bool",
-            mkBin("<=", "bool", mkLocal("__coro_nwk", "u32", sp), mkU32(kCoroWaitFixedSec, sp), sp),
-            mkBin("===", "bool", mkLocal("__coro_nwk", "u32", sp), mkU32(kCoroWaitTicksOrSignal, sp), sp), sp);
-        HirStmt wSet; wSet.kind = "if"; wSet.cond = std::move(isTickWait);
-        wSet.thenStmts.push_back(mkVar("__coro_dur", "u32", true,
-            mkPropGet(mkLocal(frameParam, frameTypeName, sp), frameTypeName,
-                      "wakeParam", kCoroFieldWakeParam, "u32", sp), sp));
-        HirStmt zFix; zFix.kind = "if";
-        zFix.cond = mkBin("===", "bool", mkLocal("__coro_dur", "u32", sp), mkU32(0, sp), sp);
-        zFix.thenStmts.push_back(mkAssign("__coro_dur", "u32", mkU32(1, sp), sp));
-        wSet.thenStmts.push_back(std::move(zFix));
-        wSet.thenStmts.push_back(mkPropSetStmt(mkLocal(frameParam, frameTypeName, sp), frameTypeName,
-            "wakeParam", kCoroFieldWakeParam, "u32",
-            mkBin("+", "u32", mkLocal("__coro_tick", "u32", sp), mkLocal("__coro_dur", "u32", sp), sp), sp));
-        upd.thenStmts.push_back(std::move(wSet));
-        tb.push_back(std::move(upd));
-      }
-      tb.push_back(mkReturn(mkLocal("__coro_out", stepRetTy, sp), sp));
-      synthesizedFns.push_back(std::move(tickFn));
-    }
+    synthesizedFns.push_back(buildCoroTickWrapper(
+        fn, stepId, frameParam, frameTypeName, inputParam, inputTy,
+        rT, stepRetTy, lv.hasSignalMask, lv.signalMaskFieldIdx));
 
     // Step 5b: Rewrite original coroutine factory function `fn` into zero-body-exec frame constructor!
     fn.isGenerator = false;
@@ -1069,6 +1021,7 @@ struct CoroLowerState {
                                     "coroFlags", kCoroFieldFlags, "u8", mkU32(initFlags, sp), sp));
     fn.body.push_back(mkPropSetStmt(mkLocal(fVar, frameTypeName, sp), frameTypeName,
                                     "wakeParam", kCoroFieldWakeParam, "u32", mkU32(0, sp), sp));
+    emitSetExcStateStmt(fn.body, lv, fVar, frameTypeName, 0, sp);
     if (lv.hasOwnEnv && lv.ownEnvFieldIdx >= 0) {
       auto saveE = std::make_unique<HirExpr>();
       saveE->kind = "coro_env_save";
@@ -1106,14 +1059,21 @@ bool lowerCoroutinesInProgram(HirProgram &prog, VerifiedEffects &effects,
     if (td.numericTypeId >= st.nextTypeId) st.nextTypeId = td.numericTypeId + 1;
   }
 
-  // Topologically order Form B coroutines (callee before caller) so inline delegate subframes know child size.
+  // Pre-record original signatures & stepFnIds for ALL coroutines so forward/cross `yield*` works.
   std::vector<size_t> formB, formA;
   std::set<std::string> formBSet;
   for (size_t i = 0; i < prog.functions.size(); ++i) {
-    if (!isCoroutineFn(prog.functions[i])) continue;
-    if (isValueCoroutineFn(prog.functions[i])) formBSet.insert(prog.functions[i].id);
+    const auto &fn = prog.functions[i];
+    if (!isCoroutineFn(fn)) continue;
+    st.origReturnTypeByFnId[fn.id] = fn.returnType;
+    outInfo.stepFnIdByCoroFnId[fn.id] = "coro_step:" + fn.id;
+    outInfo.frameTypeIdByCoroFnId[fn.id] = "coro_frame:" + fn.id;
+    outInfo.coroFnIds.insert(fn.id);
+    if (isValueCoroutineFn(fn)) formBSet.insert(fn.id);
     else formA.push_back(i);
   }
+
+  // Topologically order Form B coroutines (callee before caller) so inline delegate subframes know child layout.
   std::set<std::string> visitedB;
   std::function<void(size_t)> topoB = [&](size_t idx) {
     const auto &fn = prog.functions[idx];
@@ -1153,7 +1113,7 @@ bool lowerCoroutinesInProgram(HirProgram &prog, VerifiedEffects &effects,
     if (!st.lowerOneCoroutine(prog.functions[idx], errorOut)) return false;
   }
 
-  st.buildDynDispatcher();
+  buildCoroDynDispatcher(outInfo, st.synthesizedTypes, st.synthesizedFns);
 
   for (auto &td : st.synthesizedTypes) prog.types.push_back(std::move(td));
   for (auto &fn : st.synthesizedFns) {
@@ -1162,16 +1122,8 @@ bool lowerCoroutinesInProgram(HirProgram &prog, VerifiedEffects &effects,
   }
   prog.buildIndexes();
 
-  // Rewrite call sites across all non-step functions.
-  for (auto &fn : prog.functions) {
-    if (outInfo.stepFnIds.count(fn.id) || fn.id == outInfo.dynStepFnId ||
-        fn.id.rfind("coro_tick:", 0) == 0) continue;
-    std::map<std::string, std::string> coroVarTargets;
-    std::map<std::string, CoroLowerState::StepVarInfo> stepVars;
-    st.rewriteCallSitesInStmts(fn.body, coroVarTargets, stepVars);
-  }
+  rewriteCoroCallSitesInProgram(prog, outInfo, st.formBTemplates);
 
-  // Sort reflection table canonically by `stepFnId` (matching `pkg-tmeta-coroutines.zig`).
   std::sort(outInfo.coroutines.begin(), outInfo.coroutines.end(),
             [](const CoroReflectionMeta &a, const CoroReflectionMeta &b) {
               return a.stepFnId < b.stepFnId;

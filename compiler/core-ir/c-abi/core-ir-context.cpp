@@ -2,6 +2,9 @@
 #include "c-abi/core-ir-context.h"
 #include "c-abi/aot-entry-emit.h"
 #include "unified/aot/aot-loop-simd.h"
+#include "unified/coro-liveness.h"
+#include "unified/coro-lower.h"
+#include "unified/coro-verify.h"
 #include "unified/hir-opt-sroa.h"
 #include "unified-bytecode.h"
 #include "unified-mlir-aot.h"
@@ -141,11 +144,37 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
   std::set<std::string> vmTierConcreteFns;
   parseEmitFilterDirectives(opts.emit_only_fn_ids, emitOnly, vmTierPrefixes, vmTierConcreteFns);
 
-  // Run Tier-4 Core-IR Mid-End `HirValueSroaAndFlatArrayPass` on a mutable copy of `prog`
+  // Run coroutine verification & unified lowering on a mutable copy (mirroring unified-pipeline.cpp),
+  // and run Tier-4 Core-IR Mid-End `HirValueSroaAndFlatArrayPass` only on non-coroutine modules
   // (keeping `prog` intact for `SPIR-V` and respecting hot-reload call boundaries).
   const bool allowClsInline = !useHotCalls && (optLevel >= 2 || !wantAotObj);
   HirProgram optProg = cloneHirProgram(prog);
-  {
+  CoroModuleInfo coroInfo;
+  if (programHasCoroutines(optProg)) {
+    std::vector<HirDiagnostic> coroDiags;
+    if (!verifyCoroutines(optProg, effects, coroDiags)) {
+      std::string msg;
+      for (const auto &d : coroDiags) {
+        if (!msg.empty()) msg.push_back('\n');
+        msg += "[" + d.code + "] " + d.message;
+        if (!d.span.file.empty()) {
+          msg += " (" + d.span.file + ":" + std::to_string(d.span.startLine) + ":" +
+                 std::to_string(d.span.startCol) + ")";
+        }
+      }
+      if (msg.empty()) msg = "[tsfg-coro-verify] coroutine verification failed";
+      outRes.errorUtf8 = std::move(msg);
+      return TSFG_CORE_IR_ERR_VERIFY;
+    }
+    if (wantBytecode || wantTmeta || wantAotObj || wantAotEntry) {
+      std::string coroErr;
+      if (!lowerCoroutinesInProgram(optProg, effects, coroInfo, coroErr)) {
+        outRes.errorUtf8 = std::move(coroErr);
+        return TSFG_CORE_IR_ERR_EMIT;
+      }
+    }
+  }
+  if (coroInfo.empty()) {
     HirSroaOptOptions sroaOpts;
     sroaOpts.allowClassMethodInlining = allowClsInline;
     sroaOpts.allowGlobalLoopHoisting = true;
@@ -162,6 +191,7 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
     bcOpts.wireVersion = (opts.bytecode_version == 2) ? 2u : 3u;
     bcOpts.codeVersion = (opts.code_version == 0) ? 1ULL : static_cast<uint64_t>(opts.code_version);
     bcOpts.useHotCalls = useHotCalls;
+    bcOpts.coroInfo = coroInfo.empty() ? nullptr : &coroInfo;
     if (opts.module_id && opts.module_id[0] != '\0') {
       bcOpts.moduleIdOverride = opts.module_id;
     }
@@ -218,6 +248,7 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
       aotOpts.emitOnlyFnIds = emitOnly;
       aotOpts.vmTierPackagePrefixes = vmTierPrefixes;
       aotOpts.vmTierConcreteFns = vmTierConcreteFns;
+      aotOpts.coroInfo = coroInfo.empty() ? nullptr : &coroInfo;
 
       AotEmitResult aotRes;
       std::string aotErr;

@@ -124,6 +124,17 @@ struct CoroExcEntry {
 struct CoroFinallyEntry {
   std::vector<HirStmt> stmts;
   uint32_t depth = 0;
+  uint32_t outerTryId = 0;
+};
+
+struct CoroTryHandler {
+  uint32_t tryId = 0;
+  uint32_t outerTryId = 0;
+  bool hasCatch = false;
+  uint32_t catchBlock = 0;
+  std::string catchVar;
+  std::string catchType;
+  std::vector<HirStmt> finallyStmts;
 };
 
 struct CoroCfgSwitchCase {
@@ -174,11 +185,13 @@ struct CoroCfgBlock {
 struct CoroCfg {
   uint32_t entryBlock = 0;
   uint32_t suspendCount = 0;
+  uint32_t tryCount = 0;
   bool hasTryAcrossYield = false;
   bool hasFinallyAcrossYield = false;
   bool hasDelegate = false;
   bool hasSignalMask = false;
   std::vector<CoroCfgBlock> blocks;
+  std::vector<CoroTryHandler> tryHandlers;
   std::map<std::string, std::string> varTypes;
   std::map<std::string, uint64_t> subFrameSizesByState;
   std::vector<std::string> varOrder;
