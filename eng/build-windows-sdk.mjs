@@ -264,7 +264,7 @@ async function ensureRuntimeBinaries(opts = {}) {
       await mkdir(path.dirname(runtimeExe), { recursive: true });
       const r = spawnSync(
         zigExe,
-        ['build-exe', 'tsfg-runtime-cli.zig', '-target', 'x86_64-windows-msvc', '-mcpu', 'x86_64_v2', '-O', 'ReleaseSafe', '-fno-lto', `-femit-bin=${runtimeExe}`],
+        ['build-exe', 'tsfg-runtime-cli.zig', '-target', 'x86_64-windows-msvc', '-mcpu', 'x86_64_v2', '-O', 'safe', '-fno-lto', `-femit-bin=${runtimeExe}`],
         { cwd: runtimeDir, windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: zigEnv },
       );
       if (r.status !== 0) throw new Error(`sdk: build tsfg-runtime.exe failed:\n${r.stderr.toString('utf8')}`);
@@ -273,7 +273,7 @@ async function ensureRuntimeBinaries(opts = {}) {
       await mkdir(path.dirname(runtimeLib), { recursive: true });
       const r = spawnSync(
         zigExe,
-        ['build-lib', 'tsfg-runtime.zig', '-target', 'x86_64-windows-msvc', '-mcpu', 'x86_64_v2', '-O', 'ReleaseSafe', '-fno-lto', `-femit-bin=${runtimeLib}`],
+        ['build-lib', 'tsfg-runtime.zig', '-target', 'x86_64-windows-msvc', '-mcpu', 'x86_64_v2', '-O', 'safe', '-fno-lto', `-femit-bin=${runtimeLib}`],
         { cwd: runtimeDir, windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: zigEnv },
       );
       if (r.status !== 0) throw new Error(`sdk: build tsfg_runtime.lib failed:\n${r.stderr.toString('utf8')}`);
@@ -289,7 +289,7 @@ async function ensureRuntimeBinaries(opts = {}) {
           '-dynamic',
           '-target', 'x86_64-windows-msvc',
           '-mcpu', 'x86_64_v2',
-          '-O', 'ReleaseSafe',
+          '-O', 'safe',
           '-fno-lto',
           `-femit-bin=${runtimeDll}`,
           `-femit-implib=${runtimeImpLib}`,

@@ -194,19 +194,19 @@ ${libsPrivate ? `Libs.private: ${libsPrivate}\n` : ''}Cflags: -I\${includedir}
 }
 
 /**
- * Render a Zig 0.16 build integration helper (`zig/tsfg_sdk.zig`).
+ * Render a Zig 0.17.1 build integration helper (`zig/tsfg_sdk.zig`).
  * @param {{ platform: 'windows' | 'linux' | 'macos', version?: string }} opts
  */
 export function renderZigSdkHelper(opts) {
   const version = opts.version ?? '1.0.0';
   return `// SPDX-License-Identifier: MIT
-//! Zig 0.16 integration helper for the tsfg Binary SDK (${version}).
+//! Zig 0.17.1 integration helper for the tsfg Binary SDK (${version}).
 //! Import via \`@import("tsfg_sdk.zig")\` from your \`build.zig\` to wire headers and
 //! self-contained \`tsfg_runtime\` static archives for host and cross-compilation targets.
 //!
 //! Linux GLIBC Baseline Note:
 //! Prebuilt Linux archives (\`linux-x64\`, \`linux-arm64\`) target Debian 12 GLIBC 2.36.
-//! When cross-compiling with Zig 0.16, pin \`-Dtarget=x86_64-linux-gnu.2.36\` or
+//! When cross-compiling with Zig 0.17.1, pin \`-Dtarget=x86_64-linux-gnu.2.36\` or
 //! \`-Dtarget=aarch64-linux-gnu.2.36\` (omitting \`.2.36\` defaults to Zig's newer GLIBC
 //! baseline and can trigger undefined-symbol mismatches such as \`arc4random_buf\`).
 //! Standard Linux \`musl\` targets (\`*-linux-musl\`) are rejected explicitly here because

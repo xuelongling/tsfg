@@ -158,13 +158,13 @@ R00 在当前 Windows 宿主直接运行，记录真实 OS/build、CPU 和 SDK�
 
 Windows 10、32 位 ARM（`armeabi-v7a` / 32 位 iOS）、其他 CPU 与控制台不属当前完成承诺。Windows 的一个实际 GPU 后端在 R11 选择并于 W5 完成；多设备支持另作 R13 认证。Linux/WSL 结果只证明实际测到的环境，WSL1 不替代独立 Linux kernel/netns 认证。
 
-依据 [ECP 2026-0015](proposals/2026-0015-wasm32-web-tier1.md) 与 [ADR-0026](adr/0026-wasm32-web-platform.md)，`wasm32-web` 仅交付运行期与编译产物（编译器保持运行于桌面/CI 构建宿主），直接复用已锁定的 Zig `0.16.0`（`wasm32-freestanding`）、LLVM `22.1.6`（`clang`/`wasm-ld`/`llvm-objcopy`）与 Node.js `24.20.0` 跨宿主构建，禁止引入 Emscripten、WasmGC 托管引用平面或 JS 业务转译。`--web-threading`（默认 `auto`，可选 `single` / `shared`）进入 `wasm32-web` 的 `Build Identity`；外置 `.wasm.debug` 与按固定 RFC 7932 参数（`MODE_GENERIC`、`LGWIN=22`、`LGBLOCK=0`、`QUALITY=11/4`、`SIZE_HINT` 精确等于净载荷字节长）经锁定 Node 24 生成的 `.wasm.br` 一并纳入 `Reproducibility Set`。
+依据 [ECP 2026-0015](proposals/2026-0015-wasm32-web-tier1.md) 与 [ADR-0026](adr/0026-wasm32-web-platform.md)，`wasm32-web` 仅交付运行期与编译产物（编译器保持运行于桌面/CI 构建宿主），直接复用已锁定的 Zig `0.17.1`（`wasm32-freestanding`）、LLVM `22.1.6`（`clang`/`wasm-ld`/`llvm-objcopy`）与 Node.js `24.20.0` 跨宿主构建，禁止引入 Emscripten、WasmGC 托管引用平面或 JS 业务转译。`--web-threading`（默认 `auto`，可选 `single` / `shared`）进入 `wasm32-web` 的 `Build Identity`；外置 `.wasm.debug` 与按固定 RFC 7932 参数（`MODE_GENERIC`、`LGWIN=22`、`LGBLOCK=0`、`QUALITY=11/4`、`SIZE_HINT` 精确等于净载荷字节长）经锁定 Node 24 生成的 `.wasm.br` 一并纳入 `Reproducibility Set`。
 
-依据 [ECP 2026-0016](proposals/2026-0016-arm64-linux-macos-mobile.md) 与 [ADR-0027](adr/0027-arm64-linux-macos-mobile-platforms.md)，全部五个 ARM64 目标复用已锁定的 Zig `0.16.0` 与 LLVM `22.1.6`（`libLLVMAArch64*`、`ld.lld`、`ld64.lld`、`llvm-objcopy`），采用单层 128-bit NEON（`IsaTier.arm64_neon`、严禁 FMA、零 SVE/LSE 硬门槛）并区分 `aapcs64_c`（ELF64）与 `darwin_arm64_c`（Mach-O 64）调用约定，在不引入外部交叉 GCC 且保持既有 `linux-x86_64-gnu`/`windows-x86_64-msvc` 工具链闭包摘要不变的前提下完成跨宿主构建与原生 `linux-arm64`/`macos-arm64` 宿主 SDK 打包。
+依据 [ECP 2026-0016](proposals/2026-0016-arm64-linux-macos-mobile.md) 与 [ADR-0027](adr/0027-arm64-linux-macos-mobile-platforms.md)，全部五个 ARM64 目标复用已锁定的 Zig `0.17.1` 与 LLVM `22.1.6`（`libLLVMAArch64*`、`ld.lld`、`ld64.lld`、`llvm-objcopy`），采用单层 128-bit NEON（`IsaTier.arm64_neon`、严禁 FMA、零 SVE/LSE 硬门槛）并区分 `aapcs64_c`（ELF64）与 `darwin_arm64_c`（Mach-O 64）调用约定，在不引入外部交叉 GCC 且保持既有 `linux-x86_64-gnu`/`windows-x86_64-msvc` 工具链闭包摘要不变的前提下完成跨宿主构建与原生 `linux-arm64`/`macos-arm64` 宿主 SDK 打包。
 
 AVX、AVX2、AVX-512 等必须使用运行时检测和多版本分派；禁止 `-march=native`。
 
-`debug` 映射为 Zig Debug 与 C/C++ `-O0`，保留完整断言、安全检查和调试信息且不启用 LTO。`release` 映射为 Zig ReleaseSafe 与 C/C++ `-O2`，保留边界/安全检查并生成 detached symbols（`wasm32-web` 同步剥离 `.wasm.debug` 并生成 `.wasm.br`）。两者都禁止 LTO、PGO、fast-math、`relaxed-simd` 和本机 CPU 调优。
+`debug` 映射为 Zig `debug` 与 C/C++ `-O0`，保留完整断言、安全检查和调试信息且不启用 LTO。`release` 映射为 Zig `safe` 与 C/C++ `-O2`，保留边界/安全检查并生成 detached symbols（`wasm32-web` 同步剥离 `.wasm.debug` 并生成 `.wasm.br`）。两者都禁止 LTO、PGO、fast-math、`relaxed-simd` 和本机 CPU 调优。
 
 ## 7. 产品与契约版本
 
@@ -228,7 +228,7 @@ Build Identity 的规范 payload 明确包含 Build Input Set digest、target、
 
 | 工具/输入 | 锁定版本 |
 |---|---|
-| Zig | 0.16.0 |
+| Zig | 0.17.1 |
 | LLVM/Clang/LLD | 22.1.6 |
 | CMake | 4.4.3 |
 | Ninja | 1.13.2 |

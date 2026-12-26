@@ -246,7 +246,7 @@ flowchart LR
 
 | 已锁定工具 | 版本 | 在 `wasm32-web` 中的职责 | 是否需新增外部工具 |
 |---|---|---|---|
-| **Zig** | `0.16.0` | 编译 `tsfg-runtime`、`tsfg-vm`、`tsfg-jobs` 至 `wasm32-freestanding`（含 `simd128` / `atomics`） | **否**（原生内置） |
+| **Zig** | `0.17.1` | 编译 `tsfg-runtime`、`tsfg-vm`、`tsfg-jobs` 至 `wasm32-freestanding`（含 `simd128` / `atomics`） | **否**（原生内置） |
 | **LLVM / Clang / LLD** | `22.1.6` | `wasm32` LLVM IR 代码生成、`wasm-ld` 静态/动态补丁链接、`llvm-objcopy` 分离 `.wasm.debug` | **否**（`lld` 与 `llvm-objcopy` 已在锁定包内） |
 | **Node.js** | `24.20.0 LTS` | 驱动 `tsfg-build` 控制面，并利用内置 **V8 Wasm 引擎** 在离线沙箱内执行 Tier 1 测试与差分验证 | **否**（原生内置 V8 Wasm + `simd128` + `worker_threads`） |
 
@@ -255,8 +255,8 @@ flowchart LR
 ### 7.2 打包、符号分离、确定性 `.wasm.br` 与逐字节可复现（Reproducibility Set）
 
 - **构建配置映射**：
-  - `debug`：Zig `Debug` + LLVM `-O0`，保留完整断言、越界/代数/并发读写检查与分离 DWARF。
-  - `release`：Zig `ReleaseSafe` + LLVM `-O2`，保留边界与句柄代数安全检查，禁止 LTO、PGO、`fast-math` 与 `relaxed-simd`；使用 `llvm-objcopy` 剥离 `.debug_*` 段生成外部 `<module>.wasm.debug`，写入确定性关联摘要。
+  - `debug`：Zig `debug` + LLVM `-O0`，保留完整断言、越界/代数/并发读写检查与分离 DWARF。
+  - `release`：Zig `safe` + LLVM `-O2`，保留边界与句柄代数安全检查，禁止 LTO、PGO、`fast-math` 与 `relaxed-simd`；使用 `llvm-objcopy` 剥离 `.debug_*` 段生成外部 `<module>.wasm.debug`，写入确定性关联摘要。
 - **确定性 `.wasm.br` 纳入核心 `Reproducibility Set`**：
   - 每次 `tsfg-build package --target wasm32-web` 对所有已剥离 `.debug_*` 段的净载荷 `.wasm` 同步生成对应的 `.wasm.br`（直接服务微信/抖音小游戏分包装载与 Web CDN `Content-Encoding: br` 静态预压缩部署），并将其纳入包内 `artifact-manifest.json` 与 `Reproducibility Set`。
   - 压缩实现统一调用已锁定的 `Node.js 24.20.0` 内置 `node:zlib.brotliCompressSync`（绑定闭包内固定原生 Brotli 版本，无外部系统命令依赖），编码参数固定写入构建策略元数据：

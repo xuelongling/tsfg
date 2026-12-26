@@ -418,7 +418,7 @@ export async function executeVmTarget({ options, runtime, tools, productRoot, wo
   const executable=path.join(publish,"tsfg-vm.exe");
   const runtimeEntry=await prepareRuntimeEntry({product,stage,tools,environment:env,run});
   const args=["build-exe","runtime/main.zig",counter.object,counter.bridgeObject,runtimeEntry,"--zig-lib-dir",path.join(path.dirname(tools.zig),"lib"),
-    "--verbose-link","-target","x86_64-windows-msvc","-mcpu","x86_64_v2","-ODebug","-fno-lto",
+    "--verbose-link","-target","x86_64-windows-msvc","-mcpu","x86_64_v2","-Odebug","-fno-lto",
     "--cache-dir",env.ZIG_LOCAL_CACHE_DIR,"--global-cache-dir",env.ZIG_GLOBAL_CACHE_DIR,`-femit-bin=${executable}`];
   let qualified=false, linked, admittedBoundaryBytes=0;
   for(let pass=0;pass<4;pass++){
