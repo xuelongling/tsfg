@@ -689,8 +689,8 @@ pub fn computeWorldStateDigest(world: *const DynamicEcsWorld) [32]u8 {
             const off = rec.row * col.stride;
             hasher.update(col.data[off .. off + col.stride]);
             for (col.field_specs, 0..) |f, fi| {
-                const fsz = f.kind.byteSize();
-                const foff = rec.row * fsz;
+                const fsz = f.fieldByteSize();
+                const foff = rec.row * f.fieldColStride();
                 hasher.update(col.field_buffers[fi][foff .. foff + fsz]);
             }
         }
@@ -721,8 +721,9 @@ pub fn countSoaPackedMismatches(world: *const DynamicEcsWorld) usize {
                 for (0..chunk.len) |row| {
                     const base = row * col.stride;
                     for (col.field_specs, 0..) |f, fi| {
-                        const fsz = f.kind.byteSize();
-                        const soa = col.field_buffers[fi][row * fsz .. (row + 1) * fsz];
+                        const fsz = f.fieldByteSize();
+                        const foff = row * f.fieldColStride();
+                        const soa = col.field_buffers[fi][foff .. foff + fsz];
                         const aos = col.data[base + f.offset .. base + f.offset + fsz];
                         if (!std.mem.eql(u8, soa, aos)) mismatches += 1;
                     }

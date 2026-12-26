@@ -133,6 +133,7 @@ fn applyComponentFieldValues(
             .u8 => .{ .u8 = @intCast(try jsonAsU64(fval)) },
             .i16 => .{ .i16 = @intCast(try jsonAsI64(fval)) },
             .u16 => .{ .u16 = @intCast(try jsonAsU64(fval)) },
+            .fixed_blob => return error.InvalidManifestValue,
         };
         try world.setFieldValue(e, comp_id, fidx, typed);
     }

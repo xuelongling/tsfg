@@ -21,6 +21,7 @@ pub const ComponentFieldKind = enum(u8) {
     u8 = 8,
     i16 = 9,
     u16 = 10,
+    fixed_blob = 11,
 
     pub fn byteSize(self: ComponentFieldKind) usize {
         return switch (self) {
@@ -28,11 +29,15 @@ pub const ComponentFieldKind = enum(u8) {
             .i16, .u16 => 2,
             .f32, .i32, .u32 => 4,
             .f64, .i64, .u64 => 8,
+            .fixed_blob => 0,
         };
     }
 
     pub fn alignment(self: ComponentFieldKind) usize {
-        return self.byteSize();
+        return switch (self) {
+            .fixed_blob => 16,
+            else => self.byteSize(),
+        };
     }
 
     pub fn fromName(name: []const u8) ?ComponentFieldKind {
@@ -47,6 +52,7 @@ pub const ComponentFieldKind = enum(u8) {
         if (std.mem.eql(u8, name, "u8")) return .u8;
         if (std.mem.eql(u8, name, "i16")) return .i16;
         if (std.mem.eql(u8, name, "u16")) return .u16;
+        if (std.mem.eql(u8, name, "fixed_blob")) return .fixed_blob;
         return null;
     }
 
@@ -67,18 +73,37 @@ pub const FieldValue = union(ComponentFieldKind) {
     u8: u8,
     i16: i16,
     u16: u16,
+    fixed_blob: []const u8,
 };
 
 pub const ComponentFieldInit = struct {
     name: []const u8,
     kind: ComponentFieldKind,
     offset: ?usize = null,
+    byte_size: u32 = 0,
+    align_bytes: u16 = 0,
 };
 
 pub const ComponentFieldSpec = struct {
     name: []const u8,
     kind: ComponentFieldKind,
     offset: usize,
+    byte_size: u32 = 0,
+    align_bytes: u16 = 0,
+
+    pub inline fn fieldByteSize(self: ComponentFieldSpec) usize {
+        return if (self.kind == .fixed_blob) self.byte_size else self.kind.byteSize();
+    }
+
+    pub inline fn fieldAlignment(self: ComponentFieldSpec) usize {
+        return if (self.kind == .fixed_blob) (if (self.align_bytes == 0) 16 else self.align_bytes) else self.kind.alignment();
+    }
+
+    pub inline fn fieldColStride(self: ComponentFieldSpec) usize {
+        if (self.kind != .fixed_blob) return self.kind.byteSize();
+        const a = @min(self.fieldAlignment(), @as(usize, 64));
+        return alignUp(self.byte_size, a);
+    }
 };
 
 pub const ComponentSchema = struct {
@@ -124,6 +149,14 @@ pub const ComponentSchema = struct {
             h.update(&kbyte);
             std.mem.writeInt(u64, &buf8, @intCast(f.offset), .little);
             h.update(&buf8);
+            if (f.kind == .fixed_blob) {
+                var b4: [4]u8 = undefined;
+                var b2: [2]u8 = undefined;
+                std.mem.writeInt(u32, &b4, f.byte_size, .little);
+                std.mem.writeInt(u16, &b2, f.align_bytes, .little);
+                h.update(&b4);
+                h.update(&b2);
+            }
         }
         var out: [32]u8 = undefined;
         h.final(&out);
@@ -248,8 +281,8 @@ pub const DynamicColumn = struct {
         const base = row * self.stride;
         @memset(self.data[base .. base + self.stride], 0);
         for (self.field_specs, 0..) |f, fi| {
-            const fsz = f.kind.byteSize();
-            const src_off = row * fsz;
+            const fsz = f.fieldByteSize();
+            const src_off = row * f.fieldColStride();
             @memcpy(self.data[base + f.offset .. base + f.offset + fsz], self.field_buffers[fi][src_off .. src_off + fsz]);
         }
     }
@@ -263,8 +296,8 @@ pub const DynamicColumn = struct {
         if (self.field_specs.len == 0) return;
         const base = row * self.stride;
         for (self.field_specs, 0..) |f, fi| {
-            const fsz = f.kind.byteSize();
-            const dst_off = row * fsz;
+            const fsz = f.fieldByteSize();
+            const dst_off = row * f.fieldColStride();
             @memcpy(self.field_buffers[fi][dst_off .. dst_off + fsz], self.data[base + f.offset .. base + f.offset + fsz]);
         }
     }
@@ -274,10 +307,11 @@ pub const DynamicColumn = struct {
         const src_off = src_row * src.stride;
         @memcpy(dst.data[dst_off .. dst_off + dst.stride], src.data[src_off .. src_off + src.stride]);
         for (dst.field_specs, 0..) |f, fi| {
-            const fsz = f.kind.byteSize();
+            const fsz = f.fieldByteSize();
+            const cstride = f.fieldColStride();
             @memcpy(
-                dst.field_buffers[fi][dst_row * fsz .. (dst_row + 1) * fsz],
-                src.field_buffers[fi][src_row * fsz .. (src_row + 1) * fsz],
+                dst.field_buffers[fi][dst_row * cstride .. dst_row * cstride + fsz],
+                src.field_buffers[fi][src_row * cstride .. src_row * cstride + fsz],
             );
         }
     }
@@ -318,8 +352,9 @@ pub const DynamicColumn = struct {
         const off = row * self.stride;
         @memset(self.data[off .. off + self.stride], 0);
         for (self.field_specs, 0..) |f, fi| {
-            const fsz = f.kind.byteSize();
-            @memset(self.field_buffers[fi][row * fsz .. (row + 1) * fsz], 0);
+            const fsz = f.fieldByteSize();
+            const cstride = f.fieldColStride();
+            @memset(self.field_buffers[fi][row * cstride .. row * cstride + fsz], 0);
         }
     }
 };
@@ -511,8 +546,17 @@ pub const DynamicEcsWorld = struct {
             for (0..built) |prev| {
                 if (std.mem.eql(u8, specs[prev].name, fi.name)) return error.InvalidSchema;
             }
-            const f_align = fi.kind.alignment();
-            const f_size = fi.kind.byteSize();
+            var eff_byte_size: u32 = 0;
+            var eff_align_bytes: u16 = 0;
+            const f_align: usize = if (fi.kind == .fixed_blob) blk: {
+                if (fi.byte_size == 0 or fi.byte_size > 65536) return error.InvalidSchema;
+                const ab: u16 = if (fi.align_bytes == 0) 16 else fi.align_bytes;
+                if ((ab & (ab - 1)) != 0 or ab > 64) return error.InvalidSchema;
+                eff_byte_size = fi.byte_size;
+                eff_align_bytes = ab;
+                break :blk ab;
+            } else fi.kind.alignment();
+            const f_size: usize = if (fi.kind == .fixed_blob) eff_byte_size else fi.kind.byteSize();
             const off = if (fi.offset) |explicit| blk: {
                 if ((explicit % f_align) != 0) return error.InvalidSchema;
                 if (explicit < cursor) return error.InvalidSchema;
@@ -522,7 +566,13 @@ pub const DynamicEcsWorld = struct {
             cursor = off + f_size;
 
             const fname_dup = self.allocator.dupe(u8, fi.name) catch return error.OutOfMemory;
-            specs[idx] = .{ .name = fname_dup, .kind = fi.kind, .offset = off };
+            specs[idx] = .{
+                .name = fname_dup,
+                .kind = fi.kind,
+                .offset = off,
+                .byte_size = eff_byte_size,
+                .align_bytes = eff_align_bytes,
+            };
             built += 1;
         }
 
@@ -651,7 +701,7 @@ pub const DynamicEcsWorld = struct {
             if ((arch.mask & (@as(u64, 1) << @intCast(ci))) != 0) {
                 col_count += 1;
                 for (sc.fields) |f| {
-                    soa_bytes_per_chunk = alignUp(soa_bytes_per_chunk, 64) + CHUNK_CAP * f.kind.byteSize();
+                    soa_bytes_per_chunk = alignUp(soa_bytes_per_chunk, 64) + CHUNK_CAP * f.fieldColStride();
                 }
                 aos_bytes_per_chunk = alignUp(aos_bytes_per_chunk, 64) + CHUNK_CAP * sc.stride;
             }
@@ -712,7 +762,7 @@ pub const DynamicEcsWorld = struct {
                     if (sc.fields.len > 0) {
                         fbufs = self.allocator.alloc([]align(16) u8, sc.fields.len) catch return error.OutOfMemory;
                         for (sc.fields, 0..) |f, fi| {
-                            const fsz = CHUNK_CAP * f.kind.byteSize();
+                            const fsz = CHUNK_CAP * f.fieldColStride();
                             soa_off = alignUp(soa_off, 64);
                             const raw_slice = slab.?[soa_off .. soa_off + fsz];
                             fbufs[fi] = @alignCast(raw_slice);
@@ -923,6 +973,16 @@ pub const DynamicEcsWorld = struct {
         if (std.meta.activeTag(val) != spec.kind) return error.FieldTypeMismatch;
 
         const fb = col.field_buffers[field_idx];
+        if (spec.kind == .fixed_blob) {
+            const payload = val.fixed_blob;
+            if (payload.len != spec.byte_size) return error.FieldTypeMismatch;
+            const foff = rec.row * spec.fieldColStride();
+            const poff = rec.row * col.stride + spec.offset;
+            @memcpy(fb[foff .. foff + payload.len], payload);
+            @memcpy(col.data[poff .. poff + payload.len], payload);
+            col.markChanged(self.nextTick());
+            return;
+        }
         const fsz = spec.kind.byteSize();
         const foff = rec.row * fsz;
         const poff = rec.row * col.stride + spec.offset;
@@ -939,6 +999,7 @@ pub const DynamicEcsWorld = struct {
             .u8 => |v| tmp[0] = v,
             .i16 => |v| std.mem.writeInt(i16, tmp[0..2], v, .little),
             .u16 => |v| std.mem.writeInt(u16, tmp[0..2], v, .little),
+            .fixed_blob => unreachable,
         }
         @memcpy(fb[foff .. foff + fsz], tmp[0..fsz]);
         @memcpy(col.data[poff .. poff + fsz], tmp[0..fsz]);
@@ -953,6 +1014,10 @@ pub const DynamicEcsWorld = struct {
         if (field_idx >= col.field_specs.len) return error.FieldOutOfBounds;
         const spec = col.field_specs[field_idx];
         const fb = col.field_buffers[field_idx];
+        if (spec.kind == .fixed_blob) {
+            const foff = rec.row * spec.fieldColStride();
+            return .{ .fixed_blob = fb[foff .. foff + spec.byte_size] };
+        }
         const fsz = spec.kind.byteSize();
         const foff = rec.row * fsz;
         const slice = fb[foff .. foff + fsz];
@@ -968,6 +1033,7 @@ pub const DynamicEcsWorld = struct {
             .u8 => .{ .u8 = slice[0] },
             .i16 => .{ .i16 = std.mem.readInt(i16, slice[0..2], .little) },
             .u16 => .{ .u16 = std.mem.readInt(u16, slice[0..2], .little) },
+            .fixed_blob => unreachable,
         };
     }
 
@@ -1063,6 +1129,10 @@ pub const DynamicEcsWorld = struct {
                 payload.appendSlice(allocator, f.name) catch return error.OutOfMemory;
                 try appendInt(allocator, &payload, u8, @intFromEnum(f.kind));
                 try appendInt(allocator, &payload, u32, @intCast(f.offset));
+                if (f.kind == .fixed_blob) {
+                    try appendInt(allocator, &payload, u32, f.byte_size);
+                    try appendInt(allocator, &payload, u16, f.align_bytes);
+                }
             }
         }
 
@@ -1079,8 +1149,8 @@ pub const DynamicEcsWorld = struct {
                 const col = chunk.findColumnConst(cid) orelse return error.InvalidChunkState;
                 if (col.field_specs.len > 0) {
                     for (col.field_specs, 0..) |f, fi| {
-                        const fsz = f.kind.byteSize();
-                        const foff = rec.row * fsz;
+                        const fsz = f.fieldByteSize();
+                        const foff = rec.row * f.fieldColStride();
                         payload.appendSlice(allocator, col.field_buffers[fi][foff .. foff + fsz]) catch return error.OutOfMemory;
                     }
                 } else {
@@ -1140,9 +1210,16 @@ pub const DynamicEcsWorld = struct {
                     if (fnlen == 0 or fnlen > 256) return error.CorruptSnapshot;
                     const fname = try cur.take(fnlen);
                     const raw_kind = try cur.readInt(u8);
-                    if (raw_kind > @intFromEnum(ComponentFieldKind.u16)) return error.CorruptSnapshot;
+                    if (raw_kind > @intFromEnum(ComponentFieldKind.fixed_blob)) return error.CorruptSnapshot;
+                    const fkind: ComponentFieldKind = @enumFromInt(raw_kind);
                     const foff = try cur.readInt(u32);
-                    finits[fi] = .{ .name = fname, .kind = @enumFromInt(raw_kind), .offset = foff };
+                    var bsz: u32 = 0;
+                    var ab: u16 = 0;
+                    if (fkind == .fixed_blob) {
+                        bsz = try cur.readInt(u32);
+                        ab = try cur.readInt(u16);
+                    }
+                    finits[fi] = .{ .name = fname, .kind = fkind, .offset = foff, .byte_size = bsz, .align_bytes = ab };
                 }
                 const reg_id = world.registerComponentSchema(sname, finits) catch return error.CorruptSnapshot;
                 if (world.schemas.items[reg_id].stride != stride or world.schemas.items[reg_id].alignment != alignment) {
@@ -1164,9 +1241,9 @@ pub const DynamicEcsWorld = struct {
                 const col = chunk.findColumn(cid) orelse return error.CorruptSnapshot;
                 if (col.field_specs.len > 0) {
                     for (col.field_specs, 0..) |f, fi| {
-                        const fsz = f.kind.byteSize();
+                        const fsz = f.fieldByteSize();
                         const raw = try cur.take(fsz);
-                        const foff = rec.row * fsz;
+                        const foff = rec.row * f.fieldColStride();
                         @memcpy(col.field_buffers[fi][foff .. foff + fsz], raw);
                     }
                     col.syncRowToPacked(rec.row);

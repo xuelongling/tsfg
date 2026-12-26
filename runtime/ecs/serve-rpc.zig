@@ -945,6 +945,15 @@ fn appendFieldValueJson(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.All
         .u8 => |v| try out.print(allocator, "{d}", .{v}),
         .i16 => |v| try out.print(allocator, "{d}", .{v}),
         .u16 => |v| try out.print(allocator, "{d}", .{v}),
+        .fixed_blob => |bytes| {
+            try out.appendSlice(allocator, "\"0x");
+            const hex = "0123456789abcdef";
+            for (bytes) |b| {
+                try out.append(allocator, hex[b >> 4]);
+                try out.append(allocator, hex[b & 0x0f]);
+            }
+            try out.append(allocator, '"');
+        },
     }
 }
 
