@@ -180,7 +180,7 @@ fn lookupExactWith(
     comptime lookup_fn: fn (@TypeOf(ctx), [*:0]const u8) ?platform.SymbolPtr,
     sym: []const u8,
 ) ?platform.SymbolPtr {
-    const sym_z = allocator.dupeZ(u8, sym) catch return null;
+    const sym_z = allocator.dupeSentinel(u8, sym, 0) catch return null;
     defer allocator.free(sym_z);
     return lookup_fn(ctx, sym_z.ptr);
 }

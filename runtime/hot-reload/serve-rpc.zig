@@ -477,7 +477,7 @@ fn handlePatchBatchNative(
             try out.print(allocator, "{{\"ok\":false,\"op\":\"patch_batch_native\",\"txId\":{d},\"error\":\"missing-symbol\",\"appliedCount\":0,\"staticEpoch\":{d}}}\n", .{ tx_id, eng.hot.static_state.epoch });
             return;
         };
-        const sym_z = try allocator.dupeZ(u8, sym_s);
+        const sym_z = try allocator.dupeSentinel(u8, sym_s, 0);
         try syms_owned.append(allocator, sym_z);
         specs[i] = .{
             .function_id = fid,

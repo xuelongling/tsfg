@@ -623,7 +623,7 @@ fn runServeMode(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
                 try writeStdout(io, out.items);
                 continue;
             };
-            const sym_z = try allocator.dupeZ(u8, sym_s);
+            const sym_z = try allocator.dupeSentinel(u8, sym_s, 0);
             defer allocator.free(sym_z);
             const contract = hr.FunctionContract{
                 .signature_hash = req.sigHash orelse "",

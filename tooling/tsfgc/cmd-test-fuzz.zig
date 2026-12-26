@@ -141,7 +141,7 @@ fn genSigned(comptime T: type, rng: *SplitMix64, run_index: u32) T {
             0 => @intCast(rng.nextIntRange(@max(@as(i64, min_v), -64), @min(@as(i64, max_v), 64))),
             1 => @intCast(rng.nextIntRange(@max(@as(i64, min_v), -4096), @min(@as(i64, max_v), 4096))),
             2 => @intCast(rng.nextIntRange(@max(@as(i64, min_v), -1_000_000), @min(@as(i64, max_v), 1_000_000))),
-            else => @bitCast(@as(std.meta.Int(.unsigned, @bitSizeOf(T)), @truncate(rng.nextU64()))),
+            else => @bitCast(@as(@Int(.unsigned, @bitSizeOf(T)), @truncate(rng.nextU64()))),
         },
     };
 }

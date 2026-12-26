@@ -33,7 +33,7 @@ fn runHotValMode(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]con
     const v3_dll = args[6];
     const v3_tpatch = args[7];
     const bad_tpatch = args[8];
-    const fn_sym = try allocator.dupeZ(u8, args[9]);
+    const fn_sym = try allocator.dupeSentinel(u8, args[9], 0);
     defer allocator.free(fn_sym);
 
     const contract = hr_mod.FunctionContract{
@@ -144,7 +144,7 @@ pub fn main(init: std.process.Init) !void {
     const v3_dll = args[5];
     const v3_tpatch = args[6];
     const bad_tpatch = args[7];
-    const fn_sym = try allocator.dupeZ(u8, args[8]);
+    const fn_sym = try allocator.dupeSentinel(u8, args[8], 0);
     defer allocator.free(fn_sym);
 
     const contract = hr_mod.FunctionContract{

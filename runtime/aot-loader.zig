@@ -228,7 +228,7 @@ pub fn main(init: std.process.Init) !void {
             .{ gc_res, host.safepoints_hit, host.relocations_after - host.relocations_before, pfor_ret, pfor_sum, nan_bits, host.trap_code },
         );
     } else if (std.mem.eql(u8, mode, "diff-i32")) {
-        const fn_name = try allocator.dupeZ(u8, args[4]);
+        const fn_name = try allocator.dupeSentinel(u8, args[4], 0);
         defer allocator.free(fn_name);
         const a0 = try std.fmt.parseInt(i32, args[5], 10);
         const a1 = try std.fmt.parseInt(i32, args[6], 10);
@@ -237,7 +237,7 @@ pub fn main(init: std.process.Init) !void {
         const rv = f(&host, &cbs, a0, a1);
         try out.print(allocator, "{{\"value\":{d},\"trap\":{d}}}\n", .{ rv, host.trap_code });
     } else if (std.mem.eql(u8, mode, "diff-f64")) {
-        const fn_name = try allocator.dupeZ(u8, args[4]);
+        const fn_name = try allocator.dupeSentinel(u8, args[4], 0);
         defer allocator.free(fn_name);
         const b0 = try std.fmt.parseInt(u64, args[5], 16);
         const b1 = try std.fmt.parseInt(u64, args[6], 16);

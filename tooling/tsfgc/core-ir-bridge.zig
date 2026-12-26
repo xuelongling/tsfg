@@ -262,13 +262,13 @@ pub const CoreIrBridge = struct {
         is_bin: bool,
         req: CompileRequest,
     ) !CompileOutput {
-        const target_z = try self.allocator.dupeZ(u8, req.target_triple);
+        const target_z = try self.allocator.dupeSentinel(u8, req.target_triple, 0);
         defer self.allocator.free(target_z);
-        const mod_z = if (req.module_id) |m| try self.allocator.dupeZ(u8, m) else null;
+        const mod_z = if (req.module_id) |m| try self.allocator.dupeSentinel(u8, m, 0) else null;
         defer if (mod_z) |m| self.allocator.free(m);
-        const entry_z = if (req.entry_export_name) |e| try self.allocator.dupeZ(u8, e) else null;
+        const entry_z = if (req.entry_export_name) |e| try self.allocator.dupeSentinel(u8, e, 0) else null;
         defer if (entry_z) |e| self.allocator.free(e);
-        const only_z = if (req.emit_only_fn_ids) |o| try self.allocator.dupeZ(u8, o) else null;
+        const only_z = if (req.emit_only_fn_ids) |o| try self.allocator.dupeSentinel(u8, o, 0) else null;
         defer if (only_z) |o| self.allocator.free(o);
 
         const c_opts = CompileOptionsC{

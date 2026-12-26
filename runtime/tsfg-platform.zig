@@ -210,7 +210,7 @@ pub fn openLibrary(allocator: std.mem.Allocator, path: []const u8) ?DynLibHandle
         defer allocator.free(wpath);
         return Win32.LoadLibraryW(wpath);
     } else {
-        const cpath = allocator.dupeZ(u8, path) catch return null;
+        const cpath = allocator.dupeSentinel(u8, path, 0) catch return null;
         defer allocator.free(cpath);
         return PosixDynLib.dlopen(cpath.ptr, PosixDynLib.RTLD_NOW | PosixDynLib.RTLD_LOCAL);
     }
@@ -246,9 +246,9 @@ pub fn setEnv(allocator: std.mem.Allocator, name: []const u8, value: []const u8)
         defer allocator.free(wval);
         _ = Win32.SetEnvironmentVariableW(wname, wval);
     } else {
-        const cname = allocator.dupeZ(u8, name) catch return;
+        const cname = allocator.dupeSentinel(u8, name, 0) catch return;
         defer allocator.free(cname);
-        const cval = allocator.dupeZ(u8, value) catch return;
+        const cval = allocator.dupeSentinel(u8, value, 0) catch return;
         defer allocator.free(cval);
         _ = Posix.setenv(cname.ptr, cval.ptr, 1);
     }
@@ -262,7 +262,7 @@ pub fn unsetEnv(allocator: std.mem.Allocator, name: []const u8) void {
         defer allocator.free(wname);
         _ = Win32.SetEnvironmentVariableW(wname, null);
     } else {
-        const cname = allocator.dupeZ(u8, name) catch return;
+        const cname = allocator.dupeSentinel(u8, name, 0) catch return;
         defer allocator.free(cname);
         _ = Posix.unsetenv(cname.ptr);
     }
