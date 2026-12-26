@@ -27,6 +27,7 @@ docs/plans/
 
 | 专项 | 周期 | 当前阶段 | 入口 |
 | :--- | :--- | :--- | :--- |
+| tsfg P0–P1 核心特性演进与帧驱动无栈协程（ECS v3、值平面闭环、回滚数学与隔离舱） | 2026-12 | Phase 0 启动中（`ECP 2026-0017` / 契约 `1.4.0` + `0.15.0`） | [plan.md](active/2026-12-p0-p1-coroutines-ecs-v3/plan.md) / [progress.md](active/2026-12-p0-p1-coroutines-ecs-v3/progress.md) |
 | tsfg `v1.0.0` 生产化收口与零拷贝 FFI（P2 + P3） | 2026-12 | Linux x64 全量验收与 Review & Fix 已同步 `origin/dev`（待异构补验归档） | [plan.md](active/2026-12-v1-p2-p3-roadmap/plan.md) / [progress.md](active/2026-12-v1-p2-p3-roadmap/progress.md) |
 
 ## 已归档专项（Archive）
