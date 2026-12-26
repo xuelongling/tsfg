@@ -27,6 +27,7 @@ pub const HELP_TEXT =
     "  watch <file.ts> [--tier bytecode|native|three_phase] [--fast-link] [--timings] [--tweak-file <params.json>] [--tmeta <file.tmeta>]\n" ++
     "  service [--watch <file.ts>] [--tier bytecode|native|three_phase] [--fast-link] [--timings] [--tweak-file <params.json>] [--tmeta <file.tmeta>]\n" ++
     "  bindgen --lang <c|cpp> --input <host.d.ts|host.ts> [--input <more.ts> ...] --output <out.h|out.hpp> [--namespace <ns>] [--prefix <pfx>] [--class <HostClass>] [--exports] [--exports-class <ExportsClass>] [--exports-prefix <pfx>]\n" ++
+    "  test [path] [--dual-tier] [--seed <u64>] [--runs <u32>|--fuzz-runs <u32>] [--filter <substr>] [--json]\n" ++
     "  audit [--sdk <dir>] [--aot-toolchain <dir>] [--repo <dir>] [--binaries a,b] [--out-sbom <path>] [--max-glibc 2.36] [--require-16kb-align] [--expect-macho-platform macos|ios|ios-sim] [--skip-isa]\n" ++
     "  version          Print toolchain version and contractSetId\n" ++
     "\nExit codes: 0 = ok, 2 = usage / compile / argument / runtime trap or exception failure.\n";
@@ -189,6 +190,15 @@ pub const BindgenOpts = struct {
     exports_prefix: ?[]const u8 = null,
 };
 
+pub const TestOpts = struct {
+    path: []const u8 = ".",
+    dual_tier: bool = false,
+    seed: ?u64 = null,
+    runs: ?u32 = null,
+    filter: ?[]const u8 = null,
+    json: bool = false,
+};
+
 pub const LegacyOpts = struct {
     ts_file: []const u8,
     emit: []const u8 = "r05-run",
@@ -227,6 +237,7 @@ pub const Command = union(enum) {
     dap,
     service: WatchOpts,
     bindgen: BindgenOpts,
+    @"test": TestOpts,
     audit: AuditOpts,
     legacy: LegacyOpts,
     usage_error: []const u8,
@@ -269,6 +280,7 @@ pub fn subcommandHelp(cmd: []const u8) []const u8 {
     if (std.mem.eql(u8, cmd, "dap")) return "Usage: tsfgc dap  (Debug Adapter Protocol server over stdio)\n";
     if (std.mem.eql(u8, cmd, "watch") or std.mem.eql(u8, cmd, "service")) return "Usage: tsfgc watch <file.ts> [--tier bytecode|native|three_phase] [--fast-link] [--timings] [--tweak-file <params.json>] [--tmeta <file.tmeta>]\n";
     if (std.mem.eql(u8, cmd, "bindgen")) return "Usage: tsfgc bindgen --lang <c|cpp> --input <host.d.ts|host.ts> [--input <more.ts> ...] --output <out.h|out.hpp> [--namespace <ns>] [--prefix <pfx>] [--class <HostClass>] [--exports] [--exports-class <ExportsClass>] [--exports-prefix <pfx>]\n";
+    if (std.mem.eql(u8, cmd, "test")) return "Usage: tsfgc test [path] [--dual-tier] [--seed <u64>] [--runs <u32>|--fuzz-runs <u32>] [--filter <substr>] [--json]\n";
     if (std.mem.eql(u8, cmd, "audit")) return "Usage: tsfgc audit [--sdk <dir>] [--aot-toolchain <dir>] [--repo <dir>] [--binaries a,b] [--out-sbom <path>] [--max-glibc 2.36] [--require-16kb-align] [--expect-macho-platform macos|ios|ios-sim] [--skip-isa]\n";
     return HELP_TEXT;
 }
@@ -306,12 +318,13 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Comman
     if (std.mem.eql(u8, sub, "inspect")) return subcmds.parseInspect(arena, raw_args);
     if (std.mem.eql(u8, sub, "service") or std.mem.eql(u8, sub, "watch")) return subcmds.parseWatch(arena, raw_args, std.mem.eql(u8, sub, "watch"));
     if (std.mem.eql(u8, sub, "bindgen")) return subcmds.parseBindgen(arena, raw_args);
+    if (std.mem.eql(u8, sub, "test")) return subcmds.parseTest(arena, raw_args);
     if (std.mem.eql(u8, sub, "audit")) return subcmds.parseAudit(arena, raw_args);
 
     if (!std.mem.startsWith(u8, sub, "-")) {
         return .{ .usage_error = try std.fmt.allocPrint(
             arena,
-            "tsfgc usage: unknown command '{s}'. Available commands: init, check, build, run, optimize-tbc, keygen, pack-patch, verify-patch, aot, pkg, bench, trace, inspect, lsp, dap, watch, service, bindgen, audit, version, help",
+            "tsfgc usage: unknown command '{s}'. Available commands: init, check, build, run, test, optimize-tbc, keygen, pack-patch, verify-patch, aot, pkg, bench, trace, inspect, lsp, dap, watch, service, bindgen, audit, version, help",
             .{sub},
         ) };
     }

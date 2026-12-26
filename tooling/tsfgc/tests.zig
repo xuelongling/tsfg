@@ -1890,8 +1890,44 @@ test "cmd-release-audit: Mach-O 64 (CS_SuperBlob + CS_CodeDirectory, upward/lazy
     try std.testing.expectEqual(@as(u64, 0x1000), e_bad.min_pt_load_align);
 }
 
+test "tsfgc test CLI arg parsing covers --dual-tier, --seed, --runs/--fuzz-runs, --filter, --json, and --help" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const th = try args_mod.parseArgs(a, &.{ "test", "--help" });
+    try std.testing.expect(th == .help and th.help.exit_code == 0);
+    try std.testing.expect(std.mem.indexOf(u8, args_mod.HELP_TEXT, "tsfgc test") == null);
+    try std.testing.expect(std.mem.indexOf(u8, args_mod.HELP_TEXT, "  test [path]") != null);
+
+    const t1 = try args_mod.parseArgs(a, &.{ "test", "suite/math.test.ts", "--dual-tier", "--seed", "0xdeadbeef", "--runs", "300", "--filter", "commut", "--json" });
+    try std.testing.expect(t1 == .@"test");
+    try std.testing.expectEqualStrings("suite/math.test.ts", t1.@"test".path);
+    try std.testing.expect(t1.@"test".dual_tier);
+    try std.testing.expectEqual(@as(u64, 0xdeadbeef), t1.@"test".seed.?);
+    try std.testing.expectEqual(@as(u32, 300), t1.@"test".runs.?);
+    try std.testing.expectEqualStrings("commut", t1.@"test".filter.?);
+    try std.testing.expect(t1.@"test".json);
+
+    const t2 = try args_mod.parseArgs(a, &.{ "test", "--fuzz-runs=50", "--seed=42" });
+    try std.testing.expect(t2 == .@"test");
+    try std.testing.expectEqualStrings(".", t2.@"test".path);
+    try std.testing.expectEqual(@as(u32, 50), t2.@"test".runs.?);
+    try std.testing.expectEqual(@as(u64, 42), t2.@"test".seed.?);
+
+    const bad_runs = try args_mod.parseArgs(a, &.{ "test", "--runs", "0" });
+    try std.testing.expect(bad_runs == .usage_error);
+    const bad_seed = try args_mod.parseArgs(a, &.{ "test", "--seed", "nope" });
+    try std.testing.expect(bad_seed == .usage_error);
+}
+
 test {
     _ = @import("tests-mixed-tier.zig");
+    _ = @import("bindgen-parser.zig");
+    _ = @import("bindgen-cpp.zig");
+    _ = @import("bindgen-c.zig");
+    _ = @import("cmd-test.zig");
+    _ = @import("cmd-test-fuzz.zig");
     _ = @import("cmd-optimize-tbc.zig");
     _ = @import("aot-profile.zig");
     _ = @import("cmd-tpak.zig");

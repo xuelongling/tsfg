@@ -13,6 +13,7 @@ const pkg_mod = @import("pkg-manager.zig");
 const lsp_mod = @import("cmd-lsp.zig");
 const init_bench_trace = @import("cmd-init-bench-trace.zig");
 const bindgen_mod = @import("bindgen.zig");
+const cmd_test = @import("cmd-test.zig");
 const audit_mod = @import("cmd-release-audit.zig");
 const dap_server = @import("dap/dap-server.zig");
 const watch_svc = @import("watch/hot-reload-service.zig");
@@ -145,6 +146,7 @@ pub fn main(init: std.process.Init) !void {
         .dap => try dap_server.runDapStdioServer(allocator, io, &sdk),
         .service => |o| try watch_svc.runWatchServiceCommand(allocator, io, &sdk, o),
         .bindgen => |o| try bindgen_mod.runBindgenCommand(allocator, io, o),
+        .@"test" => |o| try cmd_test.runTestCommand(allocator, io, &sdk, o),
         .audit => |o| try audit_mod.runAuditCommand(allocator, io, &sdk, o),
         .legacy => |o| try runLegacyCommand(allocator, io, &sdk, o),
         .version, .help, .usage_error => unreachable,
