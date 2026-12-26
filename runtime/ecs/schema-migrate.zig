@@ -18,6 +18,7 @@
 const std = @import("std");
 const legacy = @import("legacy-world.zig");
 const storage = @import("archetype-storage.zig");
+const fixed_blob = @import("fixed-blob-storage.zig");
 const tweak_tx = @import("tweak-tx.zig");
 
 const CHUNK_CAP = legacy.CHUNK_CAP;
@@ -54,6 +55,9 @@ pub const TargetFieldSpec = struct {
     kind: ComponentFieldKind,
     offset: ?usize = null,
     default_value: ?FieldValue = null,
+    byte_size: u32 = 0,
+    align_bytes: u16 = 0,
+    default_blob: ?[]const u8 = null,
 };
 
 pub const TargetComponentSchema = struct {
@@ -134,7 +138,7 @@ pub fn isSafeWidening(from: ComponentFieldKind, to: ComponentFieldKind) bool {
         .u16 => to == .u32 or to == .u64 or to == .i32 or to == .i64 or to == .f32 or to == .f64,
         .u32 => to == .u64 or to == .i64 or to == .f64,
         .f32 => to == .f64,
-        .f64, .i64, .u64, .bool => false,
+        .f64, .i64, .u64, .bool, .fixed_blob => false,
     };
 }
 
@@ -163,24 +167,33 @@ const FieldPlan = struct {
     kind: FieldPlanKind,
     old_index: usize = 0,
     old_kind: ComponentFieldKind = .u8,
+    old_byte_size: u32 = 0,
+    old_align_bytes: u16 = 0,
     new_kind: ComponentFieldKind = .u8,
+    byte_size: u32 = 0,
+    align_bytes: u16 = 0,
     new_offset: usize = 0,
     default_bytes: [8]u8 = [_]u8{0} ** 8,
     default_nonzero: bool = false,
+    default_blob: ?[]const u8 = null,
 };
 
 const ComputedLayout = struct {
     stride: usize,
     alignment: usize,
     offsets: [MAX_FIELDS_PER_COMPONENT]usize = [_]usize{0} ** MAX_FIELDS_PER_COMPONENT,
+    byte_sizes: [MAX_FIELDS_PER_COMPONENT]u32 = [_]u32{0} ** MAX_FIELDS_PER_COMPONENT,
+    align_bytes: [MAX_FIELDS_PER_COMPONENT]u16 = [_]u16{0} ** MAX_FIELDS_PER_COMPONENT,
     default_bytes: [MAX_FIELDS_PER_COMPONENT][8]u8 = [_][8]u8{[_]u8{0} ** 8} ** MAX_FIELDS_PER_COMPONENT,
     default_nonzero: [MAX_FIELDS_PER_COMPONENT]bool = [_]bool{false} ** MAX_FIELDS_PER_COMPONENT,
+    default_blobs: [MAX_FIELDS_PER_COMPONENT]?[]const u8 = [_]?[]const u8{null} ** MAX_FIELDS_PER_COMPONENT,
 };
 
 fn encodeDefaultBytes(kind: ComponentFieldKind, default_val: ?FieldValue, out: *[8]u8) MigrationError!bool {
     out.* = [_]u8{0} ** 8;
     const dv = default_val orelse return false;
     if (std.meta.activeTag(dv) != kind) return error.InvalidDefaultValue;
+    if (kind == .fixed_blob) return false;
     var canonical_dv = dv;
     switch (canonical_dv) {
         .f32 => |v| {
@@ -215,8 +228,16 @@ fn validateAndComputeLayout(
         for (target_fields[0..idx]) |prev| {
             if (std.mem.eql(u8, prev.name, fi.name)) return error.DuplicateFieldName;
         }
-        const f_align = fi.kind.alignment();
-        const f_size = fi.kind.byteSize();
+        var eff_byte_size: u32 = 0;
+        var eff_align_bytes: u16 = 0;
+        const f_align: usize = if (fi.kind == .fixed_blob) blk: {
+            const ab = fixed_blob.validateBlobSpec(fi.byte_size, fi.align_bytes) catch return error.InvalidSchema;
+            if (ab > 16) return error.UnsupportedLayout;
+            eff_byte_size = fi.byte_size;
+            eff_align_bytes = ab;
+            break :blk ab;
+        } else fi.kind.alignment();
+        const f_size: usize = if (fi.kind == .fixed_blob) eff_byte_size else fi.kind.byteSize();
         const off = if (fi.offset) |explicit| blk: {
             if ((explicit % f_align) != 0) return error.InvalidSchema;
             if (explicit < cursor) return error.InvalidSchema;
@@ -229,7 +250,21 @@ fn validateAndComputeLayout(
         if (cursor > MAX_COMPONENT_STRIDE) return error.LayoutOverflow;
 
         out.offsets[idx] = off;
-        out.default_nonzero[idx] = try encodeDefaultBytes(fi.kind, fi.default_value, &out.default_bytes[idx]);
+        out.byte_sizes[idx] = eff_byte_size;
+        out.align_bytes[idx] = eff_align_bytes;
+        if (fi.kind == .fixed_blob) {
+            const blob_def: ?[]const u8 = fi.default_blob orelse if (fi.default_value) |dv| blk: {
+                if (dv != .fixed_blob) return error.InvalidDefaultValue;
+                break :blk dv.fixed_blob;
+            } else null;
+            if (blob_def) |bd| {
+                if (bd.len != eff_byte_size) return error.InvalidDefaultValue;
+            }
+            out.default_blobs[idx] = blob_def;
+            out.default_nonzero[idx] = false;
+        } else {
+            out.default_nonzero[idx] = try encodeDefaultBytes(fi.kind, fi.default_value, &out.default_bytes[idx]);
+        }
     }
 
     const stride = try alignUpChecked(cursor, max_align);
@@ -262,7 +297,13 @@ pub fn diffComponentSchema(
 
     var temp_specs: [MAX_FIELDS_PER_COMPONENT]ComponentFieldSpec = undefined;
     for (target_fields, 0..) |tf, i| {
-        temp_specs[i] = .{ .name = tf.name, .kind = tf.kind, .offset = layout.offsets[i] };
+        temp_specs[i] = .{
+            .name = tf.name,
+            .kind = tf.kind,
+            .offset = layout.offsets[i],
+            .byte_size = layout.byte_sizes[i],
+            .align_bytes = layout.align_bytes[i],
+        };
     }
     const new_hash = computeSchemaHash(old_schema.name, layout.stride, layout.alignment, temp_specs[0..target_fields.len]);
 
@@ -285,7 +326,31 @@ pub fn diffComponentSchema(
     for (target_fields, 0..) |tf, new_idx| {
         if (old_schema.findField(tf.name)) |old_idx| {
             const old_f = old_schema.fields[old_idx];
-            if (old_f.kind == tf.kind) {
+            if (old_f.kind == tf.kind and tf.kind == .fixed_blob) {
+                const same_blob = (old_f.byte_size == layout.byte_sizes[new_idx] and old_f.fieldAlignment() == layout.align_bytes[new_idx]);
+                const same_pos = (old_idx == new_idx and old_f.offset == layout.offsets[new_idx]);
+                if (same_blob) {
+                    res.copied_count += 1;
+                    if (!same_pos) {
+                        res.changed = true;
+                        res.reordered_count += 1;
+                    }
+                    entries_list.append(allocator, .{ .name = tf.name, .action = if (same_pos) .unchanged else .reordered, .old_index = old_idx, .new_index = new_idx, .old_kind = old_f.kind, .new_kind = tf.kind }) catch return error.OutOfMemory;
+                } else if (layout.byte_sizes[new_idx] >= old_f.byte_size and old_f.fieldAlignment() == layout.align_bytes[new_idx]) {
+                    res.changed = true;
+                    res.widened_count += 1;
+                    entries_list.append(allocator, .{ .name = tf.name, .action = .widened, .old_index = old_idx, .new_index = new_idx, .old_kind = old_f.kind, .new_kind = tf.kind }) catch return error.OutOfMemory;
+                } else {
+                    res.changed = true;
+                    res.migratable = false;
+                    res.incompatible_count += 1;
+                    if (res.first_error == null) {
+                        res.first_error = error.IncompatibleFieldType;
+                        res.first_error_field = tf.name;
+                    }
+                    entries_list.append(allocator, .{ .name = tf.name, .action = .incompatible_type, .old_index = old_idx, .new_index = new_idx, .old_kind = old_f.kind, .new_kind = tf.kind }) catch return error.OutOfMemory;
+                }
+            } else if (old_f.kind == tf.kind) {
                 const same_pos = (old_idx == new_idx and old_f.offset == layout.offsets[new_idx]);
                 if (same_pos) {
                     res.copied_count += 1;
@@ -558,7 +623,47 @@ fn validateSingleTarget(world: *const DynamicEcsWorld, target: TargetComponentSc
     for (target.fields, 0..) |tf, new_idx| {
         if (old_schema.findField(tf.name)) |old_idx| {
             const old_f = old_schema.fields[old_idx];
-            if (old_f.kind == tf.kind) {
+            if (old_f.kind == tf.kind and tf.kind == .fixed_blob) {
+                const new_bs = layout.byte_sizes[new_idx];
+                const new_ab = layout.align_bytes[new_idx];
+                const same_blob = (old_f.byte_size == new_bs and old_f.fieldAlignment() == new_ab);
+                if (same_blob) {
+                    const same_pos = (old_idx == new_idx and old_f.offset == layout.offsets[new_idx]);
+                    if (!same_pos) {
+                        vt.changed = true;
+                        vt.fields_reordered += 1;
+                    }
+                    vt.fields_copied += 1;
+                    vt.plans[new_idx] = .{
+                        .kind = .copy,
+                        .old_index = old_idx,
+                        .old_kind = old_f.kind,
+                        .old_byte_size = old_f.byte_size,
+                        .old_align_bytes = old_f.align_bytes,
+                        .new_kind = tf.kind,
+                        .byte_size = new_bs,
+                        .align_bytes = new_ab,
+                        .new_offset = layout.offsets[new_idx],
+                    };
+                } else if (new_bs >= old_f.byte_size and old_f.fieldAlignment() == new_ab) {
+                    vt.changed = true;
+                    vt.fields_widened += 1;
+                    vt.plans[new_idx] = .{
+                        .kind = .widen,
+                        .old_index = old_idx,
+                        .old_kind = old_f.kind,
+                        .old_byte_size = old_f.byte_size,
+                        .old_align_bytes = old_f.align_bytes,
+                        .new_kind = tf.kind,
+                        .byte_size = new_bs,
+                        .align_bytes = new_ab,
+                        .new_offset = layout.offsets[new_idx],
+                        .default_blob = layout.default_blobs[new_idx],
+                    };
+                } else {
+                    return error.IncompatibleFieldType;
+                }
+            } else if (old_f.kind == tf.kind) {
                 const same_pos = (old_idx == new_idx and old_f.offset == layout.offsets[new_idx]);
                 if (!same_pos) {
                     vt.changed = true;
@@ -591,9 +696,12 @@ fn validateSingleTarget(world: *const DynamicEcsWorld, target: TargetComponentSc
             vt.plans[new_idx] = .{
                 .kind = .add_default,
                 .new_kind = tf.kind,
+                .byte_size = layout.byte_sizes[new_idx],
+                .align_bytes = layout.align_bytes[new_idx],
                 .new_offset = layout.offsets[new_idx],
                 .default_bytes = layout.default_bytes[new_idx],
                 .default_nonzero = layout.default_nonzero[new_idx],
+                .default_blob = layout.default_blobs[new_idx],
             };
         }
     }
@@ -640,6 +748,8 @@ fn stageComponentMigration(
             .name = dup_name,
             .kind = tf.kind,
             .offset = vt.plans[fi].new_offset,
+            .byte_size = vt.plans[fi].byte_size,
+            .align_bytes = vt.plans[fi].align_bytes,
         };
         specs_built += 1;
     }
@@ -689,12 +799,40 @@ fn stageComponentMigration(
                 if ((plan.kind == .copy or plan.kind == .widen) and plan.old_index >= col.field_buffers.len) {
                     return error.UnsupportedLayout;
                 }
-                const fsz = plan.new_kind.byteSize();
+                const fsz: usize = if (plan.new_kind == .fixed_blob)
+                    fixed_blob.colStride(plan.byte_size, plan.align_bytes)
+                else
+                    plan.new_kind.byteSize();
                 const fb = alloc.alignedAlloc(u8, .@"16", CHUNK_CAP * fsz) catch return error.OutOfMemory;
                 @memset(fb, 0);
 
                 if (live_rows > 0) {
-                    switch (plan.kind) {
+                    if (plan.new_kind == .fixed_blob) {
+                        switch (plan.kind) {
+                            .copy, .widen => {
+                                const old_fb = col.field_buffers[plan.old_index];
+                                fixed_blob.copyOrGrowBlobColumn(
+                                    fb,
+                                    plan.byte_size,
+                                    plan.align_bytes,
+                                    old_fb,
+                                    plan.old_byte_size,
+                                    plan.old_align_bytes,
+                                    live_rows,
+                                    plan.default_blob,
+                                ) catch return error.InvalidSchema;
+                            },
+                            .add_default => {
+                                fixed_blob.initBlobDefaultRows(
+                                    fb,
+                                    plan.byte_size,
+                                    plan.align_bytes,
+                                    live_rows,
+                                    plan.default_blob,
+                                ) catch return error.InvalidDefaultValue;
+                            },
+                        }
+                    } else switch (plan.kind) {
                         .copy => {
                             const old_fb = col.field_buffers[plan.old_index];
                             @memcpy(fb[0 .. live_rows * fsz], old_fb[0 .. live_rows * fsz]);
@@ -721,10 +859,11 @@ fn stageComponentMigration(
             for (0..live_rows) |row| {
                 const row_base = row * vt.new_stride;
                 for (new_specs, 0..) |spec, fi| {
-                    const fsz = spec.kind.byteSize();
+                    const fsz = spec.fieldByteSize();
+                    const cstride = spec.fieldColStride();
                     @memcpy(
                         new_data[row_base + spec.offset .. row_base + spec.offset + fsz],
-                        new_fbufs[fi][row * fsz .. (row + 1) * fsz],
+                        new_fbufs[fi][row * cstride .. row * cstride + fsz],
                     );
                 }
             }
@@ -992,12 +1131,16 @@ fn appendTmetaTargetsFromArray(
             if (fname_v != .string or ftype_v != .string) return error.InvalidSchema;
             const fkind = ComponentFieldKind.fromName(ftype_v.string) orelse return error.IncompatibleFieldType;
             const foff = try jsonOptUsizeStrict(fo, "offset");
-            const fdef: ?FieldValue = if (fo.get("defaultVal")) |dv| try jsonDefaultToFieldValue(fkind, dv) else null;
+            const fbsz = if (fkind == .fixed_blob) (try jsonOptUsizeStrict(fo, "byteSize")) orelse (try jsonOptUsizeStrict(fo, "byte_size")) orelse 0 else 0;
+            const fab = if (fkind == .fixed_blob) (try jsonOptUsizeStrict(fo, "alignBytes")) orelse (try jsonOptUsizeStrict(fo, "align_bytes")) orelse 0 else 0;
+            const fdef: ?FieldValue = if (fkind != .fixed_blob) (if (fo.get("defaultVal")) |dv| try jsonDefaultToFieldValue(fkind, dv) else null) else null;
             tfields[fi] = .{
                 .name = fname_v.string,
                 .kind = fkind,
                 .offset = foff,
                 .default_value = fdef,
+                .byte_size = std.math.cast(u32, fbsz) orelse return error.LayoutOverflow,
+                .align_bytes = std.math.cast(u16, fab) orelse return error.LayoutOverflow,
             };
         }
 

@@ -116,11 +116,12 @@ pub fn coerceTweakValue(kind: ComponentFieldKind, raw: TweakRawValue) EcsError!F
                     return .{ .u64 = @intFromFloat(f) };
                 },
                 .bool => unreachable,
+                .fixed_blob => return error.TweakTypeRange,
             }
         },
         .int => |iv| {
             return switch (kind) {
-                .bool => error.TweakTypeRange,
+                .bool, .fixed_blob => error.TweakTypeRange,
                 .i8 => if (iv < std.math.minInt(i8) or iv > std.math.maxInt(i8)) error.TweakTypeRange else .{ .i8 = @intCast(iv) },
                 .u8 => if (iv < 0 or iv > std.math.maxInt(u8)) error.TweakTypeRange else .{ .u8 = @intCast(iv) },
                 .i16 => if (iv < std.math.minInt(i16) or iv > std.math.maxInt(i16)) error.TweakTypeRange else .{ .i16 = @intCast(iv) },
@@ -135,7 +136,7 @@ pub fn coerceTweakValue(kind: ComponentFieldKind, raw: TweakRawValue) EcsError!F
         },
         .uint => |uv| {
             return switch (kind) {
-                .bool => error.TweakTypeRange,
+                .bool, .fixed_blob => error.TweakTypeRange,
                 .i8 => if (uv > std.math.maxInt(i8)) error.TweakTypeRange else .{ .i8 = @intCast(uv) },
                 .u8 => if (uv > std.math.maxInt(u8)) error.TweakTypeRange else .{ .u8 = @intCast(uv) },
                 .i16 => if (uv > std.math.maxInt(i16)) error.TweakTypeRange else .{ .i16 = @intCast(uv) },
@@ -198,6 +199,7 @@ pub fn encodeFieldValueBytes(val: FieldValue, out: *[8]u8) usize {
             std.mem.writeInt(u16, out[0..2], v, .little);
             return 2;
         },
+        .fixed_blob => return 0,
     }
 }
 
@@ -314,18 +316,31 @@ pub fn applyComponentTweaksWithStats(
     // Any failure releases all locks via defer with ZERO bytes written!
     for (pending) |*pw| {
         pw.typed_value = try coerceTweakValue(pw.kind, pw.raw_value);
+        if (pw.kind == .fixed_blob) {
+            const spec = pw.col.field_specs[pw.field_idx];
+            if (pw.typed_value.fixed_blob.len != spec.byte_size) return error.TweakTypeRange;
+        }
     }
 
     // Phase B: Atomic dual-layer commit (16-byte-aligned SoA field_buffers + packed AoS col.data)
     // and monotonic per-column change_tick advancement (only after Phase A validation succeeds!).
     const tweak_tick = world.nextTick();
     for (pending) |pw| {
-        var tmp: [8]u8 = undefined;
-        const fsz = encodeFieldValueBytes(pw.typed_value, &tmp);
-        const fb = pw.col.field_buffers[pw.field_idx];
-        const foff = pw.row * fsz;
-        @memcpy(fb[foff .. foff + fsz], tmp[0..fsz]);
-        pw.col.syncRowToPacked(pw.row);
+        if (pw.kind == .fixed_blob) {
+            const spec = pw.col.field_specs[pw.field_idx];
+            const payload = pw.typed_value.fixed_blob;
+            const fb = pw.col.field_buffers[pw.field_idx];
+            const foff = pw.row * spec.fieldColStride();
+            @memcpy(fb[foff .. foff + payload.len], payload);
+            pw.col.syncRowToPacked(pw.row);
+        } else {
+            var tmp: [8]u8 = undefined;
+            const fsz = encodeFieldValueBytes(pw.typed_value, &tmp);
+            const fb = pw.col.field_buffers[pw.field_idx];
+            const foff = pw.row * fsz;
+            @memcpy(fb[foff .. foff + fsz], tmp[0..fsz]);
+            pw.col.syncRowToPacked(pw.row);
+        }
     }
     for (unique_locks) |lt| {
         lt.col.markChanged(tweak_tick);

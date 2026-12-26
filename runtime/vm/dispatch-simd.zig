@@ -84,7 +84,7 @@ pub const DynamicChunkBinding = struct {
     row_count: usize = 0,
     ctx: EcsChunkContext = .{ .cols = &.{}, .row_count = 0 },
 
-    fn mapFieldKind(k: storage.ComponentFieldKind) EcsColKind {
+    fn mapFieldKind(k: storage.ComponentFieldKind) !EcsColKind {
         return switch (k) {
             .f32 => .f32,
             .f64 => .f64,
@@ -97,6 +97,7 @@ pub const DynamicChunkBinding = struct {
             .u8 => .u8,
             .i16 => .i16,
             .u16 => .u16,
+            .fixed_blob => error.FieldTypeMismatch,
         };
     }
 
@@ -116,7 +117,7 @@ pub const DynamicChunkBinding = struct {
             const nsoa = @min(dcol.field_buffers.len, nf);
             for (0..nf) |fi| {
                 self.offsets[ci][fi] = @intCast(dcol.field_specs[fi].offset);
-                self.kinds[ci][fi] = mapFieldKind(dcol.field_specs[fi].kind);
+                self.kinds[ci][fi] = try mapFieldKind(dcol.field_specs[fi].kind);
             }
             self.cols[ci] = .{
                 .ptr = dcol.data.ptr,

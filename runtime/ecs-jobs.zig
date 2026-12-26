@@ -13,6 +13,12 @@ pub const query_filters = @import("ecs/query-filters.zig");
 pub const command_buffer = @import("ecs/command-buffer.zig");
 pub const query_engine = @import("ecs/query-engine.zig");
 pub const coro_scheduler = @import("ecs/coro-scheduler.zig");
+pub const fixed_blob_storage = @import("ecs/fixed-blob-storage.zig");
+pub const lookup_api = @import("ecs/lookup-api.zig");
+pub const relations_hierarchy = @import("ecs/relations-hierarchy.zig");
+pub const event_bus = @import("ecs/event-bus.zig");
+pub const stage_scheduler = @import("ecs/stage-scheduler.zig");
+pub const prefab_loader = @import("ecs/prefab-loader.zig");
 
 // Core types & legacy fixed-schema ECS world
 pub const EcsError = legacy_world.EcsError;
@@ -125,9 +131,63 @@ pub const prefilterCoroReadyRows = coro_scheduler.prefilterReadyRows;
 pub const prefilterCoroDynamicChunk = coro_scheduler.prefilterDynamicChunk;
 pub const syncCoroDynamicChunkDirtyRows = coro_scheduler.syncDynamicChunkDirtyRows;
 
+// Wave 2 ECS v3: fixed_blob, Lookup<Read/Write<T>>, Pair<Rel, Target> hierarchy,
+// double-buffered events & observers, Res/ResMut & @stage scheduler, and .tprefab loader
+pub const DEFAULT_BLOB_ALIGN = fixed_blob_storage.DEFAULT_BLOB_ALIGN;
+pub const MAX_FLATTEN_FIXED_ARRAY_LEAVES = fixed_blob_storage.MAX_FLATTEN_FIXED_ARRAY_LEAVES;
+pub const TaggedUnionColumnSpec = fixed_blob_storage.TaggedUnionColumnSpec;
+pub const TaggedUnionValue = fixed_blob_storage.TaggedUnionValue;
+pub const registerTaggedUnionComponent = fixed_blob_storage.registerTaggedUnionComponent;
+pub const setTaggedUnionValue = fixed_blob_storage.setTaggedUnionValue;
+pub const getTaggedUnionValue = fixed_blob_storage.getTaggedUnionValue;
+pub const ReadLookup = lookup_api.ReadLookup;
+pub const WriteLookup = lookup_api.WriteLookup;
+pub const LookupAccess = lookup_api.LookupAccess;
+pub const lookupTrapCode = lookup_api.lookupTrapCode;
+pub const lookupTrapId = lookup_api.lookupTrapId;
+pub const PairKey = relations_hierarchy.PairKey;
+pub const REL_CHILD_OF = relations_hierarchy.REL_CHILD_OF;
+pub const REL_PREFAB_OF = relations_hierarchy.REL_PREFAB_OF;
+pub const packPair = relations_hierarchy.packPair;
+pub const pairRelation = relations_hierarchy.pairRelation;
+pub const pairTarget = relations_hierarchy.pairTarget;
+pub const RelationStore = relations_hierarchy.RelationStore;
+pub const DepthBuckets = relations_hierarchy.DepthBuckets;
+pub const propagateHierarchy = relations_hierarchy.propagateHierarchy;
+pub const despawnCascade = relations_hierarchy.despawnCascade;
+pub const EventReaderCursor = event_bus.EventReaderCursor;
+pub const EventSortKey = event_bus.EventSortKey;
+pub const EventChannel = event_bus.EventChannel;
+pub const RawEventChannel = event_bus.RawEventChannel;
+pub const ObserverKind = event_bus.ObserverKind;
+pub const ObserverRegistry = event_bus.ObserverRegistry;
+pub const SYSTEM_CYCLE_DIAG_CODE = stage_scheduler.SYSTEM_CYCLE_DIAG_CODE;
+pub const Stage = stage_scheduler.Stage;
+pub const ResourceStore = stage_scheduler.ResourceStore;
+pub const ResGuard = stage_scheduler.ResGuard;
+pub const ResMutGuard = stage_scheduler.ResMutGuard;
+pub const StageDiagnostic = stage_scheduler.StageDiagnostic;
+pub const StageSystemDesc = stage_scheduler.StageSystemDesc;
+pub const StageSchedule = stage_scheduler.StageSchedule;
+pub const buildStageSchedule = stage_scheduler.buildStageSchedule;
+pub const executeStagePipeline = stage_scheduler.executeStagePipeline;
+pub const PREFAB_MAGIC = prefab_loader.PREFAB_MAGIC;
+pub const PREFAB_VERSION = prefab_loader.PREFAB_VERSION;
+pub const PrefabWriteSpec = prefab_loader.PrefabWriteSpec;
+pub const PrefabLoadOptions = prefab_loader.PrefabLoadOptions;
+pub const PrefabLoadResult = prefab_loader.PrefabLoadResult;
+pub const writePrefab = prefab_loader.writePrefab;
+pub const loadPrefab = prefab_loader.loadPrefab;
+
 test {
     _ = @import("ecs/isa-dispatch.zig");
     _ = @import("ecs/coro-scheduler.zig");
+    _ = @import("ecs/fixed-blob-storage.zig");
+    _ = @import("ecs/lookup-api.zig");
+    _ = @import("ecs/relations-hierarchy.zig");
+    _ = @import("ecs/event-bus.zig");
+    _ = @import("ecs/stage-scheduler.zig");
+    _ = @import("ecs/prefab-loader.zig");
     _ = @import("ecs/tests.zig");
     _ = @import("ecs/tests-e5.zig");
 }
