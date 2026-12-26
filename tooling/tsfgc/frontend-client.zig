@@ -272,7 +272,7 @@ pub const FrontendClient = struct {
 
     pub fn invalidatePaths(self: *FrontendClient, changed_paths: []const []const u8) !void {
         if (self.pipe_handle == null and self.daemon_child == null) return;
-        var req: std.ArrayListUnmanaged(u8) = .empty;
+        var req: std.ArrayList(u8) = .empty;
         defer req.deinit(self.allocator);
         try req.appendSlice(self.allocator, "{\"paths\":[");
         for (changed_paths, 0..) |p, i| {
@@ -400,7 +400,7 @@ pub const FrontendClient = struct {
                     .allocator = self.allocator,
                     .ok = false,
                     .error_code = try self.allocator.dupe(u8, "r01-forbid-js-file"),
-                    .error_message = try std.fmt.allocPrint(self.allocator, "r01-forbid-js-file: JS input file '{s}' is forbidden in tsfg", .{rf}),
+                    .error_message = try self.allocator.print("r01-forbid-js-file: JS input file '{s}' is forbidden in tsfg", .{rf}),
                 };
                 return pending;
             }
@@ -411,7 +411,7 @@ pub const FrontendClient = struct {
                     .allocator = self.allocator,
                     .ok = false,
                     .error_code = try self.allocator.dupe(u8, "r01-forbid-js-file"),
-                    .error_message = try std.fmt.allocPrint(self.allocator, "r01-forbid-js-file: JS input file '{s}' is forbidden in tsfg", .{f.path}),
+                    .error_message = try self.allocator.print("r01-forbid-js-file: JS input file '{s}' is forbidden in tsfg", .{f.path}),
                 };
                 return pending;
             }
@@ -513,7 +513,7 @@ pub const FrontendClient = struct {
     }
 
     fn buildDaemonRequestJson(self: *FrontendClient, opts: CompileFrontendOpts) ![]u8 {
-        var out: std.ArrayListUnmanaged(u8) = .empty;
+        var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(self.allocator);
         try out.append(self.allocator, '{');
         var first = true;
@@ -648,7 +648,7 @@ pub const FrontendClient = struct {
         // JSON response envelope (either tsfg.hir.v1 JSON or structured error response)
         const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, frame.payload, .{}) catch {
             const snippet = frame.payload[0..@min(frame.payload.len, 256)];
-            const msg = try std.fmt.allocPrint(self.allocator, "r05-frontend-parse: invalid daemon response: {s}", .{snippet});
+            const msg = try self.allocator.print("r05-frontend-parse: invalid daemon response: {s}", .{snippet});
             self.allocator.free(frame.payload);
             return .{
                 .allocator = self.allocator,
@@ -717,7 +717,7 @@ pub const FrontendClient = struct {
         const exe = try self.sdk.resolveFrontendExeAlloc(self.override_exe);
         defer self.allocator.free(exe);
 
-        var owned_files: std.ArrayListUnmanaged(struct { path: []u8, content: []u8 }) = .empty;
+        var owned_files: std.ArrayList(struct { path: []u8, content: []u8 }) = .empty;
         defer {
             for (owned_files.items) |f| {
                 self.allocator.free(f.path);
@@ -752,7 +752,7 @@ pub const FrontendClient = struct {
                     try self.allocator.dupe(u8, std.fs.path.dirname(abs_root) orelse ".");
                 defer self.allocator.free(proj_root);
 
-                var mg_req: std.ArrayListUnmanaged(u8) = .empty;
+                var mg_req: std.ArrayList(u8) = .empty;
                 defer mg_req.deinit(self.allocator);
                 try mg_req.appendSlice(self.allocator, "{\"projectRoot\":");
                 try ju.appendJsonString(&mg_req, self.allocator, proj_root);
@@ -848,7 +848,7 @@ pub const FrontendClient = struct {
             has_effective_root = true;
         }
 
-        var req: std.ArrayListUnmanaged(u8) = .empty;
+        var req: std.ArrayList(u8) = .empty;
         defer req.deinit(self.allocator);
         try req.appendSlice(self.allocator, "{\"rootFile\":");
         try ju.appendJsonString(&req, self.allocator, effective_root);
@@ -950,7 +950,7 @@ pub fn hasFastMathDecorator(s: []const u8) bool {
 pub fn rewriteFastMathDecoratorsAlloc(allocator: std.mem.Allocator, raw_in: []const u8) ![]u8 {
     const src = stripBom(raw_in);
     if (!hasFastMathDecorator(src)) return allocator.dupe(u8, src);
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.ensureTotalCapacity(allocator, src.len + 64);
 
@@ -1078,7 +1078,7 @@ fn readExact(io: std.Io, file: std.Io.File, dst: []u8) !void {
 }
 
 fn extractJsonErrorSummary(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !struct { code: []u8, message: []u8 } {
-    var msg: std.ArrayListUnmanaged(u8) = .empty;
+    var msg: std.ArrayList(u8) = .empty;
     errdefer msg.deinit(allocator);
     var first_code: []const u8 = "r05-frontend-reject";
 

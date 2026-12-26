@@ -227,7 +227,7 @@ export async function verifyAppleXcframework(xcframeworkDir) {
 
 /**
  * Build `TsfgRuntime.xcframework` (and optional `.tar.gz` archive) from either a prebuilt
- * runtime matrix (`opts.matrixDir`) or by cross-compiling the 3 Apple targets with Zig 0.16.
+ * runtime matrix (`opts.matrixDir`) or by cross-compiling the 3 Apple targets with Zig 0.17.1.
  * @param {string} [outDir]
  * @param {{ matrixDir?: string, zig?: string, version?: string, archivePath?: string, sha256SumsOut?: string | false }} [opts]
  */

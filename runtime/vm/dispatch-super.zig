@@ -480,7 +480,7 @@ pub fn execSuperOp(
 const vm_eval = @import("eval-bridge.zig");
 
 fn testFnId(tag: u8) [32]u8 {
-    var out = [_]u8{0} ** 32;
+    var out: [32]u8 = @splat(0);
     out[0] = tag;
     return out;
 }
@@ -498,14 +498,14 @@ test "E4 Superinstructions: branch-target refusal blocks cross-label fusion with
         .{ .op = .ret, .a = 2, .start = 20, .end = 25 },
     };
     const bytes = try bc.encodeModule(alloc, .{
-        .module_id = [_]u8{0xA1} ** 32,
-        .abi_hash = [_]u8{0xA2} ** 32,
-        .static_schema_hash = [_]u8{0xA3} ** 32,
+        .module_id = @splat(0xA1),
+        .abi_hash = @splat(0xA2),
+        .static_schema_hash = @splat(0xA3),
         .functions = &.{.{ .function_id = testFnId(1), .param_count = 2, .reg_count = 4, .ops = &ops }},
     });
     defer alloc.free(bytes);
 
-    var mod = try bc.verifyAndPredecode(alloc, bytes, [_]u8{0xA2} ** 32);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xA2)));
     defer mod.deinit();
 
     try std.testing.expectEqual(@as(u32, 0), mod.functions[0].fused_count);
@@ -576,9 +576,9 @@ test "E4 Superinstructions: >=6 families fused, mid-sequence traps, fuel boundar
     };
 
     const bytes = try bc.encodeModule(alloc, .{
-        .module_id = [_]u8{0xB1} ** 32,
-        .abi_hash = [_]u8{0xB2} ** 32,
-        .static_schema_hash = [_]u8{0xB3} ** 32,
+        .module_id = @splat(0xB1),
+        .abi_hash = @splat(0xB2),
+        .static_schema_hash = @splat(0xB3),
         .functions = &.{
             .{ .function_id = testFnId(10), .param_count = 1, .reg_count = 12, .ops = &loop_ops },
             .{ .function_id = testFnId(11), .param_count = 1, .reg_count = 12, .ops = &span_ops },
@@ -587,7 +587,7 @@ test "E4 Superinstructions: >=6 families fused, mid-sequence traps, fuel boundar
     });
     defer alloc.free(bytes);
 
-    var mod = try bc.verifyAndPredecode(alloc, bytes, [_]u8{0xB2} ** 32);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xB2)));
     defer mod.deinit();
 
     const h = mod.predecode_stats.fusion_counts;

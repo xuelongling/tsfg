@@ -527,7 +527,7 @@ test "LinearShadowStack alignment rejection, cycle detection, and read-only pre-
     gc.pushRootFrame(&rf);
     defer gc.popRootFrame(&rf);
 
-    var dummy_mem: [16]u8 = [_]u8{0} ** 16;
+    var dummy_mem: [16]u8 = @splat(0);
     var bad_c_frame = CAotShadowFrame{
         .code_id = 0xDEAD_BEEF, // unregistered stackmap!
         .pc_offset = 0,
@@ -544,7 +544,7 @@ test "LinearShadowStack alignment rejection, cycle detection, and read-only pre-
     gc.popCAotShadowFrame(&bad_c_frame);
 
     // 3. On Linux x86_64, test real 32-bit LinearShadowStack frames (cycle + invalid descriptor pre-pass)
-    if (comptime platform.IS_LINUX and @import("builtin").cpu.arch == .x86_64) {
+    if (comptime platform.IS_LINUX and @import("builtin").target.cpu.arch == .x86_64) {
         const raw = std.os.linux.mmap(
             null,
             4096,

@@ -552,9 +552,9 @@ const Mat4Slab = [MAT4_SLAB_LEN]Mat4f;
 pub const VecStore = struct {
     allocator: std.mem.Allocator,
     mu: SpinMutex = .{},
-    vec4_slabs: std.ArrayListUnmanaged(*Vec4Slab) = .empty,
+    vec4_slabs: std.ArrayList(*Vec4Slab) = .empty,
     vec4_len: usize = 0,
-    mat4_slabs: std.ArrayListUnmanaged(*Mat4Slab) = .empty,
+    mat4_slabs: std.ArrayList(*Mat4Slab) = .empty,
     mat4_len: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator) VecStore {

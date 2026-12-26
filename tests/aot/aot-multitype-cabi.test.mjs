@@ -126,7 +126,7 @@ pub fn main(init: std.process.Init) !void {
     const zigExe = resolveZigExe();
     const buildHost = spawnSync(
       zigExe,
-      ['build-exe', hostZigPath, '-target', 'x86_64-windows-msvc', '-mcpu', 'x86_64_v2', '-O', 'ReleaseSafe', '-fno-lto', `-femit-bin=${hostExePath}`],
+      ['build-exe', hostZigPath, '-target', 'x86_64-windows-msvc', '-mcpu', 'x86_64_v2', '-O', 'safe', '-fno-lto', `-femit-bin=${hostExePath}`],
       { windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: resolveZigCacheEnv() },
     );
     assert.equal(buildHost.status, 0, buildHost.stderr.toString('utf8'));

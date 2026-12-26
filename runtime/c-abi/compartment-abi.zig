@@ -54,7 +54,7 @@ pub const TsfgCompartmentStats = extern struct {
     rollback_count: u64 = 0,
     discard_count: u64 = 0,
     denied_cap_count: u64 = 0,
-    last_reason: [128]u8 = [_]u8{0} ** 128,
+    last_reason: [128]u8 = @splat(0),
 };
 
 comptime {

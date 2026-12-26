@@ -13,9 +13,9 @@ const ws_manifest = @import("workspace-manifest.zig");
 const ws_cache = @import("workspace-cache.zig");
 
 fn buildMultiFnSampleTbc(allocator: std.mem.Allocator) ![]u8 {
-    var fid0: [32]u8 = [_]u8{0} ** 32;
+    var fid0: [32]u8 = @splat(0);
     fid0[0] = 0x11;
-    var fid1: [32]u8 = [_]u8{0} ** 32;
+    var fid1: [32]u8 = @splat(0);
     fid1[0] = 0x22;
     const ops0 = [_]rt.bytecode.RawOpSpec{
         .{ .op = .fuel, .a = 1, .start = 0, .end = 4 },
@@ -46,9 +46,9 @@ fn buildMultiFnSampleTbc(allocator: std.mem.Allocator) ![]u8 {
         },
     };
     return rt.bytecode.encodeModule(allocator, .{
-        .module_id = [_]u8{0x44} ** 32,
-        .abi_hash = [_]u8{0x55} ** 32,
-        .static_schema_hash = [_]u8{0x66} ** 32,
+        .module_id = @splat(0x44),
+        .abi_hash = @splat(0x55),
+        .static_schema_hash = @splat(0x66),
         .functions = &fns,
         .force_v3 = true,
     });
@@ -192,7 +192,7 @@ test "S4 Regression: appendVmTierDirectivesForDep emits path-qualified non-gener
         \\  {"index":3,"name":"interp__i32","kind":"function","modulePath":"/abs/pkg/src/a.ts","executionTier":"vm","markers":["interpreted"]}
         \\]}
     ;
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(alloc);
     try pkg_mod.appendVmTierDirectivesForDep(alloc, "vm-lib", tmeta_json, "", &mods, &out);
 
@@ -203,9 +203,9 @@ test "S4 Regression: appendVmTierDirectivesForDep emits path-qualified non-gener
     try std.testing.expect(std.mem.indexOf(u8, out.items, "@vm-fn:/node_modules/vm-lib/:src/a.ts:interp__i32") != null);
 
     // 2. Fallback to .tbc + TSFGDBG1 when .tmeta has empty functions:[]
-    var fid0 = [_]u8{0} ** 32;
+    var fid0: [32]u8 = @splat(0);
     fid0[0] = 0x31;
-    var fid1 = [_]u8{0} ** 32;
+    var fid1: [32]u8 = @splat(0);
     fid1[0] = 0x32;
     const ops = [_]rt.bytecode.RawOpSpec{
         .{ .op = .fuel, .a = 1 },
@@ -215,9 +215,9 @@ test "S4 Regression: appendVmTierDirectivesForDep emits path-qualified non-gener
     const dbg = [_]rt.bytecode.DebugLineEntry{.{ .pc = 0, .file_id = 0, .line = 1, .column = 1 }};
     const bc_bytes = try rt.bytecode.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x47} ** 32,
-        .abi_hash = [_]u8{0x48} ** 32,
-        .static_schema_hash = [_]u8{0x49} ** 32,
+        .module_id = @splat(0x47),
+        .abi_hash = @splat(0x48),
+        .static_schema_hash = @splat(0x49),
         .debug_files = &.{"/pkg/src/a.ts"},
         .functions = &.{
             .{ .function_id = fid0, .param_count = 0, .reg_count = 1, .is_exported = true, .name = "concreteFn", .ops = &ops, .debug_lines = &dbg },
@@ -226,7 +226,7 @@ test "S4 Regression: appendVmTierDirectivesForDep emits path-qualified non-gener
     });
     defer alloc.free(bc_bytes);
 
-    var out_fb: std.ArrayListUnmanaged(u8) = .empty;
+    var out_fb: std.ArrayList(u8) = .empty;
     defer out_fb.deinit(alloc);
     try pkg_mod.appendVmTierDirectivesForDep(alloc, "vm-lib", "{\"functions\":[]}", bc_bytes, &mods, &out_fb);
     try std.testing.expect(std.mem.indexOf(u8, out_fb.items, "@vm-fn:/node_modules/vm-lib/:src/a.ts:concreteFn") != null);
@@ -272,13 +272,13 @@ test "S9/S10 Regression: optimize-tbc Pass 1 local const_undef reset, call_vtabl
 
     // 1. Pass 1 inlining: callee conditionally initializes non-param local r1 ONLY when arg0 == 1;
     //    when called in a loop (iter 0: arg=1 -> returns 7; iter 1: arg=0 -> r1 MUST be undefined, NOT stale 7!)
-    var fid_caller = [_]u8{0} ** 32;
+    var fid_caller: [32]u8 = @splat(0);
     fid_caller[0] = 0x81;
-    var fid_callee = [_]u8{0} ** 32;
+    var fid_callee: [32]u8 = @splat(0);
     fid_callee[0] = 0x82;
-    var fid_vmethod = [_]u8{0} ** 32;
+    var fid_vmethod: [32]u8 = @splat(0);
     fid_vmethod[0] = 0x83;
-    var fid_vcaller = [_]u8{0} ** 32;
+    var fid_vcaller: [32]u8 = @splat(0);
     fid_vcaller[0] = 0x84;
 
     const callee_ops = [_]bc.RawOpSpec{
@@ -316,9 +316,9 @@ test "S9/S10 Regression: optimize-tbc Pass 1 local const_undef reset, call_vtabl
     const vtable_fns = [_]u32{2};
     const in_bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x88} ** 32,
-        .abi_hash = [_]u8{0x89} ** 32,
-        .static_schema_hash = [_]u8{0x8A} ** 32,
+        .module_id = @splat(0x88),
+        .abi_hash = @splat(0x89),
+        .static_schema_hash = @splat(0x8A),
         .type_table = &.{.{ .numeric_type_id = 100, .kind = .class, .scalar_fields = 0, .ref_fields = 0, .vtable_fn_indices = &vtable_fns }},
         .functions = &.{
             .{ .function_id = fid_caller, .param_count = 0, .reg_count = 6, .is_exported = true, .name = "caller", .ops = &caller_ops },
@@ -368,9 +368,9 @@ test "S9/S10 Regression: optimize-tbc Pass 1 local const_undef reset, call_vtabl
     }
     try std.testing.expect(saw_direct_guard);
 
-    var base_str: std.ArrayListUnmanaged(u8) = .empty;
+    var base_str: std.ArrayList(u8) = .empty;
     defer base_str.deinit(alloc);
-    var opt_str: std.ArrayListUnmanaged(u8) = .empty;
+    var opt_str: std.ArrayList(u8) = .empty;
     defer opt_str.deinit(alloc);
     const b_inst = try rt.vm.VmInstance.create(core_rt, &base_mod, &core_rt.capabilities, .{});
     defer b_inst.destroy();
@@ -389,9 +389,9 @@ test "S9/S10 Regression: optimize-tbc Pass 1 local const_undef reset, call_vtabl
     };
     const vpatch_bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x88} ** 32,
-        .abi_hash = [_]u8{0x89} ** 32,
-        .static_schema_hash = [_]u8{0x8A} ** 32,
+        .module_id = @splat(0x88),
+        .abi_hash = @splat(0x89),
+        .static_schema_hash = @splat(0x8A),
         .functions = &.{.{ .function_id = fid_vmethod, .param_count = 1, .reg_count = 2, .ops = &vmethod_v2 }},
     });
     defer alloc.free(vpatch_bytes);
@@ -415,7 +415,7 @@ test "S9/S10 Regression: optimize-tbc Pass 1 local const_undef reset, call_vtabl
 
     // 2. Pass 2 aliasing guards (Pattern A & C) + Pattern G imm32 == 8 skip
     {
-        var ops_c: std.ArrayListUnmanaged(opt_passes.OptOp) = .empty;
+        var ops_c: std.ArrayList(opt_passes.OptOp) = .empty;
         defer ops_c.deinit(alloc);
         // Pattern C aliased: r1 = obj.f0; r1 = obj.f1; r2 = r1 + r1 -> MUST NOT collapse!
         try ops_c.appendSlice(alloc, &.{

@@ -84,7 +84,7 @@ pub fn parseEffectPoliciesAlloc(
         return .{ .err_msg = try allocator.dupe(u8, "r12-invalid-effect-policy: effectPolicies must be an array") };
     }
 
-    var policies: std.ArrayListUnmanaged(EffectPolicy) = .empty;
+    var policies: std.ArrayList(EffectPolicy) = .empty;
     errdefer {
         for (policies.items) |*p| p.deinit(allocator);
         policies.deinit(allocator);
@@ -94,8 +94,7 @@ pub fn parseEffectPoliciesAlloc(
         if (item != .object) {
             for (policies.items) |*p| p.deinit(allocator);
             policies.deinit(allocator);
-            return .{ .err_msg = try std.fmt.allocPrint(
-                allocator,
+            return .{ .err_msg = try allocator.print(
                 "r12-invalid-effect-policy: effectPolicies[{d}].entry must be a non-empty string",
                 .{idx},
             ) };
@@ -104,8 +103,7 @@ pub fn parseEffectPoliciesAlloc(
         if (entry_v == null or entry_v.? != .string) {
             for (policies.items) |*p| p.deinit(allocator);
             policies.deinit(allocator);
-            return .{ .err_msg = try std.fmt.allocPrint(
-                allocator,
+            return .{ .err_msg = try allocator.print(
                 "r12-invalid-effect-policy: effectPolicies[{d}].entry must be a non-empty string",
                 .{idx},
             ) };
@@ -114,8 +112,7 @@ pub fn parseEffectPoliciesAlloc(
         if (entry_trimmed.len == 0) {
             for (policies.items) |*p| p.deinit(allocator);
             policies.deinit(allocator);
-            return .{ .err_msg = try std.fmt.allocPrint(
-                allocator,
+            return .{ .err_msg = try allocator.print(
                 "r12-invalid-effect-policy: effectPolicies[{d}].entry must be a non-empty string",
                 .{idx},
             ) };
@@ -124,14 +121,13 @@ pub fn parseEffectPoliciesAlloc(
         if (forbid_v == null or forbid_v.? != .array or forbid_v.?.array.items.len == 0) {
             for (policies.items) |*p| p.deinit(allocator);
             policies.deinit(allocator);
-            return .{ .err_msg = try std.fmt.allocPrint(
-                allocator,
+            return .{ .err_msg = try allocator.print(
                 "r12-invalid-effect-policy: effectPolicies[{d}].forbid must be a non-empty array",
                 .{idx},
             ) };
         }
 
-        var forbid_list: std.ArrayListUnmanaged([]u8) = .empty;
+        var forbid_list: std.ArrayList([]u8) = .empty;
         errdefer {
             for (forbid_list.items) |f| allocator.free(f);
             forbid_list.deinit(allocator);
@@ -142,8 +138,7 @@ pub fn parseEffectPoliciesAlloc(
                 forbid_list.deinit(allocator);
                 for (policies.items) |*p| p.deinit(allocator);
                 policies.deinit(allocator);
-                return .{ .err_msg = try std.fmt.allocPrint(
-                    allocator,
+                return .{ .err_msg = try allocator.print(
                     "r12-invalid-effect-policy: unsupported forbidden effect in effectPolicies[{d}] (expected heap_alloc|gc_touch|host_io)",
                     .{idx},
                 ) };
@@ -192,14 +187,14 @@ pub fn checkEffectPoliciesAlloc(
         name: []const u8,
         effects: []const []const u8,
     };
-    var fns: std.ArrayListUnmanaged(FnInfo) = .empty;
+    var fns: std.ArrayList(FnInfo) = .empty;
     if (parsed.value.object.get("functions")) |fv| {
         if (fv == .array) {
             for (fv.array.items) |item| {
                 if (item != .object) continue;
                 const id_s = if (item.object.get("id")) |v| (if (v == .string) v.string else "") else "";
                 const name_s = if (item.object.get("name")) |v| (if (v == .string) v.string else "") else "";
-                var eff_list: std.ArrayListUnmanaged([]const u8) = .empty;
+                var eff_list: std.ArrayList([]const u8) = .empty;
                 if (item.object.get("effects")) |ev| {
                     if (ev == .array) {
                         for (ev.array.items) |e| {
@@ -216,7 +211,7 @@ pub fn checkEffectPoliciesAlloc(
         }
     }
 
-    var msgs: std.ArrayListUnmanaged([]const u8) = .empty;
+    var msgs: std.ArrayList([]const u8) = .empty;
     for (policies) |pol| {
         var matched: ?FnInfo = null;
         for (fns.items) |f| {
@@ -234,8 +229,7 @@ pub fn checkEffectPoliciesAlloc(
             }
         }
         const fn_info = matched orelse {
-            try msgs.append(a, try std.fmt.allocPrint(
-                a,
+            try msgs.append(a, try a.print(
                 "r12-effect-policy-entry-missing: effectPolicies entry '{s}' not found in compiled program",
                 .{pol.entry},
             ));
@@ -244,8 +238,7 @@ pub fn checkEffectPoliciesAlloc(
         for (pol.forbid) |forbid_eff| {
             if (effectsViolateForbidden(fn_info.effects, forbid_eff)) {
                 const code = effectDiagCode(forbid_eff);
-                try msgs.append(a, try std.fmt.allocPrint(
-                    a,
+                try msgs.append(a, try a.print(
                     "{s}: entry '{s}' forbids '{s}' (call chain: {s} [{s}])",
                     .{ code, fn_info.name, forbid_eff, fn_info.name, forbid_eff },
                 ));
@@ -258,14 +251,14 @@ pub fn checkEffectPoliciesAlloc(
     return joined;
 }
 
-fn sortUniqueStrings(a: std.mem.Allocator, items: *std.ArrayListUnmanaged([]const u8)) ![][]const u8 {
+fn sortUniqueStrings(a: std.mem.Allocator, items: *std.ArrayList([]const u8)) ![][]const u8 {
     if (items.items.len == 0) return try a.alloc([]const u8, 0);
     std.mem.sort([]const u8, items.items, {}, struct {
         fn lt(_: void, x: []const u8, y: []const u8) bool {
             return std.mem.order(u8, x, y) == .lt;
         }
     }.lt);
-    var dedup: std.ArrayListUnmanaged([]const u8) = .empty;
+    var dedup: std.ArrayList([]const u8) = .empty;
     for (items.items) |s| {
         if (dedup.items.len == 0 or !std.mem.eql(u8, dedup.items[dedup.items.len - 1], s)) {
             try dedup.append(a, s);
@@ -274,7 +267,7 @@ fn sortUniqueStrings(a: std.mem.Allocator, items: *std.ArrayListUnmanaged([]cons
     return dedup.toOwnedSlice(a);
 }
 
-fn appendJsonStringArray(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, list: []const []const u8) !void {
+fn appendJsonStringArray(out: *std.ArrayList(u8), a: std.mem.Allocator, list: []const []const u8) !void {
     try out.append(a, '[');
     for (list, 0..) |s, i| {
         if (i > 0) try out.append(a, ',');
@@ -480,7 +473,7 @@ fn parseDefaultValue(v: std.json.Value) TmetaDefaultValue {
     };
 }
 
-fn appendJsonDefaultValue(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, dv: TmetaDefaultValue) !void {
+fn appendJsonDefaultValue(out: *std.ArrayList(u8), a: std.mem.Allocator, dv: TmetaDefaultValue) !void {
     switch (dv) {
         .none => try out.appendSlice(a, "null"),
         .boolean => |b| try out.appendSlice(a, if (b) "true" else "false"),
@@ -498,7 +491,7 @@ fn appendJsonDefaultValue(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator
     }
 }
 
-fn appendCanonicalFieldJson(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, f: TmetaFieldDesc, full: bool) !void {
+fn appendCanonicalFieldJson(out: *std.ArrayList(u8), a: std.mem.Allocator, f: TmetaFieldDesc, full: bool) !void {
     // Strict RFC 8785 JCS alphabetical key order:
     // align, [defaultVal], [fieldIndex], name, offset, [optional], [readonly], size, type
     try out.print(a, "{{\"align\":{d}", .{f.alignment});
@@ -518,7 +511,7 @@ fn appendCanonicalFieldJson(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocat
 }
 
 fn computeTypeSchemaHashAlloc(a: std.mem.Allocator, t: TmetaTypeDesc) ![]const u8 {
-    var basis: std.ArrayListUnmanaged(u8) = .empty;
+    var basis: std.ArrayList(u8) = .empty;
     try basis.print(a, "{{\"align\":{d},\"fields\":[", .{t.alignment});
     for (t.fields, 0..) |f, i| {
         if (i > 0) try basis.append(a, ',');
@@ -537,7 +530,7 @@ fn isAbiTmetaType(t: TmetaTypeDesc) bool {
 }
 
 fn appendCanonicalTypesJson(
-    out: *std.ArrayListUnmanaged(u8),
+    out: *std.ArrayList(u8),
     a: std.mem.Allocator,
     types: []const TmetaTypeDesc,
     stripped: bool,
@@ -557,7 +550,7 @@ fn appendCanonicalTypesJson(
             if (fi > 0) try out.append(a, ',');
             if (strip_this) {
                 const stripped_field = TmetaFieldDesc{
-                    .name = try std.fmt.allocPrint(a, "f{d}", .{fi}),
+                    .name = try a.print("f{d}", .{fi}),
                     .type_name = f.type_name,
                     .offset = f.offset,
                     .size = f.size,
@@ -607,7 +600,7 @@ fn parseTypeObjectAlloc(a: std.mem.Allocator, obj: std.json.ObjectMap, force_com
     const kind_str = jsonOptStr(obj, "kind") orelse (if (is_comp) "component" else "struct");
     const is_abi = (jsonOptBool(obj, "isAbi") orelse false) or (jsonOptBool(obj, "abi") orelse false);
 
-    var fields_list: std.ArrayListUnmanaged(TmetaFieldDesc) = .empty;
+    var fields_list: std.ArrayList(TmetaFieldDesc) = .empty;
     var cursor: u64 = 0;
     var max_align: u64 = 1;
     if (obj.get("fields")) |fv| if (fv == .array) {
@@ -666,7 +659,7 @@ fn parseTypeObjectAlloc(a: std.mem.Allocator, obj: std.json.ObjectMap, force_com
 }
 
 fn extractTypesFromRootObjectAlloc(a: std.mem.Allocator, root: std.json.ObjectMap) ![]TmetaTypeDesc {
-    var list: std.ArrayListUnmanaged(TmetaTypeDesc) = .empty;
+    var list: std.ArrayList(TmetaTypeDesc) = .empty;
     if (root.get("types")) |tv| if (tv == .array) {
         for (tv.array.items) |item| {
             if (item == .object) if (try parseTypeObjectAlloc(a, item.object, false)) |td| try list.append(a, td);
@@ -733,25 +726,25 @@ pub fn parseTmetaTypesAlloc(allocator: std.mem.Allocator, tmeta_bytes: []const u
 fn validateTypeDesc(a: std.mem.Allocator, t: TmetaTypeDesc) !?[]const u8 {
     if (t.name.len == 0) return try a.dupe(u8, "r04-tmeta-invalid-type: empty type name");
     if (t.alignment == 0 or (t.alignment & (t.alignment - 1)) != 0) {
-        return try std.fmt.allocPrint(a, "r04-tmeta-invalid-align: type '{s}' alignment {d} invalid", .{ t.name, t.alignment });
+        return try a.print("r04-tmeta-invalid-align: type '{s}' alignment {d} invalid", .{ t.name, t.alignment });
     }
     var prev_end: u64 = 0;
     for (t.fields, 0..) |f, i| {
-        if (f.name.len == 0) return try std.fmt.allocPrint(a, "r04-tmeta-invalid-field: '{s}' field[{d}] empty name", .{ t.name, i });
+        if (f.name.len == 0) return try a.print("r04-tmeta-invalid-field: '{s}' field[{d}] empty name", .{ t.name, i });
         if (f.alignment == 0 or (f.alignment & (f.alignment - 1)) != 0) {
-            return try std.fmt.allocPrint(a, "r04-tmeta-invalid-align: '{s}.{s}' alignment {d} invalid", .{ t.name, f.name, f.alignment });
+            return try a.print("r04-tmeta-invalid-align: '{s}.{s}' alignment {d} invalid", .{ t.name, f.name, f.alignment });
         }
         if ((f.offset % f.alignment) != 0) {
-            return try std.fmt.allocPrint(a, "r04-tmeta-misaligned-field: '{s}.{s}' offset {d} not aligned to {d}", .{ t.name, f.name, f.offset, f.alignment });
+            return try a.print("r04-tmeta-misaligned-field: '{s}.{s}' offset {d} not aligned to {d}", .{ t.name, f.name, f.offset, f.alignment });
         }
         if (f.offset < prev_end) {
-            return try std.fmt.allocPrint(a, "r04-tmeta-overlapping-field: '{s}.{s}' offset {d} overlaps {d}", .{ t.name, f.name, f.offset, prev_end });
+            return try a.print("r04-tmeta-overlapping-field: '{s}.{s}' offset {d} overlaps {d}", .{ t.name, f.name, f.offset, prev_end });
         }
         if (t.stride > 0 and f.offset +| f.size > t.stride) {
-            return try std.fmt.allocPrint(a, "r04-tmeta-field-oob: '{s}.{s}' exceeds stride {d}", .{ t.name, f.name, t.stride });
+            return try a.print("r04-tmeta-field-oob: '{s}.{s}' exceeds stride {d}", .{ t.name, f.name, t.stride });
         }
         for (t.fields[0..i]) |prev| if (std.mem.eql(u8, prev.name, f.name)) {
-            return try std.fmt.allocPrint(a, "r04-tmeta-duplicate-field: '{s}' duplicate field '{s}'", .{ t.name, f.name });
+            return try a.print("r04-tmeta-duplicate-field: '{s}' duplicate field '{s}'", .{ t.name, f.name });
         };
         prev_end = f.offset +| f.size;
     }
@@ -787,12 +780,12 @@ pub fn diffTmetaComponentSchemasAlloc(
     const old_types = try extractTypesFromRootObjectAlloc(a, try parseRootPayloadOrCoreObject(a, old_tmeta_bytes));
     const new_types = try extractTypesFromRootObjectAlloc(a, try parseRootPayloadOrCoreObject(a, new_tmeta_bytes));
 
-    var names_raw: std.ArrayListUnmanaged([]const u8) = .empty;
+    var names_raw: std.ArrayList([]const u8) = .empty;
     for (old_types) |t| if (t.is_component) try names_raw.append(a, t.name);
     for (new_types) |t| if (t.is_component) try names_raw.append(a, t.name);
     const comp_names = try sortUniqueStrings(a, &names_raw);
 
-    var diffs: std.ArrayListUnmanaged(ComponentSchemaDiff) = .empty;
+    var diffs: std.ArrayList(ComponentSchemaDiff) = .empty;
     var all_migratable = true;
     var has_changes = false;
 
@@ -829,7 +822,7 @@ pub fn diffTmetaComponentSchemasAlloc(
         }
 
         const ot = old_opt.?;
-        var entries: std.ArrayListUnmanaged(FieldDiffEntry) = .empty;
+        var entries: std.ArrayList(FieldDiffEntry) = .empty;
         var migratable = true;
         var changed = (ot.stride != nt.stride or ot.alignment != nt.alignment);
         var reason: ?[]const u8 = null;
@@ -853,7 +846,7 @@ pub fn diffTmetaComponentSchemasAlloc(
                 } else {
                     changed = true;
                     migratable = false;
-                    if (reason == null) reason = try std.fmt.allocPrint(a, "incompatible field type on '{s}.{s}': '{s}' -> '{s}'", .{ cname, nf.name, of.type_name, nf.type_name });
+                    if (reason == null) reason = try a.print("incompatible field type on '{s}.{s}': '{s}' -> '{s}'", .{ cname, nf.name, of.type_name, nf.type_name });
                     try entries.append(a, .{ .name = nf.name, .kind = .incompatible_type, .old_type = of.type_name, .new_type = nf.type_name, .old_offset = of.offset, .new_offset = nf.offset });
                 }
             } else {
@@ -928,8 +921,8 @@ pub fn buildCanonicalTmetaEnvelopeFromCoreWithReflectionAlloc(
         conflicts_with: []const []const u8 = &.{},
     };
 
-    var comp_raw: std.ArrayListUnmanaged([]const u8) = .empty;
-    var queries_list: std.ArrayListUnmanaged(QueryEntry) = .empty;
+    var comp_raw: std.ArrayList([]const u8) = .empty;
+    var queries_list: std.ArrayList(QueryEntry) = .empty;
     var extracted_types: []TmetaTypeDesc = &.{};
     var extracted_coros: []coroutines.CoroReflectionDesc = &.{};
 
@@ -951,8 +944,8 @@ pub fn buildCanonicalTmetaEnvelopeFromCoreWithReflectionAlloc(
                     for (sv.array.items) |si| {
                         if (si != .object) continue;
                         const sname = jsonOptStr(si.object, "name") orelse continue;
-                        var reads_raw: std.ArrayListUnmanaged([]const u8) = .empty;
-                        var writes_raw: std.ArrayListUnmanaged([]const u8) = .empty;
+                        var reads_raw: std.ArrayList([]const u8) = .empty;
+                        var writes_raw: std.ArrayList([]const u8) = .empty;
                         if (si.object.get("accesses")) |av| if (av == .array) {
                             for (av.array.items) |acc| {
                                 if (acc != .object) continue;
@@ -980,7 +973,7 @@ pub fn buildCanonicalTmetaEnvelopeFromCoreWithReflectionAlloc(
     }.lt);
 
     for (queries_list.items, 0..) |*qi, i| {
-        var conf_raw: std.ArrayListUnmanaged([]const u8) = .empty;
+        var conf_raw: std.ArrayList([]const u8) = .empty;
         for (queries_list.items, 0..) |qj, j| {
             if (i != j and !std.mem.eql(u8, qi.name, qj.name) and sharesWriteConflict(qi.reads, qi.writes, qj.reads, qj.writes)) {
                 try conf_raw.append(a, qj.name);
@@ -989,14 +982,14 @@ pub fn buildCanonicalTmetaEnvelopeFromCoreWithReflectionAlloc(
         qi.conflicts_with = try sortUniqueStrings(a, &conf_raw);
     }
 
-    var comp_json: std.ArrayListUnmanaged(u8) = .empty;
+    var comp_json: std.ArrayList(u8) = .empty;
     try appendJsonStringArray(&comp_json, a, components);
 
-    var queries_json: std.ArrayListUnmanaged(u8) = .empty;
+    var queries_json: std.ArrayList(u8) = .empty;
     try queries_json.append(a, '[');
     for (queries_list.items, 0..) |q, qi| {
         if (qi > 0) try queries_json.append(a, ',');
-        var q_core: std.ArrayListUnmanaged(u8) = .empty;
+        var q_core: std.ArrayList(u8) = .empty;
         try q_core.appendSlice(a, "{\"conflictsWith\":");
         try appendJsonStringArray(&q_core, a, q.conflicts_with);
         try q_core.appendSlice(a, ",\"name\":");
@@ -1022,26 +1015,25 @@ pub fn buildCanonicalTmetaEnvelopeFromCoreWithReflectionAlloc(
     }
     try queries_json.append(a, ']');
 
-    var types_json: std.ArrayListUnmanaged(u8) = .empty;
+    var types_json: std.ArrayList(u8) = .empty;
     try appendCanonicalTypesJson(&types_json, a, extracted_types, is_stripped);
 
     var coros_field: []const u8 = "";
     if (extracted_coros.len > 0) {
-        var coros_buf: std.ArrayListUnmanaged(u8) = .empty;
+        var coros_buf: std.ArrayList(u8) = .empty;
         try coros_buf.appendSlice(a, ",\"coroutines\":");
         try coroutines.appendCanonicalCoroutinesJson(&coros_buf, a, extracted_coros);
         coros_field = coros_buf.items;
     }
 
-    const core_json = try std.fmt.allocPrint(
-        a,
+    const core_json = try a.print(
         "{{\"abiHash\":\"{s}\",\"components\":{s}{s},\"functions\":[],\"queries\":{s},\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":{d},\"target\":\"{s}\",\"triple\":\"{s}\"}},\"types\":{s}}}",
         .{ abi_hash, comp_json.items, coros_field, queries_json.items, abi_spec.llvm_data_layout, abi_spec.pointer_bits, abi_spec.target, abi_spec.triple, types_json.items },
     );
     const refl = rt.r04_identity.reflectionDigestFromCanonical(core_json);
     const input_id = rt.r04_identity.sha256Parts(&.{ "input:", project_name });
 
-    var pay: std.ArrayListUnmanaged(u8) = .empty;
+    var pay: std.ArrayList(u8) = .empty;
     try pay.print(
         a,
         "{{\"abiHash\":\"{s}\",\"components\":{s},\"contractSetId\":\"{s}\"{s},\"functions\":[],\"inputIdentity\":\"{s}\",\"queries\":{s},\"reflectionDigest\":\"{s}\",\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":{d},\"target\":\"{s}\",\"triple\":\"{s}\"}},\"types\":{s}}}",
@@ -1049,7 +1041,7 @@ pub fn buildCanonicalTmetaEnvelopeFromCoreWithReflectionAlloc(
     );
 
     const p_hash = rt.r04_identity.payloadHash("tsfg.tmeta", "1", pay.items);
-    var env: std.ArrayListUnmanaged(u8) = .empty;
+    var env: std.ArrayList(u8) = .empty;
     errdefer env.deinit(allocator);
     try env.appendSlice(allocator, "{\"family\":\"tsfg.tmeta\",\"payload\":");
     try ju.appendJsonString(&env, allocator, pay.items);

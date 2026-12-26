@@ -171,9 +171,9 @@ fn hotClosureNativeV3(_: ?*anyopaque, env_raw: ?*anyopaque, args: ?[*]const Tsfg
 
 fn makeHelperBytecode(allocator: std.mem.Allocator, fn_id: [32]u8, add_imm: i32) ![]u8 {
     return bc.encodeModule(allocator, .{
-        .module_id = [_]u8{1} ** 32,
-        .abi_hash = [_]u8{2} ** 32,
-        .static_schema_hash = [_]u8{3} ** 32,
+        .module_id = @as([32]u8, @splat(1)),
+        .abi_hash = @as([32]u8, @splat(2)),
+        .static_schema_hash = @as([32]u8, @splat(3)),
         .functions = &.{
             .{
                 .function_id = fn_id,
@@ -192,9 +192,9 @@ fn makeHelperBytecode(allocator: std.mem.Allocator, fn_id: [32]u8, add_imm: i32)
 
 fn makeVmCallerBytecode(allocator: std.mem.Allocator, fn_id: [32]u8, target_cell_id: i32) ![]u8 {
     return bc.encodeModule(allocator, .{
-        .module_id = [_]u8{4} ** 32,
-        .abi_hash = [_]u8{2} ** 32,
-        .static_schema_hash = [_]u8{3} ** 32,
+        .module_id = @as([32]u8, @splat(4)),
+        .abi_hash = @as([32]u8, @splat(2)),
+        .static_schema_hash = @as([32]u8, @splat(3)),
         .functions = &.{
             .{
                 .function_id = fn_id,
@@ -218,9 +218,9 @@ fn makeClosureBytecode(allocator: std.mem.Allocator, fn_id: [32]u8, mult_imm: i3
     // Reads field 0 of env_obj (using r05-vm field layout: scalars[1+2*0] tag, scalars[1+2*0+1] payload)
     // Adds x * mult_imm, stores back into field 0, and returns new value!
     return bc.encodeModule(allocator, .{
-        .module_id = [_]u8{5} ** 32,
-        .abi_hash = [_]u8{2} ** 32,
-        .static_schema_hash = [_]u8{3} ** 32,
+        .module_id = @as([32]u8, @splat(5)),
+        .abi_hash = @as([32]u8, @splat(2)),
+        .static_schema_hash = @as([32]u8, @splat(3)),
         .functions = &.{
             .{
                 .function_id = fn_id,
@@ -379,7 +379,7 @@ test "R09 ALL 4 Cross-Tier Directions (VM->VM, VM->Native, Native->VM, Native->N
     // Cell 10 (non-exported internal helper): starts on Native v1 (x + 10 + static[0]=5)
     try hr.registerHotNative(10, 1, .internal_helper, false, "helper_leaf", contract, &hotNativeLeafV1);
     // Cell 20 (exported VM caller): calls Cell 10 via HOT_CALL_CAP_ID and adds 1
-    const vm_caller_fid = [_]u8{0x20} ** 32;
+    const vm_caller_fid: [32]u8 = @splat(0x20);
     const vm_caller_bc = try makeVmCallerBytecode(allocator, vm_caller_fid, 10);
     defer allocator.free(vm_caller_bc);
     try hr.publishBytecodeEx(20, 1, .function, true, "vm_caller", contract, vm_caller_bc, vm_caller_fid);
@@ -406,7 +406,7 @@ test "R09 ALL 4 Cross-Tier Directions (VM->VM, VM->Native, Native->VM, Native->N
     try std.testing.expectEqual(@as(f64, 11.25), f64_res.value.asF64());
 
     // Phase 2: Hot-reload internal helper Cell 10 from Native v1 -> Verified R05 Bytecode v2 (x + 100)!
-    const leaf_bc_fid = [_]u8{0x10} ** 32;
+    const leaf_bc_fid: [32]u8 = @splat(0x10);
     const leaf_bc = try makeHelperBytecode(allocator, leaf_bc_fid, 100);
     defer allocator.free(leaf_bc);
     try hr.publishBytecodeEx(10, 2, .internal_helper, false, "helper_leaf", contract, leaf_bc, leaf_bc_fid);
@@ -531,8 +531,8 @@ test "R09 Class Method, Override, Getter/Setter, Static Method VTable Hot-Reload
     try std.testing.expectEqual(@as(i32, 53), r_cl2.value.asI32()); // 13 + 4*10 = 53!
 
     // Bytecode-tier live closure preserving VM field-layout env_obj across moving minor GC!
-    const bc_cl_fid1 = [_]u8{0xC1} ** 32;
-    const bc_cl_fid2 = [_]u8{0xC2} ** 32;
+    const bc_cl_fid1: [32]u8 = @splat(0xC1);
+    const bc_cl_fid2: [32]u8 = @splat(0xC2);
     const bc_cl_v1 = try makeClosureBytecode(allocator, bc_cl_fid1, 2);
     defer allocator.free(bc_cl_v1);
     const bc_cl_v2 = try makeClosureBytecode(allocator, bc_cl_fid2, 10);

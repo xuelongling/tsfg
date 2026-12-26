@@ -225,7 +225,7 @@ fn matchIncSequence(ops: []const DecodedOp, is_target: []const bool, pc: usize) 
                     .is_u32 = true,
                     .len = 2,
                     .dead_count = 0,
-                    .dead_regs = [_]u16{0} ** 4,
+                    .dead_regs = @splat(0),
                 };
                 if (c0.dst != idx_r) {
                     out_cse_u.dead_regs[0] = c0.dst;
@@ -240,7 +240,7 @@ fn matchIncSequence(ops: []const DecodedOp, is_target: []const bool, pc: usize) 
                     .is_u32 = false,
                     .len = 1,
                     .dead_count = 0,
-                    .dead_regs = [_]u16{0} ** 4,
+                    .dead_regs = @splat(0),
                 };
             }
         }
@@ -262,7 +262,7 @@ fn matchIncSequence(ops: []const DecodedOp, is_target: []const bool, pc: usize) 
                         .is_u32 = true,
                         .len = 3,
                         .dead_count = 0,
-                        .dead_regs = [_]u16{0} ** 4,
+                        .dead_regs = @splat(0),
                     };
                     if (c0.dst != idx_r) {
                         out_u.dead_regs[out_u.dead_count] = c0.dst;
@@ -319,7 +319,7 @@ fn matchIncSequence(ops: []const DecodedOp, is_target: []const bool, pc: usize) 
         .is_u32 = is_u32_inc,
         .len = 2,
         .dead_count = 0,
-        .dead_regs = [_]u16{0} ** 4,
+        .dead_regs = @splat(0),
     };
     if (c0.dst != idx_reg) {
         out.dead_regs[out.dead_count] = c0.dst;
@@ -517,9 +517,9 @@ pub fn fuseFunctionStream(
     is_target: []const bool,
 ) VerifyError!FusionOutput {
     const n = unfused.len;
-    var fused_list: std.ArrayListUnmanaged(PredecodedInst) = .empty;
+    var fused_list: std.ArrayList(PredecodedInst) = .empty;
     defer fused_list.deinit(allocator);
-    var meta_list: std.ArrayListUnmanaged(ColdInstMeta) = .empty;
+    var meta_list: std.ArrayList(ColdInstMeta) = .empty;
     defer meta_list.deinit(allocator);
 
     const orig_to_fused = allocator.alloc(u32, n + 1) catch return error.OutOfMemory;

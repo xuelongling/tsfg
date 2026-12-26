@@ -12,7 +12,7 @@ const TaggedUnionDecl = bg.TaggedUnionDecl;
 const ParsedSpec = bg.ParsedSpec;
 const CGenOpts = bg.CGenOpts;
 
-fn appendCFieldBaseType(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, tr: TypeRef, pascal_pfx: []const u8) !void {
+fn appendCFieldBaseType(out: *std.ArrayList(u8), allocator: std.mem.Allocator, tr: TypeRef, pascal_pfx: []const u8) !void {
     switch (tr.ty) {
         .string => try out.print(allocator, "{s}StrView", .{pascal_pfx}),
         .vec2f => try out.appendSlice(allocator, "TsfgVec2f"),
@@ -23,13 +23,13 @@ fn appendCFieldBaseType(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.All
     }
 }
 
-fn appendCArrayDims(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, tr: TypeRef) !void {
+fn appendCArrayDims(out: *std.ArrayList(u8), allocator: std.mem.Allocator, tr: TypeRef) !void {
     if (tr.ty != .fixed_array) return;
     try out.print(allocator, "[{d}]", .{tr.array_len});
     try appendCArrayDims(out, allocator, tr.elem.?.*);
 }
 
-fn emitCStaticAssertSizeAlign(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, name: []const u8, size: usize, alignment: usize, payload_offset: ?usize) !void {
+fn emitCStaticAssertSizeAlign(out: *std.ArrayList(u8), allocator: std.mem.Allocator, name: []const u8, size: usize, alignment: usize, payload_offset: ?usize) !void {
     try out.appendSlice(allocator, "#if defined(__cplusplus)\n");
     try out.print(allocator, "static_assert(sizeof({s}) == {d}u, \"{s} size mismatch\");\n", .{ name, size, name });
     try out.print(allocator, "static_assert(alignof({s}) == {d}u, \"{s} align mismatch\");\n", .{ name, alignment, name });
@@ -59,7 +59,7 @@ fn specHasHandle(spec: *const ParsedSpec) bool {
 }
 
 fn emitCTypesTopo(
-    out: *std.ArrayListUnmanaged(u8),
+    out: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
     spec: *const ParsedSpec,
     pascal_pfx: []const u8,
@@ -71,7 +71,7 @@ fn emitCTypesTopo(
     @memset(states, 0);
 
     const Ctx = struct {
-        out: *std.ArrayListUnmanaged(u8),
+        out: *std.ArrayList(u8),
         allocator: std.mem.Allocator,
         spec: *const ParsedSpec,
         pascal_pfx: []const u8,
@@ -138,7 +138,7 @@ fn emitCTypesTopo(
     for (0..spec.tagged_unions.len) |ui| try ctx.visitUnion(ui);
 }
 
-fn emitCStruct(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, st: *const StructDecl, pascal_pfx: []const u8) !void {
+fn emitCStruct(out: *std.ArrayList(u8), allocator: std.mem.Allocator, st: *const StructDecl, pascal_pfx: []const u8) !void {
     try out.print(allocator, "typedef struct {s} {{\n", .{st.name});
     var emitted: usize = 0;
     for (st.fields) |fld| {
@@ -160,7 +160,7 @@ fn emitCStruct(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, s
     try out.append(allocator, '\n');
 }
 
-fn emitCTaggedUnion(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, u: *const TaggedUnionDecl) !void {
+fn emitCTaggedUnion(out: *std.ArrayList(u8), allocator: std.mem.Allocator, u: *const TaggedUnionDecl) !void {
     const tag_ty: []const u8 = if (u.tag_width_bytes == 1) "uint8_t" else "uint16_t";
     try out.print(allocator, "typedef enum {s}Tag {{\n", .{u.name});
     for (u.variants, 0..) |v, idx| {
@@ -200,7 +200,7 @@ pub fn generateCHeaderWithOptionsAlloc(
     input_label: []const u8,
     opts: CGenOpts,
 ) ![]u8 {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
     const pfx = try bg.appendPrefixVariants(allocator, opts.prefix);
@@ -322,7 +322,7 @@ pub fn generateCHeaderWithOptionsAlloc(
         .{ pfx.snake, pfx.pascal },
     );
     for (spec.functions) |f| {
-        var f_ident_buf: std.ArrayListUnmanaged(u8) = .empty;
+        var f_ident_buf: std.ArrayList(u8) = .empty;
         defer f_ident_buf.deinit(allocator);
         try bg.appendSanitizedIdent(&f_ident_buf, allocator, f.name);
         try out.print(
@@ -343,14 +343,14 @@ pub fn generateCHeaderWithOptionsAlloc(
 }
 
 fn emitCTrampoline(
-    out: *std.ArrayListUnmanaged(u8),
+    out: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
     spec: *const ParsedSpec,
     f: bg.FnDecl,
     snake: []const u8,
     pascal: []const u8,
 ) !void {
-    var f_ident_buf: std.ArrayListUnmanaged(u8) = .empty;
+    var f_ident_buf: std.ArrayList(u8) = .empty;
     defer f_ident_buf.deinit(allocator);
     try bg.appendSanitizedIdent(&f_ident_buf, allocator, f.name);
     const f_ident = f_ident_buf.items;
@@ -362,7 +362,7 @@ fn emitCTrampoline(
     );
 
     var has_scratch_param = false;
-    var heap_buf_names: std.ArrayListUnmanaged([]u8) = .empty;
+    var heap_buf_names: std.ArrayList([]u8) = .empty;
     defer {
         for (heap_buf_names.items) |bn| allocator.free(bn);
         heap_buf_names.deinit(allocator);
@@ -388,7 +388,7 @@ fn emitCTrampoline(
                 for (heap_buf_names.items) |bn| try out.print(allocator, "                    if ({s}) free({s});\n", .{ bn, bn });
                 try out.appendSlice(allocator, "                    if (out_val) *out_val = tsfg_val_undef();\n                    tsfg_rt_set_trap(eng, TSFG_TRAP_OOM);\n                    return TSFG_TRAP_OOM;\n                }\n");
                 try out.print(allocator, "                tsfg_rt_string_copy_utf8_lossy(s_obj, (uint8_t*)p{d}_hbuf, need);\n                p{d}.data = p{d}_hbuf; p{d}.len = (uint32_t)need;\n            }}\n        }}\n    }}\n", .{ idx, idx, idx, idx });
-                try heap_buf_names.append(allocator, try std.fmt.allocPrint(allocator, "p{d}_hbuf", .{idx}));
+                try heap_buf_names.append(allocator, try allocator.print("p{d}_hbuf", .{idx}));
             },
             .arr_u8 => {
                 try out.print(allocator, "    uint8_t p{d}_sbuf[4096];\n    uint8_t* p{d}_hbuf = NULL;\n    {s}ByteSlice p{d} = {{ NULL, 0u }};\n", .{ idx, idx, pascal, idx });
@@ -396,7 +396,7 @@ fn emitCTrampoline(
                 for (heap_buf_names.items) |bn| try out.print(allocator, "                        if ({s}) free({s});\n", .{ bn, bn });
                 try out.appendSlice(allocator, "                        if (out_val) *out_val = tsfg_val_undef();\n                        tsfg_rt_set_trap(eng, TSFG_TRAP_OOM);\n                        return TSFG_TRAP_OOM;\n                    }\n");
                 try out.print(allocator, "                    tsfg_rt_array_copy_u8(arr_obj, p{d}_hbuf, total);\n                    p{d}.data = p{d}_hbuf; p{d}.len = (uint32_t)total;\n                }}\n            }}\n        }}\n    }}\n", .{ idx, idx, idx, idx });
-                try heap_buf_names.append(allocator, try std.fmt.allocPrint(allocator, "p{d}_hbuf", .{idx}));
+                try heap_buf_names.append(allocator, try allocator.print("p{d}_hbuf", .{idx}));
             },
             .scratch_span_u8, .read_scratch_span_u8 => {
                 has_scratch_param = true;
@@ -432,7 +432,7 @@ fn emitCTrampoline(
                         try out.print(allocator, ".data = p{d}_f{d}_hbuf;\n                    p{d}.", .{ idx, fi, idx });
                         try bg.appendSanitizedIdent(out, allocator, fld.name);
                         try out.appendSlice(allocator, ".len = (uint32_t)need;\n                }\n            }\n");
-                        try heap_buf_names.append(allocator, try std.fmt.allocPrint(allocator, "p{d}_f{d}_hbuf", .{ idx, fi }));
+                        try heap_buf_names.append(allocator, try allocator.print("p{d}_f{d}_hbuf", .{ idx, fi }));
                     } else if (fld.ty.isFlatFieldType()) {
                         try out.print(allocator, "            {{\n                TsfgVal fv = tsfg_val_undef();\n                fv.tag = (uint16_t)tsfg_rt_obj_get_scalar(p{d}_obj, {d}u);\n                fv.payload = tsfg_rt_obj_get_scalar(p{d}_obj, {d}u);\n                p{d}.", .{ idx, 1 + 2 * slot, idx, 1 + 2 * slot + 1, idx });
                         try bg.appendSanitizedIdent(out, allocator, fld.name);
@@ -489,7 +489,7 @@ fn emitCTrampoline(
 }
 
 fn emitCExports(
-    out: *std.ArrayListUnmanaged(u8),
+    out: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
     spec: *const ParsedSpec,
     snake: []const u8,
@@ -497,7 +497,7 @@ fn emitCExports(
     upper: []const u8,
     exports_prefix: ?[]const u8,
 ) !void {
-    var filtered: std.ArrayListUnmanaged(bg.FnDecl) = .empty;
+    var filtered: std.ArrayList(bg.FnDecl) = .empty;
     defer filtered.deinit(allocator);
     for (spec.exports) |ex| {
         if (bg.matchesExportFilter(ex.name, exports_prefix)) try filtered.append(allocator, ex);
@@ -529,7 +529,7 @@ fn emitCExports(
     try out.appendSlice(allocator, "    return 0;\n}\n\n");
 
     for (filtered.items) |ex| {
-        var ex_ident_buf: std.ArrayListUnmanaged(u8) = .empty;
+        var ex_ident_buf: std.ArrayList(u8) = .empty;
         defer ex_ident_buf.deinit(allocator);
         try bg.appendSanitizedIdent(&ex_ident_buf, allocator, ex.name);
         const ex_ident = ex_ident_buf.items;
@@ -584,7 +584,7 @@ fn emitCExports(
                 try out.appendSlice(allocator, "    tsfg_rt_clear_trap_if_idle(tsfg__exp->eng);\n    bool tsfg__alloc_err = false;\n    TsfgAotShadowFrame tsfg__sf;\n    tsfg__sf.code_id = 0u;\n    tsfg__sf.pc_offset = 0u;\n    tsfg__sf.reserved = 0u;\n    tsfg__sf.frame_mem = (uint8_t*)tsfg__args;\n    tsfg__sf.frame_len = sizeof(tsfg__args);\n    tsfg__sf.prev = NULL;\n    tsfg_rt_push_shadow_frame(tsfg__exp->eng, &tsfg__sf);\n");
             }
             for (ex.params, 0..) |p, idx| {
-                var pname_buf: std.ArrayListUnmanaged(u8) = .empty;
+                var pname_buf: std.ArrayList(u8) = .empty;
                 defer pname_buf.deinit(allocator);
                 try bg.appendSanitizedIdent(&pname_buf, allocator, p.name);
                 const pname = pname_buf.items;
@@ -595,10 +595,10 @@ fn emitCExports(
                         try out.print(allocator, "    if ({s} != NULL) {{\n        void* tsfg__obj = tsfg_rt_alloc_obj(tsfg__exp->eng, 1ULL, {d}u, {d}u);\n        if (!tsfg__obj) tsfg__alloc_err = true;\n        tsfg__args[{d}] = tsfg_val_ref(tsfg__obj);\n        if (tsfg__obj != NULL) {{\n", .{ pname, 1 + 2 * st.fields.len, st.fields.len, idx });
                         for (st.fields) |fld| {
                             const slot = fld.slot_index;
-                            var fname_buf: std.ArrayListUnmanaged(u8) = .empty;
+                            var fname_buf: std.ArrayList(u8) = .empty;
                             defer fname_buf.deinit(allocator);
                             try bg.appendSanitizedIdent(&fname_buf, allocator, fld.name);
-                            const fexpr = try std.fmt.allocPrint(allocator, "{s}->{s}", .{ pname, fname_buf.items });
+                            const fexpr = try allocator.print("{s}->{s}", .{ pname, fname_buf.items });
                             defer allocator.free(fexpr);
                             if (fld.ty == .string) {
                                 try out.print(allocator, "            {{\n                void* tsfg__sobj = tsfg_rt_alloc_string_utf8(\n                    tsfg__exp->eng, (const uint8_t*)({s}.data ? {s}.data : \"\"), {s}.len);\n                if (!tsfg__sobj) tsfg__alloc_err = true;\n                tsfg__obj = tsfg_val_as_ptr(tsfg__args[{d}]);\n                tsfg_rt_obj_set_scalar(tsfg__obj, {d}u, (uint64_t)(tsfg__sobj ? TSFG_TAG_STRING : TSFG_TAG_NULL));\n                tsfg_rt_obj_set_scalar(tsfg__obj, {d}u, (uint64_t)(uintptr_t)tsfg__sobj);\n                tsfg_rt_obj_set_ref(tsfg__exp->eng, tsfg__obj, {d}u, tsfg__sobj);\n            }}\n", .{ fexpr, fexpr, fexpr, idx, 1 + 2 * slot, 1 + 2 * slot + 1, slot });
@@ -697,7 +697,7 @@ test "bindgen-c emits fixed C arrays, tagged union payload, and _Static_assert s
     try std.testing.expect(std.mem.indexOf(u8, c_hdr, "_Static_assert(offsetof(Shape, payload) == 4u, \"Shape payload offset mismatch\");") != null);
 
     // >256 variants widen discriminant tag from uint8_t to uint16_t
-    var big_src: std.ArrayListUnmanaged(u8) = .empty;
+    var big_src: std.ArrayList(u8) = .empty;
     defer big_src.deinit(alloc);
     for (0..257) |i| {
         try big_src.print(alloc, "@value class V{d} {{ x: u32; }}\n", .{i});

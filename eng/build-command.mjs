@@ -53,7 +53,7 @@ export async function runBuildCommand(arguments_, command, sourceTarget, runtime
               [[product, "."], [runtime.closurePath, ".toolchain"], [stage, ".build"],
                 // Zig's temporary object directory is random. Map only this
                 // observed VM Module/ObjFile reference before deriving its GUID.
-                [/^(\s+(?:- Module|ObjFile):\s+')\.build\\zig-local\\tmp\\[0-9a-f]{16}\\tsfg-vm_zcu\.obj'$/gm,
+                [/^(\s+(?:- Module|ObjFile):\s+')\.build\\zig-local\\tmp\\[0-9a-f]{1,16}\\tsfg-vm_zcu\.obj'$/gm,
                   "$1.build/tsfg-vm_zcu.obj'"]], stage, environment);
             await writeFile(executable, await normalizeWindowsExecutable(executable, guid,
               Number.parseInt(identity.buildIdentity.source_date_epoch, 10)));

@@ -497,8 +497,8 @@ pub const VmRegFile = struct {
     scalars: []align(16) u64,
     tags: []ValTag,
     sp: usize = 0,
-    frames: std.ArrayListUnmanaged(ActiveRegFrame) = .empty,
-    inline_masks: std.ArrayListUnmanaged(RefBitSet) = .empty,
+    frames: std.ArrayList(ActiveRegFrame) = .empty,
+    inline_masks: std.ArrayList(RefBitSet) = .empty,
     gc_stats: GcScanStats = .{},
 
     pub fn init(allocator: std.mem.Allocator, capacity: usize) !VmRegFile {
@@ -508,7 +508,7 @@ pub const VmRegFile = struct {
         const tg = try allocator.alloc(ValTag, aligned_cap);
         errdefer allocator.free(tg);
 
-        var frames: std.ArrayListUnmanaged(ActiveRegFrame) = .empty;
+        var frames: std.ArrayList(ActiveRegFrame) = .empty;
         errdefer frames.deinit(allocator);
         try frames.ensureTotalCapacity(allocator, 128);
 

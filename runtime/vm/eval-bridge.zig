@@ -22,7 +22,7 @@ pub fn eval_bytecode_with_inits(
     arguments: []const TypedVal,
     capabilities: *rt_mod.CapabilityTable,
     limits: RequestLimits,
-    out_str_utf8: ?*std.ArrayListUnmanaged(u8),
+    out_str_utf8: ?*std.ArrayList(u8),
 ) ExecutionOutcome {
     const fn_idx = mod.findFunctionIndex(function_id) orelse {
         return .{ .status = .invalid_request, .code = "r05-request-function", .fuel_remaining = limits.semantic_fuel };
@@ -96,7 +96,7 @@ pub fn eval_bytecode_with_init(
     arguments: []const TypedVal,
     capabilities: *rt_mod.CapabilityTable,
     limits: RequestLimits,
-    out_str_utf8: ?*std.ArrayListUnmanaged(u8),
+    out_str_utf8: ?*std.ArrayList(u8),
 ) ExecutionOutcome {
     if (init_function_id) |id| {
         const ids = [_][32]u8{id};

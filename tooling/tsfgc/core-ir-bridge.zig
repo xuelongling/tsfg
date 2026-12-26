@@ -333,13 +333,13 @@ pub const CoreIrBridge = struct {
         const ticks: u64 = @bitCast(rt.platform.monotonicTicks());
 
         if ((req.emit_flags & EmitFlags.BYTECODE) != 0) {
-            const meta_path = try std.fmt.allocPrint(self.allocator, "{s}/tmeta_{d}_{x}.json", .{ temp_base, pid, ticks });
+            const meta_path = try self.allocator.print("{s}/tmeta_{d}_{x}.json", .{ temp_base, pid, ticks });
             defer self.allocator.free(meta_path);
             defer std.Io.Dir.cwd().deleteFile(self.io, meta_path) catch {};
 
-            var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+            var argv: std.ArrayList([]const u8) = .empty;
             defer argv.deinit(self.allocator);
-            var owned_args: std.ArrayListUnmanaged([]u8) = .empty;
+            var owned_args: std.ArrayList([]u8) = .empty;
             defer {
                 for (owned_args.items) |s| self.allocator.free(s);
                 owned_args.deinit(self.allocator);
@@ -347,29 +347,29 @@ pub const CoreIrBridge = struct {
 
             try argv.appendSlice(self.allocator, &.{ exe_path, "--tsfg-unified-v1", "--emit=bytecode" });
             if (is_bin) try argv.append(self.allocator, "--hir-format=bin");
-            const ver_arg = try std.fmt.allocPrint(self.allocator, "--bytecode-version={d}", .{req.bytecode_version});
+            const ver_arg = try self.allocator.print("--bytecode-version={d}", .{req.bytecode_version});
             try owned_args.append(self.allocator, ver_arg);
             try argv.append(self.allocator, ver_arg);
-            const meta_arg = try std.fmt.allocPrint(self.allocator, "--out-meta={s}", .{meta_path});
+            const meta_arg = try self.allocator.print("--out-meta={s}", .{meta_path});
             try owned_args.append(self.allocator, meta_arg);
             try argv.append(self.allocator, meta_arg);
             if (req.code_version > 0) {
-                const cv_arg = try std.fmt.allocPrint(self.allocator, "--code-version={d}", .{req.code_version});
+                const cv_arg = try self.allocator.print("--code-version={d}", .{req.code_version});
                 try owned_args.append(self.allocator, cv_arg);
                 try argv.append(self.allocator, cv_arg);
             }
             if (req.module_id) |m| {
-                const m_arg = try std.fmt.allocPrint(self.allocator, "--module-id={s}", .{m});
+                const m_arg = try self.allocator.print("--module-id={s}", .{m});
                 try owned_args.append(self.allocator, m_arg);
                 try argv.append(self.allocator, m_arg);
             }
             if (req.abi_hash) |ah| {
-                const a_arg = try std.fmt.allocPrint(self.allocator, "--abi-hash={s}", .{ah});
+                const a_arg = try self.allocator.print("--abi-hash={s}", .{ah});
                 try owned_args.append(self.allocator, a_arg);
                 try argv.append(self.allocator, a_arg);
             }
             if (req.static_schema_hash) |sh| {
-                const s_arg = try std.fmt.allocPrint(self.allocator, "--static-schema-hash={s}", .{sh});
+                const s_arg = try self.allocator.print("--static-schema-hash={s}", .{sh});
                 try owned_args.append(self.allocator, s_arg);
                 try argv.append(self.allocator, s_arg);
             }
@@ -391,16 +391,16 @@ pub const CoreIrBridge = struct {
         }
 
         if ((req.emit_flags & EmitFlags.AOT_OBJ) != 0) {
-            const obj_path = try std.fmt.allocPrint(self.allocator, "{s}/obj_{d}_{x}.obj", .{ temp_base, pid, ticks });
+            const obj_path = try self.allocator.print("{s}/obj_{d}_{x}.obj", .{ temp_base, pid, ticks });
             defer self.allocator.free(obj_path);
             defer std.Io.Dir.cwd().deleteFile(self.io, obj_path) catch {};
-            const meta_path = try std.fmt.allocPrint(self.allocator, "{s}/aotmeta_{d}_{x}.json", .{ temp_base, pid, ticks });
+            const meta_path = try self.allocator.print("{s}/aotmeta_{d}_{x}.json", .{ temp_base, pid, ticks });
             defer self.allocator.free(meta_path);
             defer std.Io.Dir.cwd().deleteFile(self.io, meta_path) catch {};
 
-            var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+            var argv: std.ArrayList([]const u8) = .empty;
             defer argv.deinit(self.allocator);
-            var owned_args: std.ArrayListUnmanaged([]u8) = .empty;
+            var owned_args: std.ArrayList([]u8) = .empty;
             defer {
                 for (owned_args.items) |s| self.allocator.free(s);
                 owned_args.deinit(self.allocator);
@@ -423,21 +423,21 @@ pub const CoreIrBridge = struct {
             if ((req.emit_flags & EmitFlags.WASM_ATOMICS) != 0) try argv.append(self.allocator, "--wasm-atomics");
             if ((req.emit_flags & EmitFlags.STATIC_MODULE) != 0) {
                 const slug = req.entry_export_name orelse req.module_id orelse "module";
-                const sm_arg = try std.fmt.allocPrint(self.allocator, "--static-module={s}", .{slug});
+                const sm_arg = try self.allocator.print("--static-module={s}", .{slug});
                 try owned_args.append(self.allocator, sm_arg);
                 try argv.append(self.allocator, sm_arg);
             }
-            const t_arg = try std.fmt.allocPrint(self.allocator, "--target={s}", .{req.target_triple});
+            const t_arg = try self.allocator.print("--target={s}", .{req.target_triple});
             try owned_args.append(self.allocator, t_arg);
             try argv.append(self.allocator, t_arg);
-            const o_arg = try std.fmt.allocPrint(self.allocator, "--out={s}", .{obj_path});
+            const o_arg = try self.allocator.print("--out={s}", .{obj_path});
             try owned_args.append(self.allocator, o_arg);
             try argv.append(self.allocator, o_arg);
-            const m_arg = try std.fmt.allocPrint(self.allocator, "--out-meta={s}", .{meta_path});
+            const m_arg = try self.allocator.print("--out-meta={s}", .{meta_path});
             try owned_args.append(self.allocator, m_arg);
             try argv.append(self.allocator, m_arg);
             if (req.emit_only_fn_ids) |only| {
-                const only_arg = try std.fmt.allocPrint(self.allocator, "--emit-only-fn-ids={s}", .{only});
+                const only_arg = try self.allocator.print("--emit-only-fn-ids={s}", .{only});
                 try owned_args.append(self.allocator, only_arg);
                 try argv.append(self.allocator, only_arg);
             }
@@ -456,9 +456,9 @@ pub const CoreIrBridge = struct {
         }
 
         if ((req.emit_flags & EmitFlags.SPIRV) != 0) {
-            var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+            var argv: std.ArrayList([]const u8) = .empty;
             defer argv.deinit(self.allocator);
-            var owned_args: std.ArrayListUnmanaged([]u8) = .empty;
+            var owned_args: std.ArrayList([]u8) = .empty;
             defer {
                 for (owned_args.items) |s| self.allocator.free(s);
                 owned_args.deinit(self.allocator);
@@ -466,7 +466,7 @@ pub const CoreIrBridge = struct {
             try argv.appendSlice(self.allocator, &.{ exe_path, "--tsfg-unified-v1", "--emit=spirv" });
             if (is_bin) try argv.append(self.allocator, "--hir-format=bin");
             if (req.entry_export_name) |kn| {
-                const k_arg = try std.fmt.allocPrint(self.allocator, "--kernel={s}", .{kn});
+                const k_arg = try self.allocator.print("--kernel={s}", .{kn});
                 try owned_args.append(self.allocator, k_arg);
                 try argv.append(self.allocator, k_arg);
             }

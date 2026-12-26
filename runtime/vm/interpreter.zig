@@ -78,9 +78,9 @@ pub const VmInstance = struct {
     call_stack_len: usize = 0,
     base_call_stack_len: usize = 0,
     cur_frame_pushed: bool = false,
-    call_stack: [64]u32 = [_]u32{0} ** 64,
-    call_stack_pcs: [64]u32 = [_]u32{0} ** 64,
-    call_stack_mods: [64]?*const bc.VerifiedModule = [_]?*const bc.VerifiedModule{null} ** 64,
+    call_stack: [64]u32 = @splat(0),
+    call_stack_pcs: [64]u32 = @splat(0),
+    call_stack_mods: [64]?*const bc.VerifiedModule = @splat(null),
     alloc_counter: u32 = 0,
 
     // 3-plane SoA contiguous register file (scalars / refs / tags) + active frame GC metadata
@@ -90,18 +90,18 @@ pub const VmInstance = struct {
     call_frames: call_frames_mod.CallFrameStack = .{},
 
     // Frame-scoped active Span/ReadSpan borrow stack (auto-released on return, throw, and trap!)
-    active_borrows: std.ArrayListUnmanaged(?*gc_mod.GcObject) = .empty,
+    active_borrows: std.ArrayList(?*gc_mod.GcObject) = .empty,
 
     // Frame-scoped active ByteReader/ByteWriter cursor stack (auto-released on return, throw, and trap!)
-    active_byte_views: std.ArrayListUnmanaged(rt_mod.TsfgVal) = .empty,
+    active_byte_views: std.ArrayList(rt_mod.TsfgVal) = .empty,
 
     // Registered ECS chunk contexts for v3 `ecs_col_get` / `ecs_col_set`
-    ecs_chunks: std.ArrayListUnmanaged(*const EcsChunkContext) = .empty,
+    ecs_chunks: std.ArrayList(*const EcsChunkContext) = .empty,
 
     // Validity-bound Field & Method Inline Caches
-    scratch_cache: [32]ScratchCacheEntry = [_]ScratchCacheEntry{.{}} ** 32,
-    field_caches: [64]FieldInlineCache = [_]FieldInlineCache{.{}} ** 64,
-    method_caches: [64]MethodInlineCache = [_]MethodInlineCache{.{}} ** 64,
+    scratch_cache: [32]ScratchCacheEntry = @splat(.{}),
+    field_caches: [64]FieldInlineCache = @splat(.{}),
+    method_caches: [64]MethodInlineCache = @splat(.{}),
     code_version_epoch: u64 = 1,
 
     globals: []TypedVal,
@@ -119,9 +119,9 @@ pub const VmInstance = struct {
 
     // Existing hot-reload table (preserved for tsfg-runtime-cli compatibility until M4 merge)
     hot_slots: []HotPatchSlot = &.{},
-    owned_patch_mods: std.ArrayListUnmanaged(OwnedPatchMod) = .empty,
-    owned_native_patches: std.ArrayListUnmanaged(OwnedNativePatch) = .empty,
-    migrated_prev_mods: std.ArrayListUnmanaged(*const bc.VerifiedModule) = .empty,
+    owned_patch_mods: std.ArrayList(OwnedPatchMod) = .empty,
+    owned_native_patches: std.ArrayList(OwnedNativePatch) = .empty,
+    migrated_prev_mods: std.ArrayList(*const bc.VerifiedModule) = .empty,
     total_hot_patches: u64 = 0,
     total_hot_rejections: u64 = 0,
     total_hot_rollbacks: u64 = 0,
@@ -381,7 +381,7 @@ pub const VmInstance = struct {
         function_id: [32]u8,
         arguments: []const TypedVal,
         limits: RequestLimits,
-        out_str_utf8: ?*std.ArrayListUnmanaged(u8),
+        out_str_utf8: ?*std.ArrayList(u8),
     ) ExecutionOutcome {
         return debug_exec.callFunction(self, function_id, arguments, limits, out_str_utf8);
     }
@@ -391,7 +391,7 @@ pub const VmInstance = struct {
         function_id: [32]u8,
         arguments: []const TypedVal,
         limits: RequestLimits,
-        out_str_utf8: ?*std.ArrayListUnmanaged(u8),
+        out_str_utf8: ?*std.ArrayList(u8),
     ) ExecutionOutcome {
         return debug_exec.callFunctionReentrant(self, function_id, arguments, limits, out_str_utf8);
     }
@@ -402,7 +402,7 @@ pub const VmInstance = struct {
         target_fn_idx: u32,
         arguments: []const TypedVal,
         limits: RequestLimits,
-        out_str_utf8: ?*std.ArrayListUnmanaged(u8),
+        out_str_utf8: ?*std.ArrayList(u8),
     ) ExecutionOutcome {
         return debug_exec.callFunctionInModuleReentrant(self, target_mod, target_fn_idx, arguments, limits, out_str_utf8);
     }

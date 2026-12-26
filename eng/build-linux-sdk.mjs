@@ -193,7 +193,7 @@ Self-contained lightweight ${profile.label} (\`${profile.targetName}\`, baseline
 - \`bin/\` — \`tsfgc\`, \`tsfg-frontend\`, \`libtsfg_core_ir.so\`, \`tsfg-runtime\`, \`tsfg-vm\`
 - \`lib/\` — \`libtsfg_runtime.a\`, \`libtsfg_runtime.so\`, \`lib/pkgconfig/tsfg.pc\`
 - \`cmake/\` — \`tsfgConfig.cmake\`, \`tsfgConfigVersion.cmake\`
-- \`zig/\` — \`tsfg_sdk.zig\` Zig 0.16 integration helper
+- \`zig/\` — \`tsfg_sdk.zig\` Zig 0.17.1 integration helper
 - \`include/\` — \`tsfg_runtime.h\` public C/C++ host & AOT ABI header, \`tsfg_val_helpers.h\` C99/C++ TsfgVal & ScopedShadowFrame helpers, \`tsfg_core_ir.h\` compiler toolchain embedding ABI header
 - \`stdlib/\` — \`tsfg-prelude.d.ts\` built-in language type & marker declarations
 - \`tooling/vscode-tsfg/\` — VS Code extension (native \`tsfgc lsp\` / \`tsfgc dap\` over stdio)
@@ -597,7 +597,7 @@ export async function ensureLinuxRuntimeArtifacts(opts = {}) {
     if (opts.forceRebuild || isRuntimeArtifactStale(runtimeLib)) {
       const r = spawnSync(
         zigExe,
-        ['build-lib', 'tsfg-runtime.zig', '-target', profile.zigTarget, ...cpuArgs, '-O', 'ReleaseSafe', '-fPIC', '-fno-lto', '-lc', `-femit-bin=${runtimeLib}`],
+        ['build-lib', 'tsfg-runtime.zig', '-target', profile.zigTarget, ...cpuArgs, '-O', 'safe', '-fPIC', '-fno-lto', '-lc', `-femit-bin=${runtimeLib}`],
         { cwd: runtimeDir, windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: zigEnv },
       );
       if (r.status !== 0) throw new Error(`linux-sdk (${profile.arch}): build libtsfg_runtime.a failed:\n${r.stderr.toString('utf8')}`);
@@ -605,7 +605,7 @@ export async function ensureLinuxRuntimeArtifacts(opts = {}) {
     if (opts.forceRebuild || isRuntimeArtifactStale(runtimeSo)) {
       const r = spawnSync(
         zigExe,
-        ['build-lib', 'tsfg-runtime.zig', '-dynamic', '-target', profile.zigTarget, ...cpuArgs, '-O', 'ReleaseSafe', '-fPIC', '-fno-lto', '-lc', `-femit-bin=${runtimeSo}`],
+        ['build-lib', 'tsfg-runtime.zig', '-dynamic', '-target', profile.zigTarget, ...cpuArgs, '-O', 'safe', '-fPIC', '-fno-lto', '-lc', `-femit-bin=${runtimeSo}`],
         { cwd: runtimeDir, windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: zigEnv },
       );
       if (r.status !== 0) throw new Error(`linux-sdk (${profile.arch}): build libtsfg_runtime.so failed:\n${r.stderr.toString('utf8')}`);
@@ -613,7 +613,7 @@ export async function ensureLinuxRuntimeArtifacts(opts = {}) {
     if (opts.forceRebuild || isRuntimeArtifactStale(vmExe)) {
       const r = spawnSync(
         zigExe,
-        ['build-exe', 'tsfg-vm-cli.zig', '-target', profile.zigTarget, ...cpuArgs, '-O', 'ReleaseSafe', '-fno-lto', '-lc', `-femit-bin=${vmExe}`],
+        ['build-exe', 'tsfg-vm-cli.zig', '-target', profile.zigTarget, ...cpuArgs, '-O', 'safe', '-fno-lto', '-lc', `-femit-bin=${vmExe}`],
         { cwd: runtimeDir, windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: zigEnv },
       );
       if (r.status !== 0) throw new Error(`linux-sdk (${profile.arch}): build tsfg-vm failed:\n${r.stderr.toString('utf8')}`);
@@ -621,7 +621,7 @@ export async function ensureLinuxRuntimeArtifacts(opts = {}) {
     if (opts.forceRebuild || isRuntimeArtifactStale(runtimeExe)) {
       const r = spawnSync(
         zigExe,
-        ['build-exe', 'tsfg-runtime-cli.zig', '-target', profile.zigTarget, ...cpuArgs, '-O', 'ReleaseSafe', '-fno-lto', '-lc', `-femit-bin=${runtimeExe}`],
+        ['build-exe', 'tsfg-runtime-cli.zig', '-target', profile.zigTarget, ...cpuArgs, '-O', 'safe', '-fno-lto', '-lc', `-femit-bin=${runtimeExe}`],
         { cwd: runtimeDir, windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: zigEnv },
       );
       if (r.status !== 0) throw new Error(`linux-sdk (${profile.arch}): build tsfg-runtime failed:\n${r.stderr.toString('utf8')}`);

@@ -9,7 +9,7 @@ pub fn buildTweakRpcLineAlloc(allocator: std.mem.Allocator, rpc_id: u64, raw_pac
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw_packet_json, .{}) catch return error.InvalidTweakJson;
     defer parsed.deinit();
 
-    var params: std.ArrayListUnmanaged(u8) = .empty;
+    var params: std.ArrayList(u8) = .empty;
     defer params.deinit(allocator);
 
     switch (parsed.value) {
@@ -42,15 +42,14 @@ pub fn buildTweakRpcLineAlloc(allocator: std.mem.Allocator, rpc_id: u64, raw_pac
         else => return error.InvalidTweakPacket,
     }
 
-    return std.fmt.allocPrint(
-        allocator,
+    return allocator.print(
         "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"tweak_components\",\"params\":{s}}}",
         .{ rpc_id, params.items },
     );
 }
 
 pub fn buildLoadTmetaRpcLineAlloc(allocator: std.mem.Allocator, rpc_id: u64, tmeta_path: []const u8) ![]u8 {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.print(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"ecs_load_tmeta\",\"params\":{{\"tmetaPath\":", .{rpc_id});
     try ju.appendJsonString(&out, allocator, tmeta_path);
@@ -66,10 +65,10 @@ pub fn formatTweakEventLineAlloc(allocator: std.mem.Allocator, rpc_resp_line: []
     if (trimmed.len >= 2 and trimmed[0] == '{' and trimmed[trimmed.len - 1] == '}') {
         const inner = std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t\r\n");
         if (inner.len > 0) {
-            return std.fmt.allocPrint(allocator, "{{\"event\":\"tmeta-tweak\",{s}}}\n", .{inner});
+            return allocator.print("{{\"event\":\"tmeta-tweak\",{s}}}\n", .{inner});
         }
     }
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, "{\"event\":\"tmeta-tweak\",\"ok\":false,\"raw\":");
     try ju.appendJsonString(&out, allocator, trimmed);

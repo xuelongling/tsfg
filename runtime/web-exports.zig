@@ -416,7 +416,7 @@ pub export fn tsfg_web_reclaim_epoch(eng_handle: ?*anyopaque) callconv(.c) u32 {
     total +|= pool_slots;
 
     // Drain this engine's retired VM bytecode pairs ONLY when no active frames remain (`inst.depth == 0`).
-    var to_destroy: std.ArrayListUnmanaged(c_eng.RetiredBytecodePair) = .empty;
+    var to_destroy: std.ArrayList(c_eng.RetiredBytecodePair) = .empty;
     defer to_destroy.deinit(eng.allocator);
     {
         eng.hot.publish_lock.lock();
@@ -483,10 +483,10 @@ const WEB_ECS_CHUNK_CAP: usize = 64;
 
 const WebEcsChunk = struct {
     row_count: u32 = 0,
-    pos_x: [WEB_ECS_CHUNK_CAP]f32 align(16) = [_]f32{0.0} ** WEB_ECS_CHUNK_CAP,
-    pos_y: [WEB_ECS_CHUNK_CAP]f32 align(16) = [_]f32{0.0} ** WEB_ECS_CHUNK_CAP,
-    vel_x: [WEB_ECS_CHUNK_CAP]f32 align(16) = [_]f32{0.0} ** WEB_ECS_CHUNK_CAP,
-    vel_y: [WEB_ECS_CHUNK_CAP]f32 align(16) = [_]f32{0.0} ** WEB_ECS_CHUNK_CAP,
+    pos_x: [WEB_ECS_CHUNK_CAP]f32 align(16) = @splat(0.0),
+    pos_y: [WEB_ECS_CHUNK_CAP]f32 align(16) = @splat(0.0),
+    vel_x: [WEB_ECS_CHUNK_CAP]f32 align(16) = @splat(0.0),
+    vel_y: [WEB_ECS_CHUNK_CAP]f32 align(16) = @splat(0.0),
 };
 
 const WebEcsWaveCtx = struct {
@@ -779,8 +779,8 @@ test "web-exports deterministic SIMD128 ECS wave produces bit-identical SHA-256 
     const eng = TsfgEngine.create(std.testing.allocator, 4 * 1024 * 1024, 65536, 1, c_eng.DEFAULT_INITIAL_SCHEMA) catch unreachable;
     defer eng.destroy();
 
-    var hash_a: [32]u8 = [_]u8{0} ** 32;
-    var hash_b: [32]u8 = [_]u8{0} ** 32;
+    var hash_a: [32]u8 = @splat(0);
+    var hash_b: [32]u8 = @splat(0);
     try std.testing.expectEqual(@as(i32, 0), tsfg_web_ecs_run_wave(eng, 1000, 10, &hash_a));
     try std.testing.expectEqual(@as(i32, 0), tsfg_web_ecs_run_wave(eng, 1000, 10, &hash_b));
     try std.testing.expectEqualSlices(u8, &hash_a, &hash_b);
@@ -815,12 +815,12 @@ test "web-exports patch_bytecode keeps stable ID across repeated patches, isolat
 
     const makeMod = struct {
         fn build(a: std.mem.Allocator, ret_val: i32) ![]u8 {
-            var fid: [32]u8 = [_]u8{0} ** 32;
+            var fid: [32]u8 = @splat(0);
             fid[0] = 1;
             return bytecode.encodeModule(a, .{
-                .module_id = [_]u8{1} ** 32,
-                .abi_hash = [_]u8{2} ** 32,
-                .static_schema_hash = [_]u8{3} ** 32,
+                .module_id = @as([32]u8, @splat(1)),
+                .abi_hash = @as([32]u8, @splat(2)),
+                .static_schema_hash = @as([32]u8, @splat(3)),
                 .functions = &.{.{
                     .function_id = fid,
                     .param_count = 0,

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Cross-Platform Runtime Static Library Matrix Builder (P2 1.2):
-//   Cross-compiles self-contained `libtsfg_runtime.a` via Zig 0.16 (`runtime/build.zig -Dlib-only=true`)
+//   Cross-compiles self-contained `libtsfg_runtime.a` via Zig 0.17.1 (`runtime/build.zig -Dlib-only=true`)
 //   for `linux-x64`, `linux-arm64`, `macos-arm64`, `android-arm64`, `ios-arm64`, `ohos-arm64`,
 //   `wasm32-web-single`, and `wasm32-web-shared`,
 //   verifies every archive header (`!<arch>\n` with ELF64 / Mach-O / Wasm32 object members),

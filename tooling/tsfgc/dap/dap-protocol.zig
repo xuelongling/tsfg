@@ -6,7 +6,7 @@ const ju = @import("../json-util.zig");
 pub const MAX_DAP_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
 pub fn encodeDapFrameAlloc(allocator: std.mem.Allocator, body_json: []const u8) ![]u8 {
-    return std.fmt.allocPrint(allocator, "Content-Length: {d}\r\n\r\n{s}", .{ body_json.len, body_json });
+    return allocator.print("Content-Length: {d}\r\n\r\n{s}", .{ body_json.len, body_json });
 }
 
 pub fn writeDapFrame(io: std.Io, file: std.Io.File, body_json: []const u8) !void {
@@ -18,7 +18,7 @@ pub fn writeDapFrame(io: std.Io, file: std.Io.File, body_json: []const u8) !void
 
 /// Read one `Content-Length` framed DAP JSON body from `file`. Returns `null` on clean EOF.
 pub fn readDapFrameAlloc(allocator: std.mem.Allocator, io: std.Io, file: std.Io.File) !?[]u8 {
-    var hdr: std.ArrayListUnmanaged(u8) = .empty;
+    var hdr: std.ArrayList(u8) = .empty;
     defer hdr.deinit(allocator);
 
     var one: [1]u8 = undefined;
@@ -70,7 +70,7 @@ pub fn buildResponseAlloc(
     body_json: []const u8,
     err_message: ?[]const u8,
 ) ![]u8 {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.print(allocator, "{{\"seq\":{d},\"type\":\"response\",\"request_seq\":{d},\"success\":{s},\"command\":", .{
         seq,
@@ -94,7 +94,7 @@ pub fn buildEventAlloc(
     event_name: []const u8,
     body_json: []const u8,
 ) ![]u8 {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.print(allocator, "{{\"seq\":{d},\"type\":\"event\",\"event\":", .{seq});
     try ju.appendJsonString(&out, allocator, event_name);

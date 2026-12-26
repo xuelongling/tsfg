@@ -35,7 +35,7 @@ pub const TraceEvent = struct {
     detail_i64: i64 = 0,
 };
 
-fn appendJsonEscaped(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, s: []const u8) !void {
+fn appendJsonEscaped(out: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
     try out.append(allocator, '"');
     for (s) |ch| {
         switch (ch) {
@@ -74,7 +74,7 @@ pub const TraceRecorder = struct {
     origin_ticks: i64 = 0,
     max_events: usize = 4096,
     lock: SpinLock = .{},
-    events: std.ArrayListUnmanaged(TraceEvent) = .empty,
+    events: std.ArrayList(TraceEvent) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, enabled: bool) TraceRecorder {
         return .{
@@ -152,7 +152,7 @@ pub const TraceRecorder = struct {
     pub fn toChromeTraceJsonAlloc(self: *TraceRecorder, allocator: std.mem.Allocator) ![]u8 {
         self.lock.lock();
         defer self.lock.unlock();
-        var out: std.ArrayListUnmanaged(u8) = .empty;
+        var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
         try out.appendSlice(allocator, "{\"traceEvents\":[");
         for (self.events.items, 0..) |ev, i| {

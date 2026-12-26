@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Unified Zig 0.16 build graph for the tsfg zero-compiler-dependency runtime.
+// Unified Zig 0.17.1 build graph for the tsfg zero-compiler-dependency runtime.
 // Targets:
 //   - `tsfg_runtime` static library (`tsfg_runtime.lib` / `libtsfg_runtime.a`)
 //   - `tsfg_runtime` shared library (`tsfg_runtime.dll` + `tsfg_runtime.dll.lib` / `libtsfg_runtime.so`)
@@ -19,12 +19,12 @@ pub fn build(b: *std.Build) void {
         },
     });
     const release_opt = b.option(bool, "release", "optimize for end users");
-    const optimize: std.builtin.OptimizeMode = switch (b.release_mode) {
-        .fast => .ReleaseFast,
-        .safe => .ReleaseSafe,
-        .small => .ReleaseSmall,
-        .any => .ReleaseSafe,
-        .off => if (release_opt orelse false) .ReleaseSafe else .Debug,
+    const optimize: std.lang.Optimize = switch (b.graph.release_mode) {
+        .fast => .fast,
+        .safe => .safe,
+        .small => .small,
+        .any => .safe,
+        .off => if (release_opt orelse false) .safe else .debug,
     };
     const flat = b.option(
         bool,
@@ -43,7 +43,7 @@ pub fn build(b: *std.Build) void {
     const is_posix = !is_windows and !is_wasm;
     const wasm_has_atomics = is_wasm and std.Target.wasm.featureSetHas(target.result.cpu.features, .atomics);
     const link_libc: ?bool = if (is_posix) true else null;
-    const omit_fp: ?bool = if (optimize == .ReleaseFast) true else null;
+    const omit_fp: ?bool = if (optimize == .fast) true else null;
 
     // 1. Static runtime library (`tsfg_runtime.lib` / `libtsfg_runtime.a`)
     const static_mod = b.createModule(.{
@@ -323,7 +323,7 @@ pub fn build(b: *std.Build) void {
         const test_mod = b.createModule(.{
             .root_source_file = b.path(entry.path),
             .target = host_target,
-            .optimize = .Debug,
+            .optimize = .debug,
             .link_libc = if (host_is_posix) true else null,
         });
         const unit_tests = b.addTest(.{

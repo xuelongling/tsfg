@@ -50,7 +50,7 @@ pub const IncomingEdge = struct {
     rel_id: u32,
 };
 
-fn removeHandleOnce(list: *std.ArrayListUnmanaged(EntityHandle), h: EntityHandle) bool {
+fn removeHandleOnce(list: *std.ArrayList(EntityHandle), h: EntityHandle) bool {
     for (list.items, 0..) |cur, i| {
         if (cur.index == h.index and cur.generation == h.generation) {
             _ = list.orderedRemove(i);
@@ -71,11 +71,11 @@ fn containsHandle(list: []const EntityHandle, h: EntityHandle) bool {
 pub const RelationStore = struct {
     allocator: std.mem.Allocator,
     parent_by_child: std.AutoHashMapUnmanaged(u64, EntityHandle) = .empty,
-    children_by_parent: std.AutoHashMapUnmanaged(u64, std.ArrayListUnmanaged(EntityHandle)) = .empty,
+    children_by_parent: std.AutoHashMapUnmanaged(u64, std.ArrayList(EntityHandle)) = .empty,
     depth_by_entity: std.AutoHashMapUnmanaged(u64, u16) = .empty,
-    pairs_by_subject: std.AutoHashMapUnmanaged(u64, std.ArrayListUnmanaged(PairEdge)) = .empty,
-    incoming_by_target: std.AutoHashMapUnmanaged(u64, std.ArrayListUnmanaged(IncomingEdge)) = .empty,
-    subjects_by_pair: std.AutoHashMapUnmanaged(u64, std.ArrayListUnmanaged(EntityHandle)) = .empty,
+    pairs_by_subject: std.AutoHashMapUnmanaged(u64, std.ArrayList(PairEdge)) = .empty,
+    incoming_by_target: std.AutoHashMapUnmanaged(u64, std.ArrayList(IncomingEdge)) = .empty,
+    subjects_by_pair: std.AutoHashMapUnmanaged(u64, std.ArrayList(EntityHandle)) = .empty,
     relation_tags: std.StringHashMapUnmanaged(u32) = .empty,
     next_custom_rel_id: u32 = FIRST_CUSTOM_RELATION_ID,
 
@@ -143,7 +143,7 @@ pub const RelationStore = struct {
     }
 
     fn recomputeSubtreeDepth(self: *RelationStore, root: EntityHandle) EcsError!void {
-        var queue: std.ArrayListUnmanaged(EntityHandle) = .empty;
+        var queue: std.ArrayList(EntityHandle) = .empty;
         defer queue.deinit(self.allocator);
         queue.append(self.allocator, root) catch return error.OutOfMemory;
 
@@ -360,7 +360,7 @@ pub const RelationStore = struct {
         allocator: std.mem.Allocator,
         rel_id: u32,
         target: EntityHandle,
-        out: *std.ArrayListUnmanaged(EntityHandle),
+        out: *std.ArrayList(EntityHandle),
     ) EcsError!void {
         const list = self.subjects_by_pair.get(packPair(rel_id, target.index)) orelse return;
         for (list.items) |subj| {
@@ -466,7 +466,7 @@ pub const DepthBuckets = struct {
             return .{ .allocator = allocator, .buckets = &.{} };
         }
 
-        const lists = allocator.alloc(std.ArrayListUnmanaged(EntityHandle), max_depth + 1) catch return error.OutOfMemory;
+        const lists = allocator.alloc(std.ArrayList(EntityHandle), max_depth + 1) catch return error.OutOfMemory;
         for (lists) |*l| l.* = .empty;
         errdefer {
             for (lists) |*l| l.deinit(allocator);
@@ -563,7 +563,7 @@ pub fn despawnCascade(
     _ = try world.validateEntity(root);
 
     const NodeDepth = struct { handle: EntityHandle, depth: u16 };
-    var queue: std.ArrayListUnmanaged(NodeDepth) = .empty;
+    var queue: std.ArrayList(NodeDepth) = .empty;
     defer queue.deinit(world.allocator);
     var visited: std.AutoHashMapUnmanaged(u64, void) = .empty;
     defer visited.deinit(world.allocator);
@@ -702,7 +702,7 @@ test "PairKey packing, ChildOf cycle rejection, depth propagation, and cascading
     try std.testing.expect(rels.hasPair(observer, custom_rel, child_b));
     rels.removeAllForEntity(child_b);
     try std.testing.expect(!rels.hasPair(observer, custom_rel, child_b));
-    var subs: std.ArrayListUnmanaged(EntityHandle) = .empty;
+    var subs: std.ArrayList(EntityHandle) = .empty;
     defer subs.deinit(allocator);
     try rels.collectSubjects(allocator, custom_rel, child_b, &subs);
     try std.testing.expectEqual(@as(usize, 0), subs.items.len);

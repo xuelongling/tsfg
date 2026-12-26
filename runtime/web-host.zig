@@ -12,8 +12,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-pub const IS_WASM: bool = (builtin.cpu.arch == .wasm32);
-pub const IS_SHARED_WASM: bool = IS_WASM and std.Target.wasm.featureSetHas(builtin.cpu.features, .atomics);
+pub const IS_WASM: bool = (builtin.target.cpu.arch == .wasm32);
+pub const IS_SHARED_WASM: bool = IS_WASM and std.Target.wasm.featureSetHas(builtin.target.cpu.features, .atomics);
 
 pub const WEB_ABI_VERSION: u32 = 1;
 pub const THREADING_MODE_SINGLE: u32 = 1;
@@ -221,9 +221,9 @@ pub const SharedWasmSlabAllocator = struct {
     const big_size_class_count = std.math.log2(bigpage_count);
 
     mu: AllocSpinLock = .{},
-    next_addrs: [size_class_count]usize = [_]usize{0} ** size_class_count,
-    frees: [size_class_count]usize = [_]usize{0} ** size_class_count,
-    big_frees: [big_size_class_count]usize = [_]usize{0} ** big_size_class_count,
+    next_addrs: [size_class_count]usize = @splat(0),
+    frees: [size_class_count]usize = @splat(0),
+    big_frees: [big_size_class_count]usize = @splat(0),
 
     var global: SharedWasmSlabAllocator = .{};
 
@@ -417,7 +417,7 @@ pub fn wasmHostAllocator() std.mem.Allocator {
     return std.heap.page_allocator;
 }
 
-/// Drop-in replacement for `std.heap.DebugAllocator` (`c_gpa`) on `wasm32-freestanding`.
+/// Drop-in replacement for `std.heap.SafeAllocator` (`c_gpa`) on `wasm32-freestanding`.
 pub const WasmCAllocator = struct {
     pub fn allocator(self: *WasmCAllocator) std.mem.Allocator {
         _ = self;

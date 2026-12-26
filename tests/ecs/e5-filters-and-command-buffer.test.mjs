@@ -307,7 +307,7 @@ test('E5 Zig Unit Suite (1-thread vs 8-thread 100-frame CommandBuffer SHA-256 + 
     const cliExe = path.join(outDir, 'tsfg-e5-ecs-cli.exe');
     const build = spawnSync(
       ZIG,
-      ['build-exe', '-O', 'ReleaseSafe', path.join(REPO_ROOT, 'runtime', 'ecs-cli.zig'), `-femit-bin=${cliExe}`],
+      ['build-exe', '-O', 'safe', path.join(REPO_ROOT, 'runtime', 'ecs-cli.zig'), `-femit-bin=${cliExe}`],
       { cwd: REPO_ROOT, encoding: 'utf8', env: zigEnv, maxBuffer: 16 * 1024 * 1024 },
     );
     assert.equal(build.status, 0, `zig build-exe ecs-cli.zig failed:\n${build.stderr}`);

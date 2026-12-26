@@ -53,7 +53,7 @@ pub const LookupAccess = enum(u8) {
 pub const ReadLookup = struct {
     world: *const DynamicEcsWorld,
     comp_id: u32,
-    locked_cols: std.ArrayListUnmanaged(*DynamicColumn) = .empty,
+    locked_cols: std.ArrayList(*DynamicColumn) = .empty,
     released: bool = false,
 
     pub fn acquire(world: *DynamicEcsWorld, comp_id: u32) EcsError!ReadLookup {
@@ -135,7 +135,7 @@ pub const WriteLookup = struct {
     world: *DynamicEcsWorld,
     comp_id: u32,
     tick: u64,
-    locked_cols: std.ArrayListUnmanaged(*DynamicColumn) = .empty,
+    locked_cols: std.ArrayList(*DynamicColumn) = .empty,
     released: bool = false,
 
     pub fn acquire(world: *DynamicEcsWorld, comp_id: u32) EcsError!WriteLookup {

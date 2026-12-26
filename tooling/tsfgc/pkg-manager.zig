@@ -164,7 +164,7 @@ pub fn loadAndVerifyTpkg(
     const tmeta_bytes = try ju.base64DecodeAlloc(allocator, tm_b64_v.string);
     errdefer allocator.free(tmeta_bytes);
 
-    var exports_list: std.ArrayListUnmanaged([]u8) = .empty;
+    var exports_list: std.ArrayList([]u8) = .empty;
     errdefer {
         for (exports_list.items) |e| allocator.free(e);
         exports_list.deinit(allocator);
@@ -181,7 +181,7 @@ pub fn loadAndVerifyTpkg(
     const zig_s = if (pay.get("zigBindings")) |v| (if (v == .string) v.string else "") else "";
     const entry_s = if (pay.get("entryModule")) |v| (if (v == .string) v.string else "") else "";
 
-    var src_mods: std.ArrayListUnmanaged(pkg_deps.SourceModule) = .empty;
+    var src_mods: std.ArrayList(pkg_deps.SourceModule) = .empty;
     errdefer {
         for (src_mods.items) |*m| m.deinit(allocator);
         src_mods.deinit(allocator);
@@ -229,7 +229,7 @@ pub fn inspectTpkgAlloc(
     var pkg = try loadAndVerifyTpkg(allocator, raw_bytes, expected_abi_hash, expected_contract_set);
     defer pkg.deinit();
 
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, "{\"name\":");
     try ju.appendJsonString(&out, allocator, pkg.name);
@@ -507,7 +507,7 @@ pub fn sealTpkgForTargetAlloc(
     const empty_tmpl_digest = try ju.sha256PrefixedAlloc(allocator, "[]");
     defer allocator.free(empty_tmpl_digest);
 
-    var pay: std.ArrayListUnmanaged(u8) = .empty;
+    var pay: std.ArrayList(u8) = .empty;
     defer pay.deinit(allocator);
     try pay.appendSlice(allocator, "{\"abiBase64\":");
     try ju.appendJsonString(&pay, allocator, abi_b64);
@@ -561,7 +561,7 @@ pub fn sealTpkgForTargetAlloc(
     const digest = try ju.sha256PrefixedAlloc(allocator, pay.items);
     errdefer allocator.free(digest);
 
-    var env: std.ArrayListUnmanaged(u8) = .empty;
+    var env: std.ArrayList(u8) = .empty;
     errdefer env.deinit(allocator);
     try env.appendSlice(allocator, "{\"digest\":");
     try ju.appendJsonString(&env, allocator, digest);
@@ -590,8 +590,7 @@ pub fn buildCanonicalAbiEnvelopeForTargetAlloc(
     target: []const u8,
 ) !CanonicalAbiEnvelope {
     const abi_spec = try resolveTargetAbiSpec(target);
-    const core_json = try std.fmt.allocPrint(
-        allocator,
+    const core_json = try allocator.print(
         "{{\"callingConvention\":\"{s}\",\"functions\":[],\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":{d},\"target\":\"{s}\",\"triple\":\"{s}\"}},\"types\":[]}}",
         .{ abi_spec.calling_convention, abi_spec.llvm_data_layout, abi_spec.pointer_bits, abi_spec.target, abi_spec.triple },
     );
@@ -601,7 +600,7 @@ pub fn buildCanonicalAbiEnvelopeForTargetAlloc(
     errdefer allocator.free(abi_hash);
 
     const mod_id_buf = rt.r04_identity.sha256Parts(&.{ "mod:", project_name });
-    var pay: std.ArrayListUnmanaged(u8) = .empty;
+    var pay: std.ArrayList(u8) = .empty;
     defer pay.deinit(allocator);
     try pay.print(
         allocator,
@@ -619,7 +618,7 @@ pub fn buildCanonicalAbiEnvelopeForTargetAlloc(
     );
 
     const p_hash = rt.r04_identity.payloadHash("tsfg.abi", "1", pay.items);
-    var env: std.ArrayListUnmanaged(u8) = .empty;
+    var env: std.ArrayList(u8) = .empty;
     errdefer env.deinit(allocator);
     try env.appendSlice(allocator, "{\"family\":\"tsfg.abi\",\"payload\":");
     try ju.appendJsonString(&env, allocator, pay.items);
@@ -682,7 +681,7 @@ fn resolveDepRelPathAlloc(
 
     var s: []const u8 = norm;
     while (std.mem.startsWith(u8, s, "./")) s = s[2..];
-    const nm_pfx = try std.fmt.allocPrint(allocator, "/node_modules/{s}/", .{dep_name});
+    const nm_pfx = try allocator.print("/node_modules/{s}/", .{dep_name});
     defer allocator.free(nm_pfx);
     if (std.mem.startsWith(u8, s, nm_pfx)) {
         s = s[nm_pfx.len..];
@@ -712,16 +711,16 @@ fn appendUniqueVmFnDirective(
     rel_path: ?[]const u8,
     fn_name: []const u8,
     seen: *std.StringHashMapUnmanaged(void),
-    out: *std.ArrayListUnmanaged(u8),
+    out: *std.ArrayList(u8),
 ) !void {
     if (fn_name.len == 0 or std.mem.indexOfScalar(u8, fn_name, ',') != null) return;
     const token = if (rel_path) |rp|
         if (rp.len > 0 and std.mem.indexOfScalar(u8, rp, ',') == null and std.mem.indexOfScalar(u8, rp, ':') == null)
-            try std.fmt.allocPrint(allocator, "@vm-fn:/node_modules/{s}/:{s}:{s}", .{ dep_name, rp, fn_name })
+            try allocator.print("@vm-fn:/node_modules/{s}/:{s}:{s}", .{ dep_name, rp, fn_name })
         else
-            try std.fmt.allocPrint(allocator, "@vm-fn:/node_modules/{s}/:{s}", .{ dep_name, fn_name })
+            try allocator.print("@vm-fn:/node_modules/{s}/:{s}", .{ dep_name, fn_name })
     else
-        try std.fmt.allocPrint(allocator, "@vm-fn:/node_modules/{s}/:{s}", .{ dep_name, fn_name });
+        try allocator.print("@vm-fn:/node_modules/{s}/:{s}", .{ dep_name, fn_name });
     errdefer allocator.free(token);
     if (seen.contains(token)) {
         allocator.free(token);
@@ -739,7 +738,7 @@ pub fn appendVmTierDirectivesForDep(
     tmeta_bytes: []const u8,
     bc_bytes: []const u8,
     source_modules: []const pkg_deps.SourceModule,
-    out: *std.ArrayListUnmanaged(u8),
+    out: *std.ArrayList(u8),
 ) !void {
     if (out.items.len > 0) try out.append(allocator, ',');
     try out.print(allocator, "@vm-pkg:/node_modules/{s}/", .{dep_name});
@@ -870,11 +869,11 @@ fn loadSingleProjectDep(
     expected_abi_hash: ?[]const u8,
     workspace_overrides: ?*const std.StringHashMapUnmanaged([]const u8),
     mounted_paths: *std.StringHashMapUnmanaged(void),
-    dep_digests: *std.ArrayListUnmanaged([]u8),
-    dep_paths: *std.ArrayListUnmanaged([]u8),
-    dep_owned: *std.ArrayListUnmanaged([]u8),
-    dep_files: *std.ArrayListUnmanaged(fe_mod.VirtualFile),
-    vm_directives: *std.ArrayListUnmanaged(u8),
+    dep_digests: *std.ArrayList([]u8),
+    dep_paths: *std.ArrayList([]u8),
+    dep_owned: *std.ArrayList([]u8),
+    dep_files: *std.ArrayList(fe_mod.VirtualFile),
+    vm_directives: *std.ArrayList(u8),
 ) !bool {
     const dep_path = blk: {
         if (workspace_overrides) |ov| {
@@ -901,7 +900,7 @@ fn loadSingleProjectDep(
     defer allocator.free(dep_path);
 
     if (!ju.fileExists(io, dep_path)) {
-        const em = try std.fmt.allocPrint(allocator, "r12-dep-missing: dependency '{s}' not found at '{s}'\n", .{ dep_name, dep_path });
+        const em = try allocator.print("r12-dep-missing: dependency '{s}' not found at '{s}'\n", .{ dep_name, dep_path });
         defer allocator.free(em);
         try ju.writeStderr(io, em);
         return false;
@@ -909,7 +908,7 @@ fn loadSingleProjectDep(
     const dep_bytes = try ju.readFileAlloc(allocator, io, dep_path, 16 * 1024 * 1024);
     defer allocator.free(dep_bytes);
     var loaded = loadAndVerifyTpkg(allocator, dep_bytes, expected_abi_hash, rt.r04_identity.CURRENT_CONTRACT_SET_ID) catch |err| {
-        const em = try std.fmt.allocPrint(allocator, "r12-dep-invalid: failed verifying '{s}': {s}\n", .{ dep_name, @errorName(err) });
+        const em = try allocator.print("r12-dep-invalid: failed verifying '{s}': {s}\n", .{ dep_name, @errorName(err) });
         defer allocator.free(em);
         try ju.writeStderr(io, em);
         return false;
@@ -950,24 +949,24 @@ pub fn loadProjectDepsFromManifestWithOverrides(
     mf: std.json.ObjectMap,
     workspace_overrides: ?*const std.StringHashMapUnmanaged([]const u8),
 ) !ProjectDepsContext {
-    var dep_files: std.ArrayListUnmanaged(fe_mod.VirtualFile) = .empty;
+    var dep_files: std.ArrayList(fe_mod.VirtualFile) = .empty;
     errdefer dep_files.deinit(allocator);
-    var dep_owned: std.ArrayListUnmanaged([]u8) = .empty;
+    var dep_owned: std.ArrayList([]u8) = .empty;
     errdefer {
         for (dep_owned.items) |s| allocator.free(s);
         dep_owned.deinit(allocator);
     }
-    var dep_digests: std.ArrayListUnmanaged([]u8) = .empty;
+    var dep_digests: std.ArrayList([]u8) = .empty;
     errdefer {
         for (dep_digests.items) |d| allocator.free(d);
         dep_digests.deinit(allocator);
     }
-    var dep_paths: std.ArrayListUnmanaged([]u8) = .empty;
+    var dep_paths: std.ArrayList([]u8) = .empty;
     errdefer {
         for (dep_paths.items) |p| allocator.free(p);
         dep_paths.deinit(allocator);
     }
-    var vm_directives: std.ArrayListUnmanaged(u8) = .empty;
+    var vm_directives: std.ArrayList(u8) = .empty;
     errdefer vm_directives.deinit(allocator);
     var mounted = std.StringHashMapUnmanaged(void).empty;
     defer mounted.deinit(allocator);
@@ -976,7 +975,7 @@ pub fn loadProjectDepsFromManifestWithOverrides(
 
     if (mf.get("dependencies")) |dv| {
         if (dv == .object) {
-            var keys: std.ArrayListUnmanaged([]const u8) = .empty;
+            var keys: std.ArrayList([]const u8) = .empty;
             defer keys.deinit(allocator);
             var it = dv.object.iterator();
             while (it.next()) |dep| try keys.append(allocator, dep.key_ptr.*);
@@ -1014,7 +1013,7 @@ pub fn loadProjectDepsFromManifestWithOverrides(
                 const path_v = item.object.get("path") orelse item.object.get("packagePath");
                 const dep_rel: []const u8 = if (path_v) |pv| blk: {
                     if (pv != .string or pv.string.len == 0) {
-                        const em = try std.fmt.allocPrint(allocator, "r12-dep-path-missing: dependency '{s}' requires non-empty string 'path'\n", .{name_v.string});
+                        const em = try allocator.print("r12-dep-path-missing: dependency '{s}' requires non-empty string 'path'\n", .{name_v.string});
                         defer allocator.free(em);
                         try ju.writeStderr(io, em);
                         return error.ProjectDepFailed;
@@ -1024,7 +1023,7 @@ pub fn loadProjectDepsFromManifestWithOverrides(
                     if (workspace_overrides) |ov| {
                         if (ov.contains(name_v.string)) break :blk "workspace:*";
                     }
-                    const em = try std.fmt.allocPrint(allocator, "r12-dep-path-missing: dependency '{s}' requires 'path'\n", .{name_v.string});
+                    const em = try allocator.print("r12-dep-path-missing: dependency '{s}' requires 'path'\n", .{name_v.string});
                     defer allocator.free(em);
                     try ju.writeStderr(io, em);
                     return error.ProjectDepFailed;
@@ -1055,7 +1054,7 @@ pub fn loadProjectDepsFromManifestWithOverrides(
     }
 
     if (workspace_overrides) |ov| {
-        var extra_names: std.ArrayListUnmanaged([]const u8) = .empty;
+        var extra_names: std.ArrayList([]const u8) = .empty;
         defer extra_names.deinit(allocator);
         var oit = ov.iterator();
         while (oit.next()) |ent| {
@@ -1132,7 +1131,7 @@ pub fn discoverEnclosingProjectDeps(
 }
 
 pub fn extractTmetaRootExportNamesAlloc(allocator: std.mem.Allocator, tmeta_bytes: []const u8) ![][]u8 {
-    var names: std.ArrayListUnmanaged([]u8) = .empty;
+    var names: std.ArrayList([]u8) = .empty;
     errdefer {
         for (names.items) |n| allocator.free(n);
         names.deinit(allocator);
@@ -1183,7 +1182,7 @@ pub fn runPkgCommand(
             const abs_p = try ju.resolvePathAlloc(allocator, io, opts.target);
             defer allocator.free(abs_p);
             if (!ju.fileExists(io, abs_p)) {
-                const em = try std.fmt.allocPrint(allocator, "r12-tpkg-not-found: '{s}'\n", .{opts.target});
+                const em = try allocator.print("r12-tpkg-not-found: '{s}'\n", .{opts.target});
                 defer allocator.free(em);
                 try ju.writeStderr(io, em);
                 return 2;
@@ -1191,7 +1190,7 @@ pub fn runPkgCommand(
             const raw = try ju.readFileAlloc(allocator, io, abs_p, 32 * 1024 * 1024);
             defer allocator.free(raw);
             const info_json = inspectTpkgAlloc(allocator, raw, opts.abi_hash, opts.contract_set_id) catch |err| {
-                const em = try std.fmt.allocPrint(allocator, "r12-tpkg-verify-failed: {s}\n", .{@errorName(err)});
+                const em = try allocator.print("r12-tpkg-verify-failed: {s}\n", .{@errorName(err)});
                 defer allocator.free(em);
                 try ju.writeStderr(io, em);
                 return 2;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Comprehensive Unit & Integration Test Suite for the Zig 0.16 Master CLI (`tooling/tsfgc/`).
+//! Comprehensive Unit & Integration Test Suite for the Zig 0.17.1 Master CLI (`tooling/tsfgc/`).
 const std = @import("std");
 const rt = @import("tsfg_runtime");
 const args_mod = @import("args.zig");
@@ -23,7 +23,7 @@ const tx_mod = @import("watch/module-tx.zig");
 const tweak_mod = @import("watch/tweak-rpc.zig");
 
 fn buildSampleAddTbc(allocator: std.mem.Allocator) ![]u8 {
-    var fn_id: [32]u8 = [_]u8{0} ** 32;
+    var fn_id: [32]u8 = @splat(0);
     fn_id[0] = 0x42;
     const ops = [_]rt.bytecode.RawOpSpec{
         .{ .op = .fuel, .a = 1, .start = 0, .end = 10 },
@@ -39,9 +39,9 @@ fn buildSampleAddTbc(allocator: std.mem.Allocator) ![]u8 {
         .ops = &ops,
     }};
     return rt.bytecode.encodeModule(allocator, .{
-        .module_id = [_]u8{1} ** 32,
-        .abi_hash = [_]u8{2} ** 32,
-        .static_schema_hash = [_]u8{3} ** 32,
+        .module_id = @splat(1),
+        .abi_hash = @splat(2),
+        .static_schema_hash = @splat(3),
         .functions = &fns,
         .force_v3 = true,
     });
@@ -323,12 +323,12 @@ test "tpkg v1 sourceModules embedding, deterministic ordering, and /node_modules
     // Virtual mounting emits /node_modules/@demo/math/{src/helper.ts,src/lib.ts,index.ts}
     var mounted = std.StringHashMapUnmanaged(void).empty;
     defer mounted.deinit(alloc);
-    var owned: std.ArrayListUnmanaged([]u8) = .empty;
+    var owned: std.ArrayList([]u8) = .empty;
     defer {
         for (owned.items) |s| alloc.free(s);
         owned.deinit(alloc);
     }
-    var vfiles: std.ArrayListUnmanaged(fe_mod.VirtualFile) = .empty;
+    var vfiles: std.ArrayList(fe_mod.VirtualFile) = .empty;
     defer vfiles.deinit(alloc);
 
     try pkg_deps.mountTpkgVirtualFiles(
@@ -525,7 +525,7 @@ test "CompileOptionsC & AOT target triple helpers match C-ABI header" {
 
 test "TSFGHIR2 64-byte header error-flag detection and DapServer setBreakpoints state" {
     const alloc = std.testing.allocator;
-    var ok_hdr: [64]u8 = [_]u8{0} ** 64;
+    var ok_hdr: [64]u8 = @splat(0);
     @memcpy(ok_hdr[0..8], "TSFGHIR2");
     std.mem.writeInt(u16, ok_hdr[8..10], 2, .little);
     std.mem.writeInt(u64, ok_hdr[56..64], 0, .little);
@@ -552,7 +552,7 @@ test "TSFGHIR2 64-byte header error-flag detection and DapServer setBreakpoints 
 
 test "DAP session skips duplicate unfused ops on same line visit and supports memoryReference disassemble" {
     const alloc = std.testing.allocator;
-    var fn_id: [32]u8 = [_]u8{0} ** 32;
+    var fn_id: [32]u8 = @splat(0);
     fn_id[0] = 0x77;
     const src =
         "export function main(a: i32, b: i32): i32 {\n" ++
@@ -576,9 +576,9 @@ test "DAP session skips duplicate unfused ops on same line visit and supports me
         .ops = &ops,
     }};
     const tbc = try rt.bytecode.encodeModule(alloc, .{
-        .module_id = [_]u8{4} ** 32,
-        .abi_hash = [_]u8{5} ** 32,
-        .static_schema_hash = [_]u8{6} ** 32,
+        .module_id = @splat(4),
+        .abi_hash = @splat(5),
+        .static_schema_hash = @splat(6),
         .functions = &fns,
         .force_v3 = true,
     });
@@ -1447,7 +1447,7 @@ test "workspace static-obj staticModule override, collision rejection, JSON outp
         .static_module = try alloc.dupe(u8, "dong_counter"),
     };
     defer outcome.deinit();
-    var json_buf: std.ArrayListUnmanaged(u8) = .empty;
+    var json_buf: std.ArrayList(u8) = .empty;
     defer json_buf.deinit(alloc);
     try ws_manifest.appendSingleProjectSummaryJson(&json_buf, alloc, &outcome, false);
     try std.testing.expect(std.mem.indexOf(u8, json_buf.items, "\"staticModule\":\"dong_counter\"") != null);
@@ -1657,7 +1657,7 @@ test "cmd-release-audit: Mach-O 64 (CS_SuperBlob + CS_CodeDirectory, upward/lazy
 
     // Build synthetic Mach-O 64 arm64 dylib with LC_BUILD_VERSION (MACOS=1, 13.0 / 14.0) + valid CS_SuperBlob + CS_CodeDirectory
     // SuperBlob at offset 96: 12-byte header + 8-byte BlobIndex + 44-byte CodeDirectory = 64 bytes (96..160)
-    var macho_buf = [_]u8{0} ** 256;
+    var macho_buf: [256]u8 = @splat(0);
     std.mem.writeInt(u32, macho_buf[0..4], audit_mod.MH_MAGIC_64, .little);
     std.mem.writeInt(u32, macho_buf[4..8], audit_mod.CPU_TYPE_ARM64, .little);
     std.mem.writeInt(u32, macho_buf[12..16], audit_mod.MH_DYLIB, .little);
@@ -1754,7 +1754,7 @@ test "cmd-release-audit: Mach-O 64 (CS_SuperBlob + CS_CodeDirectory, upward/lazy
     try std.testing.expect(!m_dup.isOk());
 
     // Build synthetic ELF64 EM_AARCH64 with 2 PT_LOAD segments aligned to 0x4000 (16 KB)
-    var elf_buf = [_]u8{0} ** 256;
+    var elf_buf: [256]u8 = @splat(0);
     elf_buf[0] = 0x7f;
     elf_buf[1] = 'E';
     elf_buf[2] = 'L';
@@ -1821,7 +1821,7 @@ test "cmd-release-audit: Mach-O 64 (CS_SuperBlob + CS_CodeDirectory, upward/lazy
     try std.testing.expect(!e_oob.isOk());
 
     // Section-header-stripped ELF64 (e_shoff=0, e_shnum=0) MUST still inspect PT_DYNAMIC DT_NEEDED & DT_VERNEED!
-    var elf_stripped = [_]u8{0} ** 512;
+    var elf_stripped: [512]u8 = @splat(0);
     elf_stripped[0] = 0x7f;
     elf_stripped[1] = 'E';
     elf_stripped[2] = 'L';

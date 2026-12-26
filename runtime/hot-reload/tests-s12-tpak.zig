@@ -46,11 +46,11 @@ const ALT_SEED: [32]u8 = .{
     0x90, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0, 0xf0, 0x11,
 };
 
-const BASE_HASH: [32]u8 = [_]u8{0x42} ** 32;
-const WRONG_BASE_HASH: [32]u8 = [_]u8{0x99} ** 32;
+const BASE_HASH: [32]u8 = @splat(0x42);
+const WRONG_BASE_HASH: [32]u8 = @splat(0x99);
 
 fn makeAddConstTbc(allocator: std.mem.Allocator, fn_name: []const u8, add_val: i32, sig_byte: u8) ![]u8 {
-    var fid = [_]u8{0} ** 32;
+    var fid: [32]u8 = @splat(0);
     fid[0] = sig_byte;
     fid[1] = 0x7a;
     const ops = [_]bc.RawOpSpec{
@@ -65,20 +65,20 @@ fn makeAddConstTbc(allocator: std.mem.Allocator, fn_name: []const u8, add_val: i
         .reg_count = 3,
         .is_exported = true,
         .name = fn_name,
-        .sig_hash = [_]u8{sig_byte} ** 32,
+        .sig_hash = @as([32]u8, @splat(sig_byte)),
         .ops = &ops,
     }};
     return bc.encodeModule(allocator, .{
-        .module_id = [_]u8{0x21} ** 32,
-        .abi_hash = [_]u8{0x33} ** 32,
-        .static_schema_hash = [_]u8{0} ** 32,
+        .module_id = @as([32]u8, @splat(0x21)),
+        .abi_hash = @as([32]u8, @splat(0x33)),
+        .static_schema_hash = @as([32]u8, @splat(0)),
         .functions = &fns,
         .force_v3 = true,
     });
 }
 
 fn makeTrapDivZeroTbc(allocator: std.mem.Allocator, fn_name: []const u8, sig_byte: u8) ![]u8 {
-    var fid = [_]u8{0} ** 32;
+    var fid: [32]u8 = @splat(0);
     fid[0] = sig_byte;
     fid[1] = 0xee;
     const ops = [_]bc.RawOpSpec{
@@ -93,13 +93,13 @@ fn makeTrapDivZeroTbc(allocator: std.mem.Allocator, fn_name: []const u8, sig_byt
         .reg_count = 3,
         .is_exported = true,
         .name = fn_name,
-        .sig_hash = [_]u8{sig_byte} ** 32,
+        .sig_hash = @as([32]u8, @splat(sig_byte)),
         .ops = &ops,
     }};
     return bc.encodeModule(allocator, .{
-        .module_id = [_]u8{0x22} ** 32,
-        .abi_hash = [_]u8{0x33} ** 32,
-        .static_schema_hash = [_]u8{0} ** 32,
+        .module_id = @as([32]u8, @splat(0x22)),
+        .abi_hash = @as([32]u8, @splat(0x33)),
+        .static_schema_hash = @as([32]u8, @splat(0)),
         .functions = &fns,
         .force_v3 = true,
     });
@@ -152,18 +152,18 @@ fn makeMathSimTickTbc(allocator: std.mem.Allocator) ![]u8 {
         .{ .op = .ret, .a = 15 },
     };
     const fns = [_]bc.RawFnSpec{.{
-        .function_id = [_]u8{0x55} ** 32,
+        .function_id = @as([32]u8, @splat(0x55)),
         .param_count = 2,
         .reg_count = 16,
         .is_exported = true,
         .name = "simStep",
-        .sig_hash = [_]u8{0x77} ** 32,
+        .sig_hash = @as([32]u8, @splat(0x77)),
         .ops = &ops,
     }};
     return bc.encodeModule(allocator, .{
-        .module_id = [_]u8{0x55} ** 32,
-        .abi_hash = [_]u8{0x33} ** 32,
-        .static_schema_hash = [_]u8{0} ** 32,
+        .module_id = @as([32]u8, @splat(0x55)),
+        .abi_hash = @as([32]u8, @splat(0x33)),
+        .static_schema_hash = @as([32]u8, @splat(0)),
         .const_pool_f64 = &consts,
         .functions = &fns,
         .force_v3 = true,
@@ -275,8 +275,8 @@ test "S12: Ed25519 verifyStrict, tamper rejection, small-order key, anti-downgra
         .function_id = 0,
         .patch_fn_idx = 0,
         .param_count = 1,
-        .sig_hash = tpak.sigHash64FromDigest([_]u8{0x11} ** 32),
-        .sig_sha256 = [_]u8{0x11} ** 32,
+        .sig_hash = tpak.sigHash64FromDigest(@as([32]u8, @splat(0x11))),
+        .sig_sha256 = @as([32]u8, @splat(0x11)),
         .module_name = "game/combat",
         .fn_name = "calc",
         .bytecode_bytes = tbc1,
@@ -304,10 +304,10 @@ test "S12: Ed25519 verifyStrict, tamper rejection, small-order key, anti-downgra
     try std.testing.expectError(error.InvalidSignature, tpak.verifyAndParseTpak(alloc, valid_tpak, alt_pk_bytes, BASE_HASH, 0));
 
     // 3. Identity & small-order public keys rejected
-    var identity_pk: [32]u8 = [_]u8{0} ** 32;
+    var identity_pk: [32]u8 = @splat(0);
     identity_pk[0] = 1;
     try std.testing.expectError(error.InvalidSignature, tpak.verifyAndParseTpak(alloc, valid_tpak, identity_pk, BASE_HASH, 0));
-    const zero_pk: [32]u8 = [_]u8{0} ** 32;
+    const zero_pk: [32]u8 = @splat(0);
     if (tpak.verifyAndParseTpak(alloc, valid_tpak, zero_pk, BASE_HASH, 0)) |ok_v| {
         var tmp = ok_v;
         tmp.deinit(alloc);
@@ -315,7 +315,7 @@ test "S12: Ed25519 verifyStrict, tamper rejection, small-order key, anti-downgra
     } else |err| {
         try std.testing.expect(err == error.InvalidSignature or err == error.InvalidPublicKey);
     }
-    var order2_pk: [32]u8 = [_]u8{0xff} ** 32;
+    var order2_pk: [32]u8 = @splat(0xff);
     order2_pk[0] = 0xec;
     order2_pk[31] = 0x7f;
     if (tpak.verifyAndParseTpak(alloc, valid_tpak, order2_pk, BASE_HASH, 0)) |ok_v| {
@@ -394,14 +394,14 @@ test "S12: 300-round adversarial .tpak byte-mutation fuzzing (0 crashes, 0 leaks
     const tbc_v2 = try makeAddConstTbc(alloc, "score", 200, 0x21);
     defer alloc.free(tbc_v2);
 
-    const sig64 = tpak.sigHash64FromDigest([_]u8{0x21} ** 32);
+    const sig64 = tpak.sigHash64FromDigest(@as([32]u8, @splat(0x21)));
     const e1 = [_]tpak.TpakBuildEntry{.{
         .slot_id = 0,
         .function_id = 0,
         .patch_fn_idx = 0,
         .param_count = 1,
         .sig_hash = sig64,
-        .sig_sha256 = [_]u8{0x21} ** 32,
+        .sig_sha256 = @as([32]u8, @splat(0x21)),
         .module_name = "game/score",
         .fn_name = "score",
         .bytecode_bytes = tbc_v1,
@@ -412,7 +412,7 @@ test "S12: 300-round adversarial .tpak byte-mutation fuzzing (0 crashes, 0 leaks
         .patch_fn_idx = 0,
         .param_count = 1,
         .sig_hash = sig64,
-        .sig_sha256 = [_]u8{0x21} ** 32,
+        .sig_sha256 = @as([32]u8, @splat(0x21)),
         .module_name = "game/score",
         .fn_name = "score",
         .bytecode_bytes = tbc_v2,
@@ -513,8 +513,8 @@ test "S12: Dual-slot mount v1 -> v2 -> trap sentinel -> rollback v1 -> rollback 
     const tbc_v2_trap = try makeTrapDivZeroTbc(alloc, "scale", 0x32);
     defer alloc.free(tbc_v2_trap);
 
-    const sig0 = tpak.sigHash64FromDigest([_]u8{0x31} ** 32);
-    const sig1 = tpak.sigHash64FromDigest([_]u8{0x32} ** 32);
+    const sig0 = tpak.sigHash64FromDigest(@as([32]u8, @splat(0x31)));
+    const sig1 = tpak.sigHash64FromDigest(@as([32]u8, @splat(0x32)));
 
     const v1_entries = [_]tpak.TpakBuildEntry{.{
         .slot_id = 0,
@@ -522,7 +522,7 @@ test "S12: Dual-slot mount v1 -> v2 -> trap sentinel -> rollback v1 -> rollback 
         .patch_fn_idx = 0,
         .param_count = 1,
         .sig_hash = sig0,
-        .sig_sha256 = [_]u8{0x31} ** 32,
+        .sig_sha256 = @as([32]u8, @splat(0x31)),
         .module_name = "m/core",
         .fn_name = "calc",
         .bytecode_bytes = tbc_v1,
@@ -534,7 +534,7 @@ test "S12: Dual-slot mount v1 -> v2 -> trap sentinel -> rollback v1 -> rollback 
             .patch_fn_idx = 0,
             .param_count = 1,
             .sig_hash = sig0,
-            .sig_sha256 = [_]u8{0x31} ** 32,
+            .sig_sha256 = @as([32]u8, @splat(0x31)),
             .module_name = "m/core",
             .fn_name = "calc",
             .bytecode_bytes = tbc_v2_ok,
@@ -545,7 +545,7 @@ test "S12: Dual-slot mount v1 -> v2 -> trap sentinel -> rollback v1 -> rollback 
             .patch_fn_idx = 0,
             .param_count = 1,
             .sig_hash = sig1,
-            .sig_sha256 = [_]u8{0x32} ** 32,
+            .sig_sha256 = @as([32]u8, @splat(0x32)),
             .module_name = "m/scale",
             .fn_name = "scale",
             .bytecode_bytes = tbc_v2_trap,
@@ -641,14 +641,14 @@ test "S12: 10,000-frame deterministic math & simulation bit-exact .tpak vs basel
     const sim_tbc = try makeMathSimTickTbc(alloc);
     defer alloc.free(sim_tbc);
 
-    const sig64 = tpak.sigHash64FromDigest([_]u8{0x77} ** 32);
+    const sig64 = tpak.sigHash64FromDigest(@as([32]u8, @splat(0x77)));
     const entries = [_]tpak.TpakBuildEntry{.{
         .slot_id = 0,
         .function_id = 0,
         .patch_fn_idx = 0,
         .param_count = 2,
         .sig_hash = sig64,
-        .sig_sha256 = [_]u8{0x77} ** 32,
+        .sig_sha256 = @as([32]u8, @splat(0x77)),
         .module_name = "sim/orbital",
         .fn_name = "simStep",
         .bytecode_bytes = sim_tbc,
@@ -776,14 +776,14 @@ test "S12: HotReloadRuntime FunctionCell dual-slot .tpak mount -> v2 -> rollback
     const v2_tbc = try makeAddConstTbc(alloc, "calc", 210, 0x41);
     defer alloc.free(v2_tbc);
 
-    const sig64 = tpak.sigHash64FromDigest([_]u8{0x41} ** 32);
+    const sig64 = tpak.sigHash64FromDigest(@as([32]u8, @splat(0x41)));
     const e1 = [_]tpak.TpakBuildEntry{.{
         .slot_id = tpak.TPAK_NO_SLOT,
         .function_id = 0,
         .patch_fn_idx = 0,
         .param_count = 1,
         .sig_hash = sig64,
-        .sig_sha256 = [_]u8{0x41} ** 32,
+        .sig_sha256 = @as([32]u8, @splat(0x41)),
         .module_name = "m/cell",
         .fn_name = "calc",
         .bytecode_bytes = v1_tbc,
@@ -794,7 +794,7 @@ test "S12: HotReloadRuntime FunctionCell dual-slot .tpak mount -> v2 -> rollback
         .patch_fn_idx = 0,
         .param_count = 1,
         .sig_hash = sig64,
-        .sig_sha256 = [_]u8{0x41} ** 32,
+        .sig_sha256 = @as([32]u8, @splat(0x41)),
         .module_name = "m/cell",
         .fn_name = "calc",
         .bytecode_bytes = v2_tbc,
@@ -924,10 +924,10 @@ test "S12 regressions: weak-key pin reject, multi-engine PatchRedirectTable isol
     defer eng2.destroy();
 
     // 1. Weak/identity/all-zero/small-order keys rejected at pin time (`setPublicKey`)
-    const zero_pk: [32]u8 = [_]u8{0} ** 32;
-    var identity_pk: [32]u8 = [_]u8{0} ** 32;
+    const zero_pk: [32]u8 = @splat(0);
+    var identity_pk: [32]u8 = @splat(0);
     identity_pk[0] = 1;
-    var order2_pk: [32]u8 = [_]u8{0xff} ** 32;
+    var order2_pk: [32]u8 = @splat(0xff);
     order2_pk[0] = 0xec;
     order2_pk[31] = 0x7f;
     try std.testing.expectEqual(host_types.TSFG_TPAK_ERR_INVALID_ARG, hot_abi.tsfg_engine_set_tpak_public_key(eng1, &zero_pk));
@@ -940,15 +940,15 @@ test "S12 regressions: weak-key pin reject, multi-engine PatchRedirectTable isol
     defer alloc.free(tbc_100);
     const tbc_300 = try makeAddConstTbc(alloc, "calc", 300, 0x51);
     defer alloc.free(tbc_300);
-    const sig51 = tpak.sigHash64FromDigest([_]u8{0x51} ** 32);
+    const sig51 = tpak.sigHash64FromDigest(@as([32]u8, @splat(0x51)));
     const e_e1 = [_]tpak.TpakBuildEntry{.{
         .slot_id = 0, .function_id = 0, .patch_fn_idx = 0, .param_count = 1,
-        .sig_hash = sig51, .sig_sha256 = [_]u8{0x51} ** 32,
+        .sig_hash = sig51, .sig_sha256 = @as([32]u8, @splat(0x51)),
         .module_name = "m/iso", .fn_name = "calc", .bytecode_bytes = tbc_100,
     }};
     const e_e2 = [_]tpak.TpakBuildEntry{.{
         .slot_id = 0, .function_id = 0, .patch_fn_idx = 0, .param_count = 1,
-        .sig_hash = sig51, .sig_sha256 = [_]u8{0x51} ** 32,
+        .sig_hash = sig51, .sig_sha256 = @as([32]u8, @splat(0x51)),
         .module_name = "m/iso", .fn_name = "calc", .bytecode_bytes = tbc_300,
     }};
     const pak1 = try tpak.encodeTpakAlloc(alloc, .{ .patch_epoch = 1, .base_build_hash = BASE_HASH, .entries = &e_e1 }, kp);
@@ -1001,18 +1001,18 @@ test "S12 regressions: weak-key pin reject, multi-engine PatchRedirectTable isol
         .{ .op = .ret, .a = 3 },
     };
     const host_fns = [_]bc.RawFnSpec{.{
-        .function_id = [_]u8{0x61} ** 32, .param_count = 1, .reg_count = 4,
-        .is_exported = true, .name = "calc", .sig_hash = [_]u8{0x51} ** 32, .ops = &host_ops,
+        .function_id = @as([32]u8, @splat(0x61)), .param_count = 1, .reg_count = 4,
+        .is_exported = true, .name = "calc", .sig_hash = @as([32]u8, @splat(0x51)), .ops = &host_ops,
     }};
     const host_name_u16 = [_]u16{ 'a', 'd', 'd', '7', '0', '0' };
     const host_tbc = try bc.encodeModule(alloc, .{
-        .module_id = [_]u8{0x62} ** 32, .abi_hash = [_]u8{0x33} ** 32, .static_schema_hash = [_]u8{0} ** 32,
+        .module_id = @as([32]u8, @splat(0x62)), .abi_hash = @as([32]u8, @splat(0x33)), .static_schema_hash = @as([32]u8, @splat(0)),
         .global_count = 2, .const_pool_str = &.{&host_name_u16}, .functions = &host_fns, .force_v3 = true,
     });
     defer alloc.free(host_tbc);
     const e_host = [_]tpak.TpakBuildEntry{.{
         .slot_id = 0, .function_id = 0, .patch_fn_idx = 0, .param_count = 1,
-        .sig_hash = sig51, .sig_sha256 = [_]u8{0x51} ** 32,
+        .sig_hash = sig51, .sig_sha256 = @as([32]u8, @splat(0x51)),
         .module_name = "m/host", .fn_name = "calc", .bytecode_bytes = host_tbc,
     }};
     const pak_host = try tpak.encodeTpakAlloc(alloc, .{ .patch_epoch = 2, .base_build_hash = BASE_HASH, .entries = &e_host }, kp);
@@ -1028,7 +1028,7 @@ test "S12 regressions: weak-key pin reject, multi-engine PatchRedirectTable isol
     defer alloc.free(zero_sig_tbc);
     const e_zsig = [_]tpak.TpakBuildEntry{.{
         .slot_id = 0, .function_id = 0, .patch_fn_idx = 0, .param_count = 1,
-        .sig_hash = 0, .sig_sha256 = [_]u8{0} ** 32,
+        .sig_hash = 0, .sig_sha256 = @as([32]u8, @splat(0)),
         .module_name = "m/z", .fn_name = "calc", .bytecode_bytes = zero_sig_tbc,
     }};
     const pak_zsig = try tpak.encodeTpakAlloc(alloc, .{ .patch_epoch = 3, .base_build_hash = BASE_HASH, .entries = &e_zsig }, kp);
@@ -1056,15 +1056,15 @@ test "S12 regressions: weak-key pin reject, multi-engine PatchRedirectTable isol
     };
     var base_fn_specs: [10]bc.RawFnSpec = undefined;
     for (0..10) |i| {
-        var bfid = [_]u8{0x71} ** 32;
+        var bfid: [32]u8 = @splat(0x71);
         bfid[0] = @intCast(i + 1);
         base_fn_specs[i] = .{
             .function_id = bfid, .param_count = 1, .reg_count = 3,
-            .is_exported = true, .name = "f", .sig_hash = [_]u8{0x71} ** 32, .ops = &base_ops,
+            .is_exported = true, .name = "f", .sig_hash = @as([32]u8, @splat(0x71)), .ops = &base_ops,
         };
     }
     const base_c = try bc.encodeModule(alloc, .{
-        .module_id = [_]u8{0x72} ** 32, .abi_hash = [_]u8{0x33} ** 32, .static_schema_hash = [_]u8{0} ** 32,
+        .module_id = @as([32]u8, @splat(0x72)), .abi_hash = @as([32]u8, @splat(0x33)), .static_schema_hash = @as([32]u8, @splat(0)),
         .functions = &base_fn_specs, .force_v3 = true,
     });
     defer alloc.free(base_c);
@@ -1077,7 +1077,7 @@ test "S12 regressions: weak-key pin reject, multi-engine PatchRedirectTable isol
     defer alloc.free(p1_c);
     const p2_c = try makeAddConstTbc(alloc, "f", 20, 0x71);
     defer alloc.free(p2_c);
-    const sig71 = tpak.sigHash64FromDigest([_]u8{0x71} ** 32);
+    const sig71 = tpak.sigHash64FromDigest(@as([32]u8, @splat(0x71)));
     var mc_entries: [10]tpak.TpakBuildEntry = undefined;
     for (0..10) |i| {
         const fid: u32 = @intCast(i);
@@ -1087,7 +1087,7 @@ test "S12 regressions: weak-key pin reject, multi-engine PatchRedirectTable isol
         });
         mc_entries[i] = .{
             .slot_id = tpak.TPAK_NO_SLOT, .function_id = fid, .patch_fn_idx = 0, .param_count = 1,
-            .sig_hash = sig71, .sig_sha256 = [_]u8{0x71} ** 32,
+            .sig_hash = sig71, .sig_sha256 = @as([32]u8, @splat(0x71)),
             .module_name = "m/mc", .fn_name = "f", .bytecode_bytes = p1_c,
         };
     }
@@ -1095,7 +1095,7 @@ test "S12 regressions: weak-key pin reject, multi-engine PatchRedirectTable isol
     defer alloc.free(pak_mc1);
     const mc2_entries = [_]tpak.TpakBuildEntry{.{
         .slot_id = tpak.TPAK_NO_SLOT, .function_id = 0, .patch_fn_idx = 0, .param_count = 1,
-        .sig_hash = sig71, .sig_sha256 = [_]u8{0x71} ** 32,
+        .sig_hash = sig71, .sig_sha256 = @as([32]u8, @splat(0x71)),
         .module_name = "m/mc", .fn_name = "f", .bytecode_bytes = p2_c,
     }};
     const pak_mc2 = try tpak.encodeTpakAlloc(alloc, .{ .patch_epoch = 2, .base_build_hash = BASE_HASH, .entries = &mc2_entries }, kp);

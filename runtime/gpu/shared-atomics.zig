@@ -166,7 +166,7 @@ pub fn dispatchMultiPass(
     var keep_in_flight = false;
 
     // Phase 2: Allocate and populate per-pass descriptor sets (released via defer unless FenceTimeout).
-    var dsets: [MAX_MULTI_PASS_COUNT]vk.VkDescriptorSet = [_]vk.VkDescriptorSet{0} ** MAX_MULTI_PASS_COUNT;
+    var dsets: [MAX_MULTI_PASS_COUNT]vk.VkDescriptorSet = @splat(0);
     var alloc_dsets: usize = 0;
     defer if (!keep_in_flight) {
         for (0..alloc_dsets) |di| {
@@ -365,10 +365,10 @@ fn emitTestSpirvAddConst3D(
     height: u32,
     add_val: f32,
 ) ![]u8 {
-    var words: std.ArrayListUnmanaged(u32) = .empty;
+    var words: std.ArrayList(u32) = .empty;
     errdefer words.deinit(allocator);
     const ins = struct {
-        fn push(alloc: std.mem.Allocator, w: *std.ArrayListUnmanaged(u32), op: u16, ops: []const u32) !void {
+        fn push(alloc: std.mem.Allocator, w: *std.ArrayList(u32), op: u16, ops: []const u32) !void {
             const wc: u32 = @intCast(1 + ops.len);
             try w.append(alloc, (wc << 16) | op);
             try w.appendSlice(alloc, ops);
@@ -486,7 +486,7 @@ test "E6 workgroup 3D validation, dispatch group math, and multi-pass 3D VkBuffe
     try std.testing.expectError(error.InvalidLayout, validateWorkgroupDims(.{ 0, 4, 1 }));
     try std.testing.expectEqual([3]u32{ 3, 2, 4 }, try computeDispatchGroups3D(.{ 10, 8, 7 }, .{ 4, 4, 2 }));
 
-    const is_win = @import("builtin").os.tag == .windows;
+    const is_win = @import("builtin").target.os.tag == .windows;
     var dev = try VulkanGpuDevice.init(
         alloc,
         if (is_win) "E:\\tsfg-cache\\lavapipe\\vulkan-1.dll" else "libvulkan.so.1",

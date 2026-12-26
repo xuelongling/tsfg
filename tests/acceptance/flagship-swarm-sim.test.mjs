@@ -144,7 +144,7 @@ function buildGpuCliExe(workDir) {
   const cliExe = path.join(workDir, 'tsfg-flagship-gpu-cli.exe');
   const build = spawnSync(
     ZIG,
-    ['build-exe', '-O', 'ReleaseSafe', path.join(REPO_ROOT, 'runtime', 'gpu-cli.zig'), `-femit-bin=${cliExe}`],
+    ['build-exe', '-O', 'safe', path.join(REPO_ROOT, 'runtime', 'gpu-cli.zig'), `-femit-bin=${cliExe}`],
     { cwd: REPO_ROOT, encoding: 'utf8', env: zigGpuEnv(), maxBuffer: 16 * 1024 * 1024 },
   );
   assert.equal(build.status, 0, `zig build-exe gpu-cli.zig failed:\n${build.stdout}\n${build.stderr}`);

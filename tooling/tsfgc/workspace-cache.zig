@@ -114,7 +114,7 @@ pub fn computeBuildKeyFullAlloc(
     var raw_key: [32]u8 = undefined;
     key_hasher.final(&raw_key);
     const key_hex = std.fmt.bytesToHex(raw_key, .lower);
-    const prefixed = try std.fmt.allocPrint(allocator, "sha256:{s}", .{key_hex});
+    const prefixed = try allocator.print("sha256:{s}", .{key_hex});
     return .{ .hex = key_hex, .prefixed = prefixed };
 }
 
@@ -337,7 +337,7 @@ pub fn writeCacheManifest(
     const tp_b64 = try ju.base64EncodeAlloc(allocator, artifacts.tpkg_bytes);
     defer allocator.free(tp_b64);
 
-    var cache_json: std.ArrayListUnmanaged(u8) = .empty;
+    var cache_json: std.ArrayList(u8) = .empty;
     defer cache_json.deinit(allocator);
     try cache_json.appendSlice(allocator, "{\"buildKey\":");
     try ju.appendJsonString(&cache_json, allocator, build_key);
@@ -387,5 +387,5 @@ pub fn computeOutputDigestAlloc(
     var out_raw: [32]u8 = undefined;
     out_hasher.final(&out_raw);
     const out_hex = std.fmt.bytesToHex(out_raw, .lower);
-    return std.fmt.allocPrint(allocator, "sha256:{s}", .{out_hex});
+    return allocator.print("sha256:{s}", .{out_hex});
 }

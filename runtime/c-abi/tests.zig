@@ -97,15 +97,15 @@ test "Unified TsfgEngine: persistent multi-frame VM + GC relocation + ECS + Prof
     defer eng.destroy();
     eng.enableProfiling(true);
 
-    var fid0: [32]u8 = [_]u8{0} ** 32;
+    var fid0: [32]u8 = @splat(0);
     fid0[0] = 1;
-    var fid1: [32]u8 = [_]u8{0} ** 32;
+    var fid1: [32]u8 = @splat(0);
     fid1[0] = 2;
 
     const bytes = try bytecode.encodeModule(alloc, .{
-        .module_id = [_]u8{7} ** 32,
-        .abi_hash = [_]u8{8} ** 32,
-        .static_schema_hash = [_]u8{9} ** 32,
+        .module_id = @as([32]u8, @splat(7)),
+        .abi_hash = @as([32]u8, @splat(8)),
+        .static_schema_hash = @as([32]u8, @splat(9)),
         .global_count = 1,
         .functions = &.{
             .{
@@ -167,12 +167,12 @@ test "C-ABI tsfg_rt_*: AotShadowFrame moving-GC relocation, WTF-8 strings, colle
     const h: ?*anyopaque = eng;
 
     // 1. Leak-free `tsfg_engine_eval_i32`: run 100 one-shot evals and verify vm_modules/vm_instances stay 0!
-    var fid: [32]u8 = [_]u8{0} ** 32;
+    var fid: [32]u8 = @splat(0);
     fid[0] = 9;
     const bc_bytes = try bytecode.encodeModule(alloc, .{
-        .module_id = [_]u8{3} ** 32,
-        .abi_hash = [_]u8{4} ** 32,
-        .static_schema_hash = [_]u8{5} ** 32,
+        .module_id = @as([32]u8, @splat(3)),
+        .abi_hash = @as([32]u8, @splat(4)),
+        .static_schema_hash = @as([32]u8, @splat(5)),
         .functions = &.{.{
             .function_id = fid,
             .param_count = 2,
@@ -204,7 +204,7 @@ test "C-ABI tsfg_rt_*: AotShadowFrame moving-GC relocation, WTF-8 strings, colle
 
     // 2. AotShadowFrame moving-GC relocation of objects, arrays, strings, maps, sets!
     tsfg_rt_reset_call(h, 1000, 32);
-    var shadow_slots: [5]TsfgVal align(8) = [_]TsfgVal{TsfgVal.undef()} ** 5;
+    var shadow_slots: [5]TsfgVal align(8) = @splat(TsfgVal.undef());
     var sf = TsfgAotShadowFrame{
         .code_id = 0, // packed TsfgVal frame mode
         .pc_offset = 0,
@@ -937,14 +937,14 @@ test "RC2 #2/#3/#4/#6/#10: Host FFI (VM+AOT), OP_CALL_HOST, module_call/find_exp
 
     var fids: [9][32]u8 = undefined;
     for (&fids, 0..) |*f, idx| {
-        f.* = [_]u8{0} ** 32;
+        f.* = @as([32]u8, @splat(0));
         f[0] = @intCast(idx + 1);
     }
 
     const bc_bytes = try bytecode.encodeModule(alloc, .{
-        .module_id = [_]u8{0x44} ** 32,
-        .abi_hash = [_]u8{0x55} ** 32,
-        .static_schema_hash = [_]u8{0x66} ** 32,
+        .module_id = @as([32]u8, @splat(0x44)),
+        .abi_hash = @as([32]u8, @splat(0x55)),
+        .static_schema_hash = @as([32]u8, @splat(0x66)),
         .const_pool_str = &.{ &str_host_add, &str_host_throw, &str_host_scratch, &str_missing },
         .force_v3 = true,
         .functions = &.{
@@ -1201,7 +1201,7 @@ test "RC2 #2/#3/#4/#6/#10: Host FFI (VM+AOT), OP_CALL_HOST, module_call/find_exp
     const needed = rt.tsfg_rt_string_copy_utf8_lossy(surr_str, null, 0);
     try std.testing.expectEqual(@as(usize, 9), needed);
 
-    var full_buf: [16]u8 = [_]u8{0xCC} ** 16;
+    var full_buf: [16]u8 = @splat(0xCC);
     const written = rt.tsfg_rt_string_copy_utf8_lossy(surr_str, &full_buf, full_buf.len);
     try std.testing.expectEqual(@as(usize, 9), written);
     const expected_utf8 = [_]u8{ 'A', 0xEF, 0xBF, 0xBD, 'B', 0xEF, 0xBF, 0xBD, 'C' };
@@ -1209,7 +1209,7 @@ test "RC2 #2/#3/#4/#6/#10: Host FFI (VM+AOT), OP_CALL_HOST, module_call/find_exp
     try std.testing.expectEqual(@as(u8, 0), full_buf[9]);
 
     // Truncated buffer does not overrun and still returns total needed bytes
-    var trunc_buf: [4]u8 = [_]u8{0xDD} ** 4;
+    var trunc_buf: [4]u8 = @splat(0xDD);
     try std.testing.expectEqual(@as(usize, 9), rt.tsfg_rt_string_copy_utf8_lossy(surr_str, &trunc_buf, 3));
     try std.testing.expectEqualSlices(u8, &.{ 'A', 0xEF, 0xBF }, trunc_buf[0..3]);
     try std.testing.expectEqual(@as(u8, 0xDD), trunc_buf[3]);
@@ -1242,7 +1242,7 @@ test "RC3 P0+P1: get_host_api, user_data, alloc_string_utf8, trap_info, format_e
     const utf8_in = "你好🚀Dong";
     const s_obj = rt.tsfg_rt_alloc_string_utf8(h, utf8_in.ptr, @intCast(utf8_in.len)).?;
     try std.testing.expectEqual(@as(u32, 8), tsfg_rt_string_len(s_obj)); // 2 CJK + 2 UTF-16 surrogates + 4 ASCII
-    var s_out: [32]u8 = [_]u8{0} ** 32;
+    var s_out: [32]u8 = @splat(0);
     const s_len = rt.tsfg_rt_string_copy_utf8_lossy(s_obj, &s_out, s_out.len);
     try std.testing.expectEqual(utf8_in.len, s_len);
     try std.testing.expectEqualSlices(u8, utf8_in, s_out[0..s_len]);
@@ -1261,7 +1261,7 @@ test "RC3 P0+P1: get_host_api, user_data, alloc_string_utf8, trap_info, format_e
     rt.tsfg_rt_obj_set_ref(h, err_obj, 1, err_msg);
 
     const gc_before_fmt = rt.tsfg_rt_gc_alloc_count(h);
-    var fmt_buf: [64]u8 = [_]u8{0} ** 64;
+    var fmt_buf: [64]u8 = @splat(0);
     const err_val = TsfgVal{ .tag = core_rt.TAG_REF, .payload = @intFromPtr(err_obj) };
     const need_err = rt.tsfg_rt_format_exception_utf8(h, err_val, null, 0);
     try std.testing.expectEqual(@as(usize, 20), need_err);
@@ -1282,7 +1282,7 @@ test "RC3 P0+P1: get_host_api, user_data, alloc_string_utf8, trap_info, format_e
     var ba_len: u32 = 99;
     try std.testing.expectEqual(@as(?[*]const u8, null), rt.tsfg_rt_byte_array_data(arr, &ba_len));
     try std.testing.expectEqual(@as(u32, 0), ba_len);
-    var copy_buf: [8]u8 = [_]u8{0} ** 8;
+    var copy_buf: [8]u8 = @splat(0);
     try std.testing.expectEqual(@as(usize, 3), rt.tsfg_rt_array_copy_u8(arr, &copy_buf, copy_buf.len));
     try std.testing.expectEqualSlices(u8, &.{ 0x11, 0x22, 0xAB }, copy_buf[0..3]);
 
@@ -1330,15 +1330,15 @@ test "RC3 P0+P1: get_host_api, user_data, alloc_string_utf8, trap_info, format_e
 
     // 8. Auto-init (`TSFG_LOAD_AUTO_INIT`), idempotent `tsfg_module_run_init`, `set_call_budget`, & `TsfgTrapInfo`
     const bc_bytes = try bytecode.encodeModule(alloc, .{
-        .module_id = [_]u8{0x51} ** 32,
-        .abi_hash = [_]u8{0x52} ** 32,
-        .static_schema_hash = [_]u8{0x53} ** 32,
+        .module_id = @as([32]u8, @splat(0x51)),
+        .abi_hash = @as([32]u8, @splat(0x52)),
+        .static_schema_hash = @as([32]u8, @splat(0x53)),
         .code_version = 1,
         .global_count = 1,
         .force_v3 = true,
         .functions = &.{
             .{
-                .function_id = [_]u8{0x61} ** 32,
+                .function_id = @as([32]u8, @splat(0x61)),
                 .param_count = 0,
                 .reg_count = 2,
                 .is_exported = false,
@@ -1351,7 +1351,7 @@ test "RC3 P0+P1: get_host_api, user_data, alloc_string_utf8, trap_info, format_e
                 },
             },
             .{
-                .function_id = [_]u8{0x62} ** 32,
+                .function_id = @as([32]u8, @splat(0x62)),
                 .param_count = 0,
                 .reg_count = 2,
                 .is_exported = true,
@@ -1363,7 +1363,7 @@ test "RC3 P0+P1: get_host_api, user_data, alloc_string_utf8, trap_info, format_e
                 },
             },
             .{
-                .function_id = [_]u8{0x63} ** 32,
+                .function_id = @as([32]u8, @splat(0x63)),
                 .param_count = 0,
                 .reg_count = 3,
                 .is_exported = true,
@@ -1413,7 +1413,7 @@ const TestLogCapture = struct {
     count: u32 = 0,
     last_level: i32 = -1,
     last_len: usize = 0,
-    last_buf: [256]u8 = [_]u8{0} ** 256,
+    last_buf: [256]u8 = @splat(0),
 
     fn onLog(
         _: ?*anyopaque,
@@ -1445,16 +1445,16 @@ test "P2 1.3: TSFGDBG1 line tables, multi-frame VM backtrace, log callback, and 
     // 2. Encode v3 module WITH trailing TSFGDBG1 debug line table & 2-frame call chain (`outer` -> `inner`)
     const msg_u16 = [_]u16{ 'h', 'e', 'l', 'l', 'o', '-', 'l', 'o', 'g' };
     const bc_dbg = try bytecode.encodeModule(alloc, .{
-        .module_id = [_]u8{0x71} ** 32,
-        .abi_hash = [_]u8{0x72} ** 32,
-        .static_schema_hash = [_]u8{0x73} ** 32,
+        .module_id = @as([32]u8, @splat(0x71)),
+        .abi_hash = @as([32]u8, @splat(0x72)),
+        .static_schema_hash = @as([32]u8, @splat(0x73)),
         .code_version = 1,
         .const_pool_str = &.{&msg_u16},
         .debug_files = &.{"src/diag_demo.ts"},
         .force_v3 = true,
         .functions = &.{
             .{
-                .function_id = [_]u8{0x81} ** 32,
+                .function_id = @as([32]u8, @splat(0x81)),
                 .param_count = 2,
                 .reg_count = 4,
                 .is_exported = false,
@@ -1473,7 +1473,7 @@ test "P2 1.3: TSFGDBG1 line tables, multi-frame VM backtrace, log callback, and 
                 },
             },
             .{
-                .function_id = [_]u8{0x82} ** 32,
+                .function_id = @as([32]u8, @splat(0x82)),
                 .param_count = 1,
                 .reg_count = 4,
                 .is_exported = true,
@@ -1701,7 +1701,7 @@ test "tsfg_engine_load_static_hot_module_ex: fail-closed validation, multi-modul
     StaticTestFns.alpha_table[0] = @ptrFromInt(@intFromPtr(&StaticTestFns.alphaImpl));
     StaticTestFns.beta_table[0] = @ptrFromInt(@intFromPtr(&StaticTestFns.betaImpl));
 
-    const sig_sha = [_]u8{0xAB} ** 32;
+    const sig_sha: [32]u8 = @splat(0xAB);
     const sig_hash64 = tpak_wire.sigHash64FromDigest(sig_sha);
 
     const alpha_descs = [_]host_types.TsfgPatchRedirectEntry{.{
@@ -1798,8 +1798,8 @@ test "tsfg_engine_load_static_hot_module_ex: fail-closed validation, multi-modul
 
     // 3. Build a signed .tpak overriding alphaCompute (slot 0) to return (x + 1000 + global[0])
     const bc = @import("../tsfg-bytecode.zig");
-    const kp = std.crypto.sign.Ed25519.KeyPair.generateDeterministic([_]u8{0x55} ** 32) catch unreachable;
-    const base_hash = [_]u8{0x11} ** 32;
+    const kp = std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@as([32]u8, @splat(0x55))) catch unreachable;
+    const base_hash: [32]u8 = @splat(0x11);
     try std.testing.expectEqual(@as(i32, 0), hr_abi.tsfg_engine_set_tpak_public_key(eng, &kp.public_key.bytes));
     try std.testing.expectEqual(@as(i32, 0), hr_abi.tsfg_engine_set_tpak_base_hash(eng, &base_hash));
 
@@ -1813,7 +1813,7 @@ test "tsfg_engine_load_static_hot_module_ex: fail-closed validation, multi-modul
         .{ .op = .ret, .a = 4 },
     };
     const patch_fns = [_]bc.RawFnSpec{.{
-        .function_id = [_]u8{0x77} ** 32,
+        .function_id = @as([32]u8, @splat(0x77)),
         .name = "alphaCompute",
         .param_count = 1,
         .reg_count = 5,
@@ -1822,9 +1822,9 @@ test "tsfg_engine_load_static_hot_module_ex: fail-closed validation, multi-modul
         .ops = &patch_ops,
     }};
     const patch_tbc = try bc.encodeModule(alloc, .{
-        .module_id = [_]u8{0x21} ** 32,
-        .abi_hash = [_]u8{0x33} ** 32,
-        .static_schema_hash = [_]u8{0} ** 32,
+        .module_id = @as([32]u8, @splat(0x21)),
+        .abi_hash = @as([32]u8, @splat(0x33)),
+        .static_schema_hash = @as([32]u8, @splat(0)),
         .global_count = 1,
         .functions = &patch_fns,
         .force_v3 = true,
@@ -1943,7 +1943,7 @@ test "tsfg_engine_load_static_hot_module_ex regressions: 64K cell stride (>272 &
     RegFns.tbl_b[0] = @ptrFromInt(@intFromPtr(&RegFns.modBEntry));
     RegFns.tbl_c[0] = @ptrFromInt(@intFromPtr(&RegFns.modCEntry));
 
-    const sig_sha = [_]u8{0xCD} ** 32;
+    const sig_sha: [32]u8 = @splat(0xCD);
     const sig_hash64 = tpak_wire.sigHash64FromDigest(sig_sha);
 
     const descs_a = [_]host_types.TsfgPatchRedirectEntry{.{
@@ -2038,8 +2038,8 @@ test "tsfg_engine_load_static_hot_module_ex regressions: 64K cell stride (>272 &
     // Blocker 3 check: mount .tpak patching fnA (vbase 0), unload modA (must clear stale resolved_vslot!),
     // then load modC (reusing vbase 0) and confirm eng2 patching modC does NOT trigger modA's stale patch in eng1!
     const bc = @import("../tsfg-bytecode.zig");
-    const kp = std.crypto.sign.Ed25519.KeyPair.generateDeterministic([_]u8{0x66} ** 32) catch unreachable;
-    const base_hash = [_]u8{0x22} ** 32;
+    const kp = std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@as([32]u8, @splat(0x66))) catch unreachable;
+    const base_hash: [32]u8 = @splat(0x22);
     try std.testing.expectEqual(@as(i32, 0), hr_abi.tsfg_engine_set_tpak_public_key(eng, &kp.public_key.bytes));
     try std.testing.expectEqual(@as(i32, 0), hr_abi.tsfg_engine_set_tpak_base_hash(eng, &base_hash));
 
@@ -2050,7 +2050,7 @@ test "tsfg_engine_load_static_hot_module_ex regressions: 64K cell stride (>272 &
         .{ .op = .ret, .a = 2 },
     };
     const patch_fns_a = [_]bc.RawFnSpec{.{
-        .function_id = [_]u8{0x88} ** 32,
+        .function_id = @as([32]u8, @splat(0x88)),
         .name = "fnA",
         .param_count = 1,
         .reg_count = 3,
@@ -2059,9 +2059,9 @@ test "tsfg_engine_load_static_hot_module_ex regressions: 64K cell stride (>272 &
         .ops = &patch_ops_a,
     }};
     const patch_tbc_a = try bc.encodeModule(alloc, .{
-        .module_id = [_]u8{0x31} ** 32,
-        .abi_hash = [_]u8{0x33} ** 32,
-        .static_schema_hash = [_]u8{0} ** 32,
+        .module_id = @as([32]u8, @splat(0x31)),
+        .abi_hash = @as([32]u8, @splat(0x33)),
+        .static_schema_hash = @as([32]u8, @splat(0)),
         .functions = &patch_fns_a,
         .force_v3 = true,
     });
@@ -2108,7 +2108,7 @@ test "tsfg_engine_load_static_hot_module_ex regressions: 64K cell stride (>272 &
         .{ .op = .ret, .a = 2 },
     };
     const patch_fns_c = [_]bc.RawFnSpec{.{
-        .function_id = [_]u8{0x89} ** 32,
+        .function_id = @as([32]u8, @splat(0x89)),
         .name = "fnC",
         .param_count = 1,
         .reg_count = 3,
@@ -2117,9 +2117,9 @@ test "tsfg_engine_load_static_hot_module_ex regressions: 64K cell stride (>272 &
         .ops = &patch_ops_c,
     }};
     const patch_tbc_c = try bc.encodeModule(alloc, .{
-        .module_id = [_]u8{0x32} ** 32,
-        .abi_hash = [_]u8{0x33} ** 32,
-        .static_schema_hash = [_]u8{0} ** 32,
+        .module_id = @as([32]u8, @splat(0x32)),
+        .abi_hash = @as([32]u8, @splat(0x33)),
+        .static_schema_hash = @as([32]u8, @splat(0)),
         .functions = &patch_fns_c,
         .force_v3 = true,
     });
@@ -2214,7 +2214,7 @@ test "tsfg_engine_load_static_hot_module_ex RC6 P0 #1: @interpreted -> AOT + .tp
     };
     P01.redir_tbl[0] = @ptrFromInt(@intFromPtr(&P01.aotStepOrig));
 
-    const sig_sha = [_]u8{0x5A} ** 32;
+    const sig_sha: [32]u8 = @splat(0x5A);
     const sig_hash64 = tpak_wire.sigHash64FromDigest(sig_sha);
 
     // Companion bytecode:
@@ -2246,15 +2246,15 @@ test "tsfg_engine_load_static_hot_module_ex RC6 P0 #1: @interpreted -> AOT + .tp
         .{ .op = .ret, .a = 3 },
     };
     const comp_fns = [_]bc.RawFnSpec{
-        .{ .function_id = [_]u8{0x01} ** 32, .name = "interp", .param_count = 1, .reg_count = 2, .is_exported = true, .ops = &fn0_ops },
-        .{ .function_id = [_]u8{0x02} ** 32, .name = "aotStep", .param_count = 1, .reg_count = 3, .is_exported = true, .sig_hash = sig_sha, .ops = &fn1_ops },
-        .{ .function_id = [_]u8{0x03} ** 32, .name = "envAot", .param_count = 2, .reg_count = 3, .is_exported = false, .ops = &fn2_ops },
-        .{ .function_id = [_]u8{0x04} ** 32, .name = "callEnv", .param_count = 1, .reg_count = 4, .is_exported = true, .ops = &fn3_ops },
+        .{ .function_id = @as([32]u8, @splat(0x01)), .name = "interp", .param_count = 1, .reg_count = 2, .is_exported = true, .ops = &fn0_ops },
+        .{ .function_id = @as([32]u8, @splat(0x02)), .name = "aotStep", .param_count = 1, .reg_count = 3, .is_exported = true, .sig_hash = sig_sha, .ops = &fn1_ops },
+        .{ .function_id = @as([32]u8, @splat(0x03)), .name = "envAot", .param_count = 2, .reg_count = 3, .is_exported = false, .ops = &fn2_ops },
+        .{ .function_id = @as([32]u8, @splat(0x04)), .name = "callEnv", .param_count = 1, .reg_count = 4, .is_exported = true, .ops = &fn3_ops },
     };
     const comp_tbc = try bc.encodeModule(alloc, .{
-        .module_id = [_]u8{0xA1} ** 32,
-        .abi_hash = [_]u8{0xA2} ** 32,
-        .static_schema_hash = [_]u8{0} ** 32,
+        .module_id = @as([32]u8, @splat(0xA1)),
+        .abi_hash = @as([32]u8, @splat(0xA2)),
+        .static_schema_hash = @as([32]u8, @splat(0)),
         .global_count = 1,
         .functions = &comp_fns,
         .force_v3 = true,
@@ -2341,8 +2341,8 @@ test "tsfg_engine_load_static_hot_module_ex RC6 P0 #1: @interpreted -> AOT + .tp
     try std.testing.expectEqual(@as(i32, 338), out.asI32());
 
     // 3. Mount signed .tpak patching aotStep -> x + 9000 + global[0]
-    const kp = std.crypto.sign.Ed25519.KeyPair.generateDeterministic([_]u8{0x71} ** 32) catch unreachable;
-    const base_hash = [_]u8{0x44} ** 32;
+    const kp = std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@as([32]u8, @splat(0x71))) catch unreachable;
+    const base_hash: [32]u8 = @splat(0x44);
     try std.testing.expectEqual(@as(i32, 0), hr_abi.tsfg_engine_set_tpak_public_key(eng, &kp.public_key.bytes));
     try std.testing.expectEqual(@as(i32, 0), hr_abi.tsfg_engine_set_tpak_base_hash(eng, &base_hash));
 
@@ -2355,7 +2355,7 @@ test "tsfg_engine_load_static_hot_module_ex RC6 P0 #1: @interpreted -> AOT + .tp
         .{ .op = .ret, .a = 4 },
     };
     const patch_fns = [_]bc.RawFnSpec{.{
-        .function_id = [_]u8{0x91} ** 32,
+        .function_id = @as([32]u8, @splat(0x91)),
         .name = "aotStep",
         .param_count = 1,
         .reg_count = 5,
@@ -2364,9 +2364,9 @@ test "tsfg_engine_load_static_hot_module_ex RC6 P0 #1: @interpreted -> AOT + .tp
         .ops = &patch_ops,
     }};
     const patch_tbc = try bc.encodeModule(alloc, .{
-        .module_id = [_]u8{0x92} ** 32,
-        .abi_hash = [_]u8{0x93} ** 32,
-        .static_schema_hash = [_]u8{0} ** 32,
+        .module_id = @as([32]u8, @splat(0x92)),
+        .abi_hash = @as([32]u8, @splat(0x93)),
+        .static_schema_hash = @as([32]u8, @splat(0)),
         .global_count = 1,
         .functions = &patch_fns,
         .force_v3 = true,
@@ -2496,7 +2496,7 @@ test "tsfg_engine_load_static_hot_module_ex RC6 P0 #2 & P0 #3 & P1 #4-#6: multi-
     P023.tbl_beta[0] = @ptrFromInt(@intFromPtr(&P023.betaUpdateOrig));
     P023.tbl_charlie[0] = @ptrFromInt(@intFromPtr(&P023.charlieUpdateOrig));
 
-    const sig_sha = [_]u8{0xE1} ** 32;
+    const sig_sha: [32]u8 = @splat(0xE1);
     const sig_hash64 = tpak_wire.sigHash64FromDigest(sig_sha);
 
     const descs_alpha = [_]host_types.TsfgPatchRedirectEntry{.{
@@ -2595,8 +2595,8 @@ test "tsfg_engine_load_static_hot_module_ex RC6 P0 #2 & P0 #3 & P1 #4-#6: multi-
     // P0 #2 & P0 #3: Build ONE .tpak patching BOTH mod_alpha::update (slot 0, fid 0) AND mod_beta::update (slot 0, fid 0)!
     // mod_alpha patch calls local helper (fn_idx 1 — colliding with Block 0 decoy cell 1!) and returns an ESCAPING closure (fn_idx 2)
     // that reads mod_alpha's isolated global[0] (42) even when invoked from mod_beta!
-    const kp = std.crypto.sign.Ed25519.KeyPair.generateDeterministic([_]u8{0x72} ** 32) catch unreachable;
-    const base_hash = [_]u8{0x55} ** 32;
+    const kp = std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@as([32]u8, @splat(0x72))) catch unreachable;
+    const base_hash: [32]u8 = @splat(0x55);
     try std.testing.expectEqual(@as(i32, 0), hr_abi.tsfg_engine_set_tpak_public_key(eng, &kp.public_key.bytes));
     try std.testing.expectEqual(@as(i32, 0), hr_abi.tsfg_engine_set_tpak_base_hash(eng, &base_hash));
 
@@ -2627,14 +2627,14 @@ test "tsfg_engine_load_static_hot_module_ex RC6 P0 #2 & P0 #3 & P1 #4-#6: multi-
         .{ .op = .ret, .a = 5 },
     };
     const alpha_patch_fns = [_]bc.RawFnSpec{
-        .{ .function_id = [_]u8{0xB1} ** 32, .name = "update", .param_count = 1, .reg_count = 4, .is_exported = true, .sig_hash = sig_sha, .ops = &a_fn0 },
-        .{ .function_id = [_]u8{0xB2} ** 32, .name = "helper", .param_count = 1, .reg_count = 3, .is_exported = false, .ops = &a_fn1 },
-        .{ .function_id = [_]u8{0xB3} ** 32, .name = "closure", .param_count = 2, .reg_count = 6, .is_exported = false, .ops = &a_fn2 },
+        .{ .function_id = @as([32]u8, @splat(0xB1)), .name = "update", .param_count = 1, .reg_count = 4, .is_exported = true, .sig_hash = sig_sha, .ops = &a_fn0 },
+        .{ .function_id = @as([32]u8, @splat(0xB2)), .name = "helper", .param_count = 1, .reg_count = 3, .is_exported = false, .ops = &a_fn1 },
+        .{ .function_id = @as([32]u8, @splat(0xB3)), .name = "closure", .param_count = 2, .reg_count = 6, .is_exported = false, .ops = &a_fn2 },
     };
     const alpha_patch_tbc = try bc.encodeModule(alloc, .{
-        .module_id = [_]u8{0xB0} ** 32,
-        .abi_hash = [_]u8{0xB9} ** 32,
-        .static_schema_hash = [_]u8{0} ** 32,
+        .module_id = @as([32]u8, @splat(0xB0)),
+        .abi_hash = @as([32]u8, @splat(0xB9)),
+        .static_schema_hash = @as([32]u8, @splat(0)),
         .global_count = 1,
         .functions = &alpha_patch_fns,
         .force_v3 = true,
@@ -2651,7 +2651,7 @@ test "tsfg_engine_load_static_hot_module_ex RC6 P0 #2 & P0 #3 & P1 #4-#6: multi-
         .{ .op = .ret, .a = 4 },
     };
     const beta_patch_fns = [_]bc.RawFnSpec{.{
-        .function_id = [_]u8{0xC1} ** 32,
+        .function_id = @as([32]u8, @splat(0xC1)),
         .name = "update",
         .param_count = 1,
         .reg_count = 5,
@@ -2660,9 +2660,9 @@ test "tsfg_engine_load_static_hot_module_ex RC6 P0 #2 & P0 #3 & P1 #4-#6: multi-
         .ops = &b_fn0,
     }};
     const beta_patch_tbc = try bc.encodeModule(alloc, .{
-        .module_id = [_]u8{0xC0} ** 32,
-        .abi_hash = [_]u8{0xC9} ** 32,
-        .static_schema_hash = [_]u8{0} ** 32,
+        .module_id = @as([32]u8, @splat(0xC0)),
+        .abi_hash = @as([32]u8, @splat(0xC9)),
+        .static_schema_hash = @as([32]u8, @splat(0)),
         .global_count = 1,
         .functions = &beta_patch_fns,
         .force_v3 = true,
@@ -2758,7 +2758,7 @@ test "tsfg_engine_load_static_hot_module_ex RC6 blocker regression: primary+stat
     ReloadState.tbl[0] = @ptrFromInt(@intFromPtr(&ReloadState.computeOrig));
     ReloadState.next_init_val = 11;
 
-    const sig_sha = [_]u8{0xF2} ** 32;
+    const sig_sha: [32]u8 = @splat(0xF2);
     const sig_hash64 = tpak_wire.sigHash64FromDigest(sig_sha);
     const descs = [_]host_types.TsfgPatchRedirectEntry{.{
         .fn_id = 0,
@@ -2804,8 +2804,8 @@ test "tsfg_engine_load_static_hot_module_ex RC6 blocker regression: primary+stat
     const m2 = rt.tsfg_engine_load_static_hot_module_ex(eng, &bind_a, core_rt.TSFG_LOAD_AUTO_INIT).?;
 
     // 4. Build and mount `.tpak` returning x + global[0] + 1000.
-    const kp = std.crypto.sign.Ed25519.KeyPair.generateDeterministic([_]u8{0x73} ** 32) catch unreachable;
-    const base_hash = [_]u8{0x66} ** 32;
+    const kp = std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@as([32]u8, @splat(0x73))) catch unreachable;
+    const base_hash: [32]u8 = @splat(0x66);
     try std.testing.expectEqual(@as(i32, 0), hr_abi.tsfg_engine_set_tpak_public_key(eng, &kp.public_key.bytes));
     try std.testing.expectEqual(@as(i32, 0), hr_abi.tsfg_engine_set_tpak_base_hash(eng, &base_hash));
 
@@ -2818,7 +2818,7 @@ test "tsfg_engine_load_static_hot_module_ex RC6 blocker regression: primary+stat
         .{ .op = .ret, .a = 4 },
     };
     const patch_fns = [_]bc.RawFnSpec{.{
-        .function_id = [_]u8{0xD1} ** 32,
+        .function_id = @as([32]u8, @splat(0xD1)),
         .name = "compute",
         .param_count = 1,
         .reg_count = 5,
@@ -2827,9 +2827,9 @@ test "tsfg_engine_load_static_hot_module_ex RC6 blocker regression: primary+stat
         .ops = &patch_ops,
     }};
     const patch_tbc = try bc.encodeModule(alloc, .{
-        .module_id = [_]u8{0xD0} ** 32,
-        .abi_hash = [_]u8{0xD9} ** 32,
-        .static_schema_hash = [_]u8{0} ** 32,
+        .module_id = @as([32]u8, @splat(0xD0)),
+        .abi_hash = @as([32]u8, @splat(0xD9)),
+        .static_schema_hash = @as([32]u8, @splat(0)),
         .global_count = 1,
         .functions = &patch_fns,
         .force_v3 = true,
@@ -3538,12 +3538,12 @@ test "Wave 3 P1-B: TsfgCompartment isolated GenGc OOM, fuel, call depth, O(1) te
     try std.testing.expectEqual(@as(i32, 0), c_comp.tsfg_compartment_get_status(comp_oom, &st_code));
     try std.testing.expectEqual(c_comp.TSFG_COMPARTMENT_ACTIVE, st_code);
 
-    var fid_oom: [32]u8 = [_]u8{0} ** 32;
+    var fid_oom: [32]u8 = @splat(0);
     fid_oom[0] = 0x11;
     const bc_oom = try bytecode.encodeModule(alloc, .{
-        .module_id = [_]u8{0x21} ** 32,
-        .abi_hash = [_]u8{0x22} ** 32,
-        .static_schema_hash = [_]u8{0x23} ** 32,
+        .module_id = @as([32]u8, @splat(0x21)),
+        .abi_hash = @as([32]u8, @splat(0x22)),
+        .static_schema_hash = @as([32]u8, @splat(0x23)),
         .functions = &.{.{
             .function_id = fid_oom,
             .param_count = 0,
@@ -3600,12 +3600,12 @@ test "Wave 3 P1-B: TsfgCompartment isolated GenGc OOM, fuel, call depth, O(1) te
     const comp_ok = c_comp.tsfg_compartment_create(eng_h, &ok_pol).?;
     defer c_comp.tsfg_compartment_destroy(comp_ok);
 
-    var fid_loop: [32]u8 = [_]u8{0} ** 32;
+    var fid_loop: [32]u8 = @splat(0);
     fid_loop[0] = 0x12;
     const bc_loop = try bytecode.encodeModule(alloc, .{
-        .module_id = [_]u8{0x24} ** 32,
-        .abi_hash = [_]u8{0x25} ** 32,
-        .static_schema_hash = [_]u8{0x26} ** 32,
+        .module_id = @as([32]u8, @splat(0x24)),
+        .abi_hash = @as([32]u8, @splat(0x25)),
+        .static_schema_hash = @as([32]u8, @splat(0x26)),
         .functions = &.{.{
             .function_id = fid_loop,
             .param_count = 1,
@@ -3651,12 +3651,12 @@ test "Wave 3 P1-B: TsfgCompartment isolated GenGc OOM, fuel, call depth, O(1) te
     const comp_depth = c_comp.tsfg_compartment_create(eng_h, &depth_pol).?;
     defer c_comp.tsfg_compartment_destroy(comp_depth);
 
-    var fid_rec: [32]u8 = [_]u8{0} ** 32;
+    var fid_rec: [32]u8 = @splat(0);
     fid_rec[0] = 0x13;
     const bc_rec = try bytecode.encodeModule(alloc, .{
-        .module_id = [_]u8{0x27} ** 32,
-        .abi_hash = [_]u8{0x28} ** 32,
-        .static_schema_hash = [_]u8{0x29} ** 32,
+        .module_id = @as([32]u8, @splat(0x27)),
+        .abi_hash = @as([32]u8, @splat(0x28)),
+        .static_schema_hash = @as([32]u8, @splat(0x29)),
         .functions = &.{.{
             .function_id = fid_rec,
             .param_count = 1,
@@ -3753,12 +3753,12 @@ test "Wave 3 P1-B: TsfgCompartment capabilities (r05-verify-cap-denied), ECS mas
     try std.testing.expectEqual(rt.TRAP_CAPABILITY_DENIED, c_comp.tsfg_compartment_check_ecs_access(comp_h, 64, 1));
 
     // Load-time rejection via `required_capabilities` emits exact `r05-verify-cap-denied`
-    var fid_cap: [32]u8 = [_]u8{0} ** 32;
+    var fid_cap: [32]u8 = @splat(0);
     fid_cap[0] = 0x31;
     const bc_cap_denied = try bytecode.encodeModule(alloc, .{
-        .module_id = [_]u8{0x31} ** 32,
-        .abi_hash = [_]u8{0x32} ** 32,
-        .static_schema_hash = [_]u8{0x33} ** 32,
+        .module_id = @as([32]u8, @splat(0x31)),
+        .abi_hash = @as([32]u8, @splat(0x32)),
+        .static_schema_hash = @as([32]u8, @splat(0x33)),
         .required_capabilities = &.{ 1, 2 },
         .functions = &.{.{
             .function_id = fid_cap,
@@ -3787,9 +3787,9 @@ test "Wave 3 P1-B: TsfgCompartment capabilities (r05-verify-cap-denied), ECS mas
     // Load-time rejection via `Op.call_host` unauthorized target emits exact `r05-verify-cap-denied`
     const s_net = [_]u16{ 'n', 'e', 't', 'S', 'e', 'n', 'd', 'P', 'a', 'c', 'k', 'e', 't' };
     const bc_call_host_denied = try bytecode.encodeModule(alloc, .{
-        .module_id = [_]u8{0x34} ** 32,
-        .abi_hash = [_]u8{0x35} ** 32,
-        .static_schema_hash = [_]u8{0x36} ** 32,
+        .module_id = @as([32]u8, @splat(0x34)),
+        .abi_hash = @as([32]u8, @splat(0x35)),
+        .static_schema_hash = @as([32]u8, @splat(0x36)),
         .const_pool_str = &.{&s_net},
         .force_v3 = true,
         .functions = &.{.{
@@ -3811,9 +3811,9 @@ test "Wave 3 P1-B: TsfgCompartment capabilities (r05-verify-cap-denied), ECS mas
     // Allowed `Op.call_host` executes cleanly, and dynamic unauthorized `call_host` hook trips with `r05-verify-cap-denied`
     const s_ui = [_]u16{ 'u', 'i', 'D', 'r', 'a', 'w', 'T', 'e', 'x', 't' };
     const bc_ok_host = try bytecode.encodeModule(alloc, .{
-        .module_id = [_]u8{0x37} ** 32,
-        .abi_hash = [_]u8{0x38} ** 32,
-        .static_schema_hash = [_]u8{0x39} ** 32,
+        .module_id = @as([32]u8, @splat(0x37)),
+        .abi_hash = @as([32]u8, @splat(0x38)),
+        .static_schema_hash = @as([32]u8, @splat(0x39)),
         .const_pool_str = &.{&s_ui},
         .force_v3 = true,
         .functions = &.{.{
@@ -3871,7 +3871,7 @@ test "Wave 3 P1-B: ADR-0017 tripwire skips catch/finally, discards pending hooks
         rollback_token_seen: u64 = 0,
         fault_calls: u32 = 0,
         fault_code_seen: i32 = 0,
-        fault_reason_buf: [128]u8 = [_]u8{0} ** 128,
+        fault_reason_buf: [128]u8 = @splat(0),
         fault_reason_len: usize = 0,
 
         fn onDiscard(ud: ?*anyopaque) callconv(.c) void {
@@ -3938,12 +3938,12 @@ test "Wave 3 P1-B: ADR-0017 tripwire skips catch/finally, discards pending hooks
     // try { call_host("tripNow"); } catch { call_host("markHandler"); } finally { call_host("markHandler"); }
     const s_trip = [_]u16{ 't', 'r', 'i', 'p', 'N', 'o', 'w' };
     const s_mark = [_]u16{ 'm', 'a', 'r', 'k', 'H', 'a', 'n', 'd', 'l', 'e', 'r' };
-    var fid_tw: [32]u8 = [_]u8{0} ** 32;
+    var fid_tw: [32]u8 = @splat(0);
     fid_tw[0] = 0x41;
     const bc_tw = try bytecode.encodeModule(alloc, .{
-        .module_id = [_]u8{0x41} ** 32,
-        .abi_hash = [_]u8{0x42} ** 32,
-        .static_schema_hash = [_]u8{0x43} ** 32,
+        .module_id = @as([32]u8, @splat(0x41)),
+        .abi_hash = @as([32]u8, @splat(0x42)),
+        .static_schema_hash = @as([32]u8, @splat(0x43)),
         .const_pool_str = &.{ &s_trip, &s_mark },
         .force_v3 = true,
         .functions = &.{.{
@@ -4044,15 +4044,15 @@ test "Wave 3 P1-B: load-time bytecode ECS op guard & .tmeta ecsSystems/CommandBu
     const comp_zero = c_comp.tsfg_compartment_create(eng_h, &zero_pol).?;
     defer c_comp.tsfg_compartment_destroy(comp_zero);
 
-    var fid: [32]u8 = [_]u8{0} ** 32;
+    var fid: [32]u8 = @splat(0);
     fid[0] = 0x51;
     var err_buf: [256]u8 = undefined;
 
     // 1. Bytecode write ops rejected on read-only Damage Meter: ecs_col_set, macro_soa_ecs (store), vcol_add_f32
     const bc_set = try bytecode.encodeModule(alloc, .{
-        .module_id = [_]u8{0x51} ** 32,
-        .abi_hash = [_]u8{0x52} ** 32,
-        .static_schema_hash = [_]u8{0x53} ** 32,
+        .module_id = @as([32]u8, @splat(0x51)),
+        .abi_hash = @as([32]u8, @splat(0x52)),
+        .static_schema_hash = @as([32]u8, @splat(0x53)),
         .force_v3 = true,
         .functions = &.{.{
             .function_id = fid,
@@ -4071,9 +4071,9 @@ test "Wave 3 P1-B: load-time bytecode ECS op guard & .tmeta ecsSystems/CommandBu
     try std.testing.expect(std.mem.indexOf(u8, err_buf[0..elen], "r05-verify-cap-denied") != null);
 
     const bc_macro_w = try bytecode.encodeModule(alloc, .{
-        .module_id = [_]u8{0x54} ** 32,
-        .abi_hash = [_]u8{0x52} ** 32,
-        .static_schema_hash = [_]u8{0x53} ** 32,
+        .module_id = @as([32]u8, @splat(0x54)),
+        .abi_hash = @as([32]u8, @splat(0x52)),
+        .static_schema_hash = @as([32]u8, @splat(0x53)),
         .force_v3 = true,
         .functions = &.{.{
             .function_id = fid,
@@ -4092,9 +4092,9 @@ test "Wave 3 P1-B: load-time bytecode ECS op guard & .tmeta ecsSystems/CommandBu
     try std.testing.expect(std.mem.indexOf(u8, err_buf[0..elen], "r05-verify-cap-denied") != null);
 
     const bc_vcol = try bytecode.encodeModule(alloc, .{
-        .module_id = [_]u8{0x55} ** 32,
-        .abi_hash = [_]u8{0x52} ** 32,
-        .static_schema_hash = [_]u8{0x53} ** 32,
+        .module_id = @as([32]u8, @splat(0x55)),
+        .abi_hash = @as([32]u8, @splat(0x52)),
+        .static_schema_hash = @as([32]u8, @splat(0x53)),
         .force_v3 = true,
         .functions = &.{.{
             .function_id = fid,
@@ -4114,9 +4114,9 @@ test "Wave 3 P1-B: load-time bytecode ECS op guard & .tmeta ecsSystems/CommandBu
 
     // 2. Read-only bytecode ECS ops pass Damage Meter but are rejected on Zero-ECS compartment
     const bc_get = try bytecode.encodeModule(alloc, .{
-        .module_id = [_]u8{0x56} ** 32,
-        .abi_hash = [_]u8{0x52} ** 32,
-        .static_schema_hash = [_]u8{0x53} ** 32,
+        .module_id = @as([32]u8, @splat(0x56)),
+        .abi_hash = @as([32]u8, @splat(0x52)),
+        .static_schema_hash = @as([32]u8, @splat(0x53)),
         .force_v3 = true,
         .functions = &.{.{
             .function_id = fid,
@@ -4136,9 +4136,9 @@ test "Wave 3 P1-B: load-time bytecode ECS op guard & .tmeta ecsSystems/CommandBu
     try std.testing.expect(std.mem.indexOf(u8, err_buf[0..elen], "r05-verify-cap-denied") != null);
 
     const bc_len = try bytecode.encodeModule(alloc, .{
-        .module_id = [_]u8{0x57} ** 32,
-        .abi_hash = [_]u8{0x52} ** 32,
-        .static_schema_hash = [_]u8{0x53} ** 32,
+        .module_id = @as([32]u8, @splat(0x57)),
+        .abi_hash = @as([32]u8, @splat(0x52)),
+        .static_schema_hash = @as([32]u8, @splat(0x53)),
         .force_v3 = true,
         .functions = &.{.{
             .function_id = fid,
@@ -4193,9 +4193,9 @@ test "Wave 3 P1-B: load-time bytecode ECS op guard & .tmeta ecsSystems/CommandBu
 
     // Read-only macro_soa_ecs passes Damage Meter, fails Zero-ECS
     const bc_macro_r = try bytecode.encodeModule(alloc, .{
-        .module_id = [_]u8{0x58} ** 32,
-        .abi_hash = [_]u8{0x52} ** 32,
-        .static_schema_hash = [_]u8{0x53} ** 32,
+        .module_id = @as([32]u8, @splat(0x58)),
+        .abi_hash = @as([32]u8, @splat(0x52)),
+        .static_schema_hash = @as([32]u8, @splat(0x53)),
         .force_v3 = true,
         .functions = &.{.{
             .function_id = fid,
@@ -4293,12 +4293,12 @@ test "Compartment regressions: re-entrant destroy in on_trip_cb, Op.host_call tr
     defer c_comp.tsfg_compartment_destroy(comp_cap);
     cap_st.comp_h = comp_cap;
 
-    var fid_cap: [32]u8 = [_]u8{0} ** 32;
+    var fid_cap: [32]u8 = @splat(0);
     fid_cap[0] = 0x61;
     const bc_cap = try bytecode.encodeModule(alloc, .{
-        .module_id = [_]u8{0x61} ** 32,
-        .abi_hash = [_]u8{0x62} ** 32,
-        .static_schema_hash = [_]u8{0x63} ** 32,
+        .module_id = @as([32]u8, @splat(0x61)),
+        .abi_hash = @as([32]u8, @splat(0x62)),
+        .static_schema_hash = @as([32]u8, @splat(0x63)),
         .force_v3 = true,
         .functions = &.{.{
             .function_id = fid_cap,
@@ -4361,12 +4361,12 @@ test "Compartment regressions: re-entrant destroy in on_trip_cb, Op.host_call tr
     rs.comp_h = comp_reent;
 
     const s_clobber = [_]u16{ 'c', 'l', 'o', 'b', 'b', 'e', 'r', 'A', 'o', 't' };
-    var fid_reent: [32]u8 = [_]u8{0} ** 32;
+    var fid_reent: [32]u8 = @splat(0);
     fid_reent[0] = 0x64;
     const bc_reent = try bytecode.encodeModule(alloc, .{
-        .module_id = [_]u8{0x64} ** 32,
-        .abi_hash = [_]u8{0x65} ** 32,
-        .static_schema_hash = [_]u8{0x66} ** 32,
+        .module_id = @as([32]u8, @splat(0x64)),
+        .abi_hash = @as([32]u8, @splat(0x65)),
+        .static_schema_hash = @as([32]u8, @splat(0x66)),
         .const_pool_str = &.{&s_clobber},
         .force_v3 = true,
         .functions = &.{.{
@@ -4398,12 +4398,12 @@ test "Compartment regressions: re-entrant destroy in on_trip_cb, Op.host_call tr
     const comp_dyn = c_comp.tsfg_compartment_create(eng_h, &cap_pol).?;
     defer c_comp.tsfg_compartment_destroy(comp_dyn);
     const s_denied = [_]u16{ 'd', 'e', 'n', 'i', 'e', 'd', 'F', 'n' };
-    var fid_dyn: [32]u8 = [_]u8{0} ** 32;
+    var fid_dyn: [32]u8 = @splat(0);
     fid_dyn[0] = 0x67;
     const bc_dyn = try bytecode.encodeModule(alloc, .{
-        .module_id = [_]u8{0x67} ** 32,
-        .abi_hash = [_]u8{0x68} ** 32,
-        .static_schema_hash = [_]u8{0x69} ** 32,
+        .module_id = @as([32]u8, @splat(0x67)),
+        .abi_hash = @as([32]u8, @splat(0x68)),
+        .static_schema_hash = @as([32]u8, @splat(0x69)),
         .const_pool_str = &.{&s_denied},
         .force_v3 = true,
         .functions = &.{.{
@@ -4442,12 +4442,12 @@ test "Compartment regressions: re-entrant destroy in on_trip_cb, Op.host_call tr
     const comp_deny = c_comp.tsfg_compartment_create(eng_h, &deny_pol).?;
     defer c_comp.tsfg_compartment_destroy(comp_deny);
     const s_deny = [_]u16{ 'd', 'e', 'n', 'y', 'N', 'o', 'w' };
-    var fid_d2: [32]u8 = [_]u8{0} ** 32;
+    var fid_d2: [32]u8 = @splat(0);
     fid_d2[0] = 0x6A;
     const bc_d2 = try bytecode.encodeModule(alloc, .{
-        .module_id = [_]u8{0x6A} ** 32,
-        .abi_hash = [_]u8{0x6B} ** 32,
-        .static_schema_hash = [_]u8{0x6C} ** 32,
+        .module_id = @as([32]u8, @splat(0x6A)),
+        .abi_hash = @as([32]u8, @splat(0x6B)),
+        .static_schema_hash = @as([32]u8, @splat(0x6C)),
         .const_pool_str = &.{&s_deny},
         .force_v3 = true,
         .functions = &.{.{

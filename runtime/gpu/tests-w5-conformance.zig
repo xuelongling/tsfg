@@ -33,7 +33,7 @@ const HostVkContext = struct {
     host_cmd_pool: vk.VkCommandPool,
 
     fn tryCreate(allocator: std.mem.Allocator) !?HostVkContext {
-        const is_win = builtin.os.tag == .windows;
+        const is_win = builtin.target.os.tag == .windows;
         const loader_path = if (is_win) "E:\\tsfg-cache\\lavapipe\\vulkan-1.dll" else "libvulkan.so.1";
         const loader = platform.openLibrary(allocator, loader_path) orelse return null;
         errdefer platform.closeLibrary(loader);

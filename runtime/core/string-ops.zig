@@ -319,7 +319,7 @@ pub fn stringToLossyUtf8Alloc(allocator: std.mem.Allocator, str_obj: *const GcOb
     if (std.unicode.utf8ValidateSlice(str_obj.bytes)) {
         return allocator.dupe(u8, str_obj.bytes) catch return error.OutOfMemory;
     }
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     var pos: usize = 0;
     while (pos < str_obj.bytes.len) {

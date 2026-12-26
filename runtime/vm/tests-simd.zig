@@ -32,7 +32,7 @@ const OutcomeStatus = types.OutcomeStatus;
 const SimdExecTier = dispatch_simd.SimdExecTier;
 
 fn fnId(tag: u8) [32]u8 {
-    var out = [_]u8{0} ** 32;
+    var out: [32]u8 = @splat(0);
     out[0] = tag;
     return out;
 }
@@ -150,9 +150,9 @@ test "S10 ecs_chunk_len (184): DynamicChunk binding, lengths 0..64, invalid hand
 
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xA0} ** 32,
-        .abi_hash = [_]u8{0xA1} ** 32,
-        .static_schema_hash = [_]u8{0xA2} ** 32,
+        .module_id = @splat(0xA0),
+        .abi_hash = @splat(0xA1),
+        .static_schema_hash = @splat(0xA2),
         .functions = &.{.{
             .function_id = fnId(1),
             .param_count = 2, // r0 = chunk_ctx, r1 = dt
@@ -319,9 +319,9 @@ test "S10 Bit-Exact 3-Way Parity (Scalar === SSE2-v4 === AVX2-v8) across ALL 11 
 
         for (i32_ops) |op_e| {
             for ([_]bool{ false, true }) |use_scalar| {
-                var out_sc: [64]i32 align(16) = [_]i32{0} ** 64;
-                var out_v2: [64]i32 align(16) = [_]i32{0} ** 64;
-                var out_av: [64]i32 align(16) = [_]i32{0} ** 64;
+                var out_sc: [64]i32 align(16) = @splat(0);
+                var out_v2: [64]i32 align(16) = @splat(0);
+                var out_av: [64]i32 align(16) = @splat(0);
                 const outs = [_]*[64]i32{ &out_sc, &out_v2, &out_av };
                 const tiers = [_]SimdExecTier{ .scalar, .sse2_v4, .avx2_v8 };
                 for (outs, tiers) |obuf, tier| {
@@ -347,9 +347,9 @@ test "S10 Bit-Exact 3-Way Parity (Scalar === SSE2-v4 === AVX2-v8) across ALL 11 
         fillEdgeF64Pattern(&base_a, 0);
         fillEdgeF64Pattern(&base_b, 3);
         for ([_]bool{ false, true }) |use_scalar| {
-            var out_sc: [64]f64 align(16) = [_]f64{0.0} ** 64;
-            var out_v2: [64]f64 align(16) = [_]f64{0.0} ** 64;
-            var out_av: [64]f64 align(16) = [_]f64{0.0} ** 64;
+            var out_sc: [64]f64 align(16) = @splat(0.0);
+            var out_v2: [64]f64 align(16) = @splat(0.0);
+            var out_av: [64]f64 align(16) = @splat(0.0);
             const outs = [_]*[64]f64{ &out_sc, &out_v2, &out_av };
             const tiers = [_]SimdExecTier{ .scalar, .sse2_v4, .avx2_v8 };
             for (outs, tiers) |obuf, tier| {
@@ -378,9 +378,9 @@ test "S10 Bit-Exact 3-Way Parity (Scalar === SSE2-v4 === AVX2-v8) across ALL 11 
     // 4. Strided AoS fallback (`stride = 12 != 4`) + partial-overlap alias fallback + DynamicChunk sync
     {
         const Pair3 = extern struct { x: f32, y: f32, z: f32 };
-        var aos_sc = [_]Pair3{.{ .x = 1.0, .y = 2.0, .z = 3.0 }} ** 19;
+        var aos_sc: [19]Pair3 = @splat(.{ .x = 1.0, .y = 2.0, .z = 3.0 });
         var aos_av = aos_sc;
-        var vel = [_]Pair3{.{ .x = 0.5, .y = -1.5, .z = 2.0 }} ** 19;
+        var vel: [19]Pair3 = @splat(.{ .x = 0.5, .y = -1.5, .z = 2.0 });
         const c_sc = [_]types.EcsColSlice{
             .{ .ptr = std.mem.sliceAsBytes(&aos_sc).ptr, .stride = 12, .row_count = 19, .writable = true, .field_offsets = &.{ 0, 4, 8 }, .field_kinds = &.{ .f32, .f32, .f32 } },
             .{ .ptr = std.mem.sliceAsBytes(&vel).ptr, .stride = 12, .row_count = 19, .writable = false, .field_offsets = &.{ 0, 4, 8 }, .field_kinds = &.{ .f32, .f32, .f32 } },
@@ -403,7 +403,7 @@ test "S10 Bit-Exact 3-Way Parity (Scalar === SSE2-v4 === AVX2-v8) across ALL 11 
             alias_sc[i] = @intCast(i + 1);
             alias_av[i] = @intCast(i + 1);
         }
-        var one_col = [_]i32{1} ** 16;
+        var one_col: [16]i32 = @splat(1);
         const ac_sc = [_]types.EcsColSlice{
             .{ .ptr = std.mem.sliceAsBytes(alias_sc[1..17]).ptr, .stride = 4, .row_count = 16, .writable = true, .field_kinds = &.{.i32} },
             .{ .ptr = std.mem.sliceAsBytes(alias_sc[0..16]).ptr, .stride = 4, .row_count = 16, .writable = false, .field_kinds = &.{.i32} },
@@ -461,9 +461,9 @@ test "S10 vcol_div_i32 (194): exact first-trap lane stepping at lanes 0, 3, 5, 7
     };
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xB0} ** 32,
-        .abi_hash = [_]u8{0xB1} ** 32,
-        .static_schema_hash = [_]u8{0xB2} ** 32,
+        .module_id = @splat(0xB0),
+        .abi_hash = @splat(0xB1),
+        .static_schema_hash = @splat(0xB2),
         .functions = &.{.{ .function_id = fnId(2), .param_count = 1, .reg_count = 2, .ops = &ops }},
     });
     defer alloc.free(bytes);
@@ -493,7 +493,7 @@ test "S10 vcol_div_i32 (194): exact first-trap lane stepping at lanes 0, 3, 5, 7
             den[k] = 0;
 
             for ([_]SimdExecTier{ .scalar, .sse2_v4, .avx2_v8 }) |tier| {
-                var out: [64]i32 align(16) = [_]i32{SENTINEL} ** 64;
+                var out: [64]i32 align(16) = @splat(SENTINEL);
                 const cols = [_]types.EcsColSlice{
                     .{ .ptr = std.mem.sliceAsBytes(&out).ptr, .stride = 4, .row_count = 64, .writable = true, .field_kinds = &.{.i32} },
                     .{ .ptr = std.mem.sliceAsBytes(&num).ptr, .stride = 4, .row_count = 64, .writable = false, .field_kinds = &.{.i32} },
@@ -510,8 +510,8 @@ test "S10 vcol_div_i32 (194): exact first-trap lane stepping at lanes 0, 3, 5, 7
                 for (k..64) |r| try std.testing.expectEqual(SENTINEL, out[r]);
             }
 
-            var out_f: [64]i32 align(16) = [_]i32{SENTINEL} ** 64;
-            var out_u: [64]i32 align(16) = [_]i32{SENTINEL} ** 64;
+            var out_f: [64]i32 align(16) = @splat(SENTINEL);
+            var out_u: [64]i32 align(16) = @splat(SENTINEL);
             const cols_f = [_]types.EcsColSlice{
                 .{ .ptr = std.mem.sliceAsBytes(&out_f).ptr, .stride = 4, .row_count = 64, .writable = true, .field_kinds = &.{.i32} },
                 .{ .ptr = std.mem.sliceAsBytes(&num).ptr, .stride = 4, .row_count = 64, .writable = false, .field_kinds = &.{.i32} },
@@ -557,7 +557,7 @@ test "S10 vcol_div_i32 (194): exact first-trap lane stepping at lanes 0, 3, 5, 7
             den[k] = -1;
 
             for ([_]SimdExecTier{ .scalar, .sse2_v4, .avx2_v8 }) |tier| {
-                var out: [64]i32 align(16) = [_]i32{SENTINEL} ** 64;
+                var out: [64]i32 align(16) = @splat(SENTINEL);
                 const cols = [_]types.EcsColSlice{
                     .{ .ptr = std.mem.sliceAsBytes(&out).ptr, .stride = 4, .row_count = 64, .writable = true, .field_kinds = &.{.i32} },
                     .{ .ptr = std.mem.sliceAsBytes(&num).ptr, .stride = 4, .row_count = 64, .writable = false, .field_kinds = &.{.i32} },
@@ -572,8 +572,8 @@ test "S10 vcol_div_i32 (194): exact first-trap lane stepping at lanes 0, 3, 5, 7
                 }
             }
 
-            var out_f: [64]i32 align(16) = [_]i32{SENTINEL} ** 64;
-            var out_u: [64]i32 align(16) = [_]i32{SENTINEL} ** 64;
+            var out_f: [64]i32 align(16) = @splat(SENTINEL);
+            var out_u: [64]i32 align(16) = @splat(SENTINEL);
             const cols_f = [_]types.EcsColSlice{
                 .{ .ptr = std.mem.sliceAsBytes(&out_f).ptr, .stride = 4, .row_count = 64, .writable = true, .field_kinds = &.{.i32} },
                 .{ .ptr = std.mem.sliceAsBytes(&num).ptr, .stride = 4, .row_count = 64, .writable = false, .field_kinds = &.{.i32} },
@@ -644,9 +644,9 @@ test "S10 Semantic Fuel (N + 1) & r01-t-fuel Row-Exact Parity (Multi-Op defer_fu
 
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xC0} ** 32,
-        .abi_hash = [_]u8{0xC1} ** 32,
-        .static_schema_hash = [_]u8{0xC2} ** 32,
+        .module_id = @splat(0xC0),
+        .abi_hash = @splat(0xC1),
+        .static_schema_hash = @splat(0xC2),
         .functions = &.{
             .{ .function_id = fnId(10), .param_count = 2, .reg_count = 4, .ops = &vec_ops },
             .{ .function_id = fnId(11), .param_count = 2, .reg_count = 10, .ops = &sca_ops },
@@ -748,9 +748,9 @@ test "S10 Fuzz: 280 mutation rounds + structural negative checks over opcodes 18
     };
     const tbc = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xD0} ** 32,
-        .abi_hash = [_]u8{0xD1} ** 32,
-        .static_schema_hash = [_]u8{0xD2} ** 32,
+        .module_id = @splat(0xD0),
+        .abi_hash = @splat(0xD1),
+        .static_schema_hash = @splat(0xD2),
         .functions = &.{.{ .function_id = fnId(20), .param_count = 2, .reg_count = 4, .ops = &base_ops }},
     });
     defer alloc.free(tbc);
@@ -778,9 +778,9 @@ test "S10 Fuzz: 280 mutation rounds + structural negative checks over opcodes 18
         };
         const raw = try bc.encodeModule(alloc, .{
             .force_v3 = true,
-            .module_id = [_]u8{0xD5} ** 32,
-            .abi_hash = [_]u8{0xD6} ** 32,
-            .static_schema_hash = [_]u8{0xD7} ** 32,
+            .module_id = @splat(0xD5),
+            .abi_hash = @splat(0xD6),
+            .static_schema_hash = @splat(0xD7),
             .functions = &.{.{ .function_id = fnId(@intCast(30 + ci)), .param_count = 2, .reg_count = 4, .ops = &bops }},
         });
         defer alloc.free(raw);
@@ -856,9 +856,9 @@ test "S10 Benchmark: 100,000-entity DynamicChunk vcol_scale_add_f32 vs scalar ec
 
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xE0} ** 32,
-        .abi_hash = [_]u8{0xE1} ** 32,
-        .static_schema_hash = [_]u8{0xE2} ** 32,
+        .module_id = @splat(0xE0),
+        .abi_hash = @splat(0xE1),
+        .static_schema_hash = @splat(0xE2),
         .functions = &.{
             .{ .function_id = fnId(50), .param_count = 2, .reg_count = 4, .ops = &vec_ops },
             .{ .function_id = fnId(51), .param_count = 2, .reg_count = 10, .ops = &sca_ops },
@@ -1013,9 +1013,9 @@ test "S10 Regression: defer_fuel verifier rejects dangling/cross-block chains an
     };
     const bad1 = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xE1} ** 32,
-        .abi_hash = [_]u8{0xE2} ** 32,
-        .static_schema_hash = [_]u8{0xE3} ** 32,
+        .module_id = @splat(0xE1),
+        .abi_hash = @splat(0xE2),
+        .static_schema_hash = @splat(0xE3),
         .functions = &.{.{ .function_id = fnId(60), .param_count = 1, .reg_count = 2, .ops = &dangling_ops }},
     });
     defer alloc.free(bad1);
@@ -1030,9 +1030,9 @@ test "S10 Regression: defer_fuel verifier rejects dangling/cross-block chains an
     };
     const bad2 = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xE1} ** 32,
-        .abi_hash = [_]u8{0xE2} ** 32,
-        .static_schema_hash = [_]u8{0xE3} ** 32,
+        .module_id = @splat(0xE1),
+        .abi_hash = @splat(0xE2),
+        .static_schema_hash = @splat(0xE3),
         .functions = &.{.{ .function_id = fnId(61), .param_count = 2, .reg_count = 3, .ops = &mismatch_chunk_ops }},
     });
     defer alloc.free(bad2);
@@ -1048,9 +1048,9 @@ test "S10 Regression: defer_fuel verifier rejects dangling/cross-block chains an
     };
     const bad3 = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xE1} ** 32,
-        .abi_hash = [_]u8{0xE2} ** 32,
-        .static_schema_hash = [_]u8{0xE3} ** 32,
+        .module_id = @splat(0xE1),
+        .abi_hash = @splat(0xE2),
+        .static_schema_hash = @splat(0xE3),
         .functions = &.{.{ .function_id = fnId(62), .param_count = 2, .reg_count = 3, .ops = &split_bb_ops }},
     });
     defer alloc.free(bad3);
@@ -1065,9 +1065,9 @@ test "S10 Regression: defer_fuel verifier rejects dangling/cross-block chains an
     };
     const ok_bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xE4} ** 32,
-        .abi_hash = [_]u8{0xE5} ** 32,
-        .static_schema_hash = [_]u8{0xE6} ** 32,
+        .module_id = @splat(0xE4),
+        .abi_hash = @splat(0xE5),
+        .static_schema_hash = @splat(0xE6),
         .functions = &.{.{ .function_id = fnId(63), .param_count = 1, .reg_count = 2, .ops = &valid_ro_ops }},
     });
     defer alloc.free(ok_bytes);
@@ -1124,8 +1124,8 @@ test "S10 ARM64 NEON 128-bit SIMD tier matches scalar bit-for-bit across f32/i32
 
     var a_f64: [n]f64 align(16) = undefined;
     var b_f64: [n]f64 align(16) = undefined;
-    var d64_sc: [n]f64 align(16) = [_]f64{0.0} ** n;
-    var d64_neon: [n]f64 align(16) = [_]f64{0.0} ** n;
+    var d64_sc: [n]f64 align(16) = @splat(0.0);
+    var d64_neon: [n]f64 align(16) = @splat(0.0);
     fillEdgeF64Pattern(&a_f64, 2);
     fillEdgeF64Pattern(&b_f64, 5);
     const c64_sc = [_]types.EcsColSlice{

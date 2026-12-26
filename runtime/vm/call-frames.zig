@@ -63,8 +63,8 @@ pub const VtableCallSiteIc = struct {
     resolved_fn_idx: u32 = 0xFFFF_FFFF,
     alt_count: u8 = 0,
     next_alt: u8 = 0,
-    alt_type_ids: [7]u64 = .{0} ** 7,
-    alt_fn_idxs: [7]u32 = .{0xFFFF_FFFF} ** 7,
+    alt_type_ids: [7]u64 = @splat(0),
+    alt_fn_idxs: [7]u32 = @splat(0xFFFF_FFFF),
     hits: u64 = 0,
     misses: u64 = 0,
     invalidations: u64 = 0,
@@ -701,7 +701,7 @@ pub fn execCallIndirectSlow(
 const vm_eval = @import("eval-bridge.zig");
 
 fn makeTestFnId(tag: u8) [32]u8 {
-    var out = [_]u8{0} ** 32;
+    var out: [32]u8 = @splat(0);
     out[0] = tag;
     return out;
 }
@@ -753,9 +753,9 @@ test "P5 Non-Recursive VmCallFrame: 128-frame recursion, cross-frame exception u
 
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xC1} ** 32,
-        .abi_hash = [_]u8{0xC2} ** 32,
-        .static_schema_hash = [_]u8{0xC3} ** 32,
+        .module_id = @splat(0xC1),
+        .abi_hash = @splat(0xC2),
+        .static_schema_hash = @splat(0xC3),
         .functions = &.{
             .{ .function_id = makeTestFnId(50), .param_count = 1, .reg_count = 8, .ops = &sum_ops },
             .{ .function_id = makeTestFnId(51), .param_count = 1, .reg_count = 8, .ops = &throw_ops },
@@ -764,7 +764,7 @@ test "P5 Non-Recursive VmCallFrame: 128-frame recursion, cross-frame exception u
     });
     defer alloc.free(bytes);
 
-    var mod = try bc.verifyAndPredecode(alloc, bytes, [_]u8{0xC2} ** 32);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xC2)));
     defer mod.deinit();
 
     // 1. 128-frame deep recursion: sum(1..128) = 8256, exact parity with unfused
@@ -830,9 +830,9 @@ test "P5 Per-Call-Site VtableCallSiteIc: monomorphic hit, polymorphic miss, and 
 
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xD1} ** 32,
-        .abi_hash = [_]u8{0xD2} ** 32,
-        .static_schema_hash = [_]u8{0xD3} ** 32,
+        .module_id = @splat(0xD1),
+        .abi_hash = @splat(0xD2),
+        .static_schema_hash = @splat(0xD3),
         .type_table = &.{
             .{ .numeric_type_id = 10, .kind = .class, .vtable_fn_indices = &.{0} },
             .{ .numeric_type_id = 20, .kind = .class, .vtable_fn_indices = &.{1} },
@@ -845,7 +845,7 @@ test "P5 Per-Call-Site VtableCallSiteIc: monomorphic hit, polymorphic miss, and 
     });
     defer alloc.free(bytes);
 
-    var mod = try bc.verifyAndPredecode(alloc, bytes, [_]u8{0xD2} ** 32);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xD2)));
     defer mod.deinit();
 
     const inst = try VmInstance.create(rt, &mod, &rt.capabilities, .{ .semantic_fuel = 10_000 });
@@ -905,14 +905,14 @@ test "P4 Static Reg Tags under 70 rounds of moving GC in mixed scalar/ref frames
 
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xE5} ** 32,
-        .abi_hash = [_]u8{0xE6} ** 32,
-        .static_schema_hash = [_]u8{0xE7} ** 32,
+        .module_id = @splat(0xE5),
+        .abi_hash = @splat(0xE6),
+        .static_schema_hash = @splat(0xE7),
         .functions = &.{.{ .function_id = makeTestFnId(70), .param_count = 1, .reg_count = 10, .ops = &ops }},
     });
     defer alloc.free(bytes);
 
-    var mod = try bc.verifyAndPredecode(alloc, bytes, [_]u8{0xE6} ** 32);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xE6)));
     defer mod.deinit();
 
     // Verify mixed frame (`!is_pure_scalar_frame`) STILL gets static scalar tags on r2, r3!
@@ -1016,13 +1016,13 @@ test "P6 PackedArrayKind (1..11): all scalar widths, canonical NaN, resizePayloa
     };
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xF1} ** 32,
-        .abi_hash = [_]u8{0xF2} ** 32,
-        .static_schema_hash = [_]u8{0xF3} ** 32,
+        .module_id = @splat(0xF1),
+        .abi_hash = @splat(0xF2),
+        .static_schema_hash = @splat(0xF3),
         .functions = &.{.{ .function_id = makeTestFnId(80), .param_count = 0, .reg_count = 12, .ops = &vm_ops }},
     });
     defer alloc.free(bytes);
-    var mod = try bc.verifyAndPredecode(alloc, bytes, [_]u8{0xF2} ** 32);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xF2)));
     defer mod.deinit();
 
     const rf_res = vm_eval.eval_bytecode(rt, &mod, makeTestFnId(80), &.{}, &rt.capabilities, .{ .use_superinstructions = true });

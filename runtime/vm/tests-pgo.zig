@@ -25,7 +25,7 @@ const TypedVal = types.TypedVal;
 const OutcomeStatus = types.OutcomeStatus;
 
 fn fnId(tag: u8) [32]u8 {
-    var out = [_]u8{0} ** 32;
+    var out: [32]u8 = @splat(0);
     out[0] = tag;
     return out;
 }
@@ -52,9 +52,9 @@ test "S9 .tprof: deterministic capture, round-trip encode/decode, and fail-close
 
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x11} ** 32,
-        .abi_hash = [_]u8{0x12} ** 32,
-        .static_schema_hash = [_]u8{0x13} ** 32,
+        .module_id = @splat(0x11),
+        .abi_hash = @splat(0x12),
+        .static_schema_hash = @splat(0x13),
         .functions = &.{.{ .function_id = fnId(1), .param_count = 2, .reg_count = 8, .is_exported = true, .name = "loopAdd", .ops = &ops }},
     });
     defer alloc.free(bytes);
@@ -126,9 +126,9 @@ test "S9 Fuzz: 260 mutation rounds over .tprof decoder and opcodes 174..183 byte
     };
     const tbc_bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x21} ** 32,
-        .abi_hash = [_]u8{0x22} ** 32,
-        .static_schema_hash = [_]u8{0x23} ** 32,
+        .module_id = @splat(0x21),
+        .abi_hash = @splat(0x22),
+        .static_schema_hash = @splat(0x23),
         .functions = &.{.{ .function_id = fnId(2), .param_count = 2, .reg_count = 4, .ops = &base_ops }},
     });
     defer alloc.free(tbc_bytes);
@@ -216,9 +216,9 @@ test "S9 Fuzz: 260 mutation rounds over .tprof decoder and opcodes 174..183 byte
     };
     const unmetered_bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x24} ** 32,
-        .abi_hash = [_]u8{0x25} ** 32,
-        .static_schema_hash = [_]u8{0x26} ** 32,
+        .module_id = @splat(0x24),
+        .abi_hash = @splat(0x25),
+        .static_schema_hash = @splat(0x26),
         .functions = &.{.{ .function_id = fnId(3), .param_count = 2, .reg_count = 4, .ops = &unmetered_ops }},
     });
     defer alloc.free(unmetered_bytes);
@@ -231,9 +231,9 @@ test "S9 Fuzz: 260 mutation rounds over .tprof decoder and opcodes 174..183 byte
     };
     const bad_regc_bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x27} ** 32,
-        .abi_hash = [_]u8{0x28} ** 32,
-        .static_schema_hash = [_]u8{0x29} ** 32,
+        .module_id = @splat(0x27),
+        .abi_hash = @splat(0x28),
+        .static_schema_hash = @splat(0x29),
         .functions = &.{.{ .function_id = fnId(4), .param_count = 2, .reg_count = 4, .ops = &bad_regc_ops }},
     });
     defer alloc.free(bad_regc_bytes);
@@ -302,9 +302,9 @@ test "S9 Macro Bank (176..183): strict non-FMA IEEE-754, Vec, Field IC, Array/Sp
 
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x31} ** 32,
-        .abi_hash = [_]u8{0x32} ** 32,
-        .static_schema_hash = [_]u8{0x33} ** 32,
+        .module_id = @splat(0x31),
+        .abi_hash = @splat(0x32),
+        .static_schema_hash = @splat(0x33),
         .const_pool_f64 = &.{ f64_a, f64_c },
         .functions = &.{
             .{ .function_id = fnId(10), .param_count = 0, .reg_count = 4, .ops = &math_ops },
@@ -398,9 +398,9 @@ test "S9 Guard Deopt & Anti-Thrash Tripwire: exact unfused parity, fuel/trap acc
 
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x41} ** 32,
-        .abi_hash = [_]u8{0x42} ** 32,
-        .static_schema_hash = [_]u8{0x43} ** 32,
+        .module_id = @splat(0x41),
+        .abi_hash = @splat(0x42),
+        .static_schema_hash = @splat(0x43),
         .functions = &.{.{ .function_id = fnId(20), .param_count = 2, .reg_count = 4, .ops = &ops }},
     });
     defer alloc.free(bytes);
@@ -477,9 +477,9 @@ test "S9 ExceptionHandler & TSFGDBG1: try/catch and trap line numbers preserved 
 
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x51} ** 32,
-        .abi_hash = [_]u8{0x52} ** 32,
-        .static_schema_hash = [_]u8{0x53} ** 32,
+        .module_id = @splat(0x51),
+        .abi_hash = @splat(0x52),
+        .static_schema_hash = @splat(0x53),
         .debug_files = &.{"gameplay.ts"},
         .functions = &.{.{
             .function_id = fnId(30),
@@ -555,9 +555,9 @@ test "S9 Benchmark: PGO macro-collapsed hot loop vs unfused baseline parity and 
 
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x61} ** 32,
-        .abi_hash = [_]u8{0x62} ** 32,
-        .static_schema_hash = [_]u8{0x63} ** 32,
+        .module_id = @splat(0x61),
+        .abi_hash = @splat(0x62),
+        .static_schema_hash = @splat(0x63),
         .functions = &.{
             .{ .function_id = fnId(40), .param_count = 1, .reg_count = 10, .ops = &base_ops },
             .{ .function_id = fnId(41), .param_count = 1, .reg_count = 6, .ops = &pgo_ops },
@@ -603,9 +603,9 @@ test "S9 Regression: shl_add_i32 enforces R01 r01-t-shift-count trap in fused an
     };
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x71} ** 32,
-        .abi_hash = [_]u8{0x72} ** 32,
-        .static_schema_hash = [_]u8{0x73} ** 32,
+        .module_id = @splat(0x71),
+        .abi_hash = @splat(0x72),
+        .static_schema_hash = @splat(0x73),
         .functions = &.{.{ .function_id = fnId(50), .param_count = 3, .reg_count = 4, .ops = &ops }},
     });
     defer alloc.free(bytes);
@@ -660,9 +660,9 @@ test "S9 Regression: macro_soa_ecs reads/writes DynamicChunk SoA buffers, mirror
     };
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x74} ** 32,
-        .abi_hash = [_]u8{0x75} ** 32,
-        .static_schema_hash = [_]u8{0x76} ** 32,
+        .module_id = @splat(0x74),
+        .abi_hash = @splat(0x75),
+        .static_schema_hash = @splat(0x76),
         .functions = &.{
             .{ .function_id = fnId(51), .param_count = 2, .reg_count = 3, .ops = &ops_ok },
             .{ .function_id = fnId(52), .param_count = 2, .reg_count = 3, .ops = &ops_bad_kind },
@@ -700,9 +700,9 @@ test "S9 Regression: arr_add_store_i32 supports mutable .span and maps readonly/
     };
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x77} ** 32,
-        .abi_hash = [_]u8{0x78} ** 32,
-        .static_schema_hash = [_]u8{0x79} ** 32,
+        .module_id = @splat(0x77),
+        .abi_hash = @splat(0x78),
+        .static_schema_hash = @splat(0x79),
         .functions = &.{.{ .function_id = fnId(53), .param_count = 3, .reg_count = 4, .ref_reg_mask = 1, .ops = &ops }},
     });
     defer alloc.free(bytes);
@@ -763,9 +763,9 @@ test "S9 Regression: execUnfusedProfiled profiles macro_branch_loop and call_hot
     };
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x7A} ** 32,
-        .abi_hash = [_]u8{0x7B} ** 32,
-        .static_schema_hash = [_]u8{0x7C} ** 32,
+        .module_id = @splat(0x7A),
+        .abi_hash = @splat(0x7B),
+        .static_schema_hash = @splat(0x7C),
         .functions = &.{
             .{ .function_id = fnId(54), .param_count = 1, .reg_count = 4, .ops = &caller_ops },
             .{ .function_id = fnId(55), .param_count = 1, .reg_count = 4, .ops = &callee_ops },
@@ -819,9 +819,9 @@ test "S9 Regression: guard_fn_id(.direct_fn_unpatched and .vtable_type_id) deopt
     };
     const base_bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x7D} ** 32,
-        .abi_hash = [_]u8{0x7E} ** 32,
-        .static_schema_hash = [_]u8{0x7F} ** 32,
+        .module_id = @splat(0x7D),
+        .abi_hash = @splat(0x7E),
+        .static_schema_hash = @splat(0x7F),
         .functions = &.{
             .{ .function_id = fnId(56), .param_count = 1, .reg_count = 4, .ops = &caller_ops },
             .{ .function_id = fnId(57), .param_count = 1, .reg_count = 4, .ops = &callee_v1 },
@@ -849,9 +849,9 @@ test "S9 Regression: guard_fn_id(.direct_fn_unpatched and .vtable_type_id) deopt
     };
     const patch_bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x7D} ** 32,
-        .abi_hash = [_]u8{0x7E} ** 32,
-        .static_schema_hash = [_]u8{0x7F} ** 32,
+        .module_id = @splat(0x7D),
+        .abi_hash = @splat(0x7E),
+        .static_schema_hash = @splat(0x7F),
         .functions = &.{.{ .function_id = fnId(57), .param_count = 1, .reg_count = 4, .ops = &callee_v2 }},
     });
     defer alloc.free(patch_bytes);
@@ -915,9 +915,9 @@ test "V4 Stencil: default opt-in zero-slab guarantee, arithmetic/loops/shift-tra
 
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xA1} ** 32,
-        .abi_hash = [_]u8{0xA2} ** 32,
-        .static_schema_hash = [_]u8{0xA3} ** 32,
+        .module_id = @splat(0xA1),
+        .abi_hash = @splat(0xA2),
+        .static_schema_hash = @splat(0xA3),
         .functions = &.{
             .{ .function_id = fnId(70), .param_count = 2, .reg_count = 10, .ops = &loop_ops },
             .{ .function_id = fnId(71), .param_count = 3, .reg_count = 6, .ops = &fma_ops },
@@ -1038,9 +1038,9 @@ test "V4 Stencil: CompactObj8 allocation, field get/set, and --gc-stress moving-
     };
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xB1} ** 32,
-        .abi_hash = [_]u8{0xB2} ** 32,
-        .static_schema_hash = [_]u8{0xB3} ** 32,
+        .module_id = @splat(0xB1),
+        .abi_hash = @splat(0xB2),
+        .static_schema_hash = @splat(0xB3),
         .type_table = &.{
             .{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 1, .ref_fields = 1, .vtable_fn_indices = &.{} },
         },
@@ -1104,9 +1104,9 @@ test "V4 Stencil: Gate B (mid-call) and Gate C (mid-loop) hot-reload OSR fallbac
     };
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xC1} ** 32,
-        .abi_hash = [_]u8{0xC2} ** 32,
-        .static_schema_hash = [_]u8{0xC3} ** 32,
+        .module_id = @splat(0xC1),
+        .abi_hash = @splat(0xC2),
+        .static_schema_hash = @splat(0xC3),
         .const_pool_str = &.{&host_name},
         .functions = &.{
             .{ .function_id = fnId(76), .param_count = 2, .reg_count = 16, .ops = &caller_ops },
@@ -1182,9 +1182,9 @@ test "V4 Fix: id<T>(x) ref passthrough under moving GC (OP_CALL_INTRA_SCALAR_FAS
     };
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xD1} ** 32,
-        .abi_hash = [_]u8{0xD2} ** 32,
-        .static_schema_hash = [_]u8{0xD3} ** 32,
+        .module_id = @splat(0xD1),
+        .abi_hash = @splat(0xD2),
+        .static_schema_hash = @splat(0xD3),
         .type_table = &.{.{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 1, .ref_fields = 0 }},
         .functions = &.{
             .{ .function_id = fnId(80), .param_count = 0, .reg_count = 6, .ops = &caller_ops },
@@ -1226,9 +1226,9 @@ test "V4 Fix: OP_CALL_INTRA_SCALAR_FAST handles entry_tags.len < reg_count in St
     };
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xD4} ** 32,
-        .abi_hash = [_]u8{0xD2} ** 32,
-        .static_schema_hash = [_]u8{0xD3} ** 32,
+        .module_id = @splat(0xD4),
+        .abi_hash = @splat(0xD2),
+        .static_schema_hash = @splat(0xD3),
         .functions = &.{
             .{ .function_id = fnId(82), .param_count = 0, .reg_count = 4, .ops = &caller_ops },
             .{ .function_id = fnId(83), .param_count = 1, .reg_count = 12, .ops = &callee_ops },
@@ -1280,9 +1280,9 @@ test "V4 Fix: re-entrant call_host + invalidateInlineCaches preserves stencil_de
     };
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xD5} ** 32,
-        .abi_hash = [_]u8{0xD2} ** 32,
-        .static_schema_hash = [_]u8{0xD3} ** 32,
+        .module_id = @splat(0xD5),
+        .abi_hash = @splat(0xD2),
+        .static_schema_hash = @splat(0xD3),
         .const_pool_str = &.{&host_name},
         .functions = &.{
             .{ .function_id = fnId(84), .param_count = 1, .reg_count = 8, .ops = &outer_ops },
@@ -1363,9 +1363,9 @@ test "V4 Fix: Stencil OP_WARM_PURE_SIDECAR sub-32 shift limit/tag and GcArray sw
     };
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xD6} ** 32,
-        .abi_hash = [_]u8{0xD2} ** 32,
-        .static_schema_hash = [_]u8{0xD3} ** 32,
+        .module_id = @splat(0xD6),
+        .abi_hash = @splat(0xD2),
+        .static_schema_hash = @splat(0xD3),
         .functions = &.{
             .{ .function_id = fnId(86), .param_count = 2, .reg_count = 5, .ops = &shift_ops },
             .{ .function_id = fnId(87), .param_count = 0, .reg_count = 9, .ops = &swap_ops },
@@ -1398,7 +1398,7 @@ test "V4 Fix: OP_NEW_COMPACT8_FAST supports >64B (80B and 248B) under fast and s
     const rt = try rt_mod.R06Runtime.create(alloc, 2 * 1024 * 1024, 4096);
     defer rt.destroy();
 
-    var ops80 = std.ArrayListUnmanaged(bc.RawOpSpec).empty;
+    var ops80 = std.ArrayList(bc.RawOpSpec).empty;
     defer ops80.deinit(alloc);
     try ops80.append(alloc, .{ .op = .fuel, .a = 1 });
     try ops80.append(alloc, .{ .op = .new_obj, .dst = 0, .a = 9, .b = 0, .imm32 = 1 });
@@ -1407,7 +1407,7 @@ test "V4 Fix: OP_NEW_COMPACT8_FAST supports >64B (80B and 248B) under fast and s
     try ops80.append(alloc, .{ .op = .field_get, .dst = 2, .a = 0, .b = 8 });
     try ops80.append(alloc, .{ .op = .ret, .a = 2 });
 
-    var ops248 = std.ArrayListUnmanaged(bc.RawOpSpec).empty;
+    var ops248 = std.ArrayList(bc.RawOpSpec).empty;
     defer ops248.deinit(alloc);
     try ops248.append(alloc, .{ .op = .fuel, .a = 1 });
     try ops248.append(alloc, .{ .op = .new_obj, .dst = 0, .a = 15, .b = 15, .imm32 = 2 });
@@ -1420,9 +1420,9 @@ test "V4 Fix: OP_NEW_COMPACT8_FAST supports >64B (80B and 248B) under fast and s
 
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xD7} ** 32,
-        .abi_hash = [_]u8{0xD2} ** 32,
-        .static_schema_hash = [_]u8{0xD3} ** 32,
+        .module_id = @splat(0xD7),
+        .abi_hash = @splat(0xD2),
+        .static_schema_hash = @splat(0xD3),
         .type_table = &.{
             .{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 9, .ref_fields = 0 },
             .{ .numeric_type_id = 2, .kind = .class, .scalar_fields = 15, .ref_fields = 15 },
@@ -1482,9 +1482,9 @@ test "V4 Fix: Stencil resume phys_ops parity across mark_init, branch target, an
     };
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xE9} ** 32,
-        .abi_hash = [_]u8{0xD2} ** 32,
-        .static_schema_hash = [_]u8{0xD3} ** 32,
+        .module_id = @splat(0xE9),
+        .abi_hash = @splat(0xD2),
+        .static_schema_hash = @splat(0xD3),
         .type_table = &.{
             .{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 1, .ref_fields = 0 },
             .{ .numeric_type_id = 2, .kind = .class, .scalar_fields = 1, .ref_fields = 0 },
@@ -1552,9 +1552,9 @@ test "V4 Fix: Stencil OP_FIELD_SET_COMPACT_SCALAR f64/f32 encoding and NaN canon
     };
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xF2} ** 32,
-        .abi_hash = [_]u8{0xD2} ** 32,
-        .static_schema_hash = [_]u8{0xD3} ** 32,
+        .module_id = @splat(0xF2),
+        .abi_hash = @splat(0xD2),
+        .static_schema_hash = @splat(0xD3),
         .const_pool_f64 = &.{ @bitCast(@as(f64, 42.25)), 0xFFF8_0000_0000_1234 },
         .type_table = &.{
             .{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 1, .ref_fields = 0 },

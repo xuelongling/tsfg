@@ -59,7 +59,7 @@ pub const ExecutionMetrics = struct {
     val_bits: u64 = 0,
     bool_val: bool = false,
     trap_code: []const u8 = "",
-    trap_code_buf: [64]u8 = [_]u8{0} ** 64,
+    trap_code_buf: [64]u8 = @splat(0),
     trap_code_len: u8 = 0,
     trap_line: u32 = 0,
     fuel_consumed: u64 = 0,
@@ -199,7 +199,7 @@ fn isIdentCont(c: u8) bool {
 }
 
 fn tokenizeAlloc(allocator: std.mem.Allocator, src: []const u8) ![]Tok {
-    var toks: std.ArrayListUnmanaged(Tok) = .empty;
+    var toks: std.ArrayList(Tok) = .empty;
     errdefer toks.deinit(allocator);
     var i: usize = 0;
     var line: u32 = 1;
@@ -346,7 +346,7 @@ pub fn parseTestFileAlloc(allocator: std.mem.Allocator, file_path: []const u8, s
     const toks = try tokenizeAlloc(allocator, source);
     defer allocator.free(toks);
 
-    var cases: std.ArrayListUnmanaged(TestCase) = .empty;
+    var cases: std.ArrayList(TestCase) = .empty;
     errdefer {
         for (cases.items) |tc| allocator.free(tc.params);
         cases.deinit(allocator);
@@ -411,7 +411,7 @@ pub fn parseTestFileAlloc(allocator: std.mem.Allocator, file_path: []const u8, s
             }
             const name_tok = toks[i];
             i += 1;
-            var params: std.ArrayListUnmanaged(TestParam) = .empty;
+            var params: std.ArrayList(TestParam) = .empty;
             errdefer params.deinit(allocator);
             if (toks[i].kind == .lparen) {
                 i += 1;
@@ -493,7 +493,7 @@ fn execVmOnce(
     const runtime = try rt.core_rt.R06Runtime.create(allocator, 32 * 1024 * 1024, 65536);
     defer runtime.destroy();
 
-    var call_args: std.ArrayListUnmanaged(rt.vm.TypedVal) = .empty;
+    var call_args: std.ArrayList(rt.vm.TypedVal) = .empty;
     defer call_args.deinit(allocator);
     for (raw_args) |tok| {
         try call_args.append(allocator, try inspector.parseVmArgToken(runtime, tok));
@@ -504,7 +504,7 @@ fn execVmOnce(
     const young_before = runtime.gc.young_bytes;
     const obj_before = runtime.gc.next_id;
 
-    var str_buf: std.ArrayListUnmanaged(u8) = .empty;
+    var str_buf: std.ArrayList(u8) = .empty;
     defer str_buf.deinit(allocator);
     const res = rt.vm.eval_bytecode_with_inits(
         runtime,
@@ -619,7 +619,7 @@ fn execAotOnce(
     raw_args: []const []const u8,
     fuel_limit: u64,
 ) !ExecutionMetrics {
-    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(allocator);
     try argv.appendSlice(allocator, &.{ exe_path, "--entry", entry });
     var args_joined: ?[]u8 = null;
@@ -628,7 +628,7 @@ fn execAotOnce(
         args_joined = try std.mem.join(allocator, ",", raw_args);
         try argv.appendSlice(allocator, &.{ "--args", args_joined.? });
     }
-    const fuel_str = try std.fmt.allocPrint(allocator, "{d}", .{fuel_limit});
+    const fuel_str = try allocator.print("{d}", .{fuel_limit});
     defer allocator.free(fuel_str);
     try argv.appendSlice(allocator, &.{ "--fuel", fuel_str });
 
@@ -638,7 +638,7 @@ fn execAotOnce(
 }
 
 fn collectTestFilesAlloc(allocator: std.mem.Allocator, io: std.Io, abs_path: []const u8) ![][]u8 {
-    var out: std.ArrayListUnmanaged([]u8) = .empty;
+    var out: std.ArrayList([]u8) = .empty;
     errdefer {
         for (out.items) |p| allocator.free(p);
         out.deinit(allocator);
@@ -688,7 +688,7 @@ fn runPropertyCase(
     runs: u32,
     fuel_limit: u64,
 ) !TestOutcome {
-    var kinds: std.ArrayListUnmanaged(fuzz.FuzzParamKind) = .empty;
+    var kinds: std.ArrayList(fuzz.FuzzParamKind) = .empty;
     defer kinds.deinit(allocator);
     for (tc.params) |p| {
         const k = p.fuzz_kind orelse return .{
@@ -697,7 +697,7 @@ fn runPropertyCase(
             .passed = false,
             .is_property_test = true,
             .seed = base_seed,
-            .failure_reason = try std.fmt.allocPrint(allocator, "unsupported @property_test parameter type '{s}' for '{s}'", .{ p.type_name, p.name }),
+            .failure_reason = try allocator.print("unsupported @property_test parameter type '{s}' for '{s}'", .{ p.type_name, p.name }),
         };
         try kinds.append(allocator, k);
     }
@@ -729,13 +729,13 @@ fn runPropertyCase(
             if (!isCasePassing(vm_m)) {
                 self.last_metrics = vm_m;
                 if (self.last_reason) |old| self.alloc.free(old);
-                self.last_reason = try std.fmt.allocPrint(self.alloc, "{s}", .{if (vm_m.status != .ok) vm_m.trap_code else "assertion_returned_false"});
+                self.last_reason = try self.alloc.print("{s}", .{if (vm_m.status != .ok) vm_m.trap_code else "assertion_returned_false"});
                 return true;
             }
             if (checkResourceThresholds(vm_m, self.tc.max_fuel, self.tc.max_alloc_bytes)) |viol| {
                 self.last_metrics = vm_m;
                 if (self.last_reason) |old| self.alloc.free(old);
-                self.last_reason = try std.fmt.allocPrint(self.alloc, "{s}:{d}>{d}", .{ @tagName(viol.kind), viol.actual, viol.limit });
+                self.last_reason = try self.alloc.print("{s}:{d}>{d}", .{ @tagName(viol.kind), viol.actual, viol.limit });
                 return true;
             }
             if (self.aot_exe) |exe| {
@@ -743,7 +743,7 @@ fn runPropertyCase(
                 if (compareDualTier(vm_m, aot_m, self.fuel_mode)) |mm| {
                     self.last_metrics = vm_m;
                     if (self.last_reason) |old| self.alloc.free(old);
-                    self.last_reason = try std.fmt.allocPrint(self.alloc, "dual_tier_{s}", .{@tagName(mm.kind)});
+                    self.last_reason = try self.alloc.print("dual_tier_{s}", .{@tagName(mm.kind)});
                     return true;
                 }
             }
@@ -818,7 +818,7 @@ pub fn runTestCommand(
     const abs_target = try ju.resolvePathAlloc(allocator, io, opts.path);
     defer allocator.free(abs_target);
     if (!ju.fileExists(io, abs_target) and !ju.dirExists(io, abs_target)) {
-        const msg = try std.fmt.allocPrint(allocator, "tsfgc test: path not found '{s}'\n", .{opts.path});
+        const msg = try allocator.print("tsfgc test: path not found '{s}'\n", .{opts.path});
         defer allocator.free(msg);
         try ju.writeStderr(io, msg);
         return 2;
@@ -833,12 +833,12 @@ pub fn runTestCommand(
         return 2;
     }
 
-    var outcomes: std.ArrayListUnmanaged(TestOutcome) = .empty;
+    var outcomes: std.ArrayList(TestOutcome) = .empty;
     defer {
         for (outcomes.items) |*o| o.deinit(allocator);
         outcomes.deinit(allocator);
     }
-    var owned_names: std.ArrayListUnmanaged([]u8) = .empty;
+    var owned_names: std.ArrayList([]u8) = .empty;
     defer {
         for (owned_names.items) |s| allocator.free(s);
         owned_names.deinit(allocator);
@@ -865,7 +865,7 @@ pub fn runTestCommand(
         var parsed = try parseTestFileAlloc(allocator, fpath, src);
         defer parsed.deinit();
 
-        var selected: std.ArrayListUnmanaged(TestCase) = .empty;
+        var selected: std.ArrayList(TestCase) = .empty;
         defer selected.deinit(allocator);
         var need_aot = false;
         for (parsed.tests) |tc| {
@@ -906,7 +906,7 @@ pub fn runTestCommand(
         var mod = try rt.bytecode.verifyAndPredecode(allocator, core_out.bytecode, null);
         defer mod.deinit();
 
-        var init_fids: std.ArrayListUnmanaged([32]u8) = .empty;
+        var init_fids: std.ArrayList([32]u8) = .empty;
         defer init_fids.deinit(allocator);
         for (mod.functions) |f| {
             if (compile_run.isNonEmptyModuleInit(&f)) try init_fids.append(allocator, f.function_id);
@@ -923,7 +923,7 @@ pub fn runTestCommand(
                 const tb = try sdk.tempDirAlloc("tsfg-test");
                 defer allocator.free(tb);
                 const ts: u64 = @intCast(@max(@as(i96, 0), std.Io.Timestamp.now(io, .real).toNanoseconds()));
-                aot_run_dir = try std.fmt.allocPrint(allocator, "{s}/run_{d}_{d}", .{ tb, ts, rt.platform.currentProcessId() });
+                aot_run_dir = try allocator.print("{s}/run_{d}_{d}", .{ tb, ts, rt.platform.currentProcessId() });
                 try std.Io.Dir.cwd().createDirPath(io, aot_run_dir.?);
             }
             aot_art = aot_mod.compileAotArtifact(allocator, io, sdk, &fe, &bridge, .{
@@ -973,13 +973,13 @@ pub fn runTestCommand(
                 const vm_m = try execVmOnce(allocator, &mod, fn_idx, init_fids.items, &.{}, fuel_limit);
                 var reason: ?[]u8 = null;
                 if (!isCasePassing(vm_m)) {
-                    reason = try std.fmt.allocPrint(allocator, "{s}", .{if (vm_m.status != .ok) vm_m.trap_code else "assertion_returned_false"});
+                    reason = try allocator.print("{s}", .{if (vm_m.status != .ok) vm_m.trap_code else "assertion_returned_false"});
                 } else if (checkResourceThresholds(vm_m, tc.max_fuel, tc.max_alloc_bytes)) |viol| {
-                    reason = try std.fmt.allocPrint(allocator, "{s}: actual={d} limit={d}", .{ @tagName(viol.kind), viol.actual, viol.limit });
+                    reason = try allocator.print("{s}: actual={d} limit={d}", .{ @tagName(viol.kind), viol.actual, viol.limit });
                 } else if (aot_exe) |exe| {
                     const aot_m = try execAotOnce(allocator, io, exe, tc.name, &.{}, fuel_limit);
                     if (compareDualTier(vm_m, aot_m, fuel_mode)) |mm| {
-                        reason = try std.fmt.allocPrint(allocator, "dual_tier_{s}: vm={d} aot={d}", .{ @tagName(mm.kind), mm.vm_val, mm.aot_val });
+                        reason = try allocator.print("dual_tier_{s}: vm={d} aot={d}", .{ @tagName(mm.kind), mm.vm_val, mm.aot_val });
                     }
                 }
                 outcome = .{
@@ -1000,7 +1000,7 @@ pub fn runTestCommand(
         }
     }
 
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
     if (opts.json) {
         try buf.print(allocator, "{{\"status\":\"{s}\",\"passed\":{d},\"failed\":{d},\"seed\":{d},\"tests\":[", .{
@@ -1106,7 +1106,7 @@ test "cmd-test parses all test decorators and enforces fuel/alloc/dual-tier chec
     try std.testing.expect(compareDualTier(vm_trap, parsed_aot, .exact) == null);
 
     // End-to-end in-process execVmOnce check with synthetic TSFGR05B v3 bytecode
-    var fn_id = [_]u8{0} ** 32;
+    var fn_id: [32]u8 = @splat(0);
     fn_id[0] = 0x55;
     const ops = [_]rt.bytecode.RawOpSpec{
         .{ .op = .fuel, .a = 1, .start = 0, .end = 5 },
@@ -1115,9 +1115,9 @@ test "cmd-test parses all test decorators and enforces fuel/alloc/dual-tier chec
     };
     const fns = [_]rt.bytecode.RawFnSpec{.{ .function_id = fn_id, .param_count = 0, .reg_count = 1, .is_exported = true, .name = "testRet42", .ops = &ops }};
     const tbc = try rt.bytecode.encodeModule(alloc, .{
-        .module_id = [_]u8{1} ** 32,
-        .abi_hash = [_]u8{2} ** 32,
-        .static_schema_hash = [_]u8{3} ** 32,
+        .module_id = @splat(1),
+        .abi_hash = @splat(2),
+        .static_schema_hash = @splat(3),
         .functions = &fns,
         .force_v3 = true,
     });

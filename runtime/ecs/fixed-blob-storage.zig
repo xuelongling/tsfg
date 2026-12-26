@@ -356,8 +356,8 @@ test "fixed_blob classification, 16B alignment, tagged union, and snapshot round
     const e0 = try world.spawn(m);
     const e1 = try world.spawn(m);
 
-    var p0 = [_]u8{0} ** 20;
-    var p1 = [_]u8{0} ** 20;
+    var p0: [20]u8 = @splat(0);
+    var p1: [20]u8 = @splat(0);
     for (0..20) |i| {
         p0[i] = @intCast(i + 1);
         p1[i] = @intCast(200 - i);
@@ -425,14 +425,14 @@ test "fixed_blob schema migration preserves bytes, applies >8B default blob, gro
         .{ .name = "data", .kind = .fixed_blob, .byte_size = 24, .align_bytes = 16 },
     });
     const e0 = try world.spawn(DynamicEcsWorld.maskFor(cid));
-    var orig = [_]u8{0} ** 24;
+    var orig: [24]u8 = @splat(0);
     for (0..24) |i| orig[i] = @intCast(i * 3 + 5);
     try world.setFieldU32(e0, cid, 0, 42);
     try world.setFieldValue(e0, cid, 1, .{ .fixed_blob = &orig });
 
     // Grow `data` from 24B -> 40B with default tail bytes AND add new 32B blob field with default > 8B!
-    var grow_default = [_]u8{0xAA} ** 40;
-    var extra_default = [_]u8{0} ** 32;
+    var grow_default: [40]u8 = @splat(0xAA);
+    var extra_default: [32]u8 = @splat(0);
     for (0..32) |i| extra_default[i] = @intCast(0x50 + i);
 
     _ = try schema_mig.migrateComponentInPlace(&world, cid, &.{

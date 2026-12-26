@@ -81,7 +81,7 @@ pub const DirPage = struct {
     refcount: u32 = 1,
     cow_epoch: u64 = 0,
     valid_count: u16 = 0,
-    entries: [DIR_PAGE_SIZE]CompactEntityRecord = [_]CompactEntityRecord{.{}} ** DIR_PAGE_SIZE,
+    entries: [DIR_PAGE_SIZE]CompactEntityRecord = @splat(.{}),
 
     pub fn create(allocator: std.mem.Allocator, cow_epoch: u64) EcsError!*DirPage {
         const page = allocator.create(DirPage) catch return error.OutOfMemory;
@@ -115,7 +115,7 @@ pub const DirPage = struct {
 /// Untouched 48 KB pages are shared zero-copy across cloned snapshots.
 pub const PagedEntityDirectory = struct {
     allocator: std.mem.Allocator,
-    pages: std.ArrayListUnmanaged(*DirPage) = .empty,
+    pages: std.ArrayList(*DirPage) = .empty,
     entity_count: usize = 0,
     cow_split_count: u64 = 0,
 
@@ -396,10 +396,10 @@ const SnapshotSlot = struct {
     prev_arch_count: usize = 0,
     free_indices_saved: bool = false,
     free_indices_snap: ?[]u32 = null,
-    col_undos: std.ArrayListUnmanaged(SavedColumnUndo) = .empty,
-    chunk_undos: std.ArrayListUnmanaged(SavedChunkUndo) = .empty,
-    dir_page_undos: std.ArrayListUnmanaged(SavedDirPageUndo) = .empty,
-    arch_count_undos: std.ArrayListUnmanaged(SavedArchCountUndo) = .empty,
+    col_undos: std.ArrayList(SavedColumnUndo) = .empty,
+    chunk_undos: std.ArrayList(SavedChunkUndo) = .empty,
+    dir_page_undos: std.ArrayList(SavedDirPageUndo) = .empty,
+    arch_count_undos: std.ArrayList(SavedArchCountUndo) = .empty,
 
     fn clearUndos(self: *SnapshotSlot, allocator: std.mem.Allocator) void {
         for (self.col_undos.items) |*u| u.deinit();
@@ -473,8 +473,8 @@ pub const SnapshotRing = struct {
     has_latest_tick: bool = false,
     active_epoch: u64 = 0,
     timeline_gen: u64 = 1,
-    dir_page_epochs: std.ArrayListUnmanaged(u64) = .empty,
-    arch_saved_epochs: std.ArrayListUnmanaged(u64) = .empty,
+    dir_page_epochs: std.ArrayList(u64) = .empty,
+    arch_saved_epochs: std.ArrayList(u64) = .empty,
     free_list_saved_epoch: u64 = 0,
     stats: SnapshotStats = .{},
 
@@ -998,7 +998,7 @@ test "SnapshotRing super_slabs detachment, no aliasing, no double-free, and fixe
         entities[i] = try world.spawn(mask);
         try world.setFieldF32(entities[i], pos_cid, 0, @floatFromInt(i * 10));
         try world.setFieldF32(entities[i], pos_cid, 1, @floatFromInt(i * 20));
-        var payload = [_]u8{0} ** 24;
+        var payload: [24]u8 = @splat(0);
         for (0..24) |b| payload[b] = @intCast((i * 7 + b) & 0xFF);
         try world.setFieldU32(entities[i], blob_cid, 0, @intCast(i));
         try world.setFieldValue(entities[i], blob_cid, 1, .{ .fixed_blob = &payload });
@@ -1018,7 +1018,7 @@ test "SnapshotRing super_slabs detachment, no aliasing, no double-free, and fixe
 
     // Mutate field -> MUST detach slab-backed column to owned 16B-aligned buffer!
     try world.setFieldF32(entities[0], pos_cid, 0, 9999.5);
-    var mutated_blob = [_]u8{0xEE} ** 24;
+    var mutated_blob: [24]u8 = @splat(0xEE);
     try world.setFieldValue(entities[0], blob_cid, 1, .{ .fixed_blob = &mutated_blob });
     try std.testing.expect(chunk0.columns[0].owns_data);
     try std.testing.expect(chunk0.columns[0].owns_field_buffers);
@@ -1171,10 +1171,10 @@ test "SnapshotRing 8192-entity page-boundary spawn/despawn rollback" {
 }
 
 test "SnapshotRing separate allocators, schema_epoch invalidation, tick overflow, tweak-tx CoW, and pooled zeroRow" {
-    var world_gpa = std.heap.DebugAllocator(.{}){};
-    defer std.debug.assert(world_gpa.deinit() == .ok);
-    var ring_gpa = std.heap.DebugAllocator(.{}){};
-    defer std.debug.assert(ring_gpa.deinit() == .ok);
+    var world_gpa = std.heap.SafeAllocator.init(std.heap.page_allocator, .{});
+    defer std.debug.assert(world_gpa.deinit() == 0);
+    var ring_gpa = std.heap.SafeAllocator.init(std.heap.page_allocator, .{});
+    defer std.debug.assert(ring_gpa.deinit() == 0);
 
     var world = DynamicEcsWorld.init(world_gpa.allocator());
     defer world.deinit();

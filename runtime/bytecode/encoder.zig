@@ -8,7 +8,7 @@ const VERSION = bc.VERSION;
 const VERSION_V2 = bc.VERSION_V2;
 const VERSION_V3 = bc.VERSION_V3;
 const RawModuleSpec = bc.RawModuleSpec;
-fn appendInt(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), comptime T: type, v: T) !void {
+fn appendInt(allocator: std.mem.Allocator, out: *std.ArrayList(u8), comptime T: type, v: T) !void {
     var buf: [@sizeOf(T)]u8 = undefined;
     std.mem.writeInt(T, &buf, v, .little);
     try out.appendSlice(allocator, &buf);
@@ -35,7 +35,7 @@ fn needsVersionV3(spec: RawModuleSpec) bool {
 /// Encode a `RawModuleSpec` into canonical `TSFGR05B` binary wire format (v1, v2, or v3)
 /// with SHA-256 integrity header.
 pub fn encodeModule(allocator: std.mem.Allocator, spec: RawModuleSpec) ![]u8 {
-    var payload: std.ArrayListUnmanaged(u8) = .empty;
+    var payload: std.ArrayList(u8) = .empty;
     defer payload.deinit(allocator);
 
     const wire_ver: u32 = if (needsVersionV3(spec))
@@ -137,7 +137,7 @@ pub fn encodeModule(allocator: std.mem.Allocator, spec: RawModuleSpec) ![]u8 {
     std.crypto.hash.sha2.Sha256.hash(payload.items, &digest, .{});
 
     const total_len: u32 = @intCast(48 + payload.items.len);
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, MAGIC); // 8
     try appendInt(allocator, &out, u32, wire_ver); // 4

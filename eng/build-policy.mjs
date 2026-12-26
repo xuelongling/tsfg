@@ -109,7 +109,7 @@ export function createBuildPolicy(target, profile, buildOptions) {
       target,
       webThreading,
       zig: {
-        optimization: profile === "debug" ? "Debug" : "ReleaseSafe",
+        optimization: profile === "debug" ? "debug" : "safe",
         safetyChecks: true,
       },
     };
@@ -137,7 +137,7 @@ export function createBuildPolicy(target, profile, buildOptions) {
     },
     target,
     zig: {
-      optimization: profile === "debug" ? "Debug" : "ReleaseSafe",
+      optimization: profile === "debug" ? "debug" : "safe",
       safetyChecks: true,
     },
   };

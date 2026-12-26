@@ -40,7 +40,7 @@ pub const ChunkPageHeader = extern struct {
     arena_kind: u8 = 1, // 1 = nursery semi-space
     flags: u16 = 0,
     reserved0: u32 = 0,
-    reserved_pad: [40]u8 = [_]u8{0} ** 40,
+    reserved_pad: [40]u8 = @splat(0),
 
     comptime {
         if (@sizeOf(ChunkPageHeader) != CHUNK_HEADER_BYTES) {
@@ -103,8 +103,8 @@ pub const NurseryChunk = struct {
 /// Grows chunk sizes geometrically up to 2 MiB and recycles From-Space chunks into
 /// `spare_chunks` after minor GC so steady-state allocations perform zero OS/libc mallocs.
 pub const NurseryArena = struct {
-    active_chunks: std.ArrayListUnmanaged(NurseryChunk) = .empty,
-    spare_chunks: std.ArrayListUnmanaged(NurseryChunk) = .empty,
+    active_chunks: std.ArrayList(NurseryChunk) = .empty,
+    spare_chunks: std.ArrayList(NurseryChunk) = .empty,
     cur_base: ?[*]align(16) u8 = null,
     cursor: usize = 0,
     cap: usize = 0,
@@ -206,7 +206,7 @@ pub const NurseryArena = struct {
         return @alignCast(buf.ptr);
     }
 
-    pub fn takeActiveChunks(self: *NurseryArena) std.ArrayListUnmanaged(NurseryChunk) {
+    pub fn takeActiveChunks(self: *NurseryArena) std.ArrayList(NurseryChunk) {
         const taken = self.active_chunks;
         self.active_chunks = .empty;
         self.cur_base = null;
@@ -215,7 +215,7 @@ pub const NurseryArena = struct {
         return taken;
     }
 
-    pub fn recycleChunks(self: *NurseryArena, allocator: std.mem.Allocator, from_chunks: *std.ArrayListUnmanaged(NurseryChunk)) void {
+    pub fn recycleChunks(self: *NurseryArena, allocator: std.mem.Allocator, from_chunks: *std.ArrayList(NurseryChunk)) void {
         for (from_chunks.items) |ch| {
             if (self.spare_chunks.items.len < MAX_SPARE_CHUNKS) {
                 self.spare_chunks.append(allocator, ch) catch {
@@ -238,7 +238,7 @@ pub const NurseryArena = struct {
         from_chunks.deinit(allocator);
     }
 
-    pub fn reattachAfterOom(self: *NurseryArena, allocator: std.mem.Allocator, from_chunks: *std.ArrayListUnmanaged(NurseryChunk)) void {
+    pub fn reattachAfterOom(self: *NurseryArena, allocator: std.mem.Allocator, from_chunks: *std.ArrayList(NurseryChunk)) void {
         for (from_chunks.items) |ch| {
             self.active_chunks.append(allocator, ch) catch {
                 ch.free(allocator);
@@ -1243,16 +1243,16 @@ pub fn collectMinor(self: *GenGc) GcError!void {
     for (self.young_heap_backed.items) |hb| {
         freeObjectRaw(self.allocator, hb);
     }
-    std.mem.swap(std.ArrayListUnmanaged(*GcObject), &self.young_heap_backed, &self.young_heap_backed_scratch);
+    std.mem.swap(std.ArrayList(*GcObject), &self.young_heap_backed, &self.young_heap_backed_scratch);
     self.young_heap_backed_scratch.clearRetainingCapacity();
 
     // O(1) recycle of all From-Space nursery chunks!
     self.nursery.recycleChunks(self.allocator, &from_chunks);
 
-    std.mem.swap(std.ArrayListUnmanaged(*GcObject), &self.young, &self.young_scratch);
+    std.mem.swap(std.ArrayList(*GcObject), &self.young, &self.young_scratch);
     self.young_scratch.clearRetainingCapacity();
 
-    std.mem.swap(std.ArrayListUnmanaged(*GcObject), &self.remembered, &self.remembered_scratch);
+    std.mem.swap(std.ArrayList(*GcObject), &self.remembered, &self.remembered_scratch);
     self.remembered_scratch.clearRetainingCapacity();
     self.scan_queue.clearRetainingCapacity();
 
@@ -1293,8 +1293,8 @@ pub const RegionMark = struct {
 /// pushes/sweeps them, write barriers skip remembered-set insertion, and `visitRoots` walks live
 /// chunks sequentially to update any edges referencing GC-managed young/old objects.
 pub const RegionArena = struct {
-    active_chunks: std.ArrayListUnmanaged(RegionChunk) = .empty,
-    spare_chunks: std.ArrayListUnmanaged(RegionChunk) = .empty,
+    active_chunks: std.ArrayList(RegionChunk) = .empty,
+    spare_chunks: std.ArrayList(RegionChunk) = .empty,
     cur_ptr: ?[*]align(8) u8 = null,
     end_ptr: ?[*]u8 = null,
     mark_ptr: ?[*]align(8) u8 = null,
@@ -1480,7 +1480,7 @@ pub const RegionArena = struct {
 
     fn pruneExtIdsInRange(gc: *GenGc, base: usize, end: usize) void {
         if (gc.ext_c8_ids.count() == 0 or end <= base) return;
-        var to_remove: std.ArrayListUnmanaged(usize) = .empty;
+        var to_remove: std.ArrayList(usize) = .empty;
         defer to_remove.deinit(gc.allocator);
         var it = gc.ext_c8_ids.keyIterator();
         while (it.next()) |kp| {

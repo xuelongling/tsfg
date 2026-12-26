@@ -78,7 +78,7 @@ pub fn validateAndNormalizeCliArgs(
     param_types: ?[]const []const u8,
     entry_name: []const u8,
 ) !ArgValidationResult {
-    var out: std.ArrayListUnmanaged([]u8) = .empty;
+    var out: std.ArrayList([]u8) = .empty;
     errdefer {
         for (out.items) |s| allocator.free(s);
         out.deinit(allocator);
@@ -95,7 +95,7 @@ pub fn validateAndNormalizeCliArgs(
             continue;
         }
         const expected = ptypes[idx];
-        var members: std.ArrayListUnmanaged([]const u8) = .empty;
+        var members: std.ArrayList([]const u8) = .empty;
         defer members.deinit(allocator);
         var allow_any = false;
         var mit = std.mem.splitScalar(u8, expected, '|');
@@ -122,17 +122,17 @@ pub fn validateAndNormalizeCliArgs(
                     if (!isIntegerLiteral(val_s)) {
                         for (out.items) |s| allocator.free(s);
                         out.deinit(allocator);
-                        return .{ .reject = try std.fmt.allocPrint(allocator, "r05-arg-type-mismatch: argument #{d} for '{s}' has invalid {s} integer literal '{s}'", .{ idx, entry_name, prefix, tok }) };
+                        return .{ .reject = try allocator.print("r05-arg-type-mismatch: argument #{d} for '{s}' has invalid {s} integer literal '{s}'", .{ idx, entry_name, prefix, tok }) };
                     }
                     const parsed_v = std.fmt.parseInt(i128, val_s, 10) catch {
                         for (out.items) |s| allocator.free(s);
                         out.deinit(allocator);
-                        return .{ .reject = try std.fmt.allocPrint(allocator, "r05-arg-type-mismatch: argument #{d} for '{s}' value '{s}' out of range for {s}", .{ idx, entry_name, tok, prefix }) };
+                        return .{ .reject = try allocator.print("r05-arg-type-mismatch: argument #{d} for '{s}' value '{s}' out of range for {s}", .{ idx, entry_name, tok, prefix }) };
                     };
                     if (parsed_v < b.lo or parsed_v > b.hi) {
                         for (out.items) |s| allocator.free(s);
                         out.deinit(allocator);
-                        return .{ .reject = try std.fmt.allocPrint(allocator, "r05-arg-type-mismatch: argument #{d} for '{s}' value '{s}' out of range for {s}", .{ idx, entry_name, tok, prefix }) };
+                        return .{ .reject = try allocator.print("r05-arg-type-mismatch: argument #{d} for '{s}' value '{s}' out of range for {s}", .{ idx, entry_name, tok, prefix }) };
                     }
                 } else if (isFloatType(prefix)) {
                     const special = std.mem.eql(u8, val_s, "NaN") or std.mem.eql(u8, val_s, "Infinity") or std.mem.eql(u8, val_s, "-Infinity");
@@ -141,20 +141,20 @@ pub fn validateAndNormalizeCliArgs(
                         if (!std.math.isFinite(fv)) {
                             for (out.items) |s| allocator.free(s);
                             out.deinit(allocator);
-                            return .{ .reject = try std.fmt.allocPrint(allocator, "r05-arg-type-mismatch: argument #{d} for '{s}' has invalid {s} float literal '{s}'", .{ idx, entry_name, prefix, tok }) };
+                            return .{ .reject = try allocator.print("r05-arg-type-mismatch: argument #{d} for '{s}' has invalid {s} float literal '{s}'", .{ idx, entry_name, prefix, tok }) };
                         }
                     }
                 } else if (std.mem.eql(u8, prefix, "bool")) {
                     if (!std.mem.eql(u8, val_s, "true") and !std.mem.eql(u8, val_s, "false")) {
                         for (out.items) |s| allocator.free(s);
                         out.deinit(allocator);
-                        return .{ .reject = try std.fmt.allocPrint(allocator, "r05-arg-type-mismatch: argument #{d} for '{s}' has invalid bool literal '{s}'", .{ idx, entry_name, tok }) };
+                        return .{ .reject = try allocator.print("r05-arg-type-mismatch: argument #{d} for '{s}' has invalid bool literal '{s}'", .{ idx, entry_name, tok }) };
                     }
                 }
                 if (!allow_any and !hasMember(members.items, prefix)) {
                     for (out.items) |s| allocator.free(s);
                     out.deinit(allocator);
-                    return .{ .reject = try std.fmt.allocPrint(allocator, "r05-arg-type-mismatch: argument #{d} for '{s}' has type '{s}' ({s}), expected '{s}'", .{ idx, entry_name, prefix, tok, expected }) };
+                    return .{ .reject = try allocator.print("r05-arg-type-mismatch: argument #{d} for '{s}' has type '{s}' ({s}), expected '{s}'", .{ idx, entry_name, prefix, tok, expected }) };
                 }
                 try out.append(allocator, try allocator.dupe(u8, tok));
                 continue;
@@ -165,7 +165,7 @@ pub fn validateAndNormalizeCliArgs(
             if (!allow_any and !hasMember(members.items, "bool")) {
                 for (out.items) |s| allocator.free(s);
                 out.deinit(allocator);
-                return .{ .reject = try std.fmt.allocPrint(allocator, "r05-arg-type-mismatch: argument #{d} for '{s}' has type 'bool' ({s}), expected '{s}'", .{ idx, entry_name, tok, expected }) };
+                return .{ .reject = try allocator.print("r05-arg-type-mismatch: argument #{d} for '{s}' has type 'bool' ({s}), expected '{s}'", .{ idx, entry_name, tok, expected }) };
             }
             try out.append(allocator, try allocator.dupe(u8, tok));
             continue;
@@ -174,7 +174,7 @@ pub fn validateAndNormalizeCliArgs(
             if (!allow_any and !hasMember(members.items, "null")) {
                 for (out.items) |s| allocator.free(s);
                 out.deinit(allocator);
-                return .{ .reject = try std.fmt.allocPrint(allocator, "r05-arg-type-mismatch: argument #{d} for '{s}' is 'null', expected '{s}'", .{ idx, entry_name, expected }) };
+                return .{ .reject = try allocator.print("r05-arg-type-mismatch: argument #{d} for '{s}' is 'null', expected '{s}'", .{ idx, entry_name, expected }) };
             }
             try out.append(allocator, try allocator.dupe(u8, tok));
             continue;
@@ -183,7 +183,7 @@ pub fn validateAndNormalizeCliArgs(
             if (!allow_any and !hasMember(members.items, "undefined")) {
                 for (out.items) |s| allocator.free(s);
                 out.deinit(allocator);
-                return .{ .reject = try std.fmt.allocPrint(allocator, "r05-arg-type-mismatch: argument #{d} for '{s}' is 'undefined', expected '{s}'", .{ idx, entry_name, expected }) };
+                return .{ .reject = try allocator.print("r05-arg-type-mismatch: argument #{d} for '{s}' is 'undefined', expected '{s}'", .{ idx, entry_name, expected }) };
             }
             try out.append(allocator, try allocator.dupe(u8, tok));
             continue;
@@ -196,7 +196,7 @@ pub fn validateAndNormalizeCliArgs(
             const iv = std.fmt.parseInt(i128, tok, 10) catch {
                 for (out.items) |s| allocator.free(s);
                 out.deinit(allocator);
-                return .{ .reject = try std.fmt.allocPrint(allocator, "r05-arg-type-mismatch: argument #{d} for '{s}' integer '{s}' out of range", .{ idx, entry_name, tok }) };
+                return .{ .reject = try allocator.print("r05-arg-type-mismatch: argument #{d} for '{s}' integer '{s}' out of range", .{ idx, entry_name, tok }) };
             };
             var matched_int: ?[]const u8 = null;
             for (members.items) |m| {
@@ -210,12 +210,12 @@ pub fn validateAndNormalizeCliArgs(
                 if (iv < b.lo or iv > b.hi) {
                     for (out.items) |s| allocator.free(s);
                     out.deinit(allocator);
-                    return .{ .reject = try std.fmt.allocPrint(allocator, "r05-arg-type-mismatch: argument #{d} for '{s}' integer '{s}' out of range for '{s}'", .{ idx, entry_name, tok, ti }) };
+                    return .{ .reject = try allocator.print("r05-arg-type-mismatch: argument #{d} for '{s}' integer '{s}' out of range for '{s}'", .{ idx, entry_name, tok, ti }) };
                 }
                 const normalized = if (std.mem.eql(u8, ti, "i32"))
                     try allocator.dupe(u8, tok)
                 else
-                    try std.fmt.allocPrint(allocator, "{s}:{s}", .{ ti, tok });
+                    try allocator.print("{s}:{s}", .{ ti, tok });
                 try out.append(allocator, normalized);
                 continue;
             }
@@ -227,16 +227,16 @@ pub fn validateAndNormalizeCliArgs(
                 }
             }
             if (matched_flt) |tf| {
-                try out.append(allocator, try std.fmt.allocPrint(allocator, "{s}:{s}", .{ tf, tok }));
+                try out.append(allocator, try allocator.print("{s}:{s}", .{ tf, tok }));
                 continue;
             }
             for (out.items) |s| allocator.free(s);
             out.deinit(allocator);
-            return .{ .reject = try std.fmt.allocPrint(allocator, "r05-arg-type-mismatch: argument #{d} for '{s}' numeric literal '{s}' is not assignable to '{s}'", .{ idx, entry_name, tok, expected }) };
+            return .{ .reject = try allocator.print("r05-arg-type-mismatch: argument #{d} for '{s}' numeric literal '{s}' is not assignable to '{s}'", .{ idx, entry_name, tok, expected }) };
         }
         if (isFloatLiteral(tok)) {
             if (allow_any) {
-                try out.append(allocator, try std.fmt.allocPrint(allocator, "f64:{s}", .{tok}));
+                try out.append(allocator, try allocator.print("f64:{s}", .{tok}));
                 continue;
             }
             var matched_flt: ?[]const u8 = null;
@@ -247,16 +247,16 @@ pub fn validateAndNormalizeCliArgs(
                 }
             }
             if (matched_flt) |tf| {
-                try out.append(allocator, try std.fmt.allocPrint(allocator, "{s}:{s}", .{ tf, tok }));
+                try out.append(allocator, try allocator.print("{s}:{s}", .{ tf, tok }));
                 continue;
             }
             for (out.items) |s| allocator.free(s);
             out.deinit(allocator);
-            return .{ .reject = try std.fmt.allocPrint(allocator, "r05-arg-type-mismatch: argument #{d} for '{s}' float literal '{s}' is not assignable to '{s}'", .{ idx, entry_name, tok, expected }) };
+            return .{ .reject = try allocator.print("r05-arg-type-mismatch: argument #{d} for '{s}' float literal '{s}' is not assignable to '{s}'", .{ idx, entry_name, tok, expected }) };
         }
         for (out.items) |s| allocator.free(s);
         out.deinit(allocator);
-        return .{ .reject = try std.fmt.allocPrint(allocator, "r05-arg-type-mismatch: argument #{d} for '{s}' has unrecognized token '{s}' (expected '{s}')", .{ idx, entry_name, tok, expected }) };
+        return .{ .reject = try allocator.print("r05-arg-type-mismatch: argument #{d} for '{s}' has unrecognized token '{s}' (expected '{s}')", .{ idx, entry_name, tok, expected }) };
     }
 
     return .{ .ok = try out.toOwnedSlice(allocator) };
@@ -286,7 +286,7 @@ pub fn parseTmetaExports(allocator: std.mem.Allocator, tmeta_bytes: []const u8, 
 
     if (obj.get("initFnIndices")) |iv| {
         if (iv == .array) {
-            var inits: std.ArrayListUnmanaged(usize) = .empty;
+            var inits: std.ArrayList(usize) = .empty;
             for (iv.array.items) |item| {
                 if (item == .integer and item.integer >= 0) {
                     try inits.append(allocator, @intCast(item.integer));
@@ -304,7 +304,7 @@ pub fn parseTmetaExports(allocator: std.mem.Allocator, tmeta_bytes: []const u8, 
                     }
                     if (exp.object.get("paramTypes")) |ptv| {
                         if (ptv == .array) {
-                            var pts: std.ArrayListUnmanaged([]u8) = .empty;
+                            var pts: std.ArrayList([]u8) = .empty;
                             for (ptv.array.items) |p| {
                                 if (p == .string) try pts.append(allocator, try allocator.dupe(u8, p.string));
                             }
@@ -327,7 +327,7 @@ pub fn runCheckCommand(
     const abs_input = try ju.resolvePathAlloc(allocator, io, opts.ts_file);
     defer allocator.free(abs_input);
     if (!ju.fileExists(io, abs_input)) {
-        const msg = try std.fmt.allocPrint(allocator, "r01-d-input: file not found '{s}'\n", .{opts.ts_file});
+        const msg = try allocator.print("r01-d-input: file not found '{s}'\n", .{opts.ts_file});
         defer allocator.free(msg);
         try ju.writeStderr(io, msg);
         return 2;
@@ -349,7 +349,7 @@ pub fn runCheckCommand(
     defer res.deinit();
     fe.closeInputAsync();
 
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     if (!res.ok) {
         try out.appendSlice(allocator, "{\"status\":\"reject\",\"code\":");
@@ -462,14 +462,14 @@ pub fn executeBytecodeInProcessWithPgo(
         const abs_pp = try ju.resolvePathAlloc(allocator, io, pp);
         defer allocator.free(abs_pp);
         const prof_bytes = ju.readFileAlloc(allocator, io, abs_pp, rt.vm.profiler_pgo.MAX_TPROF_BYTES) catch |err| {
-            const msg = try std.fmt.allocPrint(allocator, "r05-pgo-profile:{s}\n", .{@errorName(err)});
+            const msg = try allocator.print("r05-pgo-profile:{s}\n", .{@errorName(err)});
             defer allocator.free(msg);
             try ju.writeStderr(io, msg);
             return .{ .exit_code = 2, .result_json = try allocator.dupe(u8, ""), .status = .invalid_request, .val_tag = .@"undefined", .i32_val = 0, .u32_val = 0, .i64_val = 0, .u64_val = 0, .f32_bits = 0, .f64_bits = 0, .bool_val = false, .fuel_consumed = 0, .instructions = 0 };
         };
         defer allocator.free(prof_bytes);
         owned_opt_res = optimize_tbc.optimizeTbcBytes(allocator, tbc_bytes, prof_bytes, .{}) catch |err| {
-            const msg = try std.fmt.allocPrint(allocator, "r05-pgo-optimize:{s}\n", .{@errorName(err)});
+            const msg = try allocator.print("r05-pgo-optimize:{s}\n", .{@errorName(err)});
             defer allocator.free(msg);
             try ju.writeStderr(io, msg);
             return .{ .exit_code = 2, .result_json = try allocator.dupe(u8, ""), .status = .invalid_request, .val_tag = .@"undefined", .i32_val = 0, .u32_val = 0, .i64_val = 0, .u64_val = 0, .f32_bits = 0, .f64_bits = 0, .bool_val = false, .fuel_consumed = 0, .instructions = 0 };
@@ -478,7 +478,7 @@ pub fn executeBytecodeInProcessWithPgo(
     }
 
     var mod = rt.bytecode.verifyAndPredecode(allocator, exec_tbc_bytes, null) catch |err| {
-        const msg = try std.fmt.allocPrint(allocator, "r05-verify-reject:{s}\n", .{@errorName(err)});
+        const msg = try allocator.print("r05-verify-reject:{s}\n", .{@errorName(err)});
         defer allocator.free(msg);
         try ju.writeStderr(io, msg);
         return .{
@@ -500,7 +500,7 @@ pub fn executeBytecodeInProcessWithPgo(
     defer mod.deinit();
 
     const fn_idx = entry_fn_idx_hint orelse resolveEntryFnIndex(&mod, entry) orelse {
-        const msg = try std.fmt.allocPrint(allocator, "r05-driver-entry: exported function '{s}' not found\n", .{entry});
+        const msg = try allocator.print("r05-driver-entry: exported function '{s}' not found\n", .{entry});
         defer allocator.free(msg);
         try ju.writeStderr(io, msg);
         return .{
@@ -530,7 +530,7 @@ pub fn executeBytecodeInProcessWithPgo(
         .ok => |list| norm_args = list,
         .reject => |err_msg| {
             defer allocator.free(err_msg);
-            var rej: std.ArrayListUnmanaged(u8) = .empty;
+            var rej: std.ArrayList(u8) = .empty;
             defer rej.deinit(allocator);
             try rej.appendSlice(allocator, "{\"status\":\"reject\",\"code\":\"r05-arg-type-mismatch\",\"message\":");
             try ju.appendJsonString(&rej, allocator, err_msg);
@@ -556,7 +556,7 @@ pub fn executeBytecodeInProcessWithPgo(
         },
     }
 
-    var init_fids: std.ArrayListUnmanaged([32]u8) = .empty;
+    var init_fids: std.ArrayList([32]u8) = .empty;
     defer init_fids.deinit(allocator);
     if (init_fn_indices_hint.len > 0) {
         for (init_fn_indices_hint) |ii| {
@@ -577,11 +577,11 @@ pub fn executeBytecodeInProcessWithPgo(
     defer runtime.destroy();
     if (profile_trace_path != null) runtime.trace.setEnabled(true);
 
-    var call_args: std.ArrayListUnmanaged(rt.vm.TypedVal) = .empty;
+    var call_args: std.ArrayList(rt.vm.TypedVal) = .empty;
     defer call_args.deinit(allocator);
     for (norm_args) |tok| {
         const tv = inspector.parseVmArgToken(runtime, tok) catch {
-            const em = try std.fmt.allocPrint(allocator, "r05-arg-type-mismatch: invalid runtime argument '{s}'\n", .{tok});
+            const em = try allocator.print("r05-arg-type-mismatch: invalid runtime argument '{s}'\n", .{tok});
             defer allocator.free(em);
             try ju.writeStderr(io, em);
             return .{
@@ -616,7 +616,7 @@ pub fn executeBytecodeInProcessWithPgo(
         null;
     defer if (pgo_profiler_opt) |*p| p.deinit();
 
-    var str_buf: std.ArrayListUnmanaged(u8) = .empty;
+    var str_buf: std.ArrayList(u8) = .empty;
     defer str_buf.deinit(allocator);
     const gc_before = runtime.gc.next_id;
     const res = rt.vm.eval_bytecode_with_inits(
@@ -649,7 +649,7 @@ pub fn executeBytecodeInProcessWithPgo(
         }
     }
 
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.print(
         allocator,
@@ -813,7 +813,7 @@ fn runRunCommandImpl(
     const abs_input = try ju.resolvePathAlloc(allocator, io, opts.input_file);
     defer allocator.free(abs_input);
     if (!ju.fileExists(io, abs_input)) {
-        const msg = try std.fmt.allocPrint(allocator, "r01-d-input: file not found '{s}'\n", .{opts.input_file});
+        const msg = try allocator.print("r01-d-input: file not found '{s}'\n", .{opts.input_file});
         defer allocator.free(msg);
         try ju.writeStderr(io, msg);
         return 2;
@@ -960,7 +960,7 @@ fn runRunCommandImpl(
 
 pub fn runInspectCommand(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !u8 {
     if (!ju.fileExists(io, file_path)) {
-        const msg = try std.fmt.allocPrint(allocator, "r01-d-input: file not found '{s}'\n", .{file_path});
+        const msg = try allocator.print("r01-d-input: file not found '{s}'\n", .{file_path});
         defer allocator.free(msg);
         try ju.writeStderr(io, msg);
         return 2;
@@ -970,7 +970,7 @@ pub fn runInspectCommand(allocator: std.mem.Allocator, io: std.Io, file_path: []
 
     if (std.mem.endsWith(u8, file_path, ".tbc")) {
         const json = inspector.inspectTbcToJsonAlloc(allocator, bytes) catch |err| {
-            const msg = try std.fmt.allocPrint(allocator, "r12-inspect-tbc: {s}\n", .{@errorName(err)});
+            const msg = try allocator.print("r12-inspect-tbc: {s}\n", .{@errorName(err)});
             defer allocator.free(msg);
             try ju.writeStderr(io, msg);
             return 2;
@@ -982,7 +982,7 @@ pub fn runInspectCommand(allocator: std.mem.Allocator, io: std.Io, file_path: []
     }
     if (std.mem.endsWith(u8, file_path, ".tmeta")) {
         rt.r04_protocols.validateTmetaEnvelope(allocator, bytes, null) catch |err| {
-            const msg = try std.fmt.allocPrint(allocator, "r12-inspect-tmeta: {s}\n", .{@errorName(err)});
+            const msg = try allocator.print("r12-inspect-tmeta: {s}\n", .{@errorName(err)});
             defer allocator.free(msg);
             try ju.writeStderr(io, msg);
             return 2;
@@ -995,13 +995,13 @@ pub fn runInspectCommand(allocator: std.mem.Allocator, io: std.Io, file_path: []
     }
     if (std.mem.endsWith(u8, file_path, ".tsfgabi")) {
         var verified = rt.r04_abi.validateAbiEnvelope(allocator, bytes) catch |err| {
-            const msg = try std.fmt.allocPrint(allocator, "r12-inspect-abi: {s}\n", .{@errorName(err)});
+            const msg = try allocator.print("r12-inspect-abi: {s}\n", .{@errorName(err)});
             defer allocator.free(msg);
             try ju.writeStderr(io, msg);
             return 2;
         };
         defer verified.deinit();
-        var out: std.ArrayListUnmanaged(u8) = .empty;
+        var out: std.ArrayList(u8) = .empty;
         defer out.deinit(allocator);
         try out.appendSlice(allocator, "{\"abiHash\":");
         try ju.appendJsonString(&out, allocator, verified.payload.abiHash);
@@ -1026,7 +1026,7 @@ pub fn runInspectCommand(allocator: std.mem.Allocator, io: std.Io, file_path: []
     if (std.mem.endsWith(u8, file_path, ".tpkg")) {
         const pkg = @import("pkg-manager.zig");
         const json = pkg.inspectTpkgAlloc(allocator, bytes, null, null) catch |err| {
-            const msg = try std.fmt.allocPrint(allocator, "r12-inspect-tpkg: {s}\n", .{@errorName(err)});
+            const msg = try allocator.print("r12-inspect-tpkg: {s}\n", .{@errorName(err)});
             defer allocator.free(msg);
             try ju.writeStderr(io, msg);
             return 2;
@@ -1043,7 +1043,7 @@ pub fn runInspectCommand(allocator: std.mem.Allocator, io: std.Io, file_path: []
         for (bytes) |b| if (b == '\n') {
             line_count += 1;
         };
-        var out: std.ArrayListUnmanaged(u8) = .empty;
+        var out: std.ArrayList(u8) = .empty;
         defer out.deinit(allocator);
         try out.appendSlice(allocator, "{\"kind\":\"d.ts\",\"path\":");
         try ju.appendJsonString(&out, allocator, abs);
@@ -1052,7 +1052,7 @@ pub fn runInspectCommand(allocator: std.mem.Allocator, io: std.Io, file_path: []
         return 0;
     }
 
-    const msg = try std.fmt.allocPrint(allocator, "tsfgc inspect: unsupported extension for '{s}'\n", .{file_path});
+    const msg = try allocator.print("tsfgc inspect: unsupported extension for '{s}'\n", .{file_path});
     defer allocator.free(msg);
     try ju.writeStderr(io, msg);
     return 2;

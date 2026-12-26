@@ -30,7 +30,7 @@ pub const VulkanGpuDevice = struct {
     queue: vk.VkQueue = null,
     queue_family: u32 = 0,
     mem_props: vk.VkPhysicalDeviceMemoryProperties = undefined,
-    device_name: [256]u8 = [_]u8{0} ** 256,
+    device_name: [256]u8 = @splat(0),
     device_type: u32 = 0,
     vendor_id: u32 = 0,
     device_id: u32 = 0,
@@ -66,16 +66,16 @@ pub const VulkanGpuDevice = struct {
 
     // Default hot-reloadable kernel cell state (backward-compatible API)
     current_kernel: ?*KernelVersion = null,
-    retired_kernels: std.ArrayListUnmanaged(*KernelVersion) = .empty,
+    retired_kernels: std.ArrayList(*KernelVersion) = .empty,
     reclaimed_kernels: u64 = 0,
     deferred_reclaims: u64 = 0,
     corrupt_cache_rejected: bool = false,
 
     // Borrowed-mode external VkBuffer handle table & recorded host-cmd resources
-    external_buffers: std.ArrayListUnmanaged(ext_dev.ExternalBufferEntry) = .empty,
+    external_buffers: std.ArrayList(ext_dev.ExternalBufferEntry) = .empty,
     next_external_buffer_handle: u32 = 1,
-    recorded_kernels: std.ArrayListUnmanaged(ext_dev.CachedExternalKernel) = .empty,
-    recorded_dsets: std.ArrayListUnmanaged(vk.VkDescriptorSet) = .empty,
+    recorded_kernels: std.ArrayList(ext_dev.CachedExternalKernel) = .empty,
+    recorded_dsets: std.ArrayList(vk.VkDescriptorSet) = .empty,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -202,7 +202,7 @@ pub const VulkanGpuDevice = struct {
         }
         const compute_qf = qf_idx orelse return error.NoComputeQueue;
 
-        var enabled_feats = vk.VkPhysicalDeviceFeatures{ .features = [_]vk.VkBool32{0} ** 55 };
+        var enabled_feats = vk.VkPhysicalDeviceFeatures{ .features = @as([55]vk.VkBool32, @splat(0)) };
         if (feats.features[36] != 0) {
             enabled_feats.features[36] = 1; // shaderFloat64
         }

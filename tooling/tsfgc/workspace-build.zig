@@ -91,7 +91,7 @@ pub fn buildSingleTargetWithClients(
         .ok => {},
     }
 
-    var src_rels: std.ArrayListUnmanaged([]const u8) = .empty;
+    var src_rels: std.ArrayList([]const u8) = .empty;
     defer src_rels.deinit(allocator);
     if (mf.get("entries")) |ev| {
         if (ev == .array) {
@@ -126,7 +126,7 @@ pub fn buildSingleTargetWithClients(
     const primary_norm: []const u8 = primary_norm_opt orelse primary_rel;
 
     // Collect absolute watched files (manifest + all resolved source modules + dep .tpkg files)
-    var watched_list: std.ArrayListUnmanaged([]u8) = .empty;
+    var watched_list: std.ArrayList([]u8) = .empty;
     errdefer {
         for (watched_list.items) |w| allocator.free(w);
         watched_list.deinit(allocator);
@@ -146,15 +146,14 @@ pub fn buildSingleTargetWithClients(
     }
 
     const norm_target = args_mod.normalizeTargetName(opts.target) orelse {
-        const msg = try std.fmt.allocPrint(allocator, "tsfgc build: unsupported target '{s}'\n", .{opts.target});
+        const msg = try allocator.print("tsfgc build: unsupported target '{s}'\n", .{opts.target});
         defer allocator.free(msg);
         try ju.writeStderr(io, msg);
         return error.UnsupportedTarget;
     };
     const eff_aot_mode = aot_mod.effectiveAotMode(norm_target, aot_mode);
     if (eff_emit_aot and args_mod.isIosTarget(norm_target) and !args_mod.isModeAllowedForTarget(norm_target, eff_aot_mode)) {
-        const msg = try std.fmt.allocPrint(
-            allocator,
+        const msg = try allocator.print(
             "tsfgc build: App Store compliance violation: --target '{s}' forbids --mode '{s}' (only --mode static-obj or obj is permitted on iOS; use static AOT + .tbc/.tpak)\n",
             .{ norm_target, eff_aot_mode },
         );
@@ -224,26 +223,26 @@ pub fn buildSingleTargetWithClients(
     try std.Io.Dir.cwd().createDirPath(io, out_dir);
     try std.Io.Dir.cwd().createDirPath(io, cache_dir);
 
-    const cache_file = try std.fmt.allocPrint(allocator, "{s}/{s}.json", .{ cache_dir, key.hex[0..16] });
+    const cache_file = try allocator.print("{s}/{s}.json", .{ cache_dir, key.hex[0..16] });
     defer allocator.free(cache_file);
-    const cache_aot_file = try std.fmt.allocPrint(allocator, "{s}/{s}.{s}", .{ cache_dir, key.hex[0..16], ws_manifest.cacheArtifactExt(norm_target, eff_aot_mode) });
+    const cache_aot_file = try allocator.print("{s}/{s}.{s}", .{ cache_dir, key.hex[0..16], ws_manifest.cacheArtifactExt(norm_target, eff_aot_mode) });
     defer allocator.free(cache_aot_file);
-    const cache_pdb_file = try std.fmt.allocPrint(allocator, "{s}/{s}.pdb", .{ cache_dir, key.hex[0..16] });
+    const cache_pdb_file = try allocator.print("{s}/{s}.pdb", .{ cache_dir, key.hex[0..16] });
     defer allocator.free(cache_pdb_file);
     const has_detached_debug = is_wasm_target or
         ((aot_mod.isLinuxArm64Target(norm_target) or aot_mod.isAndroidArm64Target(norm_target)) and std.mem.eql(u8, eff_aot_mode, "hot-so"));
     const cache_debug_file: ?[]u8 = if (has_detached_debug)
-        try std.fmt.allocPrint(allocator, "{s}/{s}.{s}.debug", .{ cache_dir, key.hex[0..16], ws_manifest.cacheArtifactExt(norm_target, eff_aot_mode) })
+        try allocator.print("{s}/{s}.{s}.debug", .{ cache_dir, key.hex[0..16], ws_manifest.cacheArtifactExt(norm_target, eff_aot_mode) })
     else
         null;
     defer if (cache_debug_file) |p| allocator.free(p);
     const cache_shared_aot_file: ?[]u8 = if (is_wasm_auto)
-        try std.fmt.allocPrint(allocator, "{s}/{s}.shared.{s}", .{ cache_dir, key.hex[0..16], ws_manifest.cacheArtifactExt(norm_target, eff_aot_mode) })
+        try allocator.print("{s}/{s}.shared.{s}", .{ cache_dir, key.hex[0..16], ws_manifest.cacheArtifactExt(norm_target, eff_aot_mode) })
     else
         null;
     defer if (cache_shared_aot_file) |p| allocator.free(p);
     const cache_shared_debug_file: ?[]u8 = if (is_wasm_auto)
-        try std.fmt.allocPrint(allocator, "{s}/{s}.shared.wasm.debug", .{ cache_dir, key.hex[0..16] })
+        try allocator.print("{s}/{s}.shared.wasm.debug", .{ cache_dir, key.hex[0..16] })
     else
         null;
     defer if (cache_shared_debug_file) |p| allocator.free(p);
@@ -291,7 +290,7 @@ pub fn buildSingleTargetWithClients(
 
     if (!cache_hit) {
         if (!ju.fileExists(io, primary_abs)) {
-            const em = try std.fmt.allocPrint(allocator, "r12-project-entry: entry file '{s}' not found\n", .{primary_rel});
+            const em = try allocator.print("r12-project-entry: entry file '{s}' not found\n", .{primary_rel});
             defer allocator.free(em);
             try ju.writeStderr(io, em);
             return error.MissingEntryFile;
@@ -378,8 +377,7 @@ pub fn buildSingleTargetWithClients(
             defer allocator.free(abi_env.abi_hash);
             artifacts.tmeta_bytes = try pkg_tmeta.buildCanonicalTmetaEnvelopeFromCoreWithReflectionAlloc(allocator, proj_name, abi_env.abi_hash, core_out.tmeta, norm_target, refl_mode);
             artifacts.bc_bytes = try allocator.dupe(u8, core_out.bytecode);
-            artifacts.zig_bindings = try std.fmt.allocPrint(
-                allocator,
+            artifacts.zig_bindings = try allocator.print(
                 "// SPDX-License-Identifier: MIT\n// Auto-generated tsfg ABI bindings for {s}\npub const ABI_HASH = \"{s}\";\n",
                 .{ proj_name, abi_env.abi_hash },
             );
@@ -393,9 +391,9 @@ pub fn buildSingleTargetWithClients(
                 for (root_tmeta_exports) |en| allocator.free(en);
                 allocator.free(root_tmeta_exports);
             }
-            var exp_names: std.ArrayListUnmanaged([]const u8) = .empty;
+            var exp_names: std.ArrayList([]const u8) = .empty;
             defer exp_names.deinit(allocator);
-            var dts_buf: std.ArrayListUnmanaged(u8) = .empty;
+            var dts_buf: std.ArrayList(u8) = .empty;
             defer dts_buf.deinit(allocator);
             try dts_buf.print(allocator, "// SPDX-License-Identifier: MIT\n// Declarations for {s}\n", .{proj_name});
             if (root_tmeta_exports.len > 0) {
@@ -609,12 +607,12 @@ pub fn buildSingleTargetWithClients(
     if (eff_emit_tbc) {
         const artifact_stem = try ws_manifest.sanitizeArtifactStemAlloc(allocator, proj_name);
         defer allocator.free(artifact_stem);
-        abi_path = try std.fmt.allocPrint(allocator, "{s}/{s}.tsfgabi", .{ out_dir, artifact_stem });
-        tmeta_path = try std.fmt.allocPrint(allocator, "{s}/{s}.tmeta", .{ out_dir, artifact_stem });
-        bc_path = try std.fmt.allocPrint(allocator, "{s}/{s}.tbc", .{ out_dir, artifact_stem });
-        tpkg_path = try std.fmt.allocPrint(allocator, "{s}/{s}.tpkg", .{ out_dir, artifact_stem });
-        zig_path = try std.fmt.allocPrint(allocator, "{s}/{s}_abi.zig", .{ out_dir, artifact_stem });
-        dts_path = try std.fmt.allocPrint(allocator, "{s}/{s}.d.ts", .{ out_dir, artifact_stem });
+        abi_path = try allocator.print("{s}/{s}.tsfgabi", .{ out_dir, artifact_stem });
+        tmeta_path = try allocator.print("{s}/{s}.tmeta", .{ out_dir, artifact_stem });
+        bc_path = try allocator.print("{s}/{s}.tbc", .{ out_dir, artifact_stem });
+        tpkg_path = try allocator.print("{s}/{s}.tpkg", .{ out_dir, artifact_stem });
+        zig_path = try allocator.print("{s}/{s}_abi.zig", .{ out_dir, artifact_stem });
+        dts_path = try allocator.print("{s}/{s}.d.ts", .{ out_dir, artifact_stem });
 
         try ju.writeFileBytes(io, abi_path.?, artifacts.abi_bytes);
         try ju.writeFileBytes(io, tmeta_path.?, artifacts.tmeta_bytes);
@@ -653,18 +651,18 @@ pub fn buildSingleTargetWithClients(
         if (artifacts.cached_pdb_bytes.len > 0) {
             const ext = std.fs.path.extension(aot_path.?);
             const stem = if (ext.len > 0) aot_path.?[0 .. aot_path.?.len - ext.len] else aot_path.?;
-            pdb_path = try std.fmt.allocPrint(allocator, "{s}.pdb", .{stem});
+            pdb_path = try allocator.print("{s}.pdb", .{stem});
             try ju.writeFileBytes(io, pdb_path.?, artifacts.cached_pdb_bytes);
         }
         if (artifacts.cached_debug_symbols_bytes.len > 0) {
-            debug_symbols_path = try std.fmt.allocPrint(allocator, "{s}.debug", .{aot_path.?});
+            debug_symbols_path = try allocator.print("{s}.debug", .{aot_path.?});
             try ju.writeFileBytes(io, debug_symbols_path.?, artifacts.cached_debug_symbols_bytes);
         }
         if (is_wasm_auto and artifacts.cached_shared_aot_bytes.len > 0) {
             shared_aot_path = try aot_mod.deriveWebVariantPathAlloc(allocator, base_aot_out, "shared");
             try ju.writeFileBytes(io, shared_aot_path.?, artifacts.cached_shared_aot_bytes);
             if (artifacts.cached_shared_debug_symbols_bytes.len > 0) {
-                shared_debug_symbols_path = try std.fmt.allocPrint(allocator, "{s}.debug", .{shared_aot_path.?});
+                shared_debug_symbols_path = try allocator.print("{s}.debug", .{shared_aot_path.?});
                 try ju.writeFileBytes(io, shared_debug_symbols_path.?, artifacts.cached_shared_debug_symbols_bytes);
             }
         }
@@ -716,7 +714,7 @@ pub fn runBuildOrWorkspaceCommand(
     defer allocator.free(resolved.manifest_path);
 
     if (!ju.fileExists(io, resolved.manifest_path)) {
-        const msg = try std.fmt.allocPrint(allocator, "r12-project-manifest: tsfg.project.json not found in '{s}'\n", .{resolved.abs_proj});
+        const msg = try allocator.print("r12-project-manifest: tsfg.project.json not found in '{s}'\n", .{resolved.abs_proj});
         defer allocator.free(msg);
         try ju.writeStderr(io, msg);
         return 2;
@@ -785,13 +783,13 @@ pub fn runBuildOrWorkspaceCommand(
 
         var tpkg_map = std.StringHashMapUnmanaged([]const u8).empty;
         defer tpkg_map.deinit(allocator);
-        var tpkg_owned: std.ArrayListUnmanaged([]u8) = .empty;
+        var tpkg_owned: std.ArrayList([]u8) = .empty;
         defer {
             for (tpkg_owned.items) |s| allocator.free(s);
             tpkg_owned.deinit(allocator);
         }
 
-        var outcomes: std.ArrayListUnmanaged(TargetBuildOutcome) = .empty;
+        var outcomes: std.ArrayList(TargetBuildOutcome) = .empty;
         defer {
             for (outcomes.items) |*o| o.deinit();
             outcomes.deinit(allocator);
@@ -855,7 +853,7 @@ pub fn runBuildOrWorkspaceCommand(
         }
         agg_timings.total_ns = ju.elapsedNs(t_total, io);
 
-        var summary: std.ArrayListUnmanaged(u8) = .empty;
+        var summary: std.ArrayList(u8) = .empty;
         defer summary.deinit(allocator);
         try summary.appendSlice(allocator, "{\"status\":\"ok\",\"workspace\":true,\"buildOrder\":[");
         for (order, 0..) |idx, i| {
@@ -939,15 +937,14 @@ pub fn runBuildOrWorkspaceCommand(
     const proj_name = if (root_mf.get("name")) |v| (if (v == .string and v.string.len > 0) v.string else "tsfg_app") else "tsfg_app";
     const emit_ov = ws_manifest.parseManifestEmitOverride(root_mf, opts.emit_targets.len > 0 or opts.emit_aot, opts.emit_tbc, opts.emit_aot, opts.aot_mode);
     const single_norm_target = args_mod.normalizeTargetName(opts.target) orelse {
-        const msg = try std.fmt.allocPrint(allocator, "tsfgc build: unsupported target '{s}'\n", .{opts.target});
+        const msg = try allocator.print("tsfgc build: unsupported target '{s}'\n", .{opts.target});
         defer allocator.free(msg);
         try ju.writeStderr(io, msg);
         return 2;
     };
     const single_eff_mode = aot_mod.effectiveAotMode(single_norm_target, emit_ov.aot_mode);
     if (emit_ov.emit_aot and args_mod.isIosTarget(single_norm_target) and !args_mod.isModeAllowedForTarget(single_norm_target, single_eff_mode)) {
-        const msg = try std.fmt.allocPrint(
-            allocator,
+        const msg = try allocator.print(
             "tsfgc build: App Store compliance violation: --target '{s}' forbids --mode '{s}' (only --mode static-obj or obj is permitted on iOS; use static AOT + .tbc/.tpak)\n",
             .{ single_norm_target, single_eff_mode },
         );
@@ -986,7 +983,7 @@ pub fn runBuildOrWorkspaceCommand(
             .manifest_path = try allocator.dupe(u8, resolved.manifest_path),
             .out_dir = out_dir,
             .cache_dir = cache_dir,
-            .out_tpkg_path = try std.fmt.allocPrint(allocator, "{s}/{s}.tpkg", .{ out_dir, stem_s }),
+            .out_tpkg_path = try allocator.print("{s}/{s}.tpkg", .{ out_dir, stem_s }),
             .inline_manifest_json = null,
             .explicit_depends_on = try allocator.alloc([]u8, 0),
             .dep_pkg_names = try allocator.alloc([]u8, 0),
@@ -1033,7 +1030,7 @@ pub fn runBuildOrWorkspaceCommand(
         return 0;
     }
 
-    var summary: std.ArrayListUnmanaged(u8) = .empty;
+    var summary: std.ArrayList(u8) = .empty;
     defer summary.deinit(allocator);
     try ws_manifest.appendSingleProjectSummaryJson(&summary, allocator, &outcome, opts.timings);
 

@@ -78,8 +78,8 @@ pub const TRAP_INVALID_UTF8: i32 = 16;
 pub const TRAP_CAPABILITY_DENIED: i32 = 17;
 
 pub const StoredTrapFrame = struct {
-    fn_buf: [128]u8 = [_]u8{0} ** 128,
-    file_buf: [256]u8 = [_]u8{0} ** 256,
+    fn_buf: [128]u8 = @splat(0),
+    file_buf: [256]u8 = @splat(0),
     line: u32 = 0,
     column: u32 = 0,
     pc: u32 = 0,
@@ -114,12 +114,12 @@ pub const AotExecState = struct {
     last_trap_pc: u32 = 0,
     last_trap_line: u32 = 0,
     last_trap_column: u32 = 0,
-    last_trap_fn_buf: [128]u8 = [_]u8{0} ** 128,
-    last_trap_file_buf: [256]u8 = [_]u8{0} ** 256,
-    last_trap_msg_buf: [256]u8 = [_]u8{0} ** 256,
+    last_trap_fn_buf: [128]u8 = @splat(0),
+    last_trap_file_buf: [256]u8 = @splat(0),
+    last_trap_msg_buf: [256]u8 = @splat(0),
     last_trap_frame_count: u32 = 0,
-    last_trap_frames: [TSFG_MAX_TRAP_FRAMES]StoredTrapFrame = [_]StoredTrapFrame{.{}} ** TSFG_MAX_TRAP_FRAMES,
-    active_fn_buf: [128]u8 = [_]u8{0} ** 128,
+    last_trap_frames: [TSFG_MAX_TRAP_FRAMES]StoredTrapFrame = @splat(.{}),
+    active_fn_buf: [128]u8 = @splat(0),
     active_fn_len: usize = 0,
     active_fn_slice: []const u8 = "",
     hook_attached: bool = false,
@@ -306,13 +306,13 @@ pub const TsfgEngine = struct {
     host_job_dispatcher: ?*HostJobDispatcher = null,
     worker_threads: usize = 4,
     gpu_device: ?gpu.VulkanGpuDevice = null,
-    vm_modules: std.ArrayListUnmanaged(*bytecode.VerifiedModule) = .empty,
-    vm_instances: std.ArrayListUnmanaged(*vm.VmInstance) = .empty,
-    loaded_modules: std.ArrayListUnmanaged(*TsfgModule) = .empty,
-    retired_bc_modules: std.ArrayListUnmanaged(RetiredBytecodePair) = .empty,
+    vm_modules: std.ArrayList(*bytecode.VerifiedModule) = .empty,
+    vm_instances: std.ArrayList(*vm.VmInstance) = .empty,
+    loaded_modules: std.ArrayList(*TsfgModule) = .empty,
+    retired_bc_modules: std.ArrayList(RetiredBytecodePair) = .empty,
     host_native_fns: std.StringHashMapUnmanaged(TsfgHotNativeFn) = .empty,
     owned_c_buffers: std.AutoHashMapUnmanaged(usize, usize) = .empty,
-    compartments: std.ArrayListUnmanaged(*anyopaque) = .empty,
+    compartments: std.ArrayList(*anyopaque) = .empty,
     compartment_destroy_fn: ?*const fn (*anyopaque) void = null,
 
     pub fn create(
@@ -598,10 +598,10 @@ const NativeReleaseAllocator = struct {
 
 pub var c_gpa = if (platform.IS_WASM)
     web_host.WasmCAllocator{}
-else if (builtin.mode != .Debug)
+else if (builtin.optimize != .debug)
     NativeReleaseAllocator{}
 else
-    std.heap.DebugAllocator(.{}){};
+    std.heap.SafeAllocator.init(std.heap.page_allocator, .{});
 
 pub inline fn unwrapEngine(handle: ?*anyopaque) ?*TsfgEngine {
     const raw = handle orelse return null;

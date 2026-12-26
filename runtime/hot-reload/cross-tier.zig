@@ -395,7 +395,7 @@ fn invokeAotModuleDirect(
     desc: *const SlotDescriptor,
     args: []const TsfgVal,
     limits: vm.RequestLimits,
-    out_str_utf8: ?*std.ArrayListUnmanaged(u8),
+    out_str_utf8: ?*std.ArrayList(u8),
 ) ValCallOutcome {
     const aot = desc.aot_native orelse return .{
         .status = .execution_abort,
@@ -440,8 +440,8 @@ fn invokeAotModuleDirect(
         }
     }
 
-    var arg_tags: [32]u16 = [_]u16{0} ** 32;
-    var arg_pays: [32]u64 = [_]u64{0} ** 32;
+    var arg_tags: [32]u16 = @splat(0);
+    var arg_pays: [32]u64 = @splat(0);
     for (0..args.len) |i| {
         if (args[i].tag == 5 or args[i].tag == 6 or args[i].tag == 7 or args[i].tag == 8) {
             return .{
@@ -611,12 +611,12 @@ pub fn invokeWithLeaseVal(
     env_obj: ?*gc_mod.GcObject,
     args: []const TsfgVal,
     limits: vm.RequestLimits,
-    out_str_utf8: ?*std.ArrayListUnmanaged(u8),
+    out_str_utf8: ?*std.ArrayList(u8),
 ) ValCallOutcome {
     const desc = lease.desc;
 
     // Root `env_obj` and ALL managed `TsfgVal` arguments (tags 5,6,7,8,9,14,15) in `GenGc`!
-    var root_slots: [65]gc_mod.RootSlot = [_]gc_mod.RootSlot{.{}} ** 65;
+    var root_slots: [65]gc_mod.RootSlot = @splat(.{});
     const arg_root_count: usize = @min(args.len, 64);
     root_slots[0] = if (env_obj) |e| .{ .kind = .live_ref, .ptr = e } else .{ .kind = .scalar, .ptr = null };
     for (0..arg_root_count) |i| {
@@ -762,7 +762,13 @@ pub fn invokeWithLeaseVal(
                         };
                     }
                     if (has_ex) {
-                        const exc_v: TsfgVal = @bitCast(api.take_exc(eng_ptr));
+                        const raw_exc = api.take_exc(eng_ptr);
+                        const exc_v: TsfgVal = .{
+                            .tag = raw_exc.tag,
+                            .flags = raw_exc.flags,
+                            .aux = raw_exc.aux,
+                            .payload = raw_exc.payload,
+                        };
                         return .{
                             .status = .managed_exception,
                             .value = exc_v,

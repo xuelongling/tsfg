@@ -100,16 +100,16 @@ pub const OwnedNativePatch = struct {
 
 pub const HotPatchSlot = struct {
     current: HotPatchEntry = .{},
-    sig_hash: DigestBuf = [_]u8{0} ** DIGEST_LEN,
+    sig_hash: DigestBuf = @splat(0),
     has_sig: bool = false,
-    effect_hash: DigestBuf = [_]u8{0} ** DIGEST_LEN,
+    effect_hash: DigestBuf = @splat(0),
     has_effect: bool = false,
-    capture_layout_hash: DigestBuf = [_]u8{0} ** DIGEST_LEN,
+    capture_layout_hash: DigestBuf = @splat(0),
     has_capture_layout: bool = false,
-    static_schema_hash: DigestBuf = [_]u8{0} ** DIGEST_LEN,
+    static_schema_hash: DigestBuf = @splat(0),
     has_static_schema: bool = false,
     active_frames: u32 = 0,
-    history: std.ArrayListUnmanaged(HotPatchEntry) = .empty,
+    history: std.ArrayList(HotPatchEntry) = .empty,
 };
 
 pub const ValTag = bc.ValTag;
@@ -406,7 +406,7 @@ pub const DebugHook = struct {
     breakpoints: []const DebugBreakpoint = &.{},
     step_all: bool = false,
     max_events: usize = 64,
-    events: std.ArrayListUnmanaged(DebugPauseEvent) = .empty,
+    events: std.ArrayList(DebugPauseEvent) = .empty,
 
     pub fn deinit(self: *DebugHook, allocator: std.mem.Allocator) void {
         self.events.deinit(allocator);
@@ -469,7 +469,7 @@ pub const ExecutionOutcome = struct {
     fail_pc: u32 = 0,
     fail_fn_idx: u32 = 0xFFFF_FFFF,
     trap_frame_count: u8 = 0,
-    trap_frames: [rt_mod.TSFG_MAX_TRAP_FRAMES]VmTrapFrame = [_]VmTrapFrame{.{}} ** rt_mod.TSFG_MAX_TRAP_FRAMES,
+    trap_frames: [rt_mod.TSFG_MAX_TRAP_FRAMES]VmTrapFrame = @splat(.{}),
     fuel_remaining: u64 = 0,
     fuel_consumed: u64 = 0,
     instructions_executed: u64 = 0,

@@ -54,8 +54,8 @@ const Parser = struct {
     tokens: []const Token,
     pos: usize = 0,
     error_msg: ?[]u8 = null,
-    known_structs: std.ArrayListUnmanaged(StructDecl) = .empty,
-    known_unions: std.ArrayListUnmanaged(TaggedUnionDecl) = .empty,
+    known_structs: std.ArrayList(StructDecl) = .empty,
+    known_unions: std.ArrayList(TaggedUnionDecl) = .empty,
 
     fn findStruct(self: *const Parser, name: []const u8) ?*const StructDecl {
         for (self.known_structs.items) |*s| {
@@ -99,9 +99,9 @@ const Parser = struct {
 
     fn fail(self: *Parser, line: u32, comptime fmt: []const u8, args: anytype) error{ ParseError, OutOfMemory } {
         self.clearError();
-        const detail = try std.fmt.allocPrint(self.allocator, fmt, args);
+        const detail = try self.allocator.print(fmt, args);
         defer self.allocator.free(detail);
-        self.error_msg = try std.fmt.allocPrint(self.allocator, "line {d}: {s}", .{ line, detail });
+        self.error_msg = try self.allocator.print("line {d}: {s}", .{ line, detail });
         return error.ParseError;
     }
 
@@ -304,7 +304,7 @@ const Parser = struct {
         if (self.peek().kind != .lbrace) return null;
         const brace_start = self.pos;
         _ = self.advance();
-        var fields: std.ArrayListUnmanaged(StructField) = .empty;
+        var fields: std.ArrayList(StructField) = .empty;
         errdefer fields.deinit(self.allocator);
         var has_string = false;
         var has_inline = false;
@@ -458,9 +458,9 @@ const Parser = struct {
         if (self.peek().kind == .pipe) _ = self.advance(); // optional leading '|'
 
         const ta = self.type_arena.allocator();
-        var variants: std.ArrayListUnmanaged(TaggedUnionVariant) = .empty;
+        var variants: std.ArrayList(TaggedUnionVariant) = .empty;
         errdefer variants.deinit(self.allocator);
-        var synthetic: std.ArrayListUnmanaged(StructDecl) = .empty;
+        var synthetic: std.ArrayList(StructDecl) = .empty;
         errdefer {
             for (synthetic.items) |s| self.allocator.free(s.fields);
             synthetic.deinit(self.allocator);
@@ -510,7 +510,7 @@ const Parser = struct {
                     break;
                 }
                 const cap_lit = try capitalizeAlloc(ta, body.disc_lit.?);
-                const syn_name = try std.fmt.allocPrint(ta, "{s}_{s}", .{ name_tok.text, cap_lit });
+                const syn_name = try ta.print("{s}_{s}", .{ name_tok.text, cap_lit });
                 const mem_name = try sanitizeMemberNameAlloc(ta, body.disc_lit.?);
                 try synthetic.append(self.allocator, .{
                     .name = syn_name,
@@ -548,7 +548,7 @@ const Parser = struct {
         for (variants.items, 0..) |*v, vi| {
             for (variants.items[0..vi]) |prev| {
                 if (std.mem.eql(u8, prev.member_name, v.member_name)) {
-                    v.member_name = try std.fmt.allocPrint(ta, "v{d}", .{vi});
+                    v.member_name = try ta.print("v{d}", .{vi});
                     break;
                 }
             }
@@ -576,7 +576,7 @@ const Parser = struct {
         if (self.peek().kind != .lparen) return self.fail(self.peek().line, "expected '(' after function name '{s}'", .{name_tok.text});
         _ = self.advance();
 
-        var params: std.ArrayListUnmanaged(ParamDecl) = .empty;
+        var params: std.ArrayList(ParamDecl) = .empty;
         errdefer params.deinit(self.allocator);
         while (self.peek().kind != .rparen and self.peek().kind != .eof) {
             const pname = self.peek();
@@ -623,7 +623,7 @@ const Parser = struct {
         const paren_start = self.pos;
         _ = self.advance();
 
-        var params: std.ArrayListUnmanaged(ParamDecl) = .empty;
+        var params: std.ArrayList(ParamDecl) = .empty;
         errdefer params.deinit(self.allocator);
         var valid = true;
         while (self.peek().kind != .rparen and self.peek().kind != .eof) {
@@ -739,7 +739,7 @@ const Parser = struct {
         if (self.peek().kind != .lbrace) return self.fail(self.peek().line, "expected '{{' opening enum '{s}'", .{name_tok.text});
         _ = self.advance();
 
-        var members: std.ArrayListUnmanaged(EnumMember) = .empty;
+        var members: std.ArrayList(EnumMember) = .empty;
         errdefer members.deinit(self.allocator);
         var next_val: i64 = 0;
         while (self.peek().kind != .rbrace and self.peek().kind != .eof) {
@@ -819,19 +819,19 @@ const Parser = struct {
     }
 
     fn parseAll(self: *Parser) !ParsedSpec {
-        var consts: std.ArrayListUnmanaged(ConstDecl) = .empty;
+        var consts: std.ArrayList(ConstDecl) = .empty;
         errdefer consts.deinit(self.allocator);
-        var enums: std.ArrayListUnmanaged(EnumDecl) = .empty;
+        var enums: std.ArrayList(EnumDecl) = .empty;
         errdefer {
             for (enums.items) |e| self.allocator.free(e.members);
             enums.deinit(self.allocator);
         }
-        var functions: std.ArrayListUnmanaged(FnDecl) = .empty;
+        var functions: std.ArrayList(FnDecl) = .empty;
         errdefer {
             for (functions.items) |f| self.allocator.free(f.params);
             functions.deinit(self.allocator);
         }
-        var exports: std.ArrayListUnmanaged(FnDecl) = .empty;
+        var exports: std.ArrayList(FnDecl) = .empty;
         errdefer {
             for (exports.items) |f| self.allocator.free(f.params);
             exports.deinit(self.allocator);

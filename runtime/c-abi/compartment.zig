@@ -181,16 +181,16 @@ pub const Compartment = struct {
 
     /// Isolated per-compartment `R06Runtime` / `GenGc` (set to `null` in O(1) on unload/destroy).
     rt: ?*core_rt.R06Runtime = null,
-    modules: std.ArrayListUnmanaged(*CompartmentModule) = .empty,
+    modules: std.ArrayList(*CompartmentModule) = .empty,
     local_host_fns: std.StringHashMapUnmanaged(TsfgHotNativeFn) = .empty,
-    cap_trampolines: std.ArrayListUnmanaged(*CapTrampolineCtx) = .empty,
+    cap_trampolines: std.ArrayList(*CapTrampolineCtx) = .empty,
 
     last_trap_code: i32 = c_eng.TRAP_NONE,
     last_trap_line: u32 = 0,
     last_trap_column: u32 = 0,
-    last_reason_buf: [128]u8 = [_]u8{0} ** 128,
+    last_reason_buf: [128]u8 = @splat(0),
     last_reason_len: usize = 0,
-    last_error_buf: [256]u8 = [_]u8{0} ** 256,
+    last_error_buf: [256]u8 = @splat(0),
     last_error_len: usize = 0,
 
     pub fn create(eng: *TsfgEngine, cfg: CompartmentPolicyConfig) !*Compartment {

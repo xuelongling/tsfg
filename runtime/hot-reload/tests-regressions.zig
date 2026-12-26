@@ -22,17 +22,17 @@ test "R09 VM-Attached Transactional ModuleReloadTx (invalid stage auto-rollback,
     const rt = try rt_mod.R06Runtime.create(allocator, 4 * 1024 * 1024, 65536);
     defer rt.destroy();
 
-    const abi_bytes = [_]u8{0xAA} ** 32;
-    const sch1_bytes = [_]u8{0x11} ** 32;
-    const sch2_bytes = [_]u8{0x22} ** 32;
+    const abi_bytes: [32]u8 = @splat(0xAA);
+    const sch1_bytes: [32]u8 = @splat(0x11);
+    const sch2_bytes: [32]u8 = @splat(0x22);
     const sch1_str = r04_id.formatDigest(sch1_bytes);
     const sch2_str = r04_id.formatDigest(sch2_bytes);
 
     // Module v1: 1 global (g[0] = counter i32), fn0 = init (g[0] = 10), fn1 = add(x) { g[0] += x; return g[0]; }
-    const fid_init1 = [_]u8{0xA1} ** 32;
-    const fid_add1 = [_]u8{0xA2} ** 32;
+    const fid_init1: [32]u8 = @splat(0xA1);
+    const fid_add1: [32]u8 = @splat(0xA2);
     const bc_v1 = try bc.encodeModule(allocator, .{
-        .module_id = [_]u8{1} ** 32,
+        .module_id = @as([32]u8, @splat(1)),
         .abi_hash = abi_bytes,
         .static_schema_hash = sch1_bytes,
         .global_count = 1,
@@ -66,10 +66,10 @@ test "R09 VM-Attached Transactional ModuleReloadTx (invalid stage auto-rollback,
 
     // Module v2: 2 globals (g[0] = counter preserved, g[1] = multiplier initialized to 3),
     // fn0 = init (g[0] = 10; g[1] = 3), fn1 = add(x) { g[0] += x * g[1]; return g[0]; }
-    const fid_init2 = [_]u8{0xB1} ** 32;
-    const fid_add2 = [_]u8{0xB2} ** 32;
+    const fid_init2: [32]u8 = @splat(0xB1);
+    const fid_add2: [32]u8 = @splat(0xB2);
     const bc_v2 = try bc.encodeModule(allocator, .{
-        .module_id = [_]u8{2} ** 32,
+        .module_id = @as([32]u8, @splat(2)),
         .abi_hash = abi_bytes,
         .static_schema_hash = sch2_bytes,
         .global_count = 2,
@@ -235,9 +235,9 @@ test "R09 H1 Regression: attached_vm delayed SlotLease executes pinned descripto
     const rt = try rt_mod.R06Runtime.create(allocator, 4 * 1024 * 1024, 65536);
     defer rt.destroy();
 
-    const abi_bytes = [_]u8{0x55} ** 32;
+    const abi_bytes: [32]u8 = @splat(0x55);
     const abi_str = r04_id.formatDigest(abi_bytes);
-    const sch_bytes = [_]u8{0x66} ** 32;
+    const sch_bytes: [32]u8 = @splat(0x66);
     const sch_str = r04_id.formatDigest(sch_bytes);
     const sig_v = r04_id.sha256Parts(&.{"r09-h1-sig"});
     const eff_v = r04_id.sha256Parts(&.{"r09-h1-eff"});
@@ -249,13 +249,13 @@ test "R09 H1 Regression: attached_vm delayed SlotLease executes pinned descripto
         .static_schema_hash = &sch_str,
     };
 
-    const fid0 = [_]u8{0x11} ** 32;
-    const fid1 = [_]u8{0x22} ** 32;
+    const fid0: [32]u8 = @splat(0x11);
+    const fid1: [32]u8 = @splat(0x22);
     // Base module:
     //   fn0(x): return x + 100
     //   fn1(env_obj, x): return field_get(env_obj, 0) + x
     const base_bytes = try bc.encodeModule(allocator, .{
-        .module_id = [_]u8{1} ** 32,
+        .module_id = @as([32]u8, @splat(1)),
         .abi_hash = abi_bytes,
         .static_schema_hash = sch_bytes,
         .global_count = 0,
@@ -288,7 +288,7 @@ test "R09 H1 Regression: attached_vm delayed SlotLease executes pinned descripto
 
     // Patch module v2 for fn0: return x + 200
     const patch_bytes = try bc.encodeModule(allocator, .{
-        .module_id = [_]u8{2} ** 32,
+        .module_id = @as([32]u8, @splat(2)),
         .abi_hash = abi_bytes,
         .static_schema_hash = sch_bytes,
         .global_count = 0,
@@ -374,11 +374,11 @@ test "R09 H2 Regression: vmHostCallHotCallback propagates callee trap and manage
     try hr.registerHotNative(20, 1, .function, true, "trapLeaf", contract, &h2TrappingHotNativeFn);
 
     // Cell 21: VM bytecode caller invoking Cell 20 via HOT_CALL_CAP_ID
-    const fid_caller1 = [_]u8{0x31} ** 32;
+    const fid_caller1: [32]u8 = @splat(0x31);
     const bc_caller1 = try bc.encodeModule(allocator, .{
-        .module_id = [_]u8{0x31} ** 32,
-        .abi_hash = [_]u8{0x31} ** 32,
-        .static_schema_hash = [_]u8{0x31} ** 32,
+        .module_id = @as([32]u8, @splat(0x31)),
+        .abi_hash = @as([32]u8, @splat(0x31)),
+        .static_schema_hash = @as([32]u8, @splat(0x31)),
         .global_count = 0,
         .functions = &.{.{
             .function_id = fid_caller1,
@@ -400,11 +400,11 @@ test "R09 H2 Regression: vmHostCallHotCallback propagates callee trap and manage
     try std.testing.expectEqual(@as(i32, 42), trap_res.trap_code);
 
     // Cell 22: VM bytecode throwing managed exception (i32 999); Cell 23 calls Cell 22 via HOT_CALL_CAP_ID
-    const fid_throw = [_]u8{0x32} ** 32;
+    const fid_throw: [32]u8 = @splat(0x32);
     const bc_throw = try bc.encodeModule(allocator, .{
-        .module_id = [_]u8{0x32} ** 32,
-        .abi_hash = [_]u8{0x32} ** 32,
-        .static_schema_hash = [_]u8{0x32} ** 32,
+        .module_id = @as([32]u8, @splat(0x32)),
+        .abi_hash = @as([32]u8, @splat(0x32)),
+        .static_schema_hash = @as([32]u8, @splat(0x32)),
         .global_count = 0,
         .functions = &.{.{
             .function_id = fid_throw,
@@ -420,11 +420,11 @@ test "R09 H2 Regression: vmHostCallHotCallback propagates callee trap and manage
     defer allocator.free(bc_throw);
     try hr.publishBytecodeEx(22, 1, .function, true, "throwLeaf", contract, bc_throw, fid_throw);
 
-    const fid_caller2 = [_]u8{0x33} ** 32;
+    const fid_caller2: [32]u8 = @splat(0x33);
     const bc_caller2 = try bc.encodeModule(allocator, .{
-        .module_id = [_]u8{0x33} ** 32,
-        .abi_hash = [_]u8{0x33} ** 32,
-        .static_schema_hash = [_]u8{0x33} ** 32,
+        .module_id = @as([32]u8, @splat(0x33)),
+        .abi_hash = @as([32]u8, @splat(0x33)),
+        .static_schema_hash = @as([32]u8, @splat(0x33)),
         .global_count = 0,
         .functions = &.{.{
             .function_id = fid_caller2,
@@ -457,9 +457,9 @@ test "R09 M1 Regression: unified_val cell mirrored on attached_vm with zero spli
     const rt = try rt_mod.R06Runtime.create(allocator, 4 * 1024 * 1024, 65536);
     defer rt.destroy();
 
-    const abi_bytes = [_]u8{0x77} ** 32;
+    const abi_bytes: [32]u8 = @splat(0x77);
     const abi_str = r04_id.formatDigest(abi_bytes);
-    const sch_bytes = [_]u8{0x88} ** 32;
+    const sch_bytes: [32]u8 = @splat(0x88);
     const sch_str = r04_id.formatDigest(sch_bytes);
     const sig_v = r04_id.sha256Parts(&.{"r09-m1-sig"});
     const eff_v = r04_id.sha256Parts(&.{"r09-m1-eff"});
@@ -471,11 +471,11 @@ test "R09 M1 Regression: unified_val cell mirrored on attached_vm with zero spli
         .static_schema_hash = &sch_str,
     };
 
-    const fid0 = [_]u8{0x41} ** 32;
-    const fid1 = [_]u8{0x42} ** 32;
+    const fid0: [32]u8 = @splat(0x41);
+    const fid1: [32]u8 = @splat(0x42);
     // fn0(x) = call_direct fn1(x) + 1; fn1(x) = x * 2
     const base_bytes = try bc.encodeModule(allocator, .{
-        .module_id = [_]u8{0x41} ** 32,
+        .module_id = @as([32]u8, @splat(0x41)),
         .abi_hash = abi_bytes,
         .static_schema_hash = sch_bytes,
         .global_count = 0,
@@ -574,9 +574,9 @@ test "R09 R2 Regression: vmHostCallHotCallback halts VM immediately on callee fa
     const rt = try rt_mod.R06Runtime.create(allocator, 4 * 1024 * 1024, 65536);
     defer rt.destroy();
 
-    const abi_bytes = [_]u8{0x91} ** 32;
+    const abi_bytes: [32]u8 = @splat(0x91);
     const abi_str = r04_id.formatDigest(abi_bytes);
-    const sch_bytes = [_]u8{0x92} ** 32;
+    const sch_bytes: [32]u8 = @splat(0x92);
     const sch_str = r04_id.formatDigest(sch_bytes);
     const sig = r04_id.sha256Parts(&.{"r09-r2-halt-sig"});
     const eff = r04_id.sha256Parts(&.{"r09-r2-halt-eff"});
@@ -589,9 +589,9 @@ test "R09 R2 Regression: vmHostCallHotCallback halts VM immediately on callee fa
     };
 
     // Callee cell 22: throws managed_exception(999)
-    const fid_throw = [_]u8{0x93} ** 32;
+    const fid_throw: [32]u8 = @splat(0x93);
     const bc_throw = try bc.encodeModule(allocator, .{
-        .module_id = [_]u8{0x93} ** 32,
+        .module_id = @as([32]u8, @splat(0x93)),
         .abi_hash = abi_bytes,
         .static_schema_hash = sch_bytes,
         .global_count = 0,
@@ -616,9 +616,9 @@ test "R09 R2 Regression: vmHostCallHotCallback halts VM immediately on callee fa
     //   r4 = 100
     //   r5 = r4 / r2                              // div-by-zero MUST NOT execute or mask managed_exception(999)!
     //   ret r5
-    const fid_caller = [_]u8{0x94} ** 32;
+    const fid_caller: [32]u8 = @splat(0x94);
     const bc_caller = try bc.encodeModule(allocator, .{
-        .module_id = [_]u8{0x94} ** 32,
+        .module_id = @as([32]u8, @splat(0x94)),
         .abi_hash = abi_bytes,
         .static_schema_hash = sch_bytes,
         .global_count = 1,
@@ -708,9 +708,9 @@ test "R09 Final R1 Regression (Critical-2): Re-entrant VM -> Native unified_val 
     const rt = try rt_mod.R06Runtime.create(allocator, 4 * 1024 * 1024, 65536);
     defer rt.destroy();
 
-    const abi_bytes = [_]u8{0xA1} ** 32;
+    const abi_bytes: [32]u8 = @splat(0xA1);
     const abi_str = r04_id.formatDigest(abi_bytes);
-    const sch_bytes = [_]u8{0xA2} ** 32;
+    const sch_bytes: [32]u8 = @splat(0xA2);
     const sch_str = r04_id.formatDigest(sch_bytes);
     const sig = r04_id.sha256Parts(&.{"r09-reentrant-sig"});
     const eff = r04_id.sha256Parts(&.{"r09-reentrant-eff"});
@@ -722,14 +722,14 @@ test "R09 Final R1 Regression (Critical-2): Re-entrant VM -> Native unified_val 
         .static_schema_hash = &sch_str,
     };
 
-    const fid0 = [_]u8{0xA3} ** 32;
-    const fid1 = [_]u8{0xA4} ** 32;
-    const fid2 = [_]u8{0xA5} ** 32;
+    const fid0: [32]u8 = @splat(0xA3);
+    const fid1: [32]u8 = @splat(0xA4);
+    const fid2: [32]u8 = @splat(0xA5);
     // fn 0 (bytecode outer): calls fn 1 (patched to unified_val native), returns res + 1
     // fn 1 (base bytecode, patched to native `reentrantNativeMidFn`): calls fn 2 (bytecode leaf)
     // fn 2 (bytecode leaf): returns x * 3
     const bc_mod = try bc.encodeModule(allocator, .{
-        .module_id = [_]u8{0xA6} ** 32,
+        .module_id = @as([32]u8, @splat(0xA6)),
         .abi_hash = abi_bytes,
         .static_schema_hash = sch_bytes,
         .global_count = 0,
@@ -829,9 +829,9 @@ test "R09 Final R2 Regression (Critical-1): Nested Native -> VM -> Native (trap)
     const rt = try rt_mod.R06Runtime.create(allocator, 4 * 1024 * 1024, 65536);
     defer rt.destroy();
 
-    const abi_bytes = [_]u8{0xB1} ** 32;
+    const abi_bytes: [32]u8 = @splat(0xB1);
     const abi_str = r04_id.formatDigest(abi_bytes);
-    const sch_bytes = [_]u8{0xB2} ** 32;
+    const sch_bytes: [32]u8 = @splat(0xB2);
     const sch_str = r04_id.formatDigest(sch_bytes);
     const sig = r04_id.sha256Parts(&.{"r09-r2-nested-trap-sig"});
     const eff = r04_id.sha256Parts(&.{"r09-r2-nested-trap-eff"});
@@ -843,11 +843,11 @@ test "R09 Final R2 Regression (Critical-1): Nested Native -> VM -> Native (trap)
         .static_schema_hash = &sch_str,
     };
 
-    const fid0 = [_]u8{0xB3} ** 32;
-    const fid1 = [_]u8{0xB4} ** 32;
-    const fid2 = [_]u8{0xB5} ** 32;
+    const fid0: [32]u8 = @splat(0xB3);
+    const fid1: [32]u8 = @splat(0xB4);
+    const fid2: [32]u8 = @splat(0xB5);
     const bc_mod = try bc.encodeModule(allocator, .{
-        .module_id = [_]u8{0xB6} ** 32,
+        .module_id = @as([32]u8, @splat(0xB6)),
         .abi_hash = abi_bytes,
         .static_schema_hash = sch_bytes,
         .global_count = 0,

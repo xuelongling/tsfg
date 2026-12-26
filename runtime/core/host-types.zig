@@ -247,7 +247,7 @@ pub const CapabilityGrant = struct {
 
 pub const CapabilityTable = struct {
     allocator: std.mem.Allocator,
-    grants: std.ArrayListUnmanaged(CapabilityGrant) = .empty,
+    grants: std.ArrayList(CapabilityGrant) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) CapabilityTable {
         return .{ .allocator = allocator };
@@ -331,7 +331,7 @@ pub const StaticStateBlock = struct {
 
 pub const ModuleRegistry = struct {
     allocator: std.mem.Allocator,
-    modules: std.ArrayListUnmanaged(StaticStateBlock) = .empty,
+    modules: std.ArrayList(StaticStateBlock) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) ModuleRegistry {
         return .{ .allocator = allocator };
@@ -436,11 +436,11 @@ pub const TsfgTrapInfo = extern struct {
     column: u32 = 0,
     trap_name: ?[*:0]const u8 = null,
     function_name: ?[*:0]const u8 = null,
-    message: [256]u8 = [_]u8{0} ** 256,
+    message: [256]u8 = @splat(0),
     file: ?[*:0]const u8 = null,
     frame_count: u32 = 0,
     reserved: u32 = 0,
-    frames: [TSFG_MAX_TRAP_FRAMES]TsfgStackFrame = [_]TsfgStackFrame{.{}} ** TSFG_MAX_TRAP_FRAMES,
+    frames: [TSFG_MAX_TRAP_FRAMES]TsfgStackFrame = @splat(.{}),
 };
 
 pub const TsfgLogCallback = *const fn (
@@ -686,8 +686,8 @@ pub const TsfgTpakStatus = extern struct {
     rollback_count: u32 = 0,
     reject_count: u32 = 0,
     crash_sentinel_traps: u32 = 0,
-    active_content_sha256: [32]u8 = [_]u8{0} ** 32,
-    pinned_base_build_hash: [32]u8 = [_]u8{0} ** 32,
+    active_content_sha256: [32]u8 = @splat(0),
+    pinned_base_build_hash: [32]u8 = @splat(0),
 };
 
 pub const TsfgStaticHotModuleBindV1 = extern struct {

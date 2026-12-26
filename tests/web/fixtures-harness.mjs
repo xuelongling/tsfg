@@ -355,7 +355,7 @@ export function ensureWebRuntimeArtifacts(opts = {}) {
       `runtime/web-exports.zig must exist before running Web runtime fixtures (${zigEntry})`,
     );
 
-    const zigOptimize = profile === "debug" ? "Debug" : "ReleaseSafe";
+    const zigOptimize = profile === "debug" ? "debug" : "safe";
     const zigCache = path.join(workDir, "zig-local-cache");
     const zigGlobal = path.join(workDir, "zig-global-cache");
     await mkdir(zigCache, { recursive: true });

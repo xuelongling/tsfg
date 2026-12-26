@@ -148,7 +148,7 @@ fn strField(obj: std.json.ObjectMap, key: []const u8, fallback: []const u8) []co
 fn strArrayAlloc(allocator: std.mem.Allocator, obj: std.json.ObjectMap, key: []const u8) ![][]u8 {
     const v = obj.get(key) orelse return &.{};
     if (v != .array) return &.{};
-    var out: std.ArrayListUnmanaged([]u8) = .empty;
+    var out: std.ArrayList([]u8) = .empty;
     errdefer {
         for (out.items) |s| allocator.free(s);
         out.deinit(allocator);
@@ -171,7 +171,7 @@ pub fn parseModuleSnapshotFromTmeta(allocator: std.mem.Allocator, tmeta_json: []
     const schema_hash = try allocator.dupe(u8, strField(obj, "staticSchemaHash", ""));
     errdefer allocator.free(schema_hash);
 
-    var fns: std.ArrayListUnmanaged(FnContract) = .empty;
+    var fns: std.ArrayList(FnContract) = .empty;
     errdefer {
         for (fns.items) |*f| f.deinit(allocator);
         fns.deinit(allocator);
@@ -202,7 +202,7 @@ pub fn parseModuleSnapshotFromTmeta(allocator: std.mem.Allocator, tmeta_json: []
         }
     }
 
-    var globs: std.ArrayListUnmanaged(GlobalSlot) = .empty;
+    var globs: std.ArrayList(GlobalSlot) = .empty;
     errdefer {
         for (globs.items) |*g| g.deinit(allocator);
         globs.deinit(allocator);
@@ -222,7 +222,7 @@ pub fn parseModuleSnapshotFromTmeta(allocator: std.mem.Allocator, tmeta_json: []
         }
     }
 
-    var inits: std.ArrayListUnmanaged(u32) = .empty;
+    var inits: std.ArrayList(u32) = .empty;
     errdefer inits.deinit(allocator);
     if (obj.get("initFnIndices")) |iv| {
         if (iv == .array) {
@@ -370,9 +370,9 @@ pub fn diffModuleContractsWithBytecode(
     new_bc_opt: ?[]const u8,
 ) !ContractDiffResult {
     const schema_ok = std.mem.eql(u8, published_snap.static_schema_hash, new_snap.static_schema_hash);
-    var changed: std.ArrayListUnmanaged(ChangedTarget) = .empty;
-    var rejections: std.ArrayListUnmanaged(Rejection) = .empty;
-    var preserve: std.ArrayListUnmanaged(PreserveSlot) = .empty;
+    var changed: std.ArrayList(ChangedTarget) = .empty;
+    var rejections: std.ArrayList(Rejection) = .empty;
+    var preserve: std.ArrayList(PreserveSlot) = .empty;
     errdefer {
         for (changed.items) |*c| c.deinit(allocator);
         changed.deinit(allocator);
@@ -395,7 +395,7 @@ pub fn diffModuleContractsWithBytecode(
             .fn_name = try allocator.dupe(u8, if (published_snap.functions.len > 0) published_snap.functions[0].name else "module"),
             .hir_id = try allocator.dupe(u8, if (published_snap.functions.len > 0) published_snap.functions[0].id else ""),
             .code = try allocator.dupe(u8, "r09-static-schema-mismatch"),
-            .message = try std.fmt.allocPrint(allocator, "r09-static-schema-mismatch: staticSchemaHash changed ({s} -> {s})", .{ published_snap.static_schema_hash, new_snap.static_schema_hash }),
+            .message = try allocator.print("r09-static-schema-mismatch: staticSchemaHash changed ({s} -> {s})", .{ published_snap.static_schema_hash, new_snap.static_schema_hash }),
         });
         return .{
             .allocator = allocator,
@@ -415,7 +415,7 @@ pub fn diffModuleContractsWithBytecode(
                 .fn_name = try allocator.dupe(u8, ofn.name),
                 .hir_id = try allocator.dupe(u8, ofn.id),
                 .code = try allocator.dupe(u8, "r09-export-removed"),
-                .message = try std.fmt.allocPrint(allocator, "r09-export-removed: exported function '{s}' was removed", .{ofn.name}),
+                .message = try allocator.print("r09-export-removed: exported function '{s}' was removed", .{ofn.name}),
             });
         }
     }
@@ -495,7 +495,7 @@ pub fn diffModuleContractsWithBytecode(
                 .fn_name = try allocator.dupe(u8, nfn.name),
                 .hir_id = try allocator.dupe(u8, nfn.id),
                 .code = try allocator.dupe(u8, "r09-signature-mismatch"),
-                .message = try std.fmt.allocPrint(allocator, "r09-signature-mismatch: function '{s}' signature changed", .{nfn.name}),
+                .message = try allocator.print("r09-signature-mismatch: function '{s}' signature changed", .{nfn.name}),
             });
             continue;
         }
@@ -504,7 +504,7 @@ pub fn diffModuleContractsWithBytecode(
                 .fn_name = try allocator.dupe(u8, nfn.name),
                 .hir_id = try allocator.dupe(u8, nfn.id),
                 .code = try allocator.dupe(u8, "r09-capture-layout-mismatch"),
-                .message = try std.fmt.allocPrint(allocator, "r09-capture-layout-mismatch: function '{s}' capture layout changed", .{nfn.name}),
+                .message = try allocator.print("r09-capture-layout-mismatch: function '{s}' capture layout changed", .{nfn.name}),
             });
             continue;
         }
@@ -523,7 +523,7 @@ pub fn diffModuleContractsWithBytecode(
                     .fn_name = try allocator.dupe(u8, nfn.name),
                     .hir_id = try allocator.dupe(u8, nfn.id),
                     .code = try allocator.dupe(u8, code),
-                    .message = try std.fmt.allocPrint(allocator, "{s}: hot-reload patch for '{s}' widens Published Call Contract into '{s}'", .{ code, nfn.name, we }),
+                    .message = try allocator.print("{s}: hot-reload patch for '{s}' widens Published Call Contract into '{s}'", .{ code, nfn.name, we }),
                 });
                 continue;
             }
@@ -532,7 +532,7 @@ pub fn diffModuleContractsWithBytecode(
                 .fn_name = try allocator.dupe(u8, nfn.name),
                 .hir_id = try allocator.dupe(u8, nfn.id),
                 .code = try allocator.dupe(u8, "r09-effect-mismatch"),
-                .message = try std.fmt.allocPrint(allocator, "r09-effect-mismatch: function '{s}' effect hash changed", .{nfn.name}),
+                .message = try allocator.print("r09-effect-mismatch: function '{s}' effect hash changed", .{nfn.name}),
             });
             continue;
         }
@@ -586,7 +586,7 @@ pub fn diffModuleContractsWithBytecode(
 
 /// Build the JSON functions manifest array consumed by `tsfg-runtime --serve --functions-manifest`.
 pub fn buildRuntimeManifestJsonAlloc(allocator: std.mem.Allocator, snap: *const ModuleSnapshot) ![]u8 {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.append(allocator, '[');
     for (snap.functions, 0..) |f, i| {
@@ -620,9 +620,9 @@ test "diffModuleContractsWithBytecode isolates changed functions, detects unchan
     var snap = try parseModuleSnapshotFromTmeta(alloc, tmeta);
     defer snap.deinit();
 
-    var id_a: [32]u8 = [_]u8{0} ** 32;
+    var id_a: [32]u8 = @splat(0);
     id_a[0] = 1;
-    var id_b: [32]u8 = [_]u8{0} ** 32;
+    var id_b: [32]u8 = @splat(0);
     id_b[0] = 2;
 
     const ops_a1 = [_]rt.bytecode.RawOpSpec{
@@ -642,9 +642,9 @@ test "diffModuleContractsWithBytecode isolates changed functions, detects unchan
     };
 
     const bc1 = try rt.bytecode.encodeModule(alloc, .{
-        .module_id = [_]u8{1} ** 32,
-        .abi_hash = [_]u8{2} ** 32,
-        .static_schema_hash = [_]u8{3} ** 32,
+        .module_id = @splat(1),
+        .abi_hash = @splat(2),
+        .static_schema_hash = @splat(3),
         .functions = &.{
             .{ .function_id = id_a, .param_count = 0, .reg_count = 1, .is_exported = true, .name = "a", .ops = &ops_a1 },
             .{ .function_id = id_b, .param_count = 0, .reg_count = 1, .is_exported = true, .name = "b", .ops = &ops_b },
@@ -654,9 +654,9 @@ test "diffModuleContractsWithBytecode isolates changed functions, detects unchan
     defer alloc.free(bc1);
 
     const bc2 = try rt.bytecode.encodeModule(alloc, .{
-        .module_id = [_]u8{1} ** 32,
-        .abi_hash = [_]u8{2} ** 32,
-        .static_schema_hash = [_]u8{3} ** 32,
+        .module_id = @splat(1),
+        .abi_hash = @splat(2),
+        .static_schema_hash = @splat(3),
         .functions = &.{
             .{ .function_id = id_a, .param_count = 0, .reg_count = 1, .is_exported = true, .name = "a", .ops = &ops_a2 },
             .{ .function_id = id_b, .param_count = 0, .reg_count = 1, .is_exported = true, .name = "b", .ops = &ops_b },

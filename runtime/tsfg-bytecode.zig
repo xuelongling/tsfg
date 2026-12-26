@@ -663,9 +663,9 @@ pub const VerifiedFunction = struct {
     /// v3 function metadata
     is_exported: bool = false,
     name: []u8 = &.{},
-    sig_hash: [32]u8 = [_]u8{0} ** 32,
-    effect_hash: [32]u8 = [_]u8{0} ** 32,
-    capture_layout_hash: [32]u8 = [_]u8{0} ** 32,
+    sig_hash: [32]u8 = @splat(0),
+    effect_hash: [32]u8 = @splat(0),
+    capture_layout_hash: [32]u8 = @splat(0),
     /// Original unfused decoded instructions (retained for verification/arity checks)
     unfused_ops: []DecodedOp,
     /// Post-verification immutable 16-byte aligned predecoded hot/cold streams & superinstructions
@@ -834,9 +834,9 @@ pub const RawFnSpec = struct {
     ref_reg_mask: u64 = 0,
     is_exported: bool = false,
     name: []const u8 = "",
-    sig_hash: [32]u8 = [_]u8{0} ** 32,
-    effect_hash: [32]u8 = [_]u8{0} ** 32,
-    capture_layout_hash: [32]u8 = [_]u8{0} ** 32,
+    sig_hash: [32]u8 = @splat(0),
+    effect_hash: [32]u8 = @splat(0),
+    capture_layout_hash: [32]u8 = @splat(0),
     ops: []const RawOpSpec,
     handlers: []const ExceptionHandler = &.{},
     debug_lines: []const DebugLineEntry = &.{},

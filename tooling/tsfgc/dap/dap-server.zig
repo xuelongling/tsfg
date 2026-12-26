@@ -17,7 +17,7 @@ pub const DapServer = struct {
     fe: fe_mod.FrontendClient,
     bridge: core_mod.CoreIrBridge,
     seq: u64 = 1,
-    breakpoints: std.ArrayListUnmanaged(u32) = .empty,
+    breakpoints: std.ArrayList(u32) = .empty,
     session: ?inspector.VmDebugSession = null,
     should_exit: bool = false,
 
@@ -44,10 +44,9 @@ pub const DapServer = struct {
         return s;
     }
 
-    fn emitStepOutcome(self: *DapServer, outcome: inspector.StepOutcome, out_msgs: *std.ArrayListUnmanaged([]u8)) !void {
+    fn emitStepOutcome(self: *DapServer, outcome: inspector.StepOutcome, out_msgs: *std.ArrayList([]u8)) !void {
         if (outcome.stopped) {
-            const body = try std.fmt.allocPrint(
-                self.allocator,
+            const body = try self.allocator.print(
                 "{{\"reason\":\"{s}\",\"threadId\":1,\"allThreadsStopped\":true}}",
                 .{outcome.reason},
             );
@@ -56,7 +55,7 @@ pub const DapServer = struct {
             return;
         }
         const cat = if (std.mem.eql(u8, outcome.reason, "trapped") or std.mem.eql(u8, outcome.reason, "exception")) "stderr" else "console";
-        var detail: std.ArrayListUnmanaged(u8) = .empty;
+        var detail: std.ArrayList(u8) = .empty;
         defer detail.deinit(self.allocator);
         if (outcome.trap_code.len > 0) {
             try detail.print(self.allocator, "tsfg-vm exited ({s}): trap={s}\n", .{ outcome.reason, outcome.trap_code });
@@ -65,14 +64,14 @@ pub const DapServer = struct {
         } else {
             try detail.print(self.allocator, "tsfg-vm exited ({s})\n", .{outcome.reason});
         }
-        var out_body: std.ArrayListUnmanaged(u8) = .empty;
+        var out_body: std.ArrayList(u8) = .empty;
         defer out_body.deinit(self.allocator);
         try out_body.print(self.allocator, "{{\"category\":\"{s}\",\"output\":", .{cat});
         try ju.appendJsonString(&out_body, self.allocator, detail.items);
         try out_body.append(self.allocator, '}');
         try out_msgs.append(self.allocator, try proto.buildEventAlloc(self.allocator, self.nextSeq(), "output", out_body.items));
 
-        var term_body: std.ArrayListUnmanaged(u8) = .empty;
+        var term_body: std.ArrayList(u8) = .empty;
         defer term_body.deinit(self.allocator);
         try term_body.print(self.allocator, "{{\"reason\":\"{s}\"", .{outcome.reason});
         if (outcome.trap_code.len > 0) {
@@ -87,7 +86,7 @@ pub const DapServer = struct {
     }
 
     pub fn handleMessageAlloc(self: *DapServer, req_json: []const u8) ![][]u8 {
-        var msgs: std.ArrayListUnmanaged([]u8) = .empty;
+        var msgs: std.ArrayList([]u8) = .empty;
         errdefer {
             for (msgs.items) |m| self.allocator.free(m);
             msgs.deinit(self.allocator);
@@ -123,7 +122,7 @@ pub const DapServer = struct {
 
         if (std.mem.eql(u8, cmd, "setBreakpoints")) {
             self.breakpoints.clearRetainingCapacity();
-            var body: std.ArrayListUnmanaged(u8) = .empty;
+            var body: std.ArrayList(u8) = .empty;
             defer body.deinit(self.allocator);
             try body.appendSlice(self.allocator, "{\"breakpoints\":[");
             if (args_obj) |ao| {
@@ -172,9 +171,9 @@ pub const DapServer = struct {
             const fuel: u64 = if (ao.get("fuel")) |fv| (if (fv == .integer and fv.integer > 0) @intCast(fv.integer) else 100_000) else 100_000;
             const stop_on_entry = if (ao.get("stopOnEntry")) |sv| (sv == .bool and sv.bool) else false;
 
-            var raw_args: std.ArrayListUnmanaged([]const u8) = .empty;
+            var raw_args: std.ArrayList([]const u8) = .empty;
             defer raw_args.deinit(self.allocator);
-            var owned_args: std.ArrayListUnmanaged([]u8) = .empty;
+            var owned_args: std.ArrayList([]u8) = .empty;
             defer {
                 for (owned_args.items) |s| self.allocator.free(s);
                 owned_args.deinit(self.allocator);
@@ -185,12 +184,12 @@ pub const DapServer = struct {
                         switch (it) {
                             .string => |s| try raw_args.append(self.allocator, s),
                             .integer => |iv| {
-                                const s = try std.fmt.allocPrint(self.allocator, "{d}", .{iv});
+                                const s = try self.allocator.print("{d}", .{iv});
                                 try owned_args.append(self.allocator, s);
                                 try raw_args.append(self.allocator, s);
                             },
                             .float => |fv| {
-                                const s = try std.fmt.allocPrint(self.allocator, "{d}", .{fv});
+                                const s = try self.allocator.print("{d}", .{fv});
                                 try owned_args.append(self.allocator, s);
                                 try raw_args.append(self.allocator, s);
                             },
@@ -202,7 +201,7 @@ pub const DapServer = struct {
             }
 
             self.launchProgram(prog_v.string, entry, raw_args.items, fuel) catch |err| {
-                const em = try std.fmt.allocPrint(self.allocator, "tsfg-dap: launch failed: {s}", .{@errorName(err)});
+                const em = try self.allocator.print("tsfg-dap: launch failed: {s}", .{@errorName(err)});
                 defer self.allocator.free(em);
                 try msgs.append(self.allocator, try proto.buildResponseAlloc(self.allocator, self.nextSeq(), req_seq, cmd, false, "{}", em));
                 return msgs.toOwnedSlice(self.allocator);
@@ -221,7 +220,7 @@ pub const DapServer = struct {
         }
 
         if (std.mem.eql(u8, cmd, "stackTrace")) {
-            var body: std.ArrayListUnmanaged(u8) = .empty;
+            var body: std.ArrayList(u8) = .empty;
             defer body.deinit(self.allocator);
             if (self.session) |*s| {
                 const frames = try s.getStackTraceAlloc(self.allocator);
@@ -262,7 +261,7 @@ pub const DapServer = struct {
                 (if (ao.get("variablesReference")) |rv| (if (rv == .integer and rv.integer > 0) @intCast(rv.integer) else 11) else 11)
             else
                 11;
-            var body: std.ArrayListUnmanaged(u8) = .empty;
+            var body: std.ArrayList(u8) = .empty;
             defer body.deinit(self.allocator);
             try body.appendSlice(self.allocator, "{\"variables\":[");
             if (self.session) |*s| {
@@ -294,13 +293,13 @@ pub const DapServer = struct {
             }
             const expr = if (args_obj) |ao| (if (ao.get("expression")) |ev| (if (ev == .string) ev.string else "") else "") else "";
             const ev_res = self.session.?.evaluateAlloc(self.allocator, expr) catch |err| {
-                const em = try std.fmt.allocPrint(self.allocator, "tsfg-dap: evaluate error: {s}", .{@errorName(err)});
+                const em = try self.allocator.print("tsfg-dap: evaluate error: {s}", .{@errorName(err)});
                 defer self.allocator.free(em);
                 try msgs.append(self.allocator, try proto.buildResponseAlloc(self.allocator, self.nextSeq(), req_seq, cmd, false, "{}", em));
                 return msgs.toOwnedSlice(self.allocator);
             };
             defer self.allocator.free(ev_res.result);
-            var body: std.ArrayListUnmanaged(u8) = .empty;
+            var body: std.ArrayList(u8) = .empty;
             defer body.deinit(self.allocator);
             try body.appendSlice(self.allocator, "{\"result\":");
             try ju.appendJsonString(&body, self.allocator, ev_res.result);
@@ -312,7 +311,7 @@ pub const DapServer = struct {
         }
 
         if (std.mem.eql(u8, cmd, "disassemble")) {
-            var body: std.ArrayListUnmanaged(u8) = .empty;
+            var body: std.ArrayList(u8) = .empty;
             defer body.deinit(self.allocator);
             try body.appendSlice(self.allocator, "{\"instructions\":[");
             if (self.session) |*s| {
@@ -374,7 +373,7 @@ pub const DapServer = struct {
             return msgs.toOwnedSlice(self.allocator);
         }
 
-        const em = try std.fmt.allocPrint(self.allocator, "tsfg-dap: unsupported command '{s}'", .{cmd});
+        const em = try self.allocator.print("tsfg-dap: unsupported command '{s}'", .{cmd});
         defer self.allocator.free(em);
         try msgs.append(self.allocator, try proto.buildResponseAlloc(self.allocator, self.nextSeq(), req_seq, cmd, false, "{}", em));
         return msgs.toOwnedSlice(self.allocator);

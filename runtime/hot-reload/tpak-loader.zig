@@ -82,7 +82,7 @@ pub const BoundRedirectTable = struct {
     patched_slots_mask: u256 = 0,
     static_ref_count: u32 = 0,
     is_primary: bool = false,
-    module_name_buf: [TPAK_MAX_NAME_LEN]u8 = [_]u8{0} ** TPAK_MAX_NAME_LEN,
+    module_name_buf: [TPAK_MAX_NAME_LEN]u8 = @splat(0),
     module_name_len: u16 = 0,
     global_block_idx: u32 = 0,
 
@@ -118,12 +118,12 @@ const GlobalRedirectTableEntry = struct {
     slot_count: u32,
     vbase: u32,
     engine_bind_count: u32 = 0,
-    slot_patch_counts: [MAX_PATCH_REDIRECT_SLOTS]u32 = [_]u32{0} ** MAX_PATCH_REDIRECT_SLOTS,
+    slot_patch_counts: [MAX_PATCH_REDIRECT_SLOTS]u32 = @splat(0),
 };
 
 const MAX_GLOBAL_REDIRECT_TABLES: usize = 64;
 var global_redirect_lock: types.SpinLock = .{};
-var global_redirect_tables: [MAX_GLOBAL_REDIRECT_TABLES]?GlobalRedirectTableEntry = [_]?GlobalRedirectTableEntry{null} ** MAX_GLOBAL_REDIRECT_TABLES;
+var global_redirect_tables: [MAX_GLOBAL_REDIRECT_TABLES]?GlobalRedirectTableEntry = @splat(null);
 
 fn vrangeOverlapsLocked(cand_base: u32, cand_len: u32) bool {
     const cand_end = cand_base +| cand_len;
@@ -470,7 +470,7 @@ pub const TpakManager = struct {
     pinned_pubkey: ?[32]u8 = null,
     pinned_base_hash: ?[32]u8 = null,
     redirect_binding: ?PatchRedirectBinding = null,
-    bound_tables: [MAX_BOUND_REDIRECT_TABLES]?BoundRedirectTable = [_]?BoundRedirectTable{null} ** MAX_BOUND_REDIRECT_TABLES,
+    bound_tables: [MAX_BOUND_REDIRECT_TABLES]?BoundRedirectTable = @splat(null),
     bound_table_count: u32 = 0,
     bound_tables_gen: u64 = 0,
     active_tpak: std.atomic.Value(?*TpakSlot) = std.atomic.Value(?*TpakSlot).init(null),
@@ -881,7 +881,7 @@ pub const TpakManager = struct {
         var pubkey: [32]u8 = undefined;
         var expected_base_hash: ?[32]u8 = null;
         var active_epoch: u64 = 0;
-        var tables_snapshot: [MAX_BOUND_REDIRECT_TABLES]?BoundRedirectTable = [_]?BoundRedirectTable{null} ** MAX_BOUND_REDIRECT_TABLES;
+        var tables_snapshot: [MAX_BOUND_REDIRECT_TABLES]?BoundRedirectTable = @splat(null);
         var tables_gen_snapshot: u64 = 0;
         var hooks_snapshot: ?TpakEngineHooks = null;
         {
@@ -1059,7 +1059,7 @@ pub const TpakManager = struct {
                 };
             }
 
-            var stale_fids: std.ArrayListUnmanaged(u32) = .empty;
+            var stale_fids: std.ArrayList(u32) = .empty;
             defer stale_fids.deinit(hr.allocator);
             var base_it = self.base_cell_descs.keyIterator();
             while (base_it.next()) |fid_ptr| {
@@ -1366,7 +1366,7 @@ fn buildMountedSlot(
         return error.NativeSectionForbidden;
     }
 
-    var mounted_mods: std.ArrayListUnmanaged(TpakMountedModule) = .empty;
+    var mounted_mods: std.ArrayList(TpakMountedModule) = .empty;
     errdefer {
         for (mounted_mods.items) |m| {
             if (hooks) |eh| {

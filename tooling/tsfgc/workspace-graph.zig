@@ -31,7 +31,7 @@ pub const TopoSortResult = union(enum) {
 };
 
 pub fn normalizeComparablePathAlloc(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
-    var parts: std.ArrayListUnmanaged([]const u8) = .empty;
+    var parts: std.ArrayList([]const u8) = .empty;
     defer parts.deinit(allocator);
     const is_abs = raw.len > 0 and (raw[0] == '/' or raw[0] == '\\' or (raw.len >= 2 and raw[1] == ':'));
     var it = std.mem.tokenizeAny(u8, raw, "/\\");
@@ -47,7 +47,7 @@ pub fn normalizeComparablePathAlloc(allocator: std.mem.Allocator, raw: []const u
         }
         try parts.append(allocator, seg);
     }
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     if (is_abs and (raw[0] == '/' or raw[0] == '\\')) {
         try out.append(allocator, '/');
@@ -118,7 +118,7 @@ pub fn topoSortWorkspaceNodesAlloc(
         norm_tpkgs[i] = try normalizeComparablePathAlloc(allocator, nd.out_tpkg_path);
     }
 
-    var adj = try allocator.alloc(std.ArrayListUnmanaged(usize), n);
+    var adj = try allocator.alloc(std.ArrayList(usize), n);
     for (0..n) |i| adj[i] = .empty;
     defer {
         for (adj) |*list| list.deinit(allocator);
@@ -131,7 +131,7 @@ pub fn topoSortWorkspaceNodesAlloc(
     const addEdge = struct {
         fn add(
             alloc: std.mem.Allocator,
-            graph: []std.ArrayListUnmanaged(usize),
+            graph: []std.ArrayList(usize),
             indegree: []usize,
             from: usize,
             to: usize,
@@ -149,8 +149,7 @@ pub fn topoSortWorkspaceNodesAlloc(
         for (nd.depends_on) |dep_ref| {
             if (try findTargetByRef(allocator, nodes, norm_rels, norm_dirs, norm_tpkgs, dep_ref)) |dep_idx| {
                 if (dep_idx == consumer) {
-                    const msg = try std.fmt.allocPrint(
-                        allocator,
+                    const msg = try allocator.print(
                         "r12-workspace-cycle: target '{s}' depends on itself",
                         .{nd.name},
                     );
@@ -158,8 +157,7 @@ pub fn topoSortWorkspaceNodesAlloc(
                 }
                 try addEdge(allocator, adj, indeg, dep_idx, consumer);
             } else {
-                const msg = try std.fmt.allocPrint(
-                    allocator,
+                const msg = try allocator.print(
                     "r12-workspace-dep-missing: target '{s}' dependsOn unknown target '{s}'",
                     .{ nd.name, dep_ref },
                 );
@@ -169,8 +167,7 @@ pub fn topoSortWorkspaceNodesAlloc(
         for (nd.dep_pkg_names) |dep_name| {
             if (try findTargetByRef(allocator, nodes, norm_rels, norm_dirs, norm_tpkgs, dep_name)) |dep_idx| {
                 if (dep_idx == consumer) {
-                    const msg = try std.fmt.allocPrint(
-                        allocator,
+                    const msg = try allocator.print(
                         "r12-workspace-cycle: target '{s}' depends on itself",
                         .{nd.name},
                     );
@@ -182,8 +179,7 @@ pub fn topoSortWorkspaceNodesAlloc(
         for (nd.dep_pkg_paths) |dep_path| {
             if (try findTargetByRef(allocator, nodes, norm_rels, norm_dirs, norm_tpkgs, dep_path)) |dep_idx| {
                 if (dep_idx == consumer) {
-                    const msg = try std.fmt.allocPrint(
-                        allocator,
+                    const msg = try allocator.print(
                         "r12-workspace-cycle: target '{s}' depends on itself",
                         .{nd.name},
                     );
@@ -194,13 +190,13 @@ pub fn topoSortWorkspaceNodesAlloc(
         }
     }
 
-    var ready: std.ArrayListUnmanaged(usize) = .empty;
+    var ready: std.ArrayList(usize) = .empty;
     defer ready.deinit(allocator);
     for (0..n) |i| {
         if (indeg[i] == 0) try ready.append(allocator, i);
     }
 
-    var ordered: std.ArrayListUnmanaged(usize) = .empty;
+    var ordered: std.ArrayList(usize) = .empty;
     errdefer ordered.deinit(allocator);
 
     while (ready.items.len > 0) {
@@ -227,7 +223,7 @@ pub fn topoSortWorkspaceNodesAlloc(
 
     if (ordered.items.len != n) {
         ordered.deinit(allocator);
-        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        var buf: std.ArrayList(u8) = .empty;
         errdefer buf.deinit(allocator);
         try buf.appendSlice(allocator, "r12-workspace-cycle: circular dependency detected among workspace targets [");
         var first = true;
@@ -248,7 +244,7 @@ pub fn topoSortWorkspaceNodesAlloc(
 pub fn buildDownstreamAdjacency(
     allocator: std.mem.Allocator,
     targets: []const WorkspaceTarget,
-) ![]std.ArrayListUnmanaged(usize) {
+) ![]std.ArrayList(usize) {
     const n = targets.len;
     var norm_rels = try allocator.alloc([]u8, n);
     defer {
@@ -282,7 +278,7 @@ pub fn buildDownstreamAdjacency(
         };
     }
 
-    var adj = try allocator.alloc(std.ArrayListUnmanaged(usize), n);
+    var adj = try allocator.alloc(std.ArrayList(usize), n);
     for (0..n) |i| adj[i] = .empty;
     errdefer {
         for (adj) |*l| l.deinit(allocator);
@@ -309,7 +305,7 @@ pub fn buildDownstreamAdjacency(
     return adj;
 }
 
-pub fn markTransitiveDirty(adj: []const std.ArrayListUnmanaged(usize), dirty: []bool, start: usize) void {
+pub fn markTransitiveDirty(adj: []const std.ArrayList(usize), dirty: []bool, start: usize) void {
     if (dirty[start]) return;
     dirty[start] = true;
     for (adj[start].items) |nxt| {
@@ -320,7 +316,7 @@ pub fn markTransitiveDirty(adj: []const std.ArrayListUnmanaged(usize), dirty: []
 pub fn buildTargetAncestorTpkgMapAlloc(
     allocator: std.mem.Allocator,
     targets: []const WorkspaceTarget,
-    downstream_adj: []const std.ArrayListUnmanaged(usize),
+    downstream_adj: []const std.ArrayList(usize),
     target_idx: usize,
     all_tpkg_map: *const std.StringHashMapUnmanaged([]const u8),
 ) !std.StringHashMapUnmanaged([]const u8) {
@@ -329,7 +325,7 @@ pub fn buildTargetAncestorTpkgMapAlloc(
     defer allocator.free(is_ancestor);
     @memset(is_ancestor, false);
 
-    var stack: std.ArrayListUnmanaged(usize) = .empty;
+    var stack: std.ArrayList(usize) = .empty;
     defer stack.deinit(allocator);
     try stack.append(allocator, target_idx);
 

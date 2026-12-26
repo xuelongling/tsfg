@@ -202,7 +202,7 @@ pub fn main(init: std.process.Init) !void {
     const zigEnv = resolveZigCacheEnv();
     const rtDir = path.join(REPO_ROOT, 'runtime');
     const zb = spawnSync(zigExe, [
-      'build-exe', '-O', 'ReleaseSafe', `-femit-bin=${probeExe}`,
+      'build-exe', '-O', 'safe', `-femit-bin=${probeExe}`,
       '--dep', 'tsfg_mod',
       `-Mroot=${probePath}`,
       `-Mtsfg_mod=${path.join(rtDir, 'tsfg-runtime.zig')}`,

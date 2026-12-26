@@ -33,11 +33,11 @@ pub const MAX_GLOBAL_SLOTS_PER_BLOCK: usize = 65535;
 pub const ModuleGlobalBlock = struct {
     block_idx: u32,
     base_offset: u32,
-    module_key: [32]u8 = [_]u8{0} ** 32,
+    module_key: [32]u8 = @splat(0),
     has_key: bool = false,
     name: []u8 = &.{},
-    slots: std.ArrayListUnmanaged(TsfgVal) = .empty,
-    init_flags: std.ArrayListUnmanaged(bool) = .empty,
+    slots: std.ArrayList(TsfgVal) = .empty,
+    init_flags: std.ArrayList(bool) = .empty,
     refcount: u32 = 1,
     active: bool = true,
 
@@ -234,7 +234,7 @@ pub const ModuleGlobalTable = struct {
         blk.* = .{
             .block_idx = block_idx,
             .base_offset = block_idx << GLOBAL_BLOCK_SHIFT,
-            .module_key = module_key orelse [_]u8{0} ** 32,
+            .module_key = module_key orelse @as([32]u8, @splat(0)),
             .has_key = module_key != null,
             .name = dup_name,
             .refcount = 1,

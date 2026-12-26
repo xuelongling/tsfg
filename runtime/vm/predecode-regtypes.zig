@@ -360,7 +360,7 @@ pub fn isHotInst8Opcode(comptime opc: u8) bool {
 
 pub const HOT_INST8_OPCODE_LUT: [256]bool = blk: {
     @setEvalBranchQuota(100_000);
-    var lut: [256]bool = [_]bool{false} ** 256;
+    var lut: [256]bool = @splat(false);
     for (0..256) |i| lut[i] = isHotInst8Opcode(@intCast(i));
     break :blk lut;
 };
@@ -448,8 +448,8 @@ inline fn scratchElemValTag(elem_kind: u16) ?ValTag {
 
 fn inferScratchSpanElemTags(unfused: []const bc.DecodedOp, param_count: u16) [bc.MAX_REGS]?ValTag {
     const SpanSt = enum(u8) { unassigned, uniform, conflict };
-    var st: [bc.MAX_REGS]SpanSt = [_]SpanSt{.unassigned} ** bc.MAX_REGS;
-    var tg: [bc.MAX_REGS]ValTag = [_]ValTag{.@"undefined"} ** bc.MAX_REGS;
+    var st: [bc.MAX_REGS]SpanSt = @splat(.unassigned);
+    var tg: [bc.MAX_REGS]ValTag = @splat(.@"undefined");
 
     const p_lim = @min(@as(usize, param_count), bc.MAX_REGS);
     for (0..p_lim) |p| st[p] = .conflict;
@@ -530,7 +530,7 @@ fn inferScratchSpanElemTags(unfused: []const bc.DecodedOp, param_count: u16) [bc
         }
     }
 
-    var out: [bc.MAX_REGS]?ValTag = [_]?ValTag{null} ** bc.MAX_REGS;
+    var out: [bc.MAX_REGS]?ValTag = @splat(null);
     for (0..bc.MAX_REGS) |r| {
         if (st[r] == .uniform) out[r] = tg[r];
     }
@@ -799,7 +799,7 @@ fn enqueueNormalSuccs(
     unfused: []const bc.DecodedOp,
     pc: usize,
     visited: []bool,
-    work: *std.ArrayListUnmanaged(usize),
+    work: *std.ArrayList(usize),
 ) bc.VerifyError!void {
     const n = unfused.len;
     const ins = unfused[pc];
@@ -995,7 +995,7 @@ fn compactUnusedHighRegs(unfused: []bc.DecodedOp, param_count: u16, reg_count: *
     }
     if (floor >= rcnt) return;
 
-    var used = [_]bool{false} ** bc.MAX_REGS;
+    var used: [bc.MAX_REGS]bool = @splat(false);
     for (0..floor) |r| used[r] = true;
 
     const markReg = struct {
@@ -1100,7 +1100,7 @@ fn compactUnusedHighRegs(unfused: []bc.DecodedOp, param_count: u16, reg_count: *
         }
     }
 
-    var remap = [_]u16{0} ** bc.MAX_REGS;
+    var remap: [bc.MAX_REGS]u16 = @splat(0);
     var next_id: u16 = 0;
     for (0..rcnt) |r| {
         if (used[r]) {
@@ -1219,15 +1219,15 @@ pub fn splitPolymorphicScalarWebs(
     const pc_to_use = allocator.alloc(u16, n) catch return error.OutOfMemory;
     defer allocator.free(pc_to_use);
 
-    var work: std.ArrayListUnmanaged(usize) = .empty;
+    var work: std.ArrayList(usize) = .empty;
     defer work.deinit(allocator);
-    var def_pcs: std.ArrayListUnmanaged(u32) = .empty;
+    var def_pcs: std.ArrayList(u32) = .empty;
     defer def_pcs.deinit(allocator);
-    var use_pcs: std.ArrayListUnmanaged(u32) = .empty;
+    var use_pcs: std.ArrayList(u32) = .empty;
     defer use_pcs.deinit(allocator);
-    var parent: std.ArrayListUnmanaged(u16) = .empty;
+    var parent: std.ArrayList(u16) = .empty;
     defer parent.deinit(allocator);
-    var use_first_def: std.ArrayListUnmanaged(u16) = .empty;
+    var use_first_def: std.ArrayList(u16) = .empty;
     defer use_first_def.deinit(allocator);
 
     var round: usize = 0;
@@ -1266,8 +1266,8 @@ pub fn splitPolymorphicScalarWebs(
             }
         }.call;
 
-        var def_counts: [bc.MAX_REGS]u16 = [_]u16{0} ** bc.MAX_REGS;
-        var has_static_def: [bc.MAX_REGS]bool = [_]bool{false} ** bc.MAX_REGS;
+        var def_counts: [bc.MAX_REGS]u16 = @splat(0);
+        var has_static_def: [bc.MAX_REGS]bool = @splat(false);
 
         for (unfused) |ins| {
             const op_e: Op = @enumFromInt(ins.op);
@@ -1626,7 +1626,7 @@ pub fn splitPolymorphicScalarWebs(
                 if (!has_conflict) continue;
 
                 // Collect unique immediate reaching defs strictly feeding this single call site (no other reads or kills in between).
-                var def_for_slot = [_]usize{std.math.maxInt(usize)} ** 16;
+                var def_for_slot: [16]usize = @splat(std.math.maxInt(usize));
                 var can_reloc = true;
                 for (0..ac) |k| {
                     const slot_r: u16 = @intCast(ab + k);
@@ -2058,7 +2058,7 @@ fn computeObservedUninit(
         }
     }
 
-    var blk_starts: std.ArrayListUnmanaged(u32) = .empty;
+    var blk_starts: std.ArrayList(u32) = .empty;
     defer blk_starts.deinit(allocator);
     var cur_blk: u32 = 0;
     for (0..n) |i| {
@@ -2078,7 +2078,7 @@ fn computeObservedUninit(
     defer allocator.free(visited);
     @memset(visited, false);
 
-    var work: std.ArrayListUnmanaged(u32) = .empty;
+    var work: std.ArrayList(u32) = .empty;
     defer work.deinit(allocator);
     in_uninit[0] = candidates;
     visited[0] = true;
@@ -2086,7 +2086,7 @@ fn computeObservedUninit(
 
     var observed_uninit = RefBitSet.empty;
     const pushSucc = struct {
-        fn call(alloc: std.mem.Allocator, succ_blk: u32, cur: *const RefBitSet, in_sets: []RefBitSet, vis: []bool, wl: *std.ArrayListUnmanaged(u32)) bc.VerifyError!void {
+        fn call(alloc: std.mem.Allocator, succ_blk: u32, cur: *const RefBitSet, in_sets: []RefBitSet, vis: []bool, wl: *std.ArrayList(u32)) bc.VerifyError!void {
             const before = in_sets[succ_blk];
             in_sets[succ_blk].setUnion(cur.*);
             if (!vis[succ_blk] or !in_sets[succ_blk].eql(before)) {
@@ -2144,7 +2144,7 @@ pub fn analyzeStaticRegTypesWithParams(
     may_hold_ref: *const RefBitSet,
     param_count: u16,
 ) bc.VerifyError!StaticRegTypeInfo {
-    var states: [bc.MAX_REGS]RegState = [_]RegState{.unassigned} ** bc.MAX_REGS;
+    var states: [bc.MAX_REGS]RegState = @splat(.unassigned);
     var max_reg: usize = 0;
 
     for (0..bc.MAX_REGS) |r| {

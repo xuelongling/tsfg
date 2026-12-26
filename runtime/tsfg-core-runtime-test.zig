@@ -96,7 +96,7 @@ test "R06 AOT StackMap safepoint relocation + inactive union scalar slot untouch
     const o1_before = @intFromPtr(o1);
     const o2_before = @intFromPtr(o2);
 
-    var frame: [48]u8 align(8) = [_]u8{0} ** 48;
+    var frame: [48]u8 align(8) = @splat(0);
     // slot 0: live_ref = o1
     std.mem.writeInt(usize, frame[0..8], o1_before, .little);
     // slot 8: nullable_ref = null (0)
@@ -158,8 +158,8 @@ test "R06 ValueArena, strict UTF-8 StringView, CapabilityTable, ModuleRegistry, 
     try std.testing.expectError(error.CapabilityDenied, rt.capabilities.invoke(7, 1, 2));
 
     // 4. ModuleRegistry lifecycle & active frame guard
-    const mod_id = [_]u8{1} ** 32;
-    const schema_id = [_]u8{2} ** 32;
+    const mod_id: [32]u8 = @splat(1);
+    const schema_id: [32]u8 = @splat(2);
     const blk = try rt.modules.loadModule(mod_id, schema_id, 1, 4);
     try std.testing.expectError(error.ModuleAlreadyLoaded, rt.modules.loadModule(mod_id, schema_id, 1, 4));
     blk.active_frames = 1;
@@ -240,9 +240,9 @@ test "R06 Owned Multi-Function AOT StackMaps survive freed parse arena & Chained
     const addr_caller_0 = @intFromPtr(obj_caller);
     const addr_callee_0 = @intFromPtr(obj_callee);
 
-    var caller_mem: [16]u8 align(8) = [_]u8{0} ** 16;
+    var caller_mem: [16]u8 align(8) = @splat(0);
     std.mem.writeInt(usize, caller_mem[0..8], addr_caller_0, .little);
-    var callee_mem: [16]u8 align(8) = [_]u8{0} ** 16;
+    var callee_mem: [16]u8 align(8) = @splat(0);
     std.mem.writeInt(usize, callee_mem[0..8], addr_callee_0, .little);
 
     // Caller pushes shadow frame before calling callee; callee hits safepoint at pc=20
@@ -581,7 +581,7 @@ test "E1 Worker-local ValueArena TLS binding across multi-threaded PersistentThr
     const pool = try pool_mod.PersistentThreadPool.createWithConfig(alloc, 4, false, 16 * 1024);
     defer pool.deinit();
 
-    var results: [64]i32 = [_]i32{0} ** 64;
+    var results: [64]i32 = @splat(0);
     const Ctx = struct {
         rt_ptr: *rt_mod.R06Runtime,
         out: *[64]i32,

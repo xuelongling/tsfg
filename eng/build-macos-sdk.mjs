@@ -77,7 +77,7 @@ Self-contained lightweight macOS ARM64 (\`macos-arm64\`, \`aarch64-apple-macosx1
 - \`bin/\` — \`tsfgc\`, \`tsfg-frontend\`, \`libtsfg_core_ir.dylib\` (\`@rpath/libtsfg_core_ir.dylib\`), \`tsfg-runtime\`, \`tsfg-vm\`
 - \`lib/\` — \`libtsfg_runtime.a\`, \`libtsfg_runtime.dylib\`, \`lib/pkgconfig/tsfg.pc\`
 - \`cmake/\` — \`tsfgConfig.cmake\`, \`tsfgConfigVersion.cmake\`
-- \`zig/\` — \`tsfg_sdk.zig\` Zig 0.16 integration helper
+- \`zig/\` — \`tsfg_sdk.zig\` Zig 0.17.1 integration helper
 - \`include/\` — \`tsfg_runtime.h\`, \`tsfg_val_helpers.h\`, \`tsfg_core_ir.h\`
 - \`stdlib/\` — \`tsfg-prelude.d.ts\`
 - \`contracts/\`, \`docs/\`, \`sdk-manifest.json\`, \`sdk-provenance.sig.json\`, \`spdx-sbom.json\`, \`LICENSE\`, \`NOTICE\`

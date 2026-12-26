@@ -29,7 +29,7 @@ function zigEnv() {
 
 function ensureR10CliBuilt() {
   if (existsSync(CLI_EXE)) return;
-  const build = spawnSync(ZIG, ['build-exe', '-O', 'ReleaseSafe', path.join(REPO_ROOT, 'runtime', 'ecs-cli.zig'), `-femit-bin=${CLI_EXE}`], {
+  const build = spawnSync(ZIG, ['build-exe', '-O', 'safe', path.join(REPO_ROOT, 'runtime', 'ecs-cli.zig'), `-femit-bin=${CLI_EXE}`], {
     cwd: REPO_ROOT,
     encoding: 'utf8',
     env: zigEnv(),

@@ -53,7 +53,7 @@ pub const HostJobDispatcher = struct {
     in_flight: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     invalid_slot_rejections: @import("../tsfg-platform.zig").AtomicU64 = @import("../tsfg-platform.zig").AtomicU64.init(0),
     worker_active: [MAX_WORKER_SLOTS]std.atomic.Value(u32) =
-        [_]std.atomic.Value(u32){std.atomic.Value(u32).init(0)} ** MAX_WORKER_SLOTS,
+        @splat(std.atomic.Value(u32).init(0)),
 
     pub fn create(
         allocator: std.mem.Allocator,
@@ -131,7 +131,7 @@ pub const HostJobDispatcher = struct {
         invalid_slot: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         invalid_batch: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         slot_in_use: [MAX_WORKER_SLOTS]std.atomic.Value(u8) =
-            [_]std.atomic.Value(u8){std.atomic.Value(u8).init(0)} ** MAX_WORKER_SLOTS,
+            @splat(std.atomic.Value(u8).init(0)),
     };
 
     fn rangeTrampoline(raw_ctx: ?*anyopaque, batch_index: u32, worker_slot: u32) callconv(.c) void {

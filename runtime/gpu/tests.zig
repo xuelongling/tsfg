@@ -10,10 +10,10 @@ const BoundBuffer = gpu.BoundBuffer;
 const validateAndInspectSpirv = gpu.validateAndInspectSpirv;
 
 fn emitTestSpirvUboPushConst(allocator: std.mem.Allocator, elem_count: u32, wg_x: u32, subtract_bias: bool) ![]u8 {
-    var words: std.ArrayListUnmanaged(u32) = .empty;
+    var words: std.ArrayList(u32) = .empty;
     errdefer words.deinit(allocator);
     const ins = struct {
-        fn push(alloc: std.mem.Allocator, w: *std.ArrayListUnmanaged(u32), op: u16, ops: []const u32) !void {
+        fn push(alloc: std.mem.Allocator, w: *std.ArrayList(u32), op: u16, ops: []const u32) !void {
             const wc: u32 = @intCast(1 + ops.len);
             try w.append(alloc, (wc << 16) | op);
             try w.appendSlice(alloc, ops);
@@ -177,7 +177,7 @@ test "R11 SPIR-V 1.3 validator inspects custom entry point, LocalSize, and rejec
 
 test "R11 Lavapipe Vulkan 1.3 UniformBuffer + StorageBuffer + PushConstants + GpuKernelCell Fence-Guarded Hot-Reload + Cache/OOM/DeviceLost" {
     const alloc = std.testing.allocator;
-    const is_win = @import("builtin").os.tag == .windows;
+    const is_win = @import("builtin").target.os.tag == .windows;
     var dev = try VulkanGpuDevice.init(
         alloc,
         if (is_win) "E:\\tsfg-cache\\lavapipe\\vulkan-1.dll" else "libvulkan.so.1",

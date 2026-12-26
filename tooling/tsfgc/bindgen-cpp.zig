@@ -30,7 +30,7 @@ fn cppFieldDefault(ty: HostType) []const u8 {
     };
 }
 
-fn appendCppTypeRef(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, tr: TypeRef) !void {
+fn appendCppTypeRef(out: *std.ArrayList(u8), allocator: std.mem.Allocator, tr: TypeRef) !void {
     switch (tr.ty) {
         .string => try out.appendSlice(allocator, "std::string_view"),
         .vec2f => try out.appendSlice(allocator, "Vec2f"),
@@ -59,7 +59,7 @@ fn specHasHandle(spec: *const ParsedSpec) bool {
 }
 
 fn emitCppTypesTopo(
-    out: *std.ArrayListUnmanaged(u8),
+    out: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
     spec: *const ParsedSpec,
 ) !void {
@@ -70,7 +70,7 @@ fn emitCppTypesTopo(
     @memset(states, 0);
 
     const Ctx = struct {
-        out: *std.ArrayListUnmanaged(u8),
+        out: *std.ArrayList(u8),
         allocator: std.mem.Allocator,
         spec: *const ParsedSpec,
         states: []u8,
@@ -135,7 +135,7 @@ fn emitCppTypesTopo(
     for (0..spec.tagged_unions.len) |ui| try ctx.visitUnion(ui);
 }
 
-fn emitCppStruct(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, st: *const StructDecl) !void {
+fn emitCppStruct(out: *std.ArrayList(u8), allocator: std.mem.Allocator, st: *const StructDecl) !void {
     try out.print(allocator, "struct {s} {{\n", .{st.name});
     var emitted: usize = 0;
     for (st.fields) |fld| {
@@ -165,7 +165,7 @@ fn emitCppStruct(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator,
     try out.append(allocator, '\n');
 }
 
-fn emitCppTaggedUnion(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, u: *const TaggedUnionDecl) !void {
+fn emitCppTaggedUnion(out: *std.ArrayList(u8), allocator: std.mem.Allocator, u: *const TaggedUnionDecl) !void {
     const tag_ty: []const u8 = if (u.tag_width_bytes == 1) "uint8_t" else "uint16_t";
     try out.print(allocator, "enum class {s}Tag : {s} {{\n", .{ u.name, tag_ty });
     for (u.variants) |v| {
@@ -212,7 +212,7 @@ pub fn generateCppHeaderWithOptionsAlloc(
     input_label: []const u8,
     opts: CppGenOpts,
 ) ![]u8 {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
     const cls = opts.class_name orelse "HostBindings";
@@ -246,7 +246,7 @@ pub fn generateCppHeaderWithOptionsAlloc(
         );
     }
 
-    var ns_parts: std.ArrayListUnmanaged([]const u8) = .empty;
+    var ns_parts: std.ArrayList([]const u8) = .empty;
     defer ns_parts.deinit(allocator);
     if (opts.namespace) |ns_raw| {
         const trimmed = std.mem.trim(u8, ns_raw, " \t:");
@@ -544,13 +544,13 @@ pub fn generateCppHeaderWithOptionsAlloc(
 }
 
 fn emitCppExports(
-    out: *std.ArrayListUnmanaged(u8),
+    out: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
     spec: *const ParsedSpec,
     exp_cls: []const u8,
     exports_prefix: ?[]const u8,
 ) !void {
-    var filtered: std.ArrayListUnmanaged(bg.FnDecl) = .empty;
+    var filtered: std.ArrayList(bg.FnDecl) = .empty;
     defer filtered.deinit(allocator);
     for (spec.exports) |ex| {
         if (bg.matchesExportFilter(ex.name, exports_prefix)) try filtered.append(allocator, ex);
@@ -697,7 +697,7 @@ fn emitCppExports(
                 );
             }
             for (ex.params, 0..) |p, idx| {
-                var pname_buf: std.ArrayListUnmanaged(u8) = .empty;
+                var pname_buf: std.ArrayList(u8) = .empty;
                 defer pname_buf.deinit(allocator);
                 try bg.appendSanitizedIdent(&pname_buf, allocator, p.name);
                 const pname = pname_buf.items;
@@ -712,10 +712,10 @@ fn emitCppExports(
                         try out.print(allocator, "        {{\n            void* tsfg__obj = tsfg_rt_alloc_obj(this->eng, 1ULL, {d}u, {d}u);\n            if (!tsfg__obj) tsfg__alloc_err = true;\n            tsfg__args[{d}] = tsfg_val_ref(tsfg__obj);\n            if (tsfg__obj != nullptr) {{\n", .{ 1 + 2 * st.fields.len, st.fields.len, idx });
                         for (st.fields) |fld| {
                             const slot = fld.slot_index;
-                            var fname_buf: std.ArrayListUnmanaged(u8) = .empty;
+                            var fname_buf: std.ArrayList(u8) = .empty;
                             defer fname_buf.deinit(allocator);
                             try bg.appendSanitizedIdent(&fname_buf, allocator, fld.name);
-                            const fexpr = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ pname, fname_buf.items });
+                            const fexpr = try allocator.print("{s}.{s}", .{ pname, fname_buf.items });
                             defer allocator.free(fexpr);
                             if (fld.ty == .string) {
                                 try out.print(

@@ -29,7 +29,7 @@ const TypedVal = types.TypedVal;
 const OutcomeStatus = types.OutcomeStatus;
 
 fn makeFnId(tag: u8) [32]u8 {
-    var out = [_]u8{0} ** 32;
+    var out: [32]u8 = @splat(0);
     out[0] = tag;
     return out;
 }
@@ -184,9 +184,9 @@ test "S2 Moving-GC UAF Safety: const_null & i32 overwrite of Foo|null|i32 across
 
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xC1} ** 32,
-        .abi_hash = [_]u8{0xC2} ** 32,
-        .static_schema_hash = [_]u8{0xC3} ** 32,
+        .module_id = @splat(0xC1),
+        .abi_hash = @splat(0xC2),
+        .static_schema_hash = @splat(0xC3),
         .type_table = &.{.{
             .numeric_type_id = 101,
             .kind = .class,
@@ -201,7 +201,7 @@ test "S2 Moving-GC UAF Safety: const_null & i32 overwrite of Foo|null|i32 across
     });
     defer alloc.free(bytes);
 
-    var mod = try bc.verifyAndPredecode(alloc, bytes, [_]u8{0xC2} ** 32);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xC2)));
     defer mod.deinit();
 
     // Mode 0: Foo survives 70 forced moving-GC cycles with field value intact!
@@ -278,9 +278,9 @@ test "S2 O(1) GC Skip: pure-scalar call stack frames skip with 0 slots scanned a
 
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xD1} ** 32,
-        .abi_hash = [_]u8{0xD2} ** 32,
-        .static_schema_hash = [_]u8{0xD3} ** 32,
+        .module_id = @splat(0xD1),
+        .abi_hash = @splat(0xD2),
+        .static_schema_hash = @splat(0xD3),
         .functions = &.{
             .{ .function_id = makeFnId(10), .param_count = 1, .reg_count = 10, .ops = &driver_ops },
             .{ .function_id = makeFnId(11), .param_count = 1, .reg_count = 20, .ops = &scalar_rec_full },
@@ -289,7 +289,7 @@ test "S2 O(1) GC Skip: pure-scalar call stack frames skip with 0 slots scanned a
     });
     defer alloc.free(bytes);
 
-    var mod = try bc.verifyAndPredecode(alloc, bytes, [_]u8{0xD2} ** 32);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xD2)));
     defer mod.deinit();
 
     // Pure-scalar function MUST have `is_pure_scalar_frame == true` and `may_hold_ref.count() == 0`
@@ -347,9 +347,9 @@ test "S2 Dynamic Promotion: pure-scalar caller receiving managed ref roots & rel
 
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xE1} ** 32,
-        .abi_hash = [_]u8{0xE2} ** 32,
-        .static_schema_hash = [_]u8{0xE3} ** 32,
+        .module_id = @splat(0xE1),
+        .abi_hash = @splat(0xE2),
+        .static_schema_hash = @splat(0xE3),
         .functions = &.{
             .{ .function_id = makeFnId(20), .param_count = 0, .reg_count = 4, .ops = &caller_ops },
             .{ .function_id = makeFnId(21), .param_count = 0, .reg_count = 2, .ops = &make_obj_ops },
@@ -358,7 +358,7 @@ test "S2 Dynamic Promotion: pure-scalar caller receiving managed ref roots & rel
     });
     defer alloc.free(bytes);
 
-    var mod = try bc.verifyAndPredecode(alloc, bytes, [_]u8{0xE2} ** 32);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xE2)));
     defer mod.deinit();
 
     const out = vm_eval.eval_bytecode(rt, &mod, makeFnId(20), &.{}, &rt.capabilities, .{ .semantic_fuel = 1000 });
@@ -406,9 +406,9 @@ test "S2 Hoisted Budget & Lazy PC: bit-exact parity across physical_instructions
 
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xF1} ** 32,
-        .abi_hash = [_]u8{0xF2} ** 32,
-        .static_schema_hash = [_]u8{0xF3} ** 32,
+        .module_id = @splat(0xF1),
+        .abi_hash = @splat(0xF2),
+        .static_schema_hash = @splat(0xF3),
         .functions = &.{
             .{ .function_id = makeFnId(30), .param_count = 1, .reg_count = 12, .ops = &loop_ops },
             .{ .function_id = makeFnId(31), .param_count = 0, .reg_count = 6, .ops = &oob_ops },
@@ -416,7 +416,7 @@ test "S2 Hoisted Budget & Lazy PC: bit-exact parity across physical_instructions
     });
     defer alloc.free(bytes);
 
-    var mod = try bc.verifyAndPredecode(alloc, bytes, [_]u8{0xF2} ** 32);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xF2)));
     defer mod.deinit();
 
     try std.testing.expect(mod.functions[0].predecoded.is_pure_scalar_frame);
@@ -504,16 +504,16 @@ test "S2 Numeric Microbenchmark: 3-plane SoA pure-scalar hot loop parity and spe
 
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x91} ** 32,
-        .abi_hash = [_]u8{0x92} ** 32,
-        .static_schema_hash = [_]u8{0x93} ** 32,
+        .module_id = @splat(0x91),
+        .abi_hash = @splat(0x92),
+        .static_schema_hash = @splat(0x93),
         .functions = &.{
             .{ .function_id = makeFnId(40), .param_count = 1, .reg_count = 12, .ops = &bench_ops },
         },
     });
     defer alloc.free(bytes);
 
-    var mod = try bc.verifyAndPredecode(alloc, bytes, [_]u8{0x92} ** 32);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0x92)));
     defer mod.deinit();
 
     const iters: i32 = 25_000;
@@ -569,15 +569,15 @@ test "S2 Regression: mixed-tag f64 ops & super_local_arith_mov preserve exact fu
     };
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xA1} ** 32,
-        .abi_hash = [_]u8{0xA2} ** 32,
-        .static_schema_hash = [_]u8{0xA3} ** 32,
+        .module_id = @splat(0xA1),
+        .abi_hash = @splat(0xA2),
+        .static_schema_hash = @splat(0xA3),
         .const_pool_f64 = &pool_f64,
         .functions = &.{.{ .function_id = makeFnId(41), .param_count = 1, .reg_count = 8, .ops = &ops }},
     });
     defer alloc.free(bytes);
 
-    var mod = try bc.verifyAndPredecode(alloc, bytes, [_]u8{0xA2} ** 32);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xA2)));
     defer mod.deinit();
     try std.testing.expect(mod.functions[0].predecoded.is_pure_scalar_frame);
 
@@ -608,9 +608,9 @@ test "S2 Regression: verifier propagates validated .tbc ref_reg_mask into Predec
     };
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xA4} ** 32,
-        .abi_hash = [_]u8{0xA5} ** 32,
-        .static_schema_hash = [_]u8{0xA6} ** 32,
+        .module_id = @splat(0xA4),
+        .abi_hash = @splat(0xA5),
+        .static_schema_hash = @splat(0xA6),
         .functions = &.{.{
             .function_id = makeFnId(42),
             .param_count = 1,
@@ -640,9 +640,9 @@ test "S3 Regression: VM call_indirect on cross-module closure after source modul
     };
     const m1_bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xB1} ** 32,
-        .abi_hash = [_]u8{0xB2} ** 32,
-        .static_schema_hash = [_]u8{0xB3} ** 32,
+        .module_id = @splat(0xB1),
+        .abi_hash = @splat(0xB2),
+        .static_schema_hash = @splat(0xB3),
         .functions = &.{.{ .function_id = makeFnId(43), .param_count = 0, .reg_count = 2, .ops = &m1_ops }},
     });
     defer alloc.free(m1_bytes);
@@ -654,9 +654,9 @@ test "S3 Regression: VM call_indirect on cross-module closure after source modul
     };
     const m2_bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xB4} ** 32,
-        .abi_hash = [_]u8{0xB2} ** 32,
-        .static_schema_hash = [_]u8{0xB3} ** 32,
+        .module_id = @splat(0xB4),
+        .abi_hash = @splat(0xB2),
+        .static_schema_hash = @splat(0xB3),
         .functions = &.{.{ .function_id = makeFnId(44), .param_count = 1, .reg_count = 3, .ref_reg_mask = 1, .ops = &m2_ops }},
     });
     defer alloc.free(m2_bytes);
@@ -726,9 +726,9 @@ test "S12 Regression: VM math_unary and math_binary transcendentals match numeri
         };
         const bytes = try bc.encodeModule(alloc, .{
             .force_v3 = true,
-            .module_id = [_]u8{0xC1} ** 32,
-            .abi_hash = [_]u8{0xC2} ** 32,
-            .static_schema_hash = [_]u8{0xC3} ** 32,
+            .module_id = @splat(0xC1),
+            .abi_hash = @splat(0xC2),
+            .static_schema_hash = @splat(0xC3),
             .functions = &.{.{ .function_id = makeFnId(45), .param_count = 1, .reg_count = 2, .ops = &ops }},
         });
         defer alloc.free(bytes);
@@ -760,9 +760,9 @@ test "S12 Regression: VM math_unary and math_binary transcendentals match numeri
         };
         const bytes = try bc.encodeModule(alloc, .{
             .force_v3 = true,
-            .module_id = [_]u8{0xC4} ** 32,
-            .abi_hash = [_]u8{0xC5} ** 32,
-            .static_schema_hash = [_]u8{0xC6} ** 32,
+            .module_id = @splat(0xC4),
+            .abi_hash = @splat(0xC5),
+            .static_schema_hash = @splat(0xC6),
             .functions = &.{.{ .function_id = makeFnId(46), .param_count = 2, .reg_count = 3, .ops = &ops }},
         });
         defer alloc.free(bytes);
@@ -884,9 +884,9 @@ test "R11 Pillar 3: VM OP_ARRAY_NEW imm32=12 fast path + moving GC & small-heap 
     };
     const mod_bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x55} ** 32,
-        .abi_hash = [_]u8{0x01} ** 32,
-        .static_schema_hash = [_]u8{0x02} ** 32,
+        .module_id = @splat(0x55),
+        .abi_hash = @splat(0x01),
+        .static_schema_hash = @splat(0x02),
         .type_table = &.{.{
             .numeric_type_id = 1,
             .kind = .class,
@@ -903,7 +903,7 @@ test "R11 Pillar 3: VM OP_ARRAY_NEW imm32=12 fast path + moving GC & small-heap 
     });
     defer alloc.free(mod_bytes);
 
-    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, [_]u8{0x01} ** 32);
+    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, @as([32]u8, @splat(0x01)));
     defer mod.deinit();
 
     for ([_]bool{ true, false }) |use_super| {
@@ -1003,9 +1003,9 @@ test "Wave V1 CompactObj8: alloc, @value flags 0x20, fields, clone, strict_eq, p
 
     const mod_bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x71} ** 32,
-        .abi_hash = [_]u8{0x01} ** 32,
-        .static_schema_hash = [_]u8{0x02} ** 32,
+        .module_id = @splat(0x71),
+        .abi_hash = @splat(0x01),
+        .static_schema_hash = @splat(0x02),
         .const_pool_f64 = &.{@bitCast(@as(f64, 3.5))},
         .type_table = &.{
             .{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 1, .ref_fields = 1, .vtable_fn_indices = &.{} },
@@ -1019,7 +1019,7 @@ test "Wave V1 CompactObj8: alloc, @value flags 0x20, fields, clone, strict_eq, p
     });
     defer alloc.free(mod_bytes);
 
-    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, [_]u8{0x01} ** 32);
+    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, @as([32]u8, @splat(0x01)));
     defer mod.deinit();
 
     const d1 = mod.findCompactClassDesc(1) orelse return error.TestUnexpectedResult;
@@ -1101,9 +1101,9 @@ test "Wave V1 Pitfall B/C: mark_init, mark_uninit disqualifies CompactObj8, hot_
 
     const mod_bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x72} ** 32,
-        .abi_hash = [_]u8{0x01} ** 32,
-        .static_schema_hash = [_]u8{0x02} ** 32,
+        .module_id = @splat(0x72),
+        .abi_hash = @splat(0x01),
+        .static_schema_hash = @splat(0x02),
         .type_table = &.{
             .{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 1, .ref_fields = 0, .vtable_fn_indices = &.{} },
             .{ .numeric_type_id = 2, .kind = .class, .scalar_fields = 1, .ref_fields = 0, .vtable_fn_indices = &.{} },
@@ -1115,7 +1115,7 @@ test "Wave V1 Pitfall B/C: mark_init, mark_uninit disqualifies CompactObj8, hot_
     });
     defer alloc.free(mod_bytes);
 
-    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, [_]u8{0x01} ** 32);
+    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, @as([32]u8, @splat(0x01)));
     defer mod.deinit();
 
     try std.testing.expect(mod.findCompactClassDesc(1) != null);
@@ -1219,9 +1219,9 @@ test "Wave V1 Polymorphic Subclass Field Miss & Mixed CompactObj8/GcObject call_
     };
     const mod_bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x73} ** 32,
-        .abi_hash = [_]u8{0x01} ** 32,
-        .static_schema_hash = [_]u8{0x02} ** 32,
+        .module_id = @splat(0x73),
+        .abi_hash = @splat(0x01),
+        .static_schema_hash = @splat(0x02),
         .type_table = &.{
             .{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 1, .ref_fields = 0, .vtable_fn_indices = &.{1} },
             .{ .numeric_type_id = 2, .kind = .class, .scalar_fields = 1, .ref_fields = 1, .vtable_fn_indices = &.{2} },
@@ -1238,7 +1238,7 @@ test "Wave V1 Polymorphic Subclass Field Miss & Mixed CompactObj8/GcObject call_
     });
     defer alloc.free(mod_bytes);
 
-    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, [_]u8{0x01} ** 32);
+    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, @as([32]u8, @splat(0x01)));
     defer mod.deinit();
 
     const regtypes = @import("predecode-regtypes.zig");
@@ -1306,9 +1306,9 @@ test "Wave V1 Call-Frame Diet: OP_CALL_INTRA_SCALAR_FAST, was_overlapped GC safe
 
     const mod_bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x74} ** 32,
-        .abi_hash = [_]u8{0x01} ** 32,
-        .static_schema_hash = [_]u8{0x02} ** 32,
+        .module_id = @splat(0x74),
+        .abi_hash = @splat(0x01),
+        .static_schema_hash = @splat(0x02),
         .type_table = &.{
             .{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 1, .ref_fields = 0, .vtable_fn_indices = &.{} },
         },
@@ -1320,7 +1320,7 @@ test "Wave V1 Call-Frame Diet: OP_CALL_INTRA_SCALAR_FAST, was_overlapped GC safe
     });
     defer alloc.free(mod_bytes);
 
-    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, [_]u8{0x01} ** 32);
+    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, @as([32]u8, @splat(0x01)));
     defer mod.deinit();
 
     const regtypes = @import("predecode-regtypes.zig");
@@ -1468,9 +1468,9 @@ test "Wave V2A Strict Float Superinstructions: two-rounding zero-FMA, -0.0, Inf,
 
     const mod_bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x81} ** 32,
-        .abi_hash = [_]u8{0x01} ** 32,
-        .static_schema_hash = [_]u8{0x02} ** 32,
+        .module_id = @splat(0x81),
+        .abi_hash = @splat(0x01),
+        .static_schema_hash = @splat(0x02),
         .const_pool_f64 = &f64_pool,
         .functions = &.{
             .{ .function_id = makeFnId(200), .param_count = 0, .reg_count = 4, .ops = &fn_fmul_add_f64 },
@@ -1483,7 +1483,7 @@ test "Wave V2A Strict Float Superinstructions: two-rounding zero-FMA, -0.0, Inf,
     });
     defer alloc.free(mod_bytes);
 
-    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, [_]u8{0x01} ** 32);
+    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, @as([32]u8, @splat(0x01)));
     defer mod.deinit();
 
     const regtypes = @import("predecode-regtypes.zig");
@@ -1610,9 +1610,9 @@ test "Wave V2A Superinstructions: i32 imm ss, stride-reg loop, CompactObj8 super
 
     const mod_bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x82} ** 32,
-        .abi_hash = [_]u8{0x01} ** 32,
-        .static_schema_hash = [_]u8{0x02} ** 32,
+        .module_id = @splat(0x82),
+        .abi_hash = @splat(0x01),
+        .static_schema_hash = @splat(0x02),
         .type_table = &.{
             .{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 2, .ref_fields = 0, .vtable_fn_indices = &.{} },
         },
@@ -1623,7 +1623,7 @@ test "Wave V2A Superinstructions: i32 imm ss, stride-reg loop, CompactObj8 super
     });
     defer alloc.free(mod_bytes);
 
-    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, [_]u8{0x01} ** 32);
+    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, @as([32]u8, @splat(0x01)));
     defer mod.deinit();
 
     const regtypes = @import("predecode-regtypes.zig");
@@ -1803,9 +1803,9 @@ test "Wave V2A u32 and float le/ge dead-dst branches: OP_FUEL_BR_IF_LE_U32_FAST 
 
     const mod_bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x83} ** 32,
-        .abi_hash = [_]u8{0x01} ** 32,
-        .static_schema_hash = [_]u8{0x02} ** 32,
+        .module_id = @splat(0x83),
+        .abi_hash = @splat(0x01),
+        .static_schema_hash = @splat(0x02),
         .const_pool_f64 = &f64_pool,
         .functions = &.{
             .{ .function_id = makeFnId(220), .param_count = 0, .reg_count = 6, .ops = &fn_u32_le },
@@ -1815,7 +1815,7 @@ test "Wave V2A u32 and float le/ge dead-dst branches: OP_FUEL_BR_IF_LE_U32_FAST 
     });
     defer alloc.free(mod_bytes);
 
-    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, [_]u8{0x01} ** 32);
+    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, @as([32]u8, @splat(0x01)));
     defer mod.deinit();
 
     const regtypes = @import("predecode-regtypes.zig");
@@ -1934,9 +1934,9 @@ test "Wave V3A: typed array _SS, packed-ref IC, OP_ARRAY_SWAP_I32_IC (GcArray + 
     const f64_pool = [_]u64{ @bitCast(@as(f64, 1.5)), @bitCast(@as(f64, 2.5)) };
     const mod_bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x91} ** 32,
-        .abi_hash = [_]u8{0x01} ** 32,
-        .static_schema_hash = [_]u8{0x02} ** 32,
+        .module_id = @splat(0x91),
+        .abi_hash = @splat(0x01),
+        .static_schema_hash = @splat(0x02),
         .const_pool_f64 = &f64_pool,
         .type_table = &.{
             .{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 1, .ref_fields = 0, .vtable_fn_indices = &.{} },
@@ -1949,7 +1949,7 @@ test "Wave V3A: typed array _SS, packed-ref IC, OP_ARRAY_SWAP_I32_IC (GcArray + 
     });
     defer alloc.free(mod_bytes);
 
-    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, [_]u8{0x01} ** 32);
+    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, @as([32]u8, @splat(0x01)));
     defer mod.deinit();
 
     var saw_swap_arr = false;
@@ -2066,9 +2066,9 @@ test "Wave V3A: map_get/set_has inline SwissTable id29==0 miss, h2 hit, collisio
 
     const mod_bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x92} ** 32,
-        .abi_hash = [_]u8{0x01} ** 32,
-        .static_schema_hash = [_]u8{0x02} ** 32,
+        .module_id = @splat(0x92),
+        .abi_hash = @splat(0x01),
+        .static_schema_hash = @splat(0x02),
         .type_table = &.{
             .{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 1, .ref_fields = 0, .vtable_fn_indices = &.{} },
         },
@@ -2077,7 +2077,7 @@ test "Wave V3A: map_get/set_has inline SwissTable id29==0 miss, h2 hit, collisio
         },
     });
     defer alloc.free(mod_bytes);
-    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, [_]u8{0x01} ** 32);
+    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, @as([32]u8, @splat(0x01)));
     defer mod.deinit();
 
     for ([_]struct { super: bool, stress: u32 }{
@@ -2159,9 +2159,9 @@ test "Wave V3A: pure-scalar no-ActiveRegFrame self-recursion, depth/fuel traps, 
 
     const mod_bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x93} ** 32,
-        .abi_hash = [_]u8{0x01} ** 32,
-        .static_schema_hash = [_]u8{0x02} ** 32,
+        .module_id = @splat(0x93),
+        .abi_hash = @splat(0x01),
+        .static_schema_hash = @splat(0x02),
         .functions = &.{
             .{ .function_id = makeFnId(250), .param_count = 1, .reg_count = 7, .ops = &fn_sum },
             .{ .function_id = makeFnId(251), .param_count = 1, .reg_count = 7, .ops = &fn_throw },
@@ -2170,7 +2170,7 @@ test "Wave V3A: pure-scalar no-ActiveRegFrame self-recursion, depth/fuel traps, 
         },
     });
     defer alloc.free(mod_bytes);
-    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, [_]u8{0x01} ** 32);
+    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, @as([32]u8, @splat(0x01)));
     defer mod.deinit();
 
     // sumDown(20) == 210
@@ -2248,9 +2248,9 @@ test "Wave V3A: statically-pure wrapper returning ref from callee never elides A
 
     const mod_bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x94} ** 32,
-        .abi_hash = [_]u8{0x01} ** 32,
-        .static_schema_hash = [_]u8{0x02} ** 32,
+        .module_id = @splat(0x94),
+        .abi_hash = @splat(0x01),
+        .static_schema_hash = @splat(0x02),
         .type_table = &.{
             .{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 1, .ref_fields = 0, .vtable_fn_indices = &.{} },
         },
@@ -2264,7 +2264,7 @@ test "Wave V3A: statically-pure wrapper returning ref from callee never elides A
         },
     });
     defer alloc.free(mod_bytes);
-    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, [_]u8{0x01} ** 32);
+    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, @as([32]u8, @splat(0x01)));
     defer mod.deinit();
 
     // Verify fixed-point soundness flag
@@ -2346,9 +2346,9 @@ test "Wave V3.5A: OP_CALL_INTRA_SCALAR_FAST from non-pure caller, call_ready_ref
 
     const mod_bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x95} ** 32,
-        .abi_hash = [_]u8{0x01} ** 32,
-        .static_schema_hash = [_]u8{0x02} ** 32,
+        .module_id = @splat(0x95),
+        .abi_hash = @splat(0x01),
+        .static_schema_hash = @splat(0x02),
         .type_table = &.{
             .{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 1, .ref_fields = 0, .vtable_fn_indices = &.{} },
         },
@@ -2360,7 +2360,7 @@ test "Wave V3.5A: OP_CALL_INTRA_SCALAR_FAST from non-pure caller, call_ready_ref
         },
     });
     defer alloc.free(mod_bytes);
-    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, [_]u8{0x01} ** 32);
+    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, @as([32]u8, @splat(0x01)));
     defer mod.deinit();
 
     // Verify OP_CALL_INTRA_SCALAR_FAST emitted in non-pure caller
@@ -2482,9 +2482,9 @@ test "Wave V3.5A: f64[] set (NaN canon), bool[] get/set _SS, null-branch fast op
 
     const mod_bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x96} ** 32,
-        .abi_hash = [_]u8{0x01} ** 32,
-        .static_schema_hash = [_]u8{0x02} ** 32,
+        .module_id = @splat(0x96),
+        .abi_hash = @splat(0x01),
+        .static_schema_hash = @splat(0x02),
         .const_pool_f64 = &.{ 0x7ff8_0000_0000_1234, types.CANON_NAN_F64 },
         .functions = &.{
             .{ .function_id = makeFnId(210), .param_count = 1, .reg_count = 16, .ops = &fn_arr_null },
@@ -2492,7 +2492,7 @@ test "Wave V3.5A: f64[] set (NaN canon), bool[] get/set _SS, null-branch fast op
         },
     });
     defer alloc.free(mod_bytes);
-    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, [_]u8{0x01} ** 32);
+    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, @as([32]u8, @splat(0x01)));
     defer mod.deinit();
 
     var saw_set_f64 = false;
@@ -2571,9 +2571,9 @@ test "Wave V3.5A: call_host inline fast arm (normal, ref promote, throw, unhandl
 
     const mod_bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x97} ** 32,
-        .abi_hash = [_]u8{0x01} ** 32,
-        .static_schema_hash = [_]u8{0x02} ** 32,
+        .module_id = @splat(0x97),
+        .abi_hash = @splat(0x01),
+        .static_schema_hash = @splat(0x02),
         .const_pool_str = &.{&host_name},
         .type_table = &.{
             .{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 1, .ref_fields = 0, .vtable_fn_indices = &.{} },
@@ -2585,7 +2585,7 @@ test "Wave V3.5A: call_host inline fast arm (normal, ref promote, throw, unhandl
         },
     });
     defer alloc.free(mod_bytes);
-    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, [_]u8{0x01} ** 32);
+    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, @as([32]u8, @splat(0x01)));
     defer mod.deinit();
 
     var ctx = HookCtx{};
@@ -2711,9 +2711,9 @@ test "Wave V3.5A2: OP_SCRATCH_SET_SS (i32/f32/f64 NaN canon/u8/bool) and OP_CONV
 
     const mod_bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x98} ** 32,
-        .abi_hash = [_]u8{0x01} ** 32,
-        .static_schema_hash = [_]u8{0x02} ** 32,
+        .module_id = @splat(0x98),
+        .abi_hash = @splat(0x01),
+        .static_schema_hash = @splat(0x02),
         .const_pool_f64 = &.{ 0x7ff8_0000_0000_1234, types.CANON_NAN_F64 },
         .functions = &.{
             .{ .function_id = makeFnId(230), .param_count = 1, .reg_count = 13, .ops = &fn_ops },
@@ -2721,7 +2721,7 @@ test "Wave V3.5A2: OP_SCRATCH_SET_SS (i32/f32/f64 NaN canon/u8/bool) and OP_CONV
         },
     });
     defer alloc.free(mod_bytes);
-    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, [_]u8{0x01} ** 32);
+    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, @as([32]u8, @splat(0x01)));
     defer mod.deinit();
 
     var saw_sc_set = false;
@@ -2796,9 +2796,9 @@ test "Wave V3.5A2: OP_ARRAY_SWAP_I32_IC imm32=3 handles unknown-origin i32[] and
 
     const mod_bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x99} ** 32,
-        .abi_hash = [_]u8{0x01} ** 32,
-        .static_schema_hash = [_]u8{0x02} ** 32,
+        .module_id = @splat(0x99),
+        .abi_hash = @splat(0x01),
+        .static_schema_hash = @splat(0x02),
         .const_pool_f64 = &.{ @bitCast(@as(f64, 1.5)), @bitCast(@as(f64, 9.25)) },
         .functions = &.{
             .{ .function_id = makeFnId(232), .param_count = 3, .reg_count = 6, .ops = &swap_ops },
@@ -2807,7 +2807,7 @@ test "Wave V3.5A2: OP_ARRAY_SWAP_I32_IC imm32=3 handles unknown-origin i32[] and
         },
     });
     defer alloc.free(mod_bytes);
-    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, [_]u8{0x01} ** 32);
+    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, @as([32]u8, @splat(0x01)));
     defer mod.deinit();
 
     var saw_dyn_swap = false;
@@ -2850,9 +2850,9 @@ test "Fix: cross-module CompactObj8 and shape mismatch safety" {
     };
     const bytes_a = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xE1} ** 32,
-        .abi_hash = [_]u8{0x01} ** 32,
-        .static_schema_hash = [_]u8{0x02} ** 32,
+        .module_id = @splat(0xE1),
+        .abi_hash = @splat(0x01),
+        .static_schema_hash = @splat(0x02),
         .type_table = &.{.{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 2, .ref_fields = 0 }},
         .functions = &.{
             .{ .function_id = makeFnId(240), .param_count = 0, .reg_count = 4, .ops = &mod_a_make },
@@ -2860,7 +2860,7 @@ test "Fix: cross-module CompactObj8 and shape mismatch safety" {
         },
     });
     defer alloc.free(bytes_a);
-    var mod_a = try bc.verifyAndPredecode(alloc, bytes_a, [_]u8{0x01} ** 32);
+    var mod_a = try bc.verifyAndPredecode(alloc, bytes_a, @as([32]u8, @splat(0x01)));
     defer mod_a.deinit();
 
     // mod_b: tid=1 has 1 scalar + 1 ref edge (shape=0x11, different layout!)
@@ -2880,9 +2880,9 @@ test "Fix: cross-module CompactObj8 and shape mismatch safety" {
     };
     const bytes_b = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xE2} ** 32,
-        .abi_hash = [_]u8{0x01} ** 32,
-        .static_schema_hash = [_]u8{0x02} ** 32,
+        .module_id = @splat(0xE2),
+        .abi_hash = @splat(0x01),
+        .static_schema_hash = @splat(0x02),
         .type_table = &.{.{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 1, .ref_fields = 1 }},
         .functions = &.{
             .{ .function_id = makeFnId(242), .param_count = 0, .reg_count = 4, .ops = &mod_b_make },
@@ -2890,7 +2890,7 @@ test "Fix: cross-module CompactObj8 and shape mismatch safety" {
         },
     });
     defer alloc.free(bytes_b);
-    var mod_b = try bc.verifyAndPredecode(alloc, bytes_b, [_]u8{0x01} ** 32);
+    var mod_b = try bc.verifyAndPredecode(alloc, bytes_b, @as([32]u8, @splat(0x01)));
     defer mod_b.deinit();
 
     const inst = try VmInstance.create(rt, &mod_a, &rt.capabilities, .{ .use_superinstructions = true });
@@ -2943,9 +2943,9 @@ test "Fix: ctor try/catch uninit disqualifies CompactObj8 promotion" {
     };
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xE3} ** 32,
-        .abi_hash = [_]u8{0x01} ** 32,
-        .static_schema_hash = [_]u8{0x02} ** 32,
+        .module_id = @splat(0xE3),
+        .abi_hash = @splat(0x01),
+        .static_schema_hash = @splat(0x02),
         .type_table = &.{.{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 2, .ref_fields = 0 }},
         .functions = &.{
             .{ .function_id = makeFnId(244), .param_count = 0, .reg_count = 4, .ops = &make_ops },
@@ -2959,7 +2959,7 @@ test "Fix: ctor try/catch uninit disqualifies CompactObj8 promotion" {
         },
     });
     defer alloc.free(bytes);
-    var mod = try bc.verifyAndPredecode(alloc, bytes, [_]u8{0x01} ** 32);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0x01)));
     defer mod.deinit();
 
     try std.testing.expect(mod.findCompactClassDesc(1) == null);
@@ -3027,9 +3027,9 @@ test "Fix: map_size/set_size .u32, tag-safe OP_INT_WRAP, const_undef bit_or, spa
 
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xE4} ** 32,
-        .abi_hash = [_]u8{0x01} ** 32,
-        .static_schema_hash = [_]u8{0x02} ** 32,
+        .module_id = @splat(0xE4),
+        .abi_hash = @splat(0x01),
+        .static_schema_hash = @splat(0x02),
         .functions = &.{
             .{ .function_id = makeFnId(246), .param_count = 0, .reg_count = 4, .ops = &map_ops },
             .{ .function_id = makeFnId(247), .param_count = 0, .reg_count = 4, .ops = &set_ops },
@@ -3040,7 +3040,7 @@ test "Fix: map_size/set_size .u32, tag-safe OP_INT_WRAP, const_undef bit_or, spa
         },
     });
     defer alloc.free(bytes);
-    var mod = try bc.verifyAndPredecode(alloc, bytes, [_]u8{0x01} ** 32);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0x01)));
     defer mod.deinit();
 
     const ref_obj = try rt.gc.alloc(99, .class_instance, 3, 1);
@@ -3111,9 +3111,9 @@ test "Fix: inferAndBuildCompactClasses transitively escapes objects inside expor
     };
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xE5} ** 32,
-        .abi_hash = [_]u8{0x01} ** 32,
-        .static_schema_hash = [_]u8{0x02} ** 32,
+        .module_id = @splat(0xE5),
+        .abi_hash = @splat(0x01),
+        .static_schema_hash = @splat(0x02),
         .const_pool_f64 = &.{@bitCast(@as(f64, 3.5))},
         .type_table = &.{.{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 1, .ref_fields = 0 }},
         .functions = &.{
@@ -3122,7 +3122,7 @@ test "Fix: inferAndBuildCompactClasses transitively escapes objects inside expor
         },
     });
     defer alloc.free(bytes);
-    var mod = try bc.verifyAndPredecode(alloc, bytes, [_]u8{0x01} ** 32);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0x01)));
     defer mod.deinit();
 
     // Transitive escape: exported fn returns array holding tid=1, while another exported fn writes f64 to field 0!
@@ -3181,9 +3181,9 @@ test "Fix: inlined ctor guard_fn_id(direct_fn_unpatched) preserves CompactObj8 o
     };
     const bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0xE6} ** 32,
-        .abi_hash = [_]u8{0x01} ** 32,
-        .static_schema_hash = [_]u8{0x02} ** 32,
+        .module_id = @splat(0xE6),
+        .abi_hash = @splat(0x01),
+        .static_schema_hash = @splat(0x02),
         .type_table = &.{
             .{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 2, .ref_fields = 0 },
             .{ .numeric_type_id = 2, .kind = .class, .scalar_fields = 2, .ref_fields = 0 },
@@ -3196,7 +3196,7 @@ test "Fix: inlined ctor guard_fn_id(direct_fn_unpatched) preserves CompactObj8 o
         },
     });
     defer alloc.free(bytes);
-    var mod = try bc.verifyAndPredecode(alloc, bytes, [_]u8{0x01} ** 32);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0x01)));
     defer mod.deinit();
 
     try std.testing.expect(mod.findCompactClassDesc(1) != null);

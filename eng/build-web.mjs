@@ -92,7 +92,10 @@ export fn tsfg_web_init_host_capabilities(dynamic_native_code: u32) i32 {
     return 0;
 }
 
-export fn tsfg_web_prepare_native_patch(_eng: u32, _ptr: u32, _len: u32) i32 {
+export fn tsfg_web_prepare_native_patch(eng: u32, ptr: u32, len: u32) i32 {
+    _ = eng;
+    _ = ptr;
+    _ = len;
     if (g_dynamic_native == 0) return -100;
     return 0;
 }
@@ -409,7 +412,7 @@ async function compileWasmVariant({
   const variantWork = path.join(workRoot, `wasm-${variant}`);
   await mkdir(variantWork, { recursive: true });
   const mcpu = variant === "shared" ? WEB_ZIG_MCPU_SHARED : WEB_ZIG_MCPU_SINGLE;
-  const zigOptimize = profile === "debug" ? "Debug" : "ReleaseSafe";
+  const zigOptimize = profile === "debug" ? "debug" : "safe";
   const singleThreadedFlag = variant === "single" ? "-fsingle-threaded" : "-fno-single-threaded";
   const objPath = path.join(variantWork, `tsfg-runtime.${variant}.o`);
 
@@ -565,7 +568,7 @@ async function compileWasmVariant({
           "--zig-lib-dir", tools.zigLibDir,
           "-target", "wasm32-freestanding",
           "-mcpu", mcpu,
-          "-OReleaseSafe",
+          "-Osafe",
           "-j1",
           singleThreadedFlag,
           "-fno-lto",

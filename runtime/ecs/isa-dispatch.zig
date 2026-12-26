@@ -169,7 +169,7 @@ fn lookupSuffixedWith(
     stem: []const u8,
     sfx: []const u8,
 ) ?platform.SymbolPtr {
-    const full = std.fmt.allocPrintSentinel(allocator, "{s}{s}", .{ stem, sfx }, 0) catch return null;
+    const full = allocator.printSentinel("{s}{s}", .{ stem, sfx }, 0) catch return null;
     defer allocator.free(full);
     return lookup_fn(ctx, full.ptr);
 }

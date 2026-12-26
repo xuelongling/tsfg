@@ -77,8 +77,9 @@ fn jsonAsU64(val: std.json.Value) !u64 {
 }
 
 fn parseBatchOpKind(name: []const u8) !ecs.ChunkBatchOpKind {
-    inline for (@typeInfo(ecs.ChunkBatchOpKind).@"enum".fields) |f| {
-        if (std.mem.eql(u8, name, f.name)) return @enumFromInt(f.value);
+    const e = @typeInfo(ecs.ChunkBatchOpKind).@"enum";
+    inline for (e.field_names, e.field_values) |fname, fval| {
+        if (std.mem.eql(u8, name, fname)) return @enumFromInt(fval);
     }
     return error.UnknownBatchOpKind;
 }
@@ -139,7 +140,7 @@ fn applyComponentFieldValues(
     }
 }
 
-fn appendJsonEscaped(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), s: []const u8) !void {
+fn appendJsonEscaped(allocator: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
     try out.append(allocator, '"');
     for (s) |ch| {
         switch (ch) {
@@ -200,7 +201,7 @@ fn runManifestMode(allocator: std.mem.Allocator, io: std.Io, json_bytes: []const
     }
 
     // 2. Populate arbitrary entities
-    var handles: std.ArrayListUnmanaged(ecs.EntityHandle) = .empty;
+    var handles: std.ArrayList(ecs.EntityHandle) = .empty;
     defer handles.deinit(allocator);
 
     if (root.get("entities")) |ents_v| {
@@ -259,34 +260,34 @@ fn runManifestMode(allocator: std.mem.Allocator, io: std.Io, json_bytes: []const
     }
 
     // 4. Parse & build arbitrary @system descriptors + optional loaded native AOT DLLs
-    var loaded_dlls: std.ArrayListUnmanaged(platform.DynLibHandle) = .empty;
+    var loaded_dlls: std.ArrayList(platform.DynLibHandle) = .empty;
     defer {
         for (loaded_dlls.items) |h| platform.closeLibrary(h);
         loaded_dlls.deinit(allocator);
     }
-    var sys_descs: std.ArrayListUnmanaged(ecs.SystemDesc) = .empty;
+    var sys_descs: std.ArrayList(ecs.SystemDesc) = .empty;
     defer sys_descs.deinit(allocator);
-    var alloc_accesses: std.ArrayListUnmanaged([]ecs.ColumnAccess) = .empty;
+    var alloc_accesses: std.ArrayList([]ecs.ColumnAccess) = .empty;
     defer {
         for (alloc_accesses.items) |a| allocator.free(a);
         alloc_accesses.deinit(allocator);
     }
-    var alloc_ops: std.ArrayListUnmanaged([]ecs.ChunkBatchOp) = .empty;
+    var alloc_ops: std.ArrayList([]ecs.ChunkBatchOp) = .empty;
     defer {
         for (alloc_ops.items) |o| allocator.free(o);
         alloc_ops.deinit(allocator);
     }
-    var alloc_f32s: std.ArrayListUnmanaged([]f32) = .empty;
+    var alloc_f32s: std.ArrayList([]f32) = .empty;
     defer {
         for (alloc_f32s.items) |p| allocator.free(p);
         alloc_f32s.deinit(allocator);
     }
-    var alloc_i32s: std.ArrayListUnmanaged([]i32) = .empty;
+    var alloc_i32s: std.ArrayList([]i32) = .empty;
     defer {
         for (alloc_i32s.items) |p| allocator.free(p);
         alloc_i32s.deinit(allocator);
     }
-    var alloc_filters: std.ArrayListUnmanaged([]u32) = .empty;
+    var alloc_filters: std.ArrayList([]u32) = .empty;
     defer {
         for (alloc_filters.items) |f| allocator.free(f);
         alloc_filters.deinit(allocator);
@@ -443,7 +444,7 @@ fn runManifestMode(allocator: std.mem.Allocator, io: std.Io, json_bytes: []const
     }
 
     // Deterministic JSON read-back
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     try out.print(
         allocator,
@@ -579,15 +580,15 @@ pub fn main(init: std.process.Init) !void {
     var w_aot = try buildWorld(allocator, entity_count);
     defer w_aot.deinit();
 
-    var c_scalar: std.ArrayListUnmanaged(*ecs.Chunk) = .empty;
+    var c_scalar: std.ArrayList(*ecs.Chunk) = .empty;
     defer c_scalar.deinit(allocator);
     try w_scalar.queryChunks(ecs.COMP_POS | ecs.COMP_VEL, &c_scalar);
 
-    var c_batch: std.ArrayListUnmanaged(*ecs.Chunk) = .empty;
+    var c_batch: std.ArrayList(*ecs.Chunk) = .empty;
     defer c_batch.deinit(allocator);
     try w_batch.queryChunks(ecs.COMP_POS | ecs.COMP_VEL, &c_batch);
 
-    var c_aot: std.ArrayListUnmanaged(*ecs.Chunk) = .empty;
+    var c_aot: std.ArrayList(*ecs.Chunk) = .empty;
     defer c_aot.deinit(allocator);
     try w_aot.queryChunks(ecs.COMP_POS | ecs.COMP_VEL, &c_aot);
 
@@ -664,7 +665,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }.calc;
 
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     try out.print(
         allocator,

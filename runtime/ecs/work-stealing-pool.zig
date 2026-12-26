@@ -229,9 +229,9 @@ pub const PersistentThreadPool = struct {
     failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     borrow_conflict: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    worker_active: [MAX_INTERNAL_POOL_WORKERS]std.atomic.Value(u32) = [_]std.atomic.Value(u32){std.atomic.Value(u32).init(0)} ** MAX_INTERNAL_POOL_WORKERS,
-    worker_thread_ids: [MAX_INTERNAL_POOL_WORKERS]std.atomic.Value(u32) = [_]std.atomic.Value(u32){std.atomic.Value(u32).init(0)} ** MAX_INTERNAL_POOL_WORKERS,
-    slot_in_use: [MAX_INTERNAL_POOL_WORKERS]std.atomic.Value(u8) = [_]std.atomic.Value(u8){std.atomic.Value(u8).init(0)} ** MAX_INTERNAL_POOL_WORKERS,
+    worker_active: [MAX_INTERNAL_POOL_WORKERS]std.atomic.Value(u32) = @splat(std.atomic.Value(u32).init(0)),
+    worker_thread_ids: [MAX_INTERNAL_POOL_WORKERS]std.atomic.Value(u32) = @splat(std.atomic.Value(u32).init(0)),
+    slot_in_use: [MAX_INTERNAL_POOL_WORKERS]std.atomic.Value(u8) = @splat(std.atomic.Value(u8).init(0)),
 
     pub fn create(allocator: std.mem.Allocator, worker_count: usize) !*PersistentThreadPool {
         return createWithConfig(allocator, worker_count, false, DEFAULT_WORKER_SCRATCH_BYTES);

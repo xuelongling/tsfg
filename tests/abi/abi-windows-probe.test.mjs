@@ -312,7 +312,7 @@ int main(void) {
 
   const bz = spawnSync(ZIG_EXE, [
     'build-lib', zigPath,
-    '-target', 'x86_64-windows-msvc', '-mcpu', 'x86_64_v2', '-O', 'ReleaseSafe', '-fno-lto',
+    '-target', 'x86_64-windows-msvc', '-mcpu', 'x86_64_v2', '-O', 'safe', '-fno-lto',
     `-femit-bin=${zigLib}`,
   ], { windowsHide: true, maxBuffer: 16 * 1024 * 1024 });
   assert.equal(bz.status, 0, `zig build-lib failed (comptime ABI assertions):\n${bz.stderr.toString('utf8')}`);

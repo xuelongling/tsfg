@@ -85,13 +85,13 @@ pub const ByteCursorSlot = extern struct {
 
 pub const ByteCursorStore = struct {
     allocator: std.mem.Allocator,
-    slots: std.ArrayListUnmanaged(ByteCursorSlot) = .empty,
-    free_list: std.ArrayListUnmanaged(u32) = .empty,
+    slots: std.ArrayList(ByteCursorSlot) = .empty,
+    free_list: std.ArrayList(u32) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) RuntimeError!ByteCursorStore {
-        var slots: std.ArrayListUnmanaged(ByteCursorSlot) = .empty;
+        var slots: std.ArrayList(ByteCursorSlot) = .empty;
         slots.ensureTotalCapacity(allocator, 32) catch return error.OutOfMemory;
-        var free_list: std.ArrayListUnmanaged(u32) = .empty;
+        var free_list: std.ArrayList(u32) = .empty;
         free_list.ensureTotalCapacity(allocator, 32) catch return error.OutOfMemory;
         return .{
             .allocator = allocator,

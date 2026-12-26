@@ -195,7 +195,7 @@ pub fn main(init: std.process.Init) !void {
         .set_trap = &cbSetTrap,
     };
 
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
 
     if (std.mem.eql(u8, mode, "patch-test")) {

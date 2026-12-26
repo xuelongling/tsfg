@@ -769,8 +769,7 @@ pub const GpuConformanceReport = struct {
     }
 
     pub fn toJsonAlloc(self: GpuConformanceReport, allocator: std.mem.Allocator) ![]u8 {
-        return std.fmt.allocPrint(
-            allocator,
+        return allocator.print(
             "{{\"suite\":\"w5-vulkan-1.3-conformance\",\"vendor\":\"{s}\",\"deviceName\":\"{s}\"," ++
                 "\"deviceType\":\"{s}\",\"vendorId\":{d},\"deviceId\":{d},\"apiVersion\":\"{d}.{d}.{d}\"," ++
                 "\"driverVersion\":{d},\"borrowedMode\":{},\"supportsF64\":{},\"gates\":{{" ++

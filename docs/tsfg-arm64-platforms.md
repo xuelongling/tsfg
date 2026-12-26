@@ -37,7 +37,7 @@ flowchart LR
     COREIR --> T1 & T2 & T3 & T4
 ```
 
-已锁定的 `llvm 22.1.6` 工具闭包已内置全套 `libLLVMAArch64*` 与多合一 `lld`（支持 `ld.lld` ELF64、`ld64.lld` Mach-O 64、`wasm-ld` Wasm32），配合已锁定的 `zig 0.16.0` 交叉静态运行时矩阵，任意桌面构建机无需安装交叉 GCC、Android NDK 或全量 Xcode 即可生成全部五个 ARM64 目标的 AOT 产物。
+已锁定的 `llvm 22.1.6` 工具闭包已内置全套 `libLLVMAArch64*` 与多合一 `lld`（支持 `ld.lld` ELF64、`ld64.lld` Mach-O 64、`wasm-ld` Wasm32），配合已锁定的 `zig 0.17.1` 交叉静态运行时矩阵，任意桌面构建机无需安装交叉 GCC、Android NDK 或全量 Xcode 即可生成全部五个 ARM64 目标的 AOT 产物。
 
 ---
 
