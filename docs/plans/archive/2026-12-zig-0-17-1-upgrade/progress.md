@@ -28,7 +28,7 @@
 | **Stage 2A–2D** | 锁文件/文档、`runtime` 核心、`vm`/`ecs`、`tsfgc`/测试并行迁移 | Done | `3c5589aa`（`f575dde4`, `b32778cb`, `5ccb55bb`, `482f45ab`） |
 | **Stage 3A** | 集成修复、单测、三端产物重编与 D1–D4 / `build-web` 收口 | Done | `runtime` `1,651/1,651`、`tsfgc` `62/62`、`0` 警告/`0` 泄漏 |
 | **Stage 3B** | 独立全量门禁、L1i 反汇编、复现、差分、探针、GC 压测与性能抽检 | Done | `ecp-gate` `passed`；全部门禁 `100%` 通过 |
-| **Stage 4** | 台账归档、推送 `origin/dev` 与临时工作树回收 | Done | 详见 Git 归档提交 |
+| **Stage 4** | 台账归档、临时工作树回收与 `origin/dev` 推送 | Local Done / Push Blocked | 归档与回收已完成（本地 `8a57e402`）；`git push origin dev` 因 GitHub 账户邮箱未验证返回 HTTP 403 |
 
 ## 关键验证证据汇总
 
