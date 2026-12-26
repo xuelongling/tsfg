@@ -1,0 +1,65 @@
+{
+  "name": "flagship_swarm_sim",
+  "version": "1.0.0",
+  "entries": [
+    "src/components.ts",
+    "src/spatial-grid.ts",
+    "src/systems-cpu.ts",
+    "src/codec-snapshot.ts",
+    "src/main.ts"
+  ],
+  "gpuEntries": [
+    "src/kernels-gpu.ts"
+  ],
+  "entryFile": "src/main.ts",
+  "entryFunction": "main",
+  "reflection": "full",
+  "effectPolicies": [
+    {
+      "entry": "buildSpatialHistogram",
+      "forbid": ["heap_alloc", "gc_touch", "host_io"]
+    },
+    {
+      "entry": "computeSwarmSteeringForce",
+      "forbid": ["heap_alloc", "gc_touch", "host_io"]
+    },
+    {
+      "entry": "stepSwarmBatch",
+      "forbid": ["heap_alloc", "gc_touch", "host_io"]
+    },
+    {
+      "entry": "encodeWorldSnapshotHash",
+      "forbid": ["heap_alloc", "gc_touch", "host_io"]
+    },
+    {
+      "entry": "stepSwarmFrameTick",
+      "forbid": ["heap_alloc", "gc_touch", "host_io"]
+    },
+    {
+      "entry": "runZeroGcTileSimulation",
+      "forbid": ["heap_alloc", "gc_touch", "host_io"]
+    },
+    {
+      "entry": "evaluateSwarmSteeringSample",
+      "forbid": ["heap_alloc", "gc_touch", "host_io"]
+    }
+  ],
+  "abiFunctions": [
+    {
+      "name": "runZeroGcTileSimulation",
+      "params": [
+        { "name": "tileEntities", "type": "i32" },
+        { "name": "frames", "type": "i32" }
+      ],
+      "returnType": "u32"
+    },
+    {
+      "name": "runSwarmSimulation",
+      "params": [
+        { "name": "entityCount", "type": "i32" },
+        { "name": "frames", "type": "i32" }
+      ],
+      "returnType": "u32"
+    }
+  ]
+}

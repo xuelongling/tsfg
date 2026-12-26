@@ -1,0 +1,3405 @@
+// SPDX-License-Identifier: MIT
+//! Post-Verification Immutable Predecoded Instruction Stream & Cold Diagnostic Side Table (VM-4B).
+//! Separates compact 8-byte hot `Inst8` dispatch stream (`8` instructions per 64-byte L1d cache line)
+//! from 16-byte sidecar/unfused `PredecodedInst`, per-site `array_ics`, source-map spans, and
+//! trap-budget metadata, with exact load-time memory accounting.
+const std = @import("std");
+const bc = @import("../tsfg-bytecode.zig");
+const gc_mod = @import("../gen-gc.zig");
+const super_mod = @import("superinstructions.zig");
+pub const regtypes = @import("predecode-regtypes.zig");
+
+pub const NO_COMPACT_DESC: u32 = 0xFFFF_FFFF;
+
+pub const VmFieldSlotMap = extern struct {
+    word_offset: u8, // 1 .. (num_scalars + num_edges)
+    is_edge: u8, // 0 = scalar slot (1..num_scalars), 1 = managed ref slot (1+num_scalars..)
+    static_tag: bc.ValTag,
+    reserved: u8 = 0,
+};
+
+pub const VmCompactClassDesc = struct {
+    eligible: bool = false,
+    is_value_box: bool = false,
+    type_id16: u16 = 0,
+    num_scalars: u8 = 0,
+    num_edges: u8 = 0,
+    shape: u8 = 0,
+    alloc_bytes: u8 = 0, // @max(16, 8 + (num_scalars + num_edges) * 8)
+    header_word: u64 = 0, // type_id16 | (flags << 16) | (shape << 24) | (HI32_TAG_BITS << 32)
+    fields: []const VmFieldSlotMap = &.{},
+};
+
+pub const CompactClassTable = struct {
+    descs: []VmCompactClassDesc = &.{},
+    idx_by_tid: []u32 = &.{},
+    /// Temporary per-function, per-unfused-pc inferred receiver `type_id16` (0 = unknown/ineligible).
+    site_tids: [][]u16 = &.{},
+
+    pub fn deinitSiteTids(self: *CompactClassTable, allocator: std.mem.Allocator) void {
+        for (self.site_tids) |s| {
+            if (s.len > 0) allocator.free(s);
+        }
+        if (self.site_tids.len > 0) allocator.free(self.site_tids);
+        self.site_tids = &.{};
+    }
+
+    pub fn deinit(self: *CompactClassTable, allocator: std.mem.Allocator) void {
+        self.deinitSiteTids(allocator);
+        for (self.descs) |d| {
+            if (d.fields.len > 0) allocator.free(d.fields);
+        }
+        if (self.descs.len > 0) allocator.free(self.descs);
+        if (self.idx_by_tid.len > 0) allocator.free(self.idx_by_tid);
+        self.* = .{};
+    }
+};
+
+/// Sentinel `u8` register encoding in `Inst8` corresponding to `0xFFFF` ("no register").
+pub const NO_REG8: u8 = 0xFF;
+
+/// Ultra-compact 8-byte hot fused instruction (`8` instructions per 64-byte L1d cache line, VM-4B).
+/// Active for all functions with `reg_count <= 255` (register indices `0..254`, sentinel `0xFF`).
+pub const Inst8 = extern struct {
+    op: u8,
+    dst: u8 = 0,
+    a: u8 = 0,
+    b: u8 = 0,
+    imm32: i32 = 0,
+};
+
+/// 16-byte predecoded instruction used for `unfused_stream` (1:1 disk PCs up to `MAX_REGS = 512`)
+/// and as the sidecar `extra`/`u16` metadata table indexed by `pc` on rare multi-operand super-ops.
+pub const PredecodedInst = extern struct {
+    op: u8,
+    phys_cost: u8 = 1,
+    dst: u16 = 0,
+    a: u16 = 0,
+    b: u16 = 0,
+    imm32: i32 = 0,
+    extra: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(Inst8) != 8) @compileError("Inst8 must be 8 bytes");
+    if (@alignOf(Inst8) > 8) @compileError("Inst8 alignment must not exceed 8");
+    if (@sizeOf(PredecodedInst) != 16) @compileError("PredecodedInst must be 16 bytes");
+    if (@alignOf(PredecodedInst) > 16) @compileError("PredecodedInst alignment must not exceed 16");
+}
+
+/// Cold per-instruction diagnostic metadata for fused streams (never touched on non-trapping fast paths).
+pub const ColdInstMeta = struct {
+    orig_pc: u32 = 0,
+    /// Original instruction count executed up to and including a mid-sequence trap (0 = use sub_offset + 1).
+    trap_phys_cost: u8 = 0,
+    sub_op_count: u8 = 1,
+    reserved: u16 = 0,
+};
+
+/// Cold diagnostic & source-map side table separated from the hot instruction streams.
+pub const ColdSideTable = struct {
+    /// Non-owning view into `VerifiedFunction.cold_spans` (1:1 indexed by original disk PC).
+    spans: []const bc.SourceSpan = &.{},
+    /// Per-fused-PC mapping back to original disk PC and exact mid-sequence trap budget cost.
+    fused_meta: []const ColdInstMeta = &.{},
+
+    pub inline fn origPcAt(self: *const ColdSideTable, fused_pc: usize) u32 {
+        if (fused_pc < self.fused_meta.len) return self.fused_meta[fused_pc].orig_pc;
+        return @intCast(fused_pc);
+    }
+
+    pub inline fn trapPhysCostAt(self: *const ColdSideTable, fused_pc: usize, default_cost: u64) u64 {
+        if (fused_pc < self.fused_meta.len and self.fused_meta[fused_pc].trap_phys_cost > 0) {
+            return self.fused_meta[fused_pc].trap_phys_cost;
+        }
+        return default_cost;
+    }
+
+    pub inline fn spanAtOrig(self: *const ColdSideTable, orig_pc: usize) bc.SourceSpan {
+        if (orig_pc < self.spans.len) return self.spans[orig_pc];
+        if (self.spans.len > 0) return self.spans[0];
+        return .{ .start = 0, .end = 0 };
+    }
+
+    pub inline fn spanAtFused(self: *const ColdSideTable, fused_pc: usize, sub_offset: usize) bc.SourceSpan {
+        const base = @as(usize, self.origPcAt(fused_pc));
+        return self.spanAtOrig(base + sub_offset);
+    }
+};
+
+/// Per-pattern superinstruction fusion counters for telemetry and regression assertions.
+pub const FusionHistogram = struct {
+    add_i32_imm: u32 = 0,
+    sub_mul_i32_imm: u32 = 0,
+    local_arith_mov: u32 = 0,
+    br_if_cmp: u32 = 0,
+    fuel_br_if_cmp: u32 = 0,
+    for_inc_lt_backedge: u32 = 0,
+    span_get_const: u32 = 0,
+    span_get_add: u32 = 0,
+    field_get_ic_arith: u32 = 0,
+    field_inc_ic: u32 = 0,
+    ecs_col_get_arith: u32 = 0,
+    arith2: u32 = 0,
+
+    pub fn addAssign(self: *FusionHistogram, other: FusionHistogram) void {
+        self.add_i32_imm += other.add_i32_imm;
+        self.sub_mul_i32_imm += other.sub_mul_i32_imm;
+        self.local_arith_mov += other.local_arith_mov;
+        self.br_if_cmp += other.br_if_cmp;
+        self.fuel_br_if_cmp += other.fuel_br_if_cmp;
+        self.for_inc_lt_backedge += other.for_inc_lt_backedge;
+        self.span_get_const += other.span_get_const;
+        self.span_get_add += other.span_get_add;
+        self.field_get_ic_arith += other.field_get_ic_arith;
+        self.field_inc_ic += other.field_inc_ic;
+        self.ecs_col_get_arith += other.ecs_col_get_arith;
+        self.arith2 += other.arith2;
+    }
+
+    pub fn total(self: FusionHistogram) u32 {
+        return self.add_i32_imm +
+            self.sub_mul_i32_imm +
+            self.local_arith_mov +
+            self.br_if_cmp +
+            self.fuel_br_if_cmp +
+            self.for_inc_lt_backedge +
+            self.span_get_const +
+            self.span_get_add +
+            self.field_get_ic_arith +
+            self.field_inc_ic +
+            self.ecs_col_get_arith +
+            self.arith2;
+    }
+};
+
+/// Exact load-time predecode memory and fusion accounting.
+pub const PredecodeMemoryStats = struct {
+    raw_tbc_bytes: usize = 0,
+    hot_unfused_bytes: usize = 0,
+    hot_fused_bytes: usize = 0,
+    cold_side_table_bytes: usize = 0,
+    total_predecode_bytes: usize = 0,
+    unfused_inst_count: usize = 0,
+    fused_inst_count: usize = 0,
+    superinstructions_fused: u32 = 0,
+    fusion_skipped_by_target: u32 = 0,
+    fusion_counts: FusionHistogram = .{},
+
+    pub fn addFunctionStats(self: *PredecodeMemoryStats, fn_stats: PredecodeMemoryStats) void {
+        self.hot_unfused_bytes += fn_stats.hot_unfused_bytes;
+        self.hot_fused_bytes += fn_stats.hot_fused_bytes;
+        self.cold_side_table_bytes += fn_stats.cold_side_table_bytes;
+        self.total_predecode_bytes += fn_stats.total_predecode_bytes;
+        self.unfused_inst_count += fn_stats.unfused_inst_count;
+        self.fused_inst_count += fn_stats.fused_inst_count;
+        self.superinstructions_fused += fn_stats.superinstructions_fused;
+        self.fusion_skipped_by_target += fn_stats.fusion_skipped_by_target;
+        self.fusion_counts.addAssign(fn_stats.fusion_counts);
+    }
+};
+
+/// Static 512-bit register mask tracking which slots in a frame may ever hold a managed `GcObject*`.
+pub const RefBitSet = std.bit_set.StaticBitSet(bc.MAX_REGS);
+
+/// Compact 4-byte precomputed basic-block metadata indexed by block-leader PC in `fused_stream`.
+pub const BlockMeta = extern struct {
+    phys_cost: u16 = 1,
+    end_pc: u16 = 0,
+};
+
+comptime {
+    if (@sizeOf(BlockMeta) != 4) @compileError("BlockMeta must be 4 bytes");
+}
+
+/// Immutable post-verification predecoded function state owned by `VerifiedFunction`.
+pub const PredecodedFunction = struct {
+    /// 16-byte aligned unfused instruction stream (1:1 with disk PCs; used under DebugHook & --unfused).
+    unfused_stream: []align(16) const PredecodedInst = &.{},
+    /// 16-byte aligned compacted superinstruction-fused sidecar stream (`extra` / `u16` operands / cold costs).
+    fused_stream: []align(16) const PredecodedInst = &.{},
+    /// 16-byte aligned 8-byte fixed-width hot fused `Inst8` stream (`8` insts per 64B cache line, VM-4B).
+    inst8_stream: []align(16) const Inst8 = &.{},
+    /// Dense per-site monomorphic `PackedArrayKind` (`0..11`, `0xFF` = uncached) inline cache table.
+    array_ics: []u8 = &.{},
+    /// Basic-block physical budget & end-PC table indexed by fused block leader PC.
+    fused_blocks: []const BlockMeta = &.{},
+    /// Exception handler table remapped into compacted `fused_stream` PC space.
+    fused_handlers: []const bc.ExceptionHandler = &.{},
+    /// Cold source-map and fused->original PC diagnostic side table.
+    cold: ColdSideTable = .{},
+    /// Static bitset of registers that may hold a managed GC reference (computed at predecode time).
+    may_hold_ref: RefBitSet = RefBitSet.empty,
+    /// Superset of `may_hold_ref` covering non-static-scalar params and call dsts so OOP/ref calls skip `buildCalleeInlineMask` and `promoteSlotToRefInline`.
+    call_ready_ref_mask: RefBitSet = RefBitSet.empty,
+    /// Highest register index set in `may_hold_ref` (0 when pure scalar).
+    max_ref_reg: u16 = 0,
+    /// True iff `may_hold_ref.count() == 0` (enables O(1) GC frame skip).
+    is_pure_scalar_frame: bool = true,
+    /// True iff `is_pure_scalar_frame` AND module-wide fixed point proves no call/host/vtable site
+    /// in this function (or its transitive `call_direct`/`call_hot` callees) can return a managed ref,
+    /// so `ActiveRegFrame` push may be soundly elided under `code_version_epoch == 1 and total_hot_patches == 0`.
+    can_elide_active_frame: bool = false,
+    /// Entry-time tag template: static-scalar slots hold their deterministic `ValTag`, dynamic slots hold `.@"undefined"`.
+    entry_tags: []const bc.ValTag = &.{},
+    /// Packed little-endian `u64` view of `entry_tags` (`ceil(len / 8)` words, zero-padded) for 1-4 store frame init.
+    entry_tags_u64: []const u64 = &.{},
+    /// Bitset of registers statically proven single-tag scalar and never read before write.
+    is_static_scalar: RefBitSet = RefBitSet.empty,
+    call_window_overlap_regs: RefBitSet = RefBitSet.empty,
+    /// Bitset of registers that may be read before being written along any reachable path from PC 0.
+    uninit_scalar_mask: RefBitSet = RefBitSet.empty,
+    /// True iff `uninit_scalar_mask` has at least one bit set.
+    has_uninit_scalars: bool = false,
+    /// True iff `uninit_scalar_mask` has at least one bit set at `r >= param_count`.
+    has_uninit_nonparam_scalars: bool = false,
+    /// Declared parameter count for O(1) non-param uninit entry check.
+    param_count: u16 = 0,
+    /// Number of bits set in `is_static_scalar`.
+    static_scalar_count: u16 = 0,
+    /// Number of `call_vtable` call sites in `fused_stream` (dense per-site IC table length).
+    vtable_ic_count: u32 = 0,
+    /// Number of monomorphic array/span access sites in `fused_stream`.
+    array_ic_count: u32 = 0,
+    /// True iff `fused_stream`, `inst8_stream`, and `fused_blocks` carry +1 trailing sentinel element.
+    has_sentinel: bool = false,
+    /// True iff all registers in this function fit in `0..254` and `inst8_stream` is active.
+    has_inst8: bool = false,
+    /// Exact memory & fusion counters for this function.
+    stats: PredecodeMemoryStats = .{},
+
+    pub inline fn origPcAt(self: *const PredecodedFunction, use_fused: bool, pc: usize, sub_offset: usize) u32 {
+        const base: u32 = if (use_fused) self.cold.origPcAt(pc) else @intCast(pc);
+        return base + @as(u32, @intCast(sub_offset));
+    }
+
+    pub inline fn spanAt(self: *const PredecodedFunction, use_fused: bool, pc: usize, sub_offset: usize) bc.SourceSpan {
+        if (use_fused) return self.cold.spanAtFused(pc, sub_offset);
+        return self.cold.spanAtOrig(pc + sub_offset);
+    }
+
+    pub fn deinit(self: *PredecodedFunction, allocator: std.mem.Allocator) void {
+        if (self.unfused_stream.len > 0) allocator.free(self.unfused_stream);
+        if (self.fused_stream.len > 0) {
+            if (self.has_sentinel) {
+                allocator.free(self.fused_stream.ptr[0 .. self.fused_stream.len + 1]);
+            } else {
+                allocator.free(self.fused_stream);
+            }
+        }
+        if (self.inst8_stream.len > 0) {
+            if (self.has_sentinel) {
+                allocator.free(self.inst8_stream.ptr[0 .. self.inst8_stream.len + 1]);
+            } else {
+                allocator.free(self.inst8_stream);
+            }
+        }
+        if (self.array_ics.len > 0) allocator.free(self.array_ics);
+        if (self.fused_blocks.len > 0) {
+            if (self.has_sentinel) {
+                allocator.free(self.fused_blocks.ptr[0 .. self.fused_blocks.len + 1]);
+            } else {
+                allocator.free(self.fused_blocks);
+            }
+        }
+        if (self.fused_handlers.len > 0) allocator.free(self.fused_handlers);
+        if (self.cold.fused_meta.len > 0) allocator.free(self.cold.fused_meta);
+        if (self.entry_tags.len > 0) allocator.free(self.entry_tags);
+        if (self.entry_tags_u64.len > 0) allocator.free(self.entry_tags_u64);
+        self.* = .{};
+    }
+};
+
+/// Compute exact physical instruction count executed within `[blk_start .. cur_pc)` plus `trap_cost`.
+/// Called ONLY on cold trap/abort paths so the hot loop performs zero per-op `phys_ops` accounting.
+pub fn prefixPhysCost(ops: []const PredecodedInst, blk_start: usize, cur_pc: usize, trap_cost: u64) u64 {
+    var total: u64 = 0;
+    var k = blk_start;
+    while (k < cur_pc) : (k += 1) {
+        total += ops[k].phys_cost;
+    }
+    return total + trap_cost;
+}
+
+/// True iff `op_e` can write a managed `GcObject*` into `ins.dst` (excluding `call_direct`/`call_hot`/
+/// `call_host`, which stay pure-scalar for scalar callees and dynamically promote if a ref is returned).
+pub fn opMayWriteManagedRefStatic(op_e: bc.Op) bool {
+    return switch (op_e) {
+        .make_closure,
+        .global_get,
+        .new_obj,
+        .new_obj_dyn,
+        .clone_obj,
+        .field_get,
+        .array_new,
+        .array_get,
+        .array_pop,
+        .span_new,
+        .span_mut_new,
+        .catch_take,
+        .const_str,
+        .str_concat,
+        .str_slice,
+        .str_view,
+        .str_to_string,
+        .str_to_case,
+        .typeof_op,
+        .add_dyn,
+        .env_new,
+        .env_get,
+        .map_new,
+        .map_get,
+        .set_new,
+        .collection_entries,
+        .call_vtable,
+        .call_indirect,
+        .call_method,
+        => true,
+        else => false,
+    };
+}
+
+pub fn markOpManagedRefReads(ins: bc.DecodedOp, mask: *RefBitSet) void {
+    const op_e: bc.Op = @enumFromInt(ins.op);
+    switch (op_e) {
+        .clone_obj,
+        .field_get,
+        .field_set,
+        .call_vtable,
+        .call_indirect,
+        .array_len,
+        .array_get,
+        .array_set,
+        .array_push,
+        .array_pop,
+        .array_resize,
+        .span_new,
+        .span_mut_new,
+        .span_set,
+        .span_release,
+        .get_type_id,
+        .mark_uninit,
+        .mark_init,
+        .check_init,
+        .str_len,
+        .str_slice,
+        .str_char_code_at,
+        .str_view,
+        .str_view_len,
+        .str_view_byte_at,
+        .str_to_case,
+        .env_get,
+        .env_set,
+        .map_get,
+        .map_set,
+        .map_has,
+        .map_delete,
+        .map_size,
+        .set_add,
+        .set_has,
+        .set_delete,
+        .set_size,
+        .collection_entries,
+        .instanceof_op,
+        .guard_shape,
+        .macro_field_ic,
+        .macro_array_span,
+        => if (ins.a < bc.MAX_REGS) mask.set(ins.a),
+        .guard_fn_id => {
+            if (ins.a < bc.MAX_REGS) {
+                if (ins.b == @intFromEnum(bc.GuardFnMode.closure_fn_id) or
+                    ins.b == @intFromEnum(bc.GuardFnMode.vtable_type_id))
+                {
+                    mask.set(ins.a);
+                } else if (ins.b == @intFromEnum(bc.GuardFnMode.val_tag) and ins.imm32 >= 0 and ins.imm32 <= 23) {
+                    const vt: bc.ValTag = @enumFromInt(@as(u8, @intCast(ins.imm32)));
+                    if (vt.isManagedRef()) mask.set(ins.a);
+                }
+            }
+        },
+        .str_concat => {
+            if (ins.a < bc.MAX_REGS) mask.set(ins.a);
+            if (ins.b < bc.MAX_REGS) mask.set(ins.b);
+        },
+        .make_closure => if (ins.a != 0xFFFF and ins.a < bc.MAX_REGS) mask.set(ins.a),
+        .env_new => if (ins.b != 0xFFFF and ins.b < bc.MAX_REGS) mask.set(ins.b),
+        else => {},
+    }
+}
+
+/// Propagate `mask` forward across `.mov` and `.assert_non_null` instructions until fixed point.
+pub fn propagateRefClosure(unfused: []const bc.DecodedOp, mask: *RefBitSet) void {
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (unfused) |ins| {
+            if (ins.op == @intFromEnum(bc.Op.mov) or ins.op == @intFromEnum(bc.Op.assert_non_null)) {
+                if (ins.a < bc.MAX_REGS and ins.dst < bc.MAX_REGS and mask.isSet(ins.a) and !mask.isSet(ins.dst)) {
+                    mask.set(ins.dst);
+                    changed = true;
+                }
+            }
+        }
+    }
+}
+
+pub const MayHoldRefAnalysis = struct {
+    mask: RefBitSet,
+    max_ref_reg: u16,
+    is_pure_scalar_frame: bool,
+};
+
+/// Compute `may_hold_ref` bitset combining bytecode `ref_reg_mask` metadata and static opcode analysis.
+pub fn analyzeMayHoldRef(unfused: []const bc.DecodedOp, ref_reg_mask: u64) MayHoldRefAnalysis {
+    var mask = RefBitSet.empty;
+    var m = ref_reg_mask;
+    while (m != 0) {
+        const bit: usize = @ctz(m);
+        m &= m - 1;
+        if (bit < bc.MAX_REGS) mask.set(bit);
+    }
+    for (unfused) |ins| {
+        const op_e: bc.Op = @enumFromInt(ins.op);
+        if (opMayWriteManagedRefStatic(op_e) and ins.dst < bc.MAX_REGS) {
+            mask.set(ins.dst);
+        }
+        markOpManagedRefReads(ins, &mask);
+    }
+    propagateRefClosure(unfused, &mask);
+
+    var max_r: u16 = 0;
+    const count = mask.count();
+    if (count > 0) {
+        const word_bits: usize = @bitSizeOf(RefBitSet.MaskInt);
+        var wi: usize = mask.masks.len;
+        while (wi > 0) {
+            wi -= 1;
+            const w = mask.masks[wi];
+            if (w != 0) {
+                const top_bit: usize = (word_bits - 1) - @clz(w);
+                max_r = @intCast(wi * word_bits + top_bit);
+                break;
+            }
+        }
+    }
+    return .{
+        .mask = mask,
+        .max_ref_reg = max_r,
+        .is_pure_scalar_frame = (count == 0),
+    };
+}
+
+inline fn isTraceTerminator(op_e: bc.Op) bool {
+    return switch (op_e) {
+        .br, .cond_br, .ret, .throw_exc, .unreachable_trap, .call_direct, .call_method, .call_hot, .call_vtable, .call_indirect, .call_host, .host_call, .macro_branch_loop, .super_br_if_eq_imm, .super_br_if_lt_i32, .super_br_if_cmp_i32, .super_fuel_br_if_cmp, .super_for_inc_lt_backedge, .super_for_inc_imm_backedge => true,
+        else => false,
+    };
+}
+
+pub fn buildFusedBlocks(
+    allocator: std.mem.Allocator,
+    fused_stream: []const PredecodedInst,
+    fused_handlers: []const bc.ExceptionHandler,
+) bc.VerifyError![]const BlockMeta {
+    const n = fused_stream.len;
+    if (n == 0) return &.{};
+
+    const blocks = allocator.alloc(BlockMeta, n + 1) catch return error.OutOfMemory;
+    blocks[n] = .{ .phys_cost = 0, .end_pc = @intCast(n) };
+
+    var cur_cost: u32 = 0;
+    var cur_end: u16 = @intCast(n);
+    var i: usize = n;
+    while (i > 0) {
+        i -= 1;
+        const ins = fused_stream[i];
+        const op_e: bc.Op = @enumFromInt(ins.op);
+        if (isTraceTerminator(op_e)) {
+            cur_cost = ins.phys_cost;
+            cur_end = @intCast(i + 1);
+        } else {
+            cur_cost += ins.phys_cost;
+        }
+        blocks[i] = .{
+            .phys_cost = @intCast(cur_cost),
+            .end_pc = cur_end & 0x7FFF,
+        };
+    }
+
+    // Tag branch targets and handler PCs in bit 15 of `end_pc` for O(1) fallthrough sync.
+    blocks[0].end_pc |= 0x8000;
+    for (fused_handlers) |h| {
+        if (h.handler_pc < n) blocks[h.handler_pc].end_pc |= 0x8000;
+    }
+    for (fused_stream) |ins| {
+        const op_e: bc.Op = @enumFromInt(ins.op);
+        switch (op_e) {
+            .br, .cond_br, .super_br_if_eq_imm, .super_br_if_lt_i32, .super_br_if_cmp_i32, .super_fuel_br_if_cmp => {
+                if (ins.imm32 >= 0 and @as(usize, @intCast(ins.imm32)) < n) blocks[@intCast(ins.imm32)].end_pc |= 0x8000;
+            },
+            .super_for_inc_lt_backedge, .super_for_inc_imm_backedge => {
+                const body_pc: usize = @intCast(@as(u32, @bitCast(ins.imm32)) & 0x3FFF);
+                const exit_pc: usize = @intCast((ins.extra >> 16) & 0x3FFF);
+                if (body_pc < n) blocks[body_pc].end_pc |= 0x8000;
+                if (exit_pc < n) blocks[exit_pc].end_pc |= 0x8000;
+            },
+            .macro_branch_loop => {
+                if (ins.dst < n) blocks[ins.dst].end_pc |= 0x8000;
+            },
+            .guard_fn_id, .guard_shape => {
+                if (ins.dst < n) blocks[ins.dst].end_pc |= 0x8000;
+            },
+            else => {},
+        }
+    }
+
+    return blocks[0..n];
+}
+
+fn canBuildInst8Stream(
+    unfused_decoded: []const bc.DecodedOp,
+    fused_stream: []const PredecodedInst,
+    param_count: u16,
+    entry_tags_len: usize,
+) bool {
+    _ = unfused_decoded;
+    // When `entry_tags_len <= 255` (`reg_count <= 255`), every valid register index is in `0..254`
+    // (`< NO_REG8 = 0xFF`). Only check non-register `u8` fields read directly from `Inst8` (`ip[0]`)
+    // in `execHotLeafArm` (all sidecar/cold ops read full 16-bit `s16` fields).
+    if (param_count >= 255 or entry_tags_len > 255) return false;
+    for (fused_stream) |ins| {
+        switch (ins.op) {
+            @intFromEnum(bc.Op.field_get),
+            @intFromEnum(bc.Op.field_set),
+            @intFromEnum(bc.Op.guard_shape),
+            @intFromEnum(bc.Op.guard_fn_id),
+            @intFromEnum(bc.Op.call_direct),
+            @intFromEnum(bc.Op.call_method),
+            @intFromEnum(bc.Op.call_vtable),
+            @intFromEnum(bc.Op.call_hot),
+            => if (ins.b >= 255) return false,
+            else => {},
+        }
+    }
+    return true;
+}
+
+pub fn buildPredecodedFunction(
+    allocator: std.mem.Allocator,
+    unfused_decoded: []const bc.DecodedOp,
+    cold_spans: []const bc.SourceSpan,
+    handlers: []const bc.ExceptionHandler,
+    is_target: []const bool,
+) bc.VerifyError!PredecodedFunction {
+    return buildPredecodedFunctionWithMask(allocator, unfused_decoded, cold_spans, handlers, is_target, 0);
+}
+
+pub fn buildPredecodedFunctionWithMask(
+    allocator: std.mem.Allocator,
+    unfused_decoded: []const bc.DecodedOp,
+    cold_spans: []const bc.SourceSpan,
+    handlers: []const bc.ExceptionHandler,
+    is_target: []const bool,
+    ref_reg_mask: u64,
+) bc.VerifyError!PredecodedFunction {
+    return buildPredecodedFunctionFull(allocator, unfused_decoded, cold_spans, handlers, is_target, ref_reg_mask, 0, &.{});
+}
+
+pub fn buildPredecodedFunctionFull(
+    allocator: std.mem.Allocator,
+    unfused_decoded: []const bc.DecodedOp,
+    cold_spans: []const bc.SourceSpan,
+    handlers: []const bc.ExceptionHandler,
+    is_target: []const bool,
+    ref_reg_mask: u64,
+    param_count: u16,
+    type_table: []const bc.TypeEntry,
+) bc.VerifyError!PredecodedFunction {
+    return buildPredecodedFunctionWithCompact(allocator, unfused_decoded, cold_spans, handlers, is_target, ref_reg_mask, param_count, type_table, &.{}, &.{}, &.{});
+}
+
+fn inferLocalArrayKinds(unfused: []const bc.DecodedOp, param_count: u16) [bc.MAX_REGS]u8 {
+    // 0xFF = unknown/conflict; otherwise packed array kind (3=bool, 6=i32, 11=f64, 12=packed_ref)
+    var kind: [bc.MAX_REGS]u8 = [_]u8{0} ** bc.MAX_REGS;
+    const p_lim = @min(@as(usize, param_count), bc.MAX_REGS);
+    for (0..p_lim) |p| kind[p] = 0xFF;
+
+    for (unfused) |ins| {
+        const op_e: bc.Op = @enumFromInt(ins.op);
+        switch (op_e) {
+            .array_new => {
+                if (ins.dst >= bc.MAX_REGS) continue;
+                const k: u8 = if (ins.imm32 == 3 or ins.imm32 == 6 or ins.imm32 == 11 or ins.imm32 == 12) @intCast(ins.imm32) else 0xFF;
+                if (kind[ins.dst] == 0) kind[ins.dst] = k else if (kind[ins.dst] != k) kind[ins.dst] = 0xFF;
+            },
+            .mov, .assert_non_null => {},
+            .nop, .fuel, .br, .cond_br, .ret, .global_set, .field_set, .array_set, .span_release, .throw_exc, .gc_safepoint, .array_resize, .mark_uninit, .mark_init, .check_init, .unreachable_trap, .env_set, .map_set, .set_add, .span_set, .ecs_col_set, .console_log, .scratch_rewind, .scratch_span_set, .byte_view_release, .guard_fn_id, .guard_shape => {},
+            else => if (ins.dst < bc.MAX_REGS) {
+                kind[ins.dst] = 0xFF;
+            },
+        }
+    }
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (unfused) |ins| {
+            const op_e: bc.Op = @enumFromInt(ins.op);
+            if (op_e == .mov or op_e == .assert_non_null) {
+                if (ins.dst >= bc.MAX_REGS or ins.a >= bc.MAX_REGS) continue;
+                const src = kind[ins.a];
+                if (src == 0) continue;
+                if (kind[ins.dst] == 0) {
+                    kind[ins.dst] = src;
+                    changed = true;
+                } else if (kind[ins.dst] != src and kind[ins.dst] != 0xFF) {
+                    kind[ins.dst] = 0xFF;
+                    changed = true;
+                }
+            }
+        }
+    }
+    return kind;
+}
+
+pub fn buildPredecodedFunctionWithCompact(
+    allocator: std.mem.Allocator,
+    unfused_decoded: []const bc.DecodedOp,
+    cold_spans: []const bc.SourceSpan,
+    handlers: []const bc.ExceptionHandler,
+    is_target: []const bool,
+    ref_reg_mask: u64,
+    param_count: u16,
+    type_table: []const bc.TypeEntry,
+    compact_descs: []const VmCompactClassDesc,
+    compact_idx_by_tid: []const u32,
+    fn_site_tids: []const u16,
+) bc.VerifyError!PredecodedFunction {
+    const n = unfused_decoded.len;
+    const unfused_buf = allocator.alignedAlloc(PredecodedInst, .@"16", n) catch return error.OutOfMemory;
+    errdefer allocator.free(unfused_buf);
+
+    for (unfused_decoded, 0..) |d, i| {
+        unfused_buf[i] = .{
+            .op = d.op,
+            .phys_cost = 1,
+            .dst = d.dst,
+            .a = d.a,
+            .b = d.b,
+            .imm32 = d.imm32,
+            .extra = 0,
+        };
+    }
+
+    const fused_res = try super_mod.fuseFunctionStream(
+        allocator,
+        unfused_decoded,
+        handlers,
+        is_target,
+    );
+    errdefer {
+        if (fused_res.fused_stream.len > 0) {
+            if (fused_res.has_sentinel) {
+                allocator.free(fused_res.fused_stream.ptr[0 .. fused_res.fused_stream.len + 1]);
+            } else {
+                allocator.free(fused_res.fused_stream);
+            }
+        }
+        if (fused_res.fused_handlers.len > 0) allocator.free(fused_res.fused_handlers);
+        if (fused_res.fused_meta.len > 0) allocator.free(fused_res.fused_meta);
+    }
+
+    const fused_blocks = try buildFusedBlocks(allocator, fused_res.fused_stream, fused_res.fused_handlers);
+    errdefer if (fused_blocks.len > 0) {
+        if (fused_res.has_sentinel) {
+            allocator.free(fused_blocks.ptr[0 .. fused_blocks.len + 1]);
+        } else {
+            allocator.free(fused_blocks);
+        }
+    };
+
+    const ref_info = analyzeMayHoldRef(unfused_decoded, ref_reg_mask);
+    var reg_types = try regtypes.analyzeStaticRegTypesWithParams(allocator, unfused_decoded, handlers, &ref_info.mask, param_count);
+    errdefer if (reg_types.entry_tags.len > 0) allocator.free(reg_types.entry_tags);
+
+    try regtypes.specializeFusedStream(
+        allocator,
+        fused_res.fused_stream,
+        fused_res.fused_meta,
+        unfused_decoded,
+        handlers,
+        &ref_info.mask,
+        type_table,
+        &reg_types,
+    );
+
+    var call_ready_ref_mask = ref_info.mask;
+    const p_lim_cr = @min(@as(usize, param_count), reg_types.entry_tags.len);
+    for (0..p_lim_cr) |pr| {
+        if (pr < bc.MAX_REGS and !reg_types.is_static_scalar.isSet(pr)) {
+            call_ready_ref_mask.set(pr);
+        }
+    }
+    for (unfused_decoded) |u_ins| {
+        const u_op: bc.Op = @enumFromInt(u_ins.op);
+        if (u_op == .call_direct or u_op == .call_hot or u_op == .call_host or u_op == .host_call) {
+            if (u_ins.dst < bc.MAX_REGS and !reg_types.is_static_scalar.isSet(u_ins.dst)) {
+                call_ready_ref_mask.set(u_ins.dst);
+            }
+        }
+    }
+    propagateRefClosure(unfused_decoded, &call_ready_ref_mask);
+
+    const et_u64_words = (reg_types.entry_tags.len + 7) / 8;
+    const entry_tags_u64: []u64 = if (et_u64_words > 0)
+        (allocator.alloc(u64, et_u64_words) catch return error.OutOfMemory)
+    else
+        &.{};
+    errdefer if (entry_tags_u64.len > 0) allocator.free(entry_tags_u64);
+    if (et_u64_words > 0) {
+        @memset(entry_tags_u64, 0);
+        const dst_b = std.mem.sliceAsBytes(entry_tags_u64);
+        const src_b = std.mem.sliceAsBytes(reg_types.entry_tags);
+        @memcpy(dst_b[0..src_b.len], src_b);
+    }
+
+    const array_ics: []u8 = if (reg_types.array_ic_count > 0)
+        (allocator.alloc(u8, reg_types.array_ic_count) catch return error.OutOfMemory)
+    else
+        &.{};
+    errdefer if (array_ics.len > 0) allocator.free(array_ics);
+    if (array_ics.len > 0) @memset(array_ics, 0xFF);
+
+    const f_len = fused_res.fused_stream.len;
+    const use_inst8 = f_len > 0 and canBuildInst8Stream(unfused_decoded, fused_res.fused_stream, param_count, reg_types.entry_tags.len);
+    const local_arr_kinds: [bc.MAX_REGS]u8 = if (use_inst8) inferLocalArrayKinds(unfused_decoded, param_count) else [_]u8{0} ** bc.MAX_REGS;
+    var inst8_slice: []align(16) const Inst8 = &.{};
+    if (use_inst8) {
+        const alloc_len = if (fused_res.has_sentinel) f_len + 1 else f_len;
+        const inst8_buf = allocator.alignedAlloc(Inst8, .@"16", alloc_len) catch return error.OutOfMemory;
+        for (fused_res.fused_stream, 0..) |ins, i| {
+            const orig_pc: usize = if (i < fused_res.fused_meta.len) fused_res.fused_meta[i].orig_pc else i;
+            const dst8: u8 = if (ins.dst == 0xFFFF) NO_REG8 else @truncate(ins.dst);
+            const a8: u8 = if (ins.a == 0xFFFF) NO_REG8 else @truncate(ins.a);
+            const b8: u8 = if (ins.b == 0xFFFF) NO_REG8 else @truncate(ins.b);
+            var out_op: u8 = if (regtypes.isWarmPureSidecarOp(ins.op))
+                regtypes.OP_WARM_PURE_SIDECAR
+            else if (regtypes.isInternalInst8Alias(ins.op))
+                regtypes.OP_COLD_SIDECAR
+            else if (regtypes.isHotInst8OpcodeRuntime(ins.op))
+                ins.op
+            else
+                regtypes.OP_COLD_SIDECAR;
+            var out_a: u8 = a8;
+            var out_b: u8 = b8;
+            var out_imm32: i32 = ins.imm32;
+
+            switch (ins.op) {
+                regtypes.OP_SUPER_ADD_I32_IMM_SS => {
+                    if ((ins.extra & (super_mod.SUPER_ARITH_EXTRA_U32_OUT | super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT)) == 0) {
+                        out_op = regtypes.OP_ADD_I32_IMM_SS;
+                    }
+                },
+                regtypes.OP_SUPER_SUB_MUL_I32_IMM_SS => {
+                    if ((ins.extra & (super_mod.SUPER_ARITH_EXTRA_U32_OUT | super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT)) == 0) {
+                        const mode = ins.extra & 3;
+                        if (mode == 0) {
+                            out_op = regtypes.OP_SUB_I32_IMM_SS;
+                            out_b = 0;
+                        } else if (mode == 1) {
+                            out_op = regtypes.OP_SUB_I32_IMM_SS;
+                            out_b = 1;
+                        } else {
+                            out_op = regtypes.OP_MUL_I32_IMM_SS;
+                        }
+                    }
+                },
+                regtypes.OP_SUPER_ARITH2_SS => {
+                    const ak0: super_mod.ArithKind = @enumFromInt(@as(u8, @truncate(ins.extra & 0xF)));
+                    const ak1: super_mod.ArithKind = @enumFromInt(@as(u8, @truncate((ins.extra >> 4) & 0xF)));
+                    const lhs_is_t0 = ((ins.extra >> 8) & 1) != 0;
+                    const both_t0 = ((ins.extra >> 9) & 1) != 0;
+                    const z_reg: u32 = @intCast(ins.imm32);
+                    if (z_reg < 256) {
+                        const packed_z: i32 = @bitCast(z_reg | (if (lhs_is_t0) @as(u32, 0x100) else 0) | (if (both_t0) @as(u32, 0x200) else 0));
+                        if (ak0 == .mul_f64 and ak1 == .add_f64) {
+                            out_op = regtypes.OP_FMUL_FADD_F64_SS;
+                            out_imm32 = packed_z;
+                        } else if (ak0 == .mul_f64 and ak1 == .sub_f64) {
+                            out_op = regtypes.OP_FMUL_FSUB_F64_SS;
+                            out_imm32 = packed_z;
+                        } else if (ak0 == .mul_f32 and (ak1 == .add_f32 or ak1 == .sub_f32)) {
+                            const f32_all = ins.a < reg_types.entry_tags.len and ins.b < reg_types.entry_tags.len and
+                                reg_types.is_static_scalar.isSet(ins.a) and reg_types.entry_tags[ins.a] == .f32 and
+                                reg_types.is_static_scalar.isSet(ins.b) and reg_types.entry_tags[ins.b] == .f32 and
+                                (both_t0 or (z_reg < reg_types.entry_tags.len and reg_types.is_static_scalar.isSet(z_reg) and reg_types.entry_tags[z_reg] == .f32));
+                            if (f32_all) {
+                                out_op = if (ak1 == .add_f32) regtypes.OP_FMUL_FADD_F32_SS else regtypes.OP_FMUL_FSUB_F32_SS;
+                                out_imm32 = packed_z;
+                            }
+                        }
+                    }
+                },
+                @intFromEnum(bc.Op.super_for_inc_lt_backedge) => {
+                    if ((@as(u32, @bitCast(ins.imm32)) & super_mod.STRIDE_REG_BIT) != 0) {
+                        const is_ss = ins.dst < reg_types.entry_tags.len and reg_types.is_static_scalar.isSet(ins.dst) and reg_types.entry_tags[ins.dst] == .i32 and
+                            ins.b < reg_types.entry_tags.len and reg_types.is_static_scalar.isSet(ins.b) and reg_types.entry_tags[ins.b] == .i32 and
+                            ins.a < reg_types.entry_tags.len and reg_types.is_static_scalar.isSet(ins.a) and reg_types.entry_tags[ins.a] == .i32;
+                        if (is_ss) {
+                            const has_fuel = ((ins.extra >> 15) & 1) != 0;
+                            out_op = if (has_fuel) regtypes.OP_FUEL_FOR_INC_STRIDE_LT_I32_SS else regtypes.OP_FOR_INC_STRIDE_LT_I32_SS;
+                            out_imm32 = @intCast(@as(u32, @bitCast(ins.imm32)) & 0x3FFF);
+                        }
+                    }
+                },
+                @intFromEnum(bc.Op.super_br_if_lt_i32) => {
+                    if (ins.dst == 0xFFFF) {
+                        out_op = regtypes.OP_BR_IF_LT_I32_FAST;
+                    }
+                },
+                @intFromEnum(bc.Op.super_br_if_cmp_i32), @intFromEnum(bc.Op.super_fuel_br_if_cmp) => {
+                    if (ins.dst == 0xFFFF) {
+                        const with_fuel = (ins.op == @intFromEnum(bc.Op.super_fuel_br_if_cmp));
+                        const ck: super_mod.CmpKind = @enumFromInt(@as(u8, @truncate(ins.extra & 0xFF)));
+                        const inv = ((ins.extra >> 8) & 1) != 0;
+                        switch (ck) {
+                            .lt_i32 => {
+                                if (!inv) {
+                                    out_op = if (with_fuel) regtypes.OP_FUEL_BR_IF_LT_I32_FAST else regtypes.OP_BR_IF_LT_I32_FAST;
+                                } else {
+                                    out_op = if (with_fuel) regtypes.OP_FUEL_BR_IF_LE_I32_FAST else regtypes.OP_BR_IF_LE_I32_FAST;
+                                    out_a = b8;
+                                    out_b = a8;
+                                }
+                            },
+                            .le_i32 => {
+                                if (!inv) {
+                                    out_op = if (with_fuel) regtypes.OP_FUEL_BR_IF_LE_I32_FAST else regtypes.OP_BR_IF_LE_I32_FAST;
+                                } else {
+                                    out_op = if (with_fuel) regtypes.OP_FUEL_BR_IF_LT_I32_FAST else regtypes.OP_BR_IF_LT_I32_FAST;
+                                    out_a = b8;
+                                    out_b = a8;
+                                }
+                            },
+                            .gt_i32 => {
+                                if (!inv) {
+                                    out_op = if (with_fuel) regtypes.OP_FUEL_BR_IF_LT_I32_FAST else regtypes.OP_BR_IF_LT_I32_FAST;
+                                    out_a = b8;
+                                    out_b = a8;
+                                } else {
+                                    out_op = if (with_fuel) regtypes.OP_FUEL_BR_IF_LE_I32_FAST else regtypes.OP_BR_IF_LE_I32_FAST;
+                                }
+                            },
+                            .ge_i32 => {
+                                if (!inv) {
+                                    out_op = if (with_fuel) regtypes.OP_FUEL_BR_IF_LE_I32_FAST else regtypes.OP_BR_IF_LE_I32_FAST;
+                                    out_a = b8;
+                                    out_b = a8;
+                                } else {
+                                    out_op = if (with_fuel) regtypes.OP_FUEL_BR_IF_LT_I32_FAST else regtypes.OP_BR_IF_LT_I32_FAST;
+                                }
+                            },
+                            .eq_strict, .ne_strict => {
+                                const same_int_tag = ins.a < reg_types.entry_tags.len and ins.b < reg_types.entry_tags.len and
+                                    reg_types.is_static_scalar.isSet(ins.a) and reg_types.is_static_scalar.isSet(ins.b) and
+                                    reg_types.entry_tags[ins.a] == reg_types.entry_tags[ins.b] and
+                                    (reg_types.entry_tags[ins.a] == .i32 or reg_types.entry_tags[ins.a] == .u32 or reg_types.entry_tags[ins.a] == .bool);
+                                if (same_int_tag) {
+                                    const want_ne = (ck == .ne_strict) != inv;
+                                    out_op = if (with_fuel)
+                                        (if (want_ne) regtypes.OP_FUEL_BR_IF_NE_I32_FAST else regtypes.OP_FUEL_BR_IF_EQ_I32_FAST)
+                                    else
+                                        (if (want_ne) regtypes.OP_BR_IF_NE_I32_FAST else regtypes.OP_BR_IF_EQ_I32_FAST);
+                                }
+                            },
+                            .lt_u32 => {
+                                if (!inv) {
+                                    out_op = if (with_fuel) regtypes.OP_FUEL_BR_IF_LT_U32_FAST else regtypes.OP_BR_IF_LT_U32_FAST;
+                                } else {
+                                    out_op = if (with_fuel) regtypes.OP_FUEL_BR_IF_LE_U32_FAST else regtypes.OP_BR_IF_LE_U32_FAST;
+                                    out_a = b8;
+                                    out_b = a8;
+                                }
+                            },
+                            .le_u32 => {
+                                if (!inv) {
+                                    out_op = if (with_fuel) regtypes.OP_FUEL_BR_IF_LE_U32_FAST else regtypes.OP_BR_IF_LE_U32_FAST;
+                                } else {
+                                    out_op = if (with_fuel) regtypes.OP_FUEL_BR_IF_LT_U32_FAST else regtypes.OP_BR_IF_LT_U32_FAST;
+                                    out_a = b8;
+                                    out_b = a8;
+                                }
+                            },
+                            .gt_u32 => {
+                                if (!inv) {
+                                    out_op = if (with_fuel) regtypes.OP_FUEL_BR_IF_LT_U32_FAST else regtypes.OP_BR_IF_LT_U32_FAST;
+                                    out_a = b8;
+                                    out_b = a8;
+                                } else {
+                                    out_op = if (with_fuel) regtypes.OP_FUEL_BR_IF_LE_U32_FAST else regtypes.OP_BR_IF_LE_U32_FAST;
+                                }
+                            },
+                            .ge_u32 => {
+                                if (!inv) {
+                                    out_op = if (with_fuel) regtypes.OP_FUEL_BR_IF_LE_U32_FAST else regtypes.OP_BR_IF_LE_U32_FAST;
+                                    out_a = b8;
+                                    out_b = a8;
+                                } else {
+                                    out_op = if (with_fuel) regtypes.OP_FUEL_BR_IF_LT_U32_FAST else regtypes.OP_BR_IF_LT_U32_FAST;
+                                }
+                            },
+                            .lt_f64, .gt_f64 => {
+                                if ((ins.extra & regtypes.CMP_EXTRA_STATIC_F64) != 0) {
+                                    if (ck == .gt_f64) {
+                                        out_a = b8;
+                                        out_b = a8;
+                                    }
+                                    out_op = if (with_fuel)
+                                        (if (inv) regtypes.OP_FUEL_BR_IF_NLT_F64_SS else regtypes.OP_FUEL_BR_IF_LT_F64_SS)
+                                    else
+                                        (if (inv) regtypes.OP_BR_IF_NLT_F64_SS else regtypes.OP_BR_IF_LT_F64_SS);
+                                }
+                            },
+                            .le_f64, .ge_f64 => {
+                                if ((ins.extra & regtypes.CMP_EXTRA_STATIC_F64) != 0) {
+                                    if (ck == .ge_f64) {
+                                        out_a = b8;
+                                        out_b = a8;
+                                    }
+                                    out_op = if (with_fuel)
+                                        (if (inv) regtypes.OP_FUEL_BR_IF_NLE_F64_SS else regtypes.OP_FUEL_BR_IF_LE_F64_SS)
+                                    else
+                                        (if (inv) regtypes.OP_BR_IF_NLE_F64_SS else regtypes.OP_BR_IF_LE_F64_SS);
+                                }
+                            },
+                            .lt_f32, .gt_f32 => {
+                                const both_f32 = ins.a < reg_types.entry_tags.len and ins.b < reg_types.entry_tags.len and
+                                    reg_types.is_static_scalar.isSet(ins.a) and reg_types.entry_tags[ins.a] == .f32 and
+                                    reg_types.is_static_scalar.isSet(ins.b) and reg_types.entry_tags[ins.b] == .f32;
+                                if (both_f32) {
+                                    if (ck == .gt_f32) {
+                                        out_a = b8;
+                                        out_b = a8;
+                                    }
+                                    out_op = if (with_fuel)
+                                        (if (inv) regtypes.OP_FUEL_BR_IF_NLT_F32_SS else regtypes.OP_FUEL_BR_IF_LT_F32_SS)
+                                    else
+                                        (if (inv) regtypes.OP_BR_IF_NLT_F32_SS else regtypes.OP_BR_IF_LT_F32_SS);
+                                }
+                            },
+                            .le_f32, .ge_f32 => {
+                                const both_f32 = ins.a < reg_types.entry_tags.len and ins.b < reg_types.entry_tags.len and
+                                    reg_types.is_static_scalar.isSet(ins.a) and reg_types.entry_tags[ins.a] == .f32 and
+                                    reg_types.is_static_scalar.isSet(ins.b) and reg_types.entry_tags[ins.b] == .f32;
+                                if (both_f32) {
+                                    if (ck == .ge_f32) {
+                                        out_a = b8;
+                                        out_b = a8;
+                                    }
+                                    out_op = if (with_fuel)
+                                        (if (inv) regtypes.OP_FUEL_BR_IF_NLE_F32_SS else regtypes.OP_FUEL_BR_IF_LE_F32_SS)
+                                    else
+                                        (if (inv) regtypes.OP_BR_IF_NLE_F32_SS else regtypes.OP_BR_IF_LE_F32_SS);
+                                }
+                            },
+                        }
+                    }
+                },
+                @intFromEnum(bc.Op.call_direct),
+                @intFromEnum(bc.Op.call_method),
+                @intFromEnum(bc.Op.call_hot),
+                => {
+                    if (ins.imm32 >= 0 and @as(u32, @intCast(ins.imm32)) <= regtypes.CALL_IMM_TARGET_MASK) {
+                        const imm_u: u32 = @as(u32, @intCast(ins.imm32)) |
+                            (if ((ins.extra & regtypes.CALL_FLAG_OVERLAP_OK) != 0) regtypes.CALL_IMM_OVERLAP_BIT else 0);
+                        out_imm32 = @bitCast(imm_u);
+                    }
+                },
+                @intFromEnum(bc.Op.array_set) => {
+                    if ((ins.extra & super_mod.ARRAY_SET_EXTRA_SWAP) != 0) {
+                        if ((ins.extra & super_mod.ARRAY_SET_EXTRA_SWAP_SCRATCH) != 0) {
+                            out_op = regtypes.OP_ARRAY_SWAP_I32_IC;
+                            out_imm32 = 1;
+                        } else if (ins.a < bc.MAX_REGS and local_arr_kinds[ins.a] == 6) {
+                            out_op = regtypes.OP_ARRAY_SWAP_I32_IC;
+                            out_imm32 = 0;
+                        } else if (ins.a < bc.MAX_REGS and local_arr_kinds[ins.a] == 11) {
+                            out_op = regtypes.OP_ARRAY_SWAP_I32_IC;
+                            out_imm32 = 2;
+                        } else {
+                            out_op = regtypes.OP_ARRAY_SWAP_I32_IC;
+                            out_imm32 = 3;
+                        }
+                    }
+                },
+                @intFromEnum(bc.Op.super_br_if_eq_imm) => {
+                    if ((ins.extra & 1) != 0) {
+                        out_op = if ((ins.extra & 2) != 0) regtypes.OP_BR_IF_NOT_NULL_FAST else regtypes.OP_BR_IF_NULL_FAST;
+                        out_a = a8;
+                        out_imm32 = ins.imm32;
+                    }
+                },
+                regtypes.OP_ARRAY_GET_IC => {
+                    if (ins.b < reg_types.entry_tags.len and reg_types.is_static_scalar.isSet(ins.b) and
+                        (reg_types.entry_tags[ins.b] == .i32 or reg_types.entry_tags[ins.b] == .u32) and
+                        ins.a < bc.MAX_REGS)
+                    {
+                        const ak = local_arr_kinds[ins.a];
+                        const dst_ss = ins.dst < reg_types.entry_tags.len and reg_types.is_static_scalar.isSet(ins.dst);
+                        if (ak == 6) {
+                            out_op = regtypes.OP_ARRAY_GET_I32_IC_SS;
+                            out_imm32 = if (dst_ss and reg_types.entry_tags[ins.dst] == .i32) 1 else 0;
+                        } else if (ak == 11) {
+                            out_op = regtypes.OP_ARRAY_GET_F64_IC_SS;
+                            out_imm32 = if (dst_ss and reg_types.entry_tags[ins.dst] == .f64) 1 else 0;
+                        } else if (ak == 3) {
+                            out_op = regtypes.OP_ARRAY_GET_BOOL_IC_SS;
+                            out_imm32 = if (dst_ss and reg_types.entry_tags[ins.dst] == .bool) 1 else 0;
+                        } else if (ak == 12 and ins.dst < bc.MAX_REGS and ref_info.mask.isSet(ins.dst)) {
+                            out_op = regtypes.OP_ARRAY_GET_PACKED_REF_IC;
+                        }
+                    }
+                },
+                regtypes.OP_ARRAY_SET_IC => {
+                    if (ins.b < reg_types.entry_tags.len and reg_types.is_static_scalar.isSet(ins.b) and
+                        (reg_types.entry_tags[ins.b] == .i32 or reg_types.entry_tags[ins.b] == .u32) and
+                        ins.a < bc.MAX_REGS and
+                        ins.dst < reg_types.entry_tags.len and reg_types.is_static_scalar.isSet(ins.dst))
+                    {
+                        const ak = local_arr_kinds[ins.a];
+                        const vt = reg_types.entry_tags[ins.dst];
+                        if (ak == 6 and vt == .i32) {
+                            out_op = regtypes.OP_ARRAY_SET_I32_IC_SS;
+                        } else if (ak == 11 and vt == .f64) {
+                            out_op = regtypes.OP_ARRAY_SET_F64_IC_SS;
+                        } else if (ak == 3 and vt == .bool) {
+                            out_op = regtypes.OP_ARRAY_SET_BOOL_IC_SS;
+                        }
+                    }
+                },
+                @intFromEnum(bc.Op.scratch_span_get) => {
+                    if ((ins.extra & super_mod.SCRATCH_GET_EXTRA_CONST_IDX) == 0 and
+                        (ins.extra & regtypes.SCRATCH_GET_EXTRA_STATIC_DST) != 0 and
+                        ins.b < reg_types.entry_tags.len)
+                    {
+                        out_op = regtypes.OP_SCRATCH_GET_SS;
+                        out_imm32 = if (reg_types.is_static_scalar.isSet(ins.b) and reg_types.entry_tags[ins.b] == .u32)
+                            regtypes.SCRATCH_GET_SS_STATIC_U32_IDX
+                        else if (reg_types.is_static_scalar.isSet(ins.b) and reg_types.entry_tags[ins.b] == .i32)
+                            regtypes.SCRATCH_GET_SS_STATIC_I32_IDX
+                        else
+                            0;
+                    }
+                },
+                @intFromEnum(bc.Op.scratch_span_set) => {
+                    if (ins.extra == 0 and
+                        ins.b < reg_types.entry_tags.len and reg_types.is_static_scalar.isSet(ins.b) and
+                        (reg_types.entry_tags[ins.b] == .i32 or reg_types.entry_tags[ins.b] == .u32) and
+                        ins.dst < reg_types.entry_tags.len and reg_types.is_static_scalar.isSet(ins.dst))
+                    {
+                        const vt = reg_types.entry_tags[ins.dst];
+                        if (vt == .i32 or vt == .u32 or vt == .f32 or vt == .f64 or vt == .bool) {
+                            out_op = regtypes.OP_SCRATCH_SET_SS;
+                            out_imm32 = @intFromEnum(vt);
+                        }
+                    }
+                },
+                @intFromEnum(bc.Op.conv_scalar) => {
+                    if (ins.extra == regtypes.CONV_EXTRA_STATIC_I32_TO_U32) {
+                        out_op = regtypes.OP_CONV_I32_TO_U32_SS;
+                    }
+                },
+                @intFromEnum(bc.Op.new_obj) => {
+                    if (ins.imm32 > 0) {
+                        const tid_u: u32 = @intCast(ins.imm32);
+                        if (tid_u < compact_idx_by_tid.len) {
+                            const didx = compact_idx_by_tid[tid_u];
+                            if (didx != NO_COMPACT_DESC and didx < compact_descs.len and compact_descs[didx].eligible) {
+                                out_op = regtypes.OP_NEW_COMPACT8_FAST;
+                                out_imm32 = @intCast(didx);
+                            }
+                        }
+                    }
+                },
+                @intFromEnum(bc.Op.clone_obj) => {
+                    if (orig_pc < fn_site_tids.len) {
+                        const tid16 = fn_site_tids[orig_pc];
+                        if (tid16 != 0 and tid16 < compact_idx_by_tid.len) {
+                            const didx = compact_idx_by_tid[tid16];
+                            if (didx != NO_COMPACT_DESC and didx < compact_descs.len and compact_descs[didx].eligible) {
+                                out_op = regtypes.OP_CLONE_COMPACT8_FAST;
+                                out_imm32 = @intCast(didx);
+                            }
+                        }
+                    }
+                },
+                @intFromEnum(bc.Op.field_get) => {
+                    if (orig_pc < fn_site_tids.len) {
+                        const tid16 = fn_site_tids[orig_pc];
+                        if (tid16 != 0 and tid16 < compact_idx_by_tid.len) {
+                            const didx = compact_idx_by_tid[tid16];
+                            if (didx != NO_COMPACT_DESC and didx < compact_descs.len) {
+                                const desc = &compact_descs[didx];
+                                if (desc.eligible and ins.b < desc.fields.len) {
+                                    const fm = desc.fields[ins.b];
+                                    const dst_is_ss: u32 = if (fm.is_edge == 0 and ins.dst < reg_types.entry_tags.len and reg_types.is_static_scalar.isSet(ins.dst) and reg_types.entry_tags[ins.dst] == fm.static_tag) (1 << 23) else 0;
+                                    out_op = if (fm.is_edge == 0) regtypes.OP_FIELD_GET_COMPACT_SCALAR else regtypes.OP_FIELD_GET_COMPACT_REF;
+                                    out_b = fm.word_offset;
+                                    const packed_u: u32 = @as(u32, desc.type_id16) | (@as(u32, @intFromEnum(fm.static_tag) & 0x7F) << 16) | dst_is_ss | (@as(u32, desc.shape) << 24);
+                                    out_imm32 = @bitCast(packed_u);
+                                }
+                            }
+                        }
+                    }
+                },
+                @intFromEnum(bc.Op.field_set) => {
+                    if (orig_pc < fn_site_tids.len) {
+                        const tid16 = fn_site_tids[orig_pc];
+                        if (tid16 != 0 and tid16 < compact_idx_by_tid.len) {
+                            const didx = compact_idx_by_tid[tid16];
+                            if (didx != NO_COMPACT_DESC and didx < compact_descs.len) {
+                                const desc = &compact_descs[didx];
+                                if (desc.eligible and ins.b < desc.fields.len) {
+                                    const fm = desc.fields[ins.b];
+                                    out_op = if (fm.is_edge == 0) regtypes.OP_FIELD_SET_COMPACT_SCALAR else regtypes.OP_FIELD_SET_COMPACT_REF;
+                                    out_b = fm.word_offset;
+                                    const packed_u: u32 = @as(u32, desc.type_id16) | (@as(u32, @intFromEnum(fm.static_tag) & 0x7F) << 16) | (@as(u32, desc.shape) << 24);
+                                    out_imm32 = @bitCast(packed_u);
+                                }
+                            }
+                        }
+                    }
+                },
+                else => {},
+            }
+
+            inst8_buf[i] = .{
+                .op = out_op,
+                .dst = dst8,
+                .a = out_a,
+                .b = out_b,
+                .imm32 = out_imm32,
+            };
+        }
+        if (fused_res.has_sentinel) {
+            inst8_buf[f_len] = .{
+                .op = @intFromEnum(bc.Op.ret),
+                .dst = 0,
+                .a = NO_REG8,
+                .b = 0,
+                .imm32 = 0,
+            };
+        }
+        inst8_slice = inst8_buf[0..f_len];
+    }
+
+    const hot_unfused_bytes = unfused_buf.len * @sizeOf(PredecodedInst);
+    const hot_fused_bytes = if (use_inst8) f_len * @sizeOf(Inst8) else f_len * @sizeOf(PredecodedInst);
+    const sidecar_bytes = (if (use_inst8) f_len * @sizeOf(PredecodedInst) else 0) + array_ics.len;
+    const cold_side_table_bytes =
+        sidecar_bytes +
+        cold_spans.len * @sizeOf(bc.SourceSpan) +
+        fused_res.fused_meta.len * @sizeOf(ColdInstMeta) +
+        fused_res.fused_handlers.len * @sizeOf(bc.ExceptionHandler) +
+        fused_blocks.len * @sizeOf(BlockMeta);
+
+    const stats = PredecodeMemoryStats{
+        .hot_unfused_bytes = hot_unfused_bytes,
+        .hot_fused_bytes = hot_fused_bytes,
+        .cold_side_table_bytes = cold_side_table_bytes,
+        .total_predecode_bytes = hot_unfused_bytes + hot_fused_bytes + cold_side_table_bytes,
+        .unfused_inst_count = unfused_buf.len,
+        .fused_inst_count = f_len,
+        .superinstructions_fused = fused_res.histogram.total(),
+        .fusion_skipped_by_target = fused_res.skipped_by_target,
+        .fusion_counts = fused_res.histogram,
+    };
+
+    return .{
+        .unfused_stream = unfused_buf,
+        .fused_stream = fused_res.fused_stream,
+        .inst8_stream = inst8_slice,
+        .array_ics = array_ics,
+        .fused_blocks = fused_blocks,
+        .fused_handlers = fused_res.fused_handlers,
+        .cold = .{
+            .spans = cold_spans,
+            .fused_meta = fused_res.fused_meta,
+        },
+        .may_hold_ref = ref_info.mask,
+        .call_ready_ref_mask = call_ready_ref_mask,
+        .max_ref_reg = ref_info.max_ref_reg,
+        .is_pure_scalar_frame = ref_info.is_pure_scalar_frame,
+        .entry_tags = reg_types.entry_tags,
+        .entry_tags_u64 = entry_tags_u64,
+        .is_static_scalar = reg_types.is_static_scalar,
+        .call_window_overlap_regs = reg_types.call_window_overlap_regs,
+        .uninit_scalar_mask = reg_types.uninit_scalar_mask,
+        .has_uninit_scalars = reg_types.has_uninit_scalars,
+        .has_uninit_nonparam_scalars = reg_types.has_uninit_nonparam_scalars,
+        .param_count = param_count,
+        .static_scalar_count = reg_types.static_scalar_count,
+        .vtable_ic_count = reg_types.vtable_ic_count,
+        .array_ic_count = reg_types.array_ic_count,
+        .has_sentinel = fused_res.has_sentinel,
+        .has_inst8 = use_inst8,
+        .stats = stats,
+    };
+}
+
+/// Find the innermost exception handler covering `pc`, if any.
+pub fn findHandlerForPc(handlers: []const bc.ExceptionHandler, pc: usize) ?usize {
+    const pc32: u32 = @intCast(pc);
+    for (handlers) |h| {
+        if (pc32 >= h.try_start and pc32 < h.try_end) return @intCast(h.handler_pc);
+    }
+    return null;
+}
+
+/// True iff executing `op_e` may transfer control to a managed exception handler.
+pub fn opCanThrow(op_e: bc.Op) bool {
+    return switch (op_e) {
+        .throw_exc, .call_direct, .call_indirect, .call_method, .call_hot, .call_vtable, .call_host => true,
+        else => false,
+    };
+}
+
+/// Exact exhaustive register-read predicate over every `Op` for sound CFG liveness analysis.
+pub fn opReadsReg(ins: bc.DecodedOp, reg: u16) bool {
+    const op_e: bc.Op = @enumFromInt(ins.op);
+    return switch (op_e) {
+        .nop,
+        .fuel,
+        .br,
+        .gc_safepoint,
+        .unreachable_trap,
+        .const_i32,
+        .const_bool,
+        .const_undef,
+        .const_null,
+        .const_f64,
+        .const_str,
+        .const_i64,
+        .const_u32,
+        .const_u64,
+        .const_f32,
+        .global_get,
+        .new_obj,
+        .catch_take,
+        .map_new,
+        .set_new,
+        .scratch_mark,
+        => false,
+
+        .ret => ins.a != 0xFFFF and ins.a == reg,
+        .make_closure => ins.a != 0xFFFF and ins.a == reg,
+        .env_new => ins.b != 0xFFFF and ins.b == reg,
+        .new_obj_dyn => ins.imm32 >= 0 and @as(u32, @intCast(ins.imm32)) == reg,
+
+        .mov,
+        .neg_i32,
+        .bit_not,
+        .neg_f64,
+        .neg_f32,
+        .neg_dyn,
+        .bool_not,
+        .narrow_i32,
+        .assert_non_null,
+        .clone_obj,
+        .field_get,
+        .array_len,
+        .get_type_id,
+        .str_len,
+        .f32_round,
+        .int_wrap,
+        .env_get,
+        .map_size,
+        .set_size,
+        .array_pop,
+        .math_unary,
+        .conv_scalar,
+        .str_view,
+        .str_to_string,
+        .str_to_case,
+        .str_view_len,
+        .collection_entries,
+        .f16_round,
+        .typeof_op,
+        .instanceof_op,
+        .cond_br,
+        .global_set,
+        .span_release,
+        .throw_exc,
+        .mark_uninit,
+        .mark_init,
+        .check_init,
+        .console_log,
+        .scratch_rewind,
+        .scratch_alloc_span,
+        .scratch_alloc_read_span,
+        .scratch_span_len,
+        .vec_field_get,
+        .byte_view_new,
+        .byte_view_release,
+        => ins.a == reg,
+
+        .byte_op => ins.a == reg or (ins.b != 0xFFFF and ins.b == reg),
+
+        .field_set, .env_set => ins.a == reg or ins.dst == reg,
+
+        .array_set,
+        .span_set,
+        .map_set,
+        .ecs_col_set,
+        .scratch_span_set,
+        => ins.a == reg or ins.b == reg or ins.dst == reg,
+
+        .array_resize => ins.a == reg or ins.b == reg or (ins.dst != 0xFFFF and ins.dst == reg),
+
+        .span_new, .span_mut_new, .str_slice => ins.a == reg or ins.b == reg or (ins.imm32 >= 0 and @as(u32, @intCast(ins.imm32)) == reg),
+
+        .array_new, .call_direct, .call_method, .call_hot, .call_vtable, .call_host, .vec_op, .scratch_write => reg >= ins.a and @as(u32, reg) < @as(u32, ins.a) + @as(u32, ins.b),
+
+        .call_indirect => reg >= ins.a and @as(u32, reg) < @as(u32, ins.a) + 1 + @as(u32, ins.b),
+
+        .add_i32,
+        .sub_i32,
+        .mul_i32,
+        .div_i32,
+        .rem_i32,
+        .bit_and,
+        .bit_or,
+        .bit_xor,
+        .shl_i32,
+        .shr_i32,
+        .ushr_i32,
+        .lt_i32,
+        .le_i32,
+        .gt_i32,
+        .ge_i32,
+        .add_f64,
+        .sub_f64,
+        .mul_f64,
+        .div_f64,
+        .lt_f64,
+        .le_f64,
+        .gt_f64,
+        .ge_f64,
+        .strict_eq,
+        .array_get,
+        .host_call,
+        .str_concat,
+        .str_char_code_at,
+        .str_view_byte_at,
+        .add_dyn,
+        .sub_dyn,
+        .mul_dyn,
+        .div_dyn,
+        .rem_dyn,
+        .lt_dyn,
+        .le_dyn,
+        .gt_dyn,
+        .ge_dyn,
+        .add_i64,
+        .sub_i64,
+        .mul_i64,
+        .div_i64,
+        .rem_i64,
+        .lt_i64,
+        .le_i64,
+        .gt_i64,
+        .ge_i64,
+        .div_u32,
+        .rem_u32,
+        .lt_u32,
+        .le_u32,
+        .gt_u32,
+        .ge_u32,
+        .map_get,
+        .map_has,
+        .map_delete,
+        .set_add,
+        .set_has,
+        .set_delete,
+        .array_push,
+        .shl_i64,
+        .shr_i64,
+        .ushr_i64,
+        .div_u64,
+        .rem_u64,
+        .lt_u64,
+        .le_u64,
+        .gt_u64,
+        .ge_u64,
+        .add_f32,
+        .sub_f32,
+        .mul_f32,
+        .div_f32,
+        .rem_f32,
+        .lt_f32,
+        .le_f32,
+        .gt_f32,
+        .ge_f32,
+        .math_binary,
+        .ecs_col_get,
+        .scratch_span_get,
+        => ins.a == reg or ins.b == reg,
+
+        .guard_fn_id, .guard_shape => ins.a == reg,
+        .macro_arith_i32 => blk: {
+            if (ins.a == reg or ins.b == reg) break :blk true;
+            const sub: bc.MacroArithI32 = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            break :blk switch (sub) {
+                .madd_i32, .msub_i32, .shl_add_i32, .clamp_i32 => bc.unpackMacroRegC(ins.imm32) == reg,
+                else => false,
+            };
+        },
+        .macro_arith_f32 => blk: {
+            if (ins.a == reg or ins.b == reg) break :blk true;
+            const sub: bc.MacroArithF32 = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            break :blk switch (sub) {
+                .madd_f32, .msub_f32, .nmadd_f32, .lerp_f32, .clamp_f32, .clamp_lerp_f32 => bc.unpackMacroRegC(ins.imm32) == reg,
+                .step_damp_f32 => bc.unpackMacroRegC(ins.imm32) == reg or bc.unpackMacroRegD(ins.imm32) == reg,
+                .square_add_f32 => false,
+            };
+        },
+        .macro_arith_f64 => blk: {
+            const sub: bc.MacroArithF64 = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            if (sub == .add_imm_i64) break :blk ins.a == reg;
+            if (ins.a == reg or ins.b == reg) break :blk true;
+            break :blk switch (sub) {
+                .madd_f64, .msub_f64, .nmadd_f64, .lerp_f64, .clamp_f64, .madd_i64 => bc.unpackMacroRegC(ins.imm32) == reg,
+                else => false,
+            };
+        },
+        .macro_vec_math => blk: {
+            const sub: bc.MacroVecMath = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            break :blk switch (sub) {
+                .vec2_dot_regs, .vec2_dist_sq_regs => (reg >= ins.a and reg < ins.a + 2) or (reg >= ins.b and reg < ins.b + 2),
+                .vec3_dot_regs, .vec3_dist_sq_regs => (reg >= ins.a and reg < ins.a + 3) or (reg >= ins.b and reg < ins.b + 3),
+                .vec2_madd_regs => (reg >= ins.a and reg < ins.a + 2) or (reg >= ins.b and reg < ins.b + 2) or bc.unpackMacroRegC(ins.imm32) == reg,
+                .vec3_madd_regs => (reg >= ins.a and reg < ins.a + 3) or (reg >= ins.b and reg < ins.b + 3) or bc.unpackMacroRegC(ins.imm32) == reg,
+                .vec2_val_dot => ins.a == reg or ins.b == reg,
+                .vec2_val_madd => ins.a == reg or ins.b == reg or bc.unpackMacroRegC(ins.imm32) == reg,
+            };
+        },
+        .macro_branch_loop => blk: {
+            const sub: bc.MacroBranchLoop = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            break :blk if (sub == .br_if_lt_imm_i32) ins.a == reg else (ins.a == reg or ins.b == reg);
+        },
+        .macro_field_ic => blk: {
+            if (ins.a == reg) break :blk true;
+            const sub: bc.MacroFieldIc = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            break :blk switch (sub) {
+                .field_get_i32_add, .field_get_f32_add, .field_get_f64_add, .field_add_i32_store, .field_add_f32_store, .field_get_mul_add_i32 => ins.b == reg,
+                .field_get2_add_i32 => false,
+                .field_get2_madd_f32 => bc.unpackMacroRegD(ins.imm32) == reg,
+            };
+        },
+        .macro_array_span => blk: {
+            if (ins.a == reg or ins.b == reg) break :blk true;
+            const sub: bc.MacroArraySpan = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            break :blk switch (sub) {
+                .arr_get_add_i32, .arr_get_add_f32, .arr_get_add_f64, .arr_add_store_i32 => bc.unpackMacroRegC(ins.imm32) == reg,
+                .arr_get_madd_f32, .arr_get_madd_i32 => bc.unpackMacroRegC(ins.imm32) == reg or bc.unpackMacroRegD(ins.imm32) == reg,
+                .arr_get_const_add_i32, .arr_get_const_add_f32 => false,
+            };
+        },
+        .macro_soa_ecs => blk: {
+            if (ins.a == reg or ins.b == reg) break :blk true;
+            const sub: bc.MacroSoaEcs = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            break :blk switch (sub) {
+                .soa_load_add_store_f32, .soa_load2_madd_store_f32, .soa_load_mul_store_f32, .soa_load_add_store_i32, .soa_load2_madd_f32 => ins.dst == reg,
+                else => false,
+            };
+        },
+        .ecs_chunk_len => ins.a == reg,
+        .vcol_add_f32,
+        .vcol_sub_f32,
+        .vcol_mul_f32,
+        .vcol_div_f32,
+        .vcol_mul_add_f32,
+        .vcol_scale_add_f32,
+        .vcol_add_i32,
+        .vcol_sub_i32,
+        .vcol_mul_i32,
+        .vcol_div_i32,
+        .vcol_add_f64,
+        => ins.a == reg or (ins.b != 0xFFFF and ins.b == reg),
+
+        else => true,
+    };
+}
+
+/// True iff `ins` unconditionally overwrites `reg` on normal flow without branching/failing before write.
+pub fn opKillsRegOnNormalFlow(ins: bc.DecodedOp, reg: u16) bool {
+    const op_e: bc.Op = @enumFromInt(ins.op);
+    return switch (op_e) {
+        .nop,
+        .fuel,
+        .br,
+        .cond_br,
+        .ret,
+        .global_set,
+        .field_set,
+        .array_set,
+        .span_release,
+        .throw_exc,
+        .gc_safepoint,
+        .array_resize,
+        .mark_uninit,
+        .mark_init,
+        .check_init,
+        .unreachable_trap,
+        .env_set,
+        .map_set,
+        .set_add,
+        .span_set,
+        .ecs_col_set,
+        .console_log,
+        .scratch_rewind,
+        .scratch_span_set,
+        .byte_view_release,
+        .guard_fn_id,
+        .guard_shape,
+        .macro_branch_loop,
+        .vcol_add_f32,
+        .vcol_sub_f32,
+        .vcol_mul_f32,
+        .vcol_div_f32,
+        .vcol_mul_add_f32,
+        .vcol_scale_add_f32,
+        .vcol_add_i32,
+        .vcol_sub_i32,
+        .vcol_mul_i32,
+        .vcol_div_i32,
+        .vcol_add_f64,
+        => false,
+        .byte_op => ins.dst != 0xFFFF and ins.dst == reg,
+        .macro_vec_math => blk: {
+            const sub: bc.MacroVecMath = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            break :blk switch (sub) {
+                .vec2_madd_regs => reg >= ins.dst and reg < ins.dst + 2,
+                .vec3_madd_regs => reg >= ins.dst and reg < ins.dst + 3,
+                else => ins.dst == reg,
+            };
+        },
+        .macro_field_ic => blk: {
+            const sub: bc.MacroFieldIc = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            break :blk switch (sub) {
+                .field_add_i32_store, .field_add_f32_store => ins.dst != 0xFFFF and ins.dst == reg,
+                else => ins.dst == reg,
+            };
+        },
+        .macro_array_span => blk: {
+            const sub: bc.MacroArraySpan = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            break :blk if (sub == .arr_add_store_i32) (ins.dst != 0xFFFF and ins.dst == reg) else (ins.dst == reg);
+        },
+        .macro_soa_ecs => blk: {
+            const sub: bc.MacroSoaEcs = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            break :blk sub == .soa_load2_add_i32 and ins.dst == reg;
+        },
+        else => ins.dst == reg,
+    };
+}
+
+/// Sound CFG forward-reachability proof that `reg` is NEVER read along ANY reachable path
+/// (including exception handler edges) starting at `start_pc` before being redefined.
+pub fn isRegDeadAfter(
+    allocator: std.mem.Allocator,
+    ops: []const bc.DecodedOp,
+    handlers: []const bc.ExceptionHandler,
+    start_pc: usize,
+    reg: u16,
+) bc.VerifyError!bool {
+    if (start_pc >= ops.len) return true;
+    const visited = allocator.alloc(bool, ops.len) catch return error.OutOfMemory;
+    defer allocator.free(visited);
+    @memset(visited, false);
+
+    var work: std.ArrayListUnmanaged(usize) = .empty;
+    defer work.deinit(allocator);
+    visited[start_pc] = true;
+    work.append(allocator, start_pc) catch return error.OutOfMemory;
+
+    while (work.pop()) |u| {
+        const ins = ops[u];
+        const op_e: bc.Op = @enumFromInt(ins.op);
+        if (opReadsReg(ins, reg)) return false;
+
+        if (opCanThrow(op_e)) {
+            if (findHandlerForPc(handlers, u)) |hpc| {
+                if (!visited[hpc]) {
+                    visited[hpc] = true;
+                    work.append(allocator, hpc) catch return error.OutOfMemory;
+                }
+            }
+        }
+        if (opKillsRegOnNormalFlow(ins, reg)) continue;
+
+        switch (op_e) {
+            .br => {
+                const tgt: usize = @intCast(ins.imm32);
+                if (!visited[tgt]) {
+                    visited[tgt] = true;
+                    work.append(allocator, tgt) catch return error.OutOfMemory;
+                }
+            },
+            .cond_br => {
+                const tgt: usize = @intCast(ins.imm32);
+                if (!visited[tgt]) {
+                    visited[tgt] = true;
+                    work.append(allocator, tgt) catch return error.OutOfMemory;
+                }
+                if (u + 1 < ops.len and !visited[u + 1]) {
+                    visited[u + 1] = true;
+                    work.append(allocator, u + 1) catch return error.OutOfMemory;
+                }
+            },
+            .guard_fn_id, .guard_shape, .macro_branch_loop => {
+                const tgt: usize = ins.dst;
+                if (!visited[tgt]) {
+                    visited[tgt] = true;
+                    work.append(allocator, tgt) catch return error.OutOfMemory;
+                }
+                if (u + 1 < ops.len and !visited[u + 1]) {
+                    visited[u + 1] = true;
+                    work.append(allocator, u + 1) catch return error.OutOfMemory;
+                }
+            },
+            .ret, .throw_exc, .unreachable_trap => {},
+            else => {
+                if (u + 1 < ops.len and !visited[u + 1]) {
+                    visited[u + 1] = true;
+                    work.append(allocator, u + 1) catch return error.OutOfMemory;
+                }
+            },
+        }
+    }
+    return true;
+}
+
+/// Classify whether a predecoded fused opcode has a genuine unboxed fast path without dropping
+/// unconditionally to `execSlowStepCold` or untyped `*_dyn` slow-path tags.
+fn classifyVmOptGoalOpcode(op_byte: u8) enum { fast_inline, untyped_dyn, cold_fallback } {
+    const Op = bc.Op;
+    const regtypes_mod = @import("predecode-regtypes.zig");
+    return switch (op_byte) {
+        regtypes_mod.OP_SUPER_FOR_INC_IMM_BACKEDGE_SS,
+        regtypes_mod.OP_SUPER_ARITH2_SS,
+        regtypes_mod.OP_SUPER_FOR_INC1_LT_I32_SS,
+        regtypes_mod.OP_CONST_I32_SS,
+        regtypes_mod.OP_CONST_U32_SS,
+        regtypes_mod.OP_CONST_BOOL_SS,
+        regtypes_mod.OP_CONST_F32_SS,
+        regtypes_mod.OP_CONST_F64_SS,
+        regtypes_mod.OP_MOV_SS,
+        regtypes_mod.OP_ADD_I32_SS,
+        regtypes_mod.OP_SUB_I32_SS,
+        regtypes_mod.OP_MUL_I32_SS,
+        regtypes_mod.OP_NEG_I32_SS,
+        regtypes_mod.OP_LT_I32_SS,
+        regtypes_mod.OP_LE_I32_SS,
+        regtypes_mod.OP_GT_I32_SS,
+        regtypes_mod.OP_GE_I32_SS,
+        regtypes_mod.OP_ADD_F32_SS,
+        regtypes_mod.OP_SUB_F32_SS,
+        regtypes_mod.OP_MUL_F32_SS,
+        regtypes_mod.OP_DIV_F32_SS,
+        regtypes_mod.OP_ADD_F64_SS,
+        regtypes_mod.OP_SUB_F64_SS,
+        regtypes_mod.OP_MUL_F64_SS,
+        regtypes_mod.OP_DIV_F64_SS,
+        regtypes_mod.OP_NEG_F64_SS,
+        regtypes_mod.OP_LT_F64_SS,
+        regtypes_mod.OP_LE_F64_SS,
+        regtypes_mod.OP_GT_F64_SS,
+        regtypes_mod.OP_GE_F64_SS,
+        regtypes_mod.OP_BOOL_NOT_SS,
+        regtypes_mod.OP_BIT_AND_I32_SS,
+        regtypes_mod.OP_BIT_OR_I32_SS,
+        regtypes_mod.OP_BIT_XOR_I32_SS,
+        regtypes_mod.OP_SHL_I32_SS,
+        regtypes_mod.OP_SHR_I32_SS,
+        regtypes_mod.OP_USHR_I32_SS,
+        regtypes_mod.OP_SUPER_ADD_I32_IMM_SS,
+        regtypes_mod.OP_SUPER_SUB_MUL_I32_IMM_SS,
+        regtypes_mod.OP_SUPER_LOCAL_ARITH_MOV_SS,
+        regtypes_mod.OP_SUPER_FOR_INC_LT_BACKEDGE_SS,
+        regtypes_mod.OP_MACRO_ARITH_I32_SS,
+        regtypes_mod.OP_ARRAY_GET_IC,
+        regtypes_mod.OP_ARRAY_SET_IC,
+        regtypes_mod.OP_SUPER_SPAN_GET_CONST_IC,
+        regtypes_mod.OP_SUPER_SPAN_GET_ADD_IC,
+        => .fast_inline,
+        @intFromEnum(Op.add_dyn),
+        @intFromEnum(Op.sub_dyn),
+        @intFromEnum(Op.mul_dyn),
+        @intFromEnum(Op.div_dyn),
+        @intFromEnum(Op.rem_dyn),
+        @intFromEnum(Op.lt_dyn),
+        @intFromEnum(Op.le_dyn),
+        @intFromEnum(Op.gt_dyn),
+        @intFromEnum(Op.ge_dyn),
+        => .untyped_dyn,
+        @intFromEnum(Op.nop),
+        @intFromEnum(Op.fuel),
+        @intFromEnum(Op.const_i32),
+        @intFromEnum(Op.const_u32),
+        @intFromEnum(Op.const_bool),
+        @intFromEnum(Op.const_undef),
+        @intFromEnum(Op.const_null),
+        @intFromEnum(Op.const_f32),
+        @intFromEnum(Op.const_f64),
+        @intFromEnum(Op.mov),
+        @intFromEnum(Op.assert_non_null),
+        @intFromEnum(Op.add_i32),
+        @intFromEnum(Op.sub_i32),
+        @intFromEnum(Op.mul_i32),
+        @intFromEnum(Op.div_i32),
+        @intFromEnum(Op.rem_i32),
+        @intFromEnum(Op.div_u32),
+        @intFromEnum(Op.rem_u32),
+        @intFromEnum(Op.neg_i32),
+        @intFromEnum(Op.lt_i32),
+        @intFromEnum(Op.le_i32),
+        @intFromEnum(Op.gt_i32),
+        @intFromEnum(Op.ge_i32),
+        @intFromEnum(Op.lt_u32),
+        @intFromEnum(Op.le_u32),
+        @intFromEnum(Op.gt_u32),
+        @intFromEnum(Op.ge_u32),
+        @intFromEnum(Op.bit_and),
+        @intFromEnum(Op.bit_or),
+        @intFromEnum(Op.bit_xor),
+        @intFromEnum(Op.bit_not),
+        @intFromEnum(Op.shl_i32),
+        @intFromEnum(Op.shr_i32),
+        @intFromEnum(Op.ushr_i32),
+        @intFromEnum(Op.int_wrap),
+        @intFromEnum(Op.conv_scalar),
+        @intFromEnum(Op.f32_round),
+        @intFromEnum(Op.math_binary),
+        @intFromEnum(Op.math_unary),
+        @intFromEnum(Op.neg_f32),
+        @intFromEnum(Op.add_f32),
+        @intFromEnum(Op.sub_f32),
+        @intFromEnum(Op.mul_f32),
+        @intFromEnum(Op.div_f32),
+        @intFromEnum(Op.lt_f32),
+        @intFromEnum(Op.le_f32),
+        @intFromEnum(Op.gt_f32),
+        @intFromEnum(Op.ge_f32),
+        @intFromEnum(Op.add_f64),
+        @intFromEnum(Op.sub_f64),
+        @intFromEnum(Op.mul_f64),
+        @intFromEnum(Op.div_f64),
+        @intFromEnum(Op.neg_f64),
+        @intFromEnum(Op.lt_f64),
+        @intFromEnum(Op.le_f64),
+        @intFromEnum(Op.gt_f64),
+        @intFromEnum(Op.ge_f64),
+        @intFromEnum(Op.bool_not),
+        @intFromEnum(Op.strict_eq),
+        @intFromEnum(Op.br),
+        @intFromEnum(Op.cond_br),
+        @intFromEnum(Op.ret),
+        @intFromEnum(Op.field_get),
+        @intFromEnum(Op.field_set),
+        @intFromEnum(Op.new_obj),
+        @intFromEnum(Op.array_new),
+        @intFromEnum(Op.mark_uninit),
+        @intFromEnum(Op.mark_init),
+        @intFromEnum(Op.check_init),
+        @intFromEnum(Op.get_type_id),
+        @intFromEnum(Op.instanceof_op),
+        @intFromEnum(Op.array_len),
+        @intFromEnum(Op.array_get),
+        @intFromEnum(Op.array_set),
+        @intFromEnum(Op.array_push),
+        @intFromEnum(Op.array_pop),
+        @intFromEnum(Op.span_set),
+        @intFromEnum(Op.scratch_mark),
+        @intFromEnum(Op.scratch_rewind),
+        @intFromEnum(Op.scratch_alloc_span),
+        @intFromEnum(Op.scratch_span_len),
+        @intFromEnum(Op.scratch_span_get),
+        @intFromEnum(Op.scratch_span_set),
+        @intFromEnum(Op.vec_op),
+        @intFromEnum(Op.vec_field_get),
+        @intFromEnum(Op.byte_op),
+        @intFromEnum(Op.str_len),
+        @intFromEnum(Op.str_concat),
+        @intFromEnum(Op.str_slice),
+        @intFromEnum(Op.str_char_code_at),
+        @intFromEnum(Op.str_view),
+        @intFromEnum(Op.str_view_len),
+        @intFromEnum(Op.str_view_byte_at),
+        @intFromEnum(Op.env_new),
+        @intFromEnum(Op.env_get),
+        @intFromEnum(Op.env_set),
+        @intFromEnum(Op.const_str),
+        @intFromEnum(Op.clone_obj),
+        @intFromEnum(Op.ecs_col_get),
+        @intFromEnum(Op.map_new),
+        @intFromEnum(Op.map_get),
+        @intFromEnum(Op.map_set),
+        @intFromEnum(Op.map_has),
+        @intFromEnum(Op.map_size),
+        @intFromEnum(Op.set_new),
+        @intFromEnum(Op.set_add),
+        @intFromEnum(Op.set_has),
+        @intFromEnum(Op.set_size),
+        @intFromEnum(Op.collection_entries),
+        @intFromEnum(Op.span_new),
+        @intFromEnum(Op.span_mut_new),
+        @intFromEnum(Op.span_release),
+        @intFromEnum(Op.byte_view_new),
+        @intFromEnum(Op.byte_view_release),
+        @intFromEnum(Op.super_span_get_const),
+        @intFromEnum(Op.super_span_get_add),
+        @intFromEnum(Op.super_field_get_ic_arith),
+        @intFromEnum(Op.super_field_inc_ic),
+        @intFromEnum(Op.super_ecs_col_get_arith),
+        @intFromEnum(Op.global_get),
+        @intFromEnum(Op.global_set),
+        @intFromEnum(Op.call_direct),
+        @intFromEnum(Op.call_method),
+        @intFromEnum(Op.call_hot),
+        @intFromEnum(Op.call_vtable),
+        @intFromEnum(Op.call_indirect),
+        @intFromEnum(Op.call_host),
+        @intFromEnum(Op.throw_exc),
+        @intFromEnum(Op.catch_take),
+        @intFromEnum(Op.super_add_i32_imm),
+        @intFromEnum(Op.super_inc_local_i32),
+        @intFromEnum(Op.super_sub_mul_i32_imm),
+        @intFromEnum(Op.super_local_arith_mov),
+        @intFromEnum(Op.super_arith2),
+        @intFromEnum(Op.super_br_if_lt_i32),
+        @intFromEnum(Op.super_br_if_eq_imm),
+        @intFromEnum(Op.super_br_if_cmp_i32),
+        @intFromEnum(Op.super_fuel_br_if_cmp),
+        @intFromEnum(Op.super_for_inc_imm_backedge),
+        @intFromEnum(Op.super_for_inc_lt_backedge),
+        @intFromEnum(Op.guard_fn_id),
+        @intFromEnum(Op.guard_shape),
+        @intFromEnum(Op.macro_arith_i32),
+        @intFromEnum(Op.macro_arith_f32),
+        @intFromEnum(Op.macro_arith_f64),
+        @intFromEnum(Op.macro_vec_math),
+        @intFromEnum(Op.macro_field_ic),
+        @intFromEnum(Op.macro_array_span),
+        @intFromEnum(Op.macro_branch_loop),
+        @intFromEnum(Op.unreachable_trap),
+        @intFromEnum(Op.ecs_chunk_len),
+        @intFromEnum(Op.vcol_add_f32),
+        @intFromEnum(Op.vcol_sub_f32),
+        @intFromEnum(Op.vcol_mul_f32),
+        @intFromEnum(Op.vcol_div_f32),
+        @intFromEnum(Op.vcol_mul_add_f32),
+        @intFromEnum(Op.vcol_scale_add_f32),
+        @intFromEnum(Op.vcol_add_i32),
+        @intFromEnum(Op.vcol_sub_i32),
+        @intFromEnum(Op.vcol_mul_i32),
+        @intFromEnum(Op.vcol_div_i32),
+        @intFromEnum(Op.vcol_add_f64),
+        @intFromEnum(Op.ecs_col_set),
+        => .fast_inline,
+        else => .cold_fallback,
+    };
+}
+
+fn appendOptGoalJsonEscaped(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, s: []const u8) !void {
+    try out.append(allocator, '"');
+    for (s) |ch| {
+        switch (ch) {
+            '"' => try out.appendSlice(allocator, "\\\""),
+            '\\' => try out.appendSlice(allocator, "\\\\"),
+            '\n' => try out.appendSlice(allocator, "\\n"),
+            '\r' => try out.appendSlice(allocator, "\\r"),
+            '\t' => try out.appendSlice(allocator, "\\t"),
+            else => try out.append(allocator, ch),
+        }
+    }
+    try out.append(allocator, '"');
+}
+
+/// Emit `tsfg.opt-goals.v1` structured JSON optimization-obligation diagnostics for a predecoded VM module.
+pub fn emitVmOptGoalsJsonAlloc(allocator: std.mem.Allocator, mod: *const bc.VerifiedModule) ![]u8 {
+    const Op = bc.Op;
+    var total_cold_fallback: usize = 0;
+    var total_poly_regs: usize = 0;
+    var total_dyn_array: usize = 0;
+
+    var fn_entries: std.ArrayListUnmanaged(u8) = .empty;
+    defer fn_entries.deinit(allocator);
+    var emitted_fns: usize = 0;
+
+    for (mod.functions, 0..) |*f, f_idx| {
+        var cold_cnt: usize = 0;
+        var dyn_op_cnt: usize = 0;
+        var arr_op_cnt: usize = 0;
+        var first_cold_name: []const u8 = "";
+
+        for (f.predecoded.fused_stream, 0..) |ins, pc| {
+            switch (classifyVmOptGoalOpcode(ins.op)) {
+                .fast_inline => {},
+                .untyped_dyn => {
+                    cold_cnt += 1;
+                    dyn_op_cnt += 1;
+                    if (first_cold_name.len == 0) {
+                        first_cold_name = @tagName(@as(Op, @enumFromInt(ins.op)));
+                    }
+                },
+                .cold_fallback => {
+                    cold_cnt += 1;
+                    if (first_cold_name.len == 0) {
+                        first_cold_name = std.enums.tagName(Op, @as(Op, @enumFromInt(ins.op))) orelse "unknown_op";
+                    }
+                },
+            }
+            if (ins.op == @intFromEnum(Op.array_get) or ins.op == @intFromEnum(Op.array_set) or
+                ins.op == @intFromEnum(Op.super_span_get_const) or ins.op == @intFromEnum(Op.super_span_get_add))
+            {
+                const is_fused_swap_fast = (ins.op == @intFromEnum(Op.array_set) and
+                    f.predecoded.has_inst8 and
+                    pc < f.predecoded.inst8_stream.len and
+                    f.predecoded.inst8_stream[pc].op == regtypes.OP_ARRAY_SWAP_I32_IC and
+                    (ins.extra & super_mod.ARRAY_SET_EXTRA_SWAP) != 0);
+                if (!is_fused_swap_fast) arr_op_cnt += 1;
+            }
+        }
+
+        var poly_cnt: usize = 0;
+        const reg_lim: usize = f.reg_count;
+        const param_lim: usize = f.param_count;
+        var reg_written_scalar = [_]bool{false} ** bc.MAX_REGS;
+        for (f.unfused_ops) |uins| {
+            const u_op: Op = @enumFromInt(uins.op);
+            switch (u_op) {
+                .const_i32, .const_u32, .const_bool, .const_f32, .const_f64, .const_i64, .const_u64,
+                .add_i32, .sub_i32, .mul_i32, .div_i32, .rem_i32, .neg_i32,
+                .add_f32, .sub_f32, .mul_f32, .div_f32, .neg_f32,
+                .add_f64, .sub_f64, .mul_f64, .div_f64, .neg_f64,
+                .lt_i32, .le_i32, .gt_i32, .ge_i32, .lt_f64, .le_f64, .gt_f64, .ge_f64,
+                .add_dyn, .sub_dyn, .mul_dyn, .div_dyn,
+                => {
+                    if (uins.dst < bc.MAX_REGS) reg_written_scalar[uins.dst] = true;
+                },
+                else => {},
+            }
+        }
+        for (param_lim..@min(reg_lim, bc.MAX_REGS)) |r_usize| {
+            const r: u16 = @intCast(r_usize);
+            if (!reg_written_scalar[r_usize]) continue;
+            if (!f.predecoded.is_static_scalar.isSet(r) and !f.predecoded.call_window_overlap_regs.isSet(r)) {
+                poly_cnt += 1;
+            }
+        }
+
+        if (cold_cnt == 0 and poly_cnt == 0 and arr_op_cnt == 0) continue;
+        total_cold_fallback += cold_cnt;
+        total_poly_regs += poly_cnt;
+        total_dyn_array += arr_op_cnt;
+
+        if (emitted_fns > 0) try fn_entries.append(allocator, ',');
+        emitted_fns += 1;
+
+        var name_buf: [64]u8 = undefined;
+        const fn_name = if (f.name.len > 0) f.name else try std.fmt.bufPrint(&name_buf, "fn#{d}", .{f_idx});
+        try fn_entries.print(allocator, "{{\"fnIdx\":{d},\"name\":", .{f_idx});
+        try appendOptGoalJsonEscaped(&fn_entries, allocator, fn_name);
+        try fn_entries.appendSlice(allocator, ",\"tier\":\"vm\",\"obligations\":[");
+        var ob_emitted: usize = 0;
+        if (cold_cnt > 0) {
+            if (ob_emitted > 0) try fn_entries.append(allocator, ',');
+            ob_emitted += 1;
+            try fn_entries.print(
+                allocator,
+                "{{\"kind\":\"VM_COLD_DISPATCH_FALLBACK\",\"count\":{d},\"detail\":\"{d} slow/dyn ops (first: {s}, untypedDyn={d})\"}}",
+                .{ cold_cnt, cold_cnt, first_cold_name, dyn_op_cnt },
+            );
+        }
+        if (poly_cnt > 0) {
+            if (ob_emitted > 0) try fn_entries.append(allocator, ',');
+            ob_emitted += 1;
+            try fn_entries.print(
+                allocator,
+                "{{\"kind\":\"VM_POLYMORPHIC_REG_WEB\",\"count\":{d},\"detail\":\"{d} non-param scalar-written registers remained dynamic/uninit\"}}",
+                .{ poly_cnt, poly_cnt },
+            );
+        }
+        if (arr_op_cnt > 0) {
+            if (ob_emitted > 0) try fn_entries.append(allocator, ',');
+            ob_emitted += 1;
+            try fn_entries.print(
+                allocator,
+                "{{\"kind\":\"DYNAMIC_ARRAY_KIND_SWITCH\",\"count\":{d},\"detail\":\"{d} runtime GcArray element dispatch ops in fused stream\"}}",
+                .{ arr_op_cnt, arr_op_cnt },
+            );
+        }
+        try fn_entries.appendSlice(allocator, "]}");
+    }
+
+    const total_unmet = total_cold_fallback + total_poly_regs + total_dyn_array;
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.print(
+        allocator,
+        "{{\"schemaVersion\":\"tsfg.opt-goals.v1\",\"tier\":\"vm\",\"summary\":{{\"totalUnmetObligations\":{d},\"byKind\":{{\"VM_COLD_DISPATCH_FALLBACK\":{d},\"VM_POLYMORPHIC_REG_WEB\":{d},\"NESTED_SHADOW_FRAME\":0,\"UNCOALESCED_LOOP_FUEL\":0,\"DYNAMIC_ARRAY_KIND_SWITCH\":{d},\"BOXED_CALL_FALLBACK\":0,\"STRICT_NAN_SANITIZE_IN_LOOP\":0}}}},\"functions\":[",
+        .{ total_unmet, total_cold_fallback, total_poly_regs, total_dyn_array },
+    );
+    try out.appendSlice(allocator, fn_entries.items);
+    try out.appendSlice(allocator, "]}\n");
+    return out.toOwnedSlice(allocator);
+}
+
+/// Sound module-wide fixed-point class-field layout & `ValTag` inference pass for `CompactObj8`
+/// (Pitfall D). Infers per-type field tags, tracks `TidSet` (64-type exact bitmask or single-tid),
+/// container element tags (`array_new`/`array_set`/`array_push`/`map_new`/`map_set`), globals,
+/// inter-procedural calls/returns (`r0 = this` for ctors & vtable methods), escape-gated wildcard
+/// writes, and must-init proof so scalar fields can never be read as `.undefined` before init.
+pub fn inferAndBuildCompactClasses(
+    allocator: std.mem.Allocator,
+    type_table: []const bc.TypeEntry,
+    global_count: u16,
+    functions: []const bc.VerifiedFunction,
+) bc.VerifyError!CompactClassTable {
+    const num_types = type_table.len;
+    if (num_types == 0 or functions.len == 0) return .{};
+
+    var max_tid: u32 = 0;
+    for (type_table) |te| {
+        if (te.numeric_type_id <= 0xFFFF and te.numeric_type_id > max_tid) {
+            max_tid = te.numeric_type_id;
+        }
+    }
+    if (max_tid == 0) return .{};
+
+    const MAX_TRACKED_TYPES_MASK: usize = 64;
+    const use_mask = num_types <= MAX_TRACKED_TYPES_MASK;
+
+    const TidSet = struct {
+        kind: u8 = 0, // 0 = empty, 1 = set (mask or one), 2 = many
+        one: u16 = 0,
+        mask: u64 = 0,
+
+        fn eql(self: @This(), other: @This()) bool {
+            return self.kind == other.kind and self.one == other.one and self.mask == other.mask;
+        }
+        fn join(self: @This(), other: @This(), mask_mode: bool) @This() {
+            if (other.kind == 0) return self;
+            if (self.kind == 0) return other;
+            if (self.kind == 2 or other.kind == 2) return .{ .kind = 2 };
+            if (mask_mode) {
+                return .{ .kind = 1, .mask = self.mask | other.mask };
+            }
+            if (self.one == other.one) return self;
+            return .{ .kind = 2 };
+        }
+        fn single(ti: usize, mask_mode: bool) @This() {
+            return if (mask_mode)
+                .{ .kind = 1, .mask = (@as(u64, 1) << @intCast(ti)) }
+            else
+                .{ .kind = 1, .one = @intCast(ti) };
+        }
+        fn exactOne(self: @This(), mask_mode: bool) ?usize {
+            if (self.kind != 1) return null;
+            if (mask_mode) {
+                if (@popCount(self.mask) != 1) return null;
+                return @ctz(self.mask);
+            }
+            return self.one;
+        }
+    };
+
+    const AbsTag = enum(u8) {
+        bottom = 0,
+        bool = 1,
+        i32 = 2,
+        u32 = 3,
+        i64 = 4,
+        u64 = 5,
+        f32 = 6,
+        f64 = 7,
+        vec2f = 8,
+        ref = 9,
+        closure = 10,
+        array = 11,
+        span = 12,
+        string = 13,
+        map = 14,
+        set = 15,
+        conflict = 16,
+
+        fn isScalar(self: @This()) bool {
+            return switch (self) {
+                .bool, .i32, .u32, .i64, .u64, .f32, .f64, .vec2f => true,
+                else => false,
+            };
+        }
+        fn isManagedRef(self: @This()) bool {
+            return switch (self) {
+                .ref, .closure, .array, .span, .string, .map, .set => true,
+                else => false,
+            };
+        }
+        fn toValTag(self: @This()) bc.ValTag {
+            return switch (self) {
+                .bool => .bool,
+                .i32 => .i32,
+                .u32 => .u32,
+                .i64 => .i64,
+                .u64 => .u64,
+                .f32 => .f32,
+                .f64 => .f64,
+                .vec2f => .vec2f,
+                .ref => .ref,
+                .closure => .closure,
+                .array => .array,
+                .span => .span,
+                .string => .string,
+                .map => .map,
+                .set => .set,
+                else => .@"undefined",
+            };
+        }
+    };
+
+    const NO_SITE: u16 = 0xFFFF;
+    const MANY_SITE: u16 = 0xFFFE;
+    const MAX_SITES: usize = 512;
+
+    const AbsVal = struct {
+        tag: AbsTag = .bottom,
+        has_null: bool = false,
+        has_undef: bool = false,
+        site: u16 = NO_SITE,
+        tid: TidSet = .{},
+
+        fn eql(self: @This(), other: @This()) bool {
+            return self.tag == other.tag and self.has_null == other.has_null and
+                self.has_undef == other.has_undef and self.site == other.site and
+                self.tid.eql(other.tid);
+        }
+        fn joinSite(a: u16, b: u16) u16 {
+            if (a == NO_SITE) return b;
+            if (b == NO_SITE) return a;
+            if (a == b) return a;
+            return MANY_SITE;
+        }
+        fn join(self: @This(), other: @This(), mask_mode: bool) @This() {
+            const next_tag: AbsTag = if (self.tag == .bottom)
+                other.tag
+            else if (other.tag == .bottom)
+                self.tag
+            else if (self.tag == other.tag)
+                self.tag
+            else
+                .conflict;
+            return .{
+                .tag = next_tag,
+                .has_null = self.has_null or other.has_null,
+                .has_undef = self.has_undef or other.has_undef,
+                .site = joinSite(self.site, other.site),
+                .tid = self.tid.join(other.tid, mask_mode),
+            };
+        }
+        fn unknownAll() @This() {
+            return .{ .tag = .conflict, .has_null = true, .has_undef = true, .site = MANY_SITE, .tid = .{ .kind = 2 } };
+        }
+    };
+
+    const packedKindToAbs = struct {
+        fn f(k: i32) AbsTag {
+            return switch (k) {
+                1, 5, 7 => .u32,
+                2, 4, 6 => .i32,
+                3 => .bool,
+                8 => .f32,
+                9 => .i64,
+                10 => .u64,
+                11 => .f64,
+                else => .bottom,
+            };
+        }
+    }.f;
+
+    const tid_to_tidx = allocator.alloc(u32, max_tid + 1) catch return error.OutOfMemory;
+    defer allocator.free(tid_to_tidx);
+    @memset(tid_to_tidx, NO_COMPACT_DESC);
+
+    const disqualified = allocator.alloc(bool, num_types) catch return error.OutOfMemory;
+    defer allocator.free(disqualified);
+    const escaped_to_many = allocator.alloc(bool, num_types) catch return error.OutOfMemory;
+    defer allocator.free(escaped_to_many);
+    const field_offsets = allocator.alloc(usize, num_types + 1) catch return error.OutOfMemory;
+    defer allocator.free(field_offsets);
+
+    var total_field_slots: usize = 0;
+    for (type_table, 0..) |te, ti| {
+        field_offsets[ti] = total_field_slots;
+        const tot = @as(usize, te.scalar_fields) + @as(usize, te.ref_fields);
+        const ok = te.numeric_type_id > 0 and te.numeric_type_id <= 0xFFFF and
+            te.scalar_fields <= 15 and te.ref_fields <= 15 and tot <= 30;
+        disqualified[ti] = !ok;
+        escaped_to_many[ti] = false;
+        if (ok) {
+            if (tid_to_tidx[te.numeric_type_id] == NO_COMPACT_DESC) {
+                tid_to_tidx[te.numeric_type_id] = @intCast(ti);
+            } else {
+                disqualified[ti] = true;
+            }
+            total_field_slots += tot;
+        }
+    }
+    field_offsets[num_types] = total_field_slots;
+
+    const field_abs = allocator.alloc(AbsVal, total_field_slots) catch return error.OutOfMemory;
+    defer allocator.free(field_abs);
+    for (field_abs) |*fa| fa.* = .{};
+
+    const field_maybe_uninit = allocator.alloc(bool, total_field_slots) catch return error.OutOfMemory;
+    defer allocator.free(field_maybe_uninit);
+    @memset(field_maybe_uninit, false);
+
+    var wildcard_writes: [32]AbsVal = [_]AbsVal{.{}} ** 32;
+    var wildcard_overflow = false;
+    var has_unknown_mark_uninit = false;
+    var has_unknown_new_obj_dyn = false;
+
+    const global_abs = allocator.alloc(AbsVal, global_count) catch return error.OutOfMemory;
+    defer allocator.free(global_abs);
+    for (global_abs) |*ga| ga.* = .{};
+
+    const fn_count = functions.len;
+    const fn_reg_base = allocator.alloc(usize, fn_count + 1) catch return error.OutOfMemory;
+    defer allocator.free(fn_reg_base);
+    var total_regs: usize = 0;
+    for (functions, 0..) |f, fi| {
+        fn_reg_base[fi] = total_regs;
+        total_regs += f.reg_count;
+    }
+    fn_reg_base[fn_count] = total_regs;
+
+    const reg_abs = allocator.alloc(AbsVal, total_regs) catch return error.OutOfMemory;
+    defer allocator.free(reg_abs);
+    for (reg_abs) |*ra| ra.* = .{};
+
+    const fn_ret_abs = allocator.alloc(AbsVal, fn_count) catch return error.OutOfMemory;
+    defer allocator.free(fn_ret_abs);
+    for (fn_ret_abs) |*ra| ra.* = .{};
+
+    const closure_escaped = allocator.alloc(bool, fn_count) catch return error.OutOfMemory;
+    defer allocator.free(closure_escaped);
+    @memset(closure_escaped, false);
+
+    // Assign container sites for `array_new` (kind 0 or 12) and `map_new`.
+    var next_site: usize = 0;
+    const fn_op_site_base = allocator.alloc(usize, fn_count + 1) catch return error.OutOfMemory;
+    defer allocator.free(fn_op_site_base);
+    var total_ops_all: usize = 0;
+    for (functions, 0..) |f, fi| {
+        fn_op_site_base[fi] = total_ops_all;
+        total_ops_all += f.unfused_ops.len;
+    }
+    fn_op_site_base[fn_count] = total_ops_all;
+
+    const op_site = allocator.alloc(u16, total_ops_all) catch return error.OutOfMemory;
+    defer allocator.free(op_site);
+    @memset(op_site, NO_SITE);
+
+    for (functions, 0..) |f, fi| {
+        if (f.is_exported) {
+            const base = fn_reg_base[fi];
+            for (0..f.param_count) |p| reg_abs[base + p] = AbsVal.unknownAll();
+        }
+        const ob = fn_op_site_base[fi];
+        for (f.unfused_ops, 0..) |ins, pc| {
+            const op_e: bc.Op = @enumFromInt(ins.op);
+            switch (op_e) {
+                .make_closure => if (ins.imm32 >= 0 and @as(usize, @intCast(ins.imm32)) < fn_count) {
+                    const cf: usize = @intCast(ins.imm32);
+                    closure_escaped[cf] = true;
+                    const cbase = fn_reg_base[cf];
+                    for (0..functions[cf].param_count) |p| reg_abs[cbase + p] = AbsVal.unknownAll();
+                },
+                .array_new => if (ins.imm32 <= 0 or ins.imm32 == 12) {
+                    if (next_site < MAX_SITES) {
+                        op_site[ob + pc] = @intCast(next_site);
+                        next_site += 1;
+                    } else {
+                        op_site[ob + pc] = MANY_SITE;
+                    }
+                },
+                .map_new => {
+                    if (next_site < MAX_SITES) {
+                        op_site[ob + pc] = @intCast(next_site);
+                        next_site += 1;
+                    } else {
+                        op_site[ob + pc] = MANY_SITE;
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+
+    const site_elems = allocator.alloc(AbsVal, next_site) catch return error.OutOfMemory;
+    defer allocator.free(site_elems);
+    for (site_elems) |*se| se.* = .{};
+
+    const site_escaped = allocator.alloc(bool, next_site) catch return error.OutOfMemory;
+    defer allocator.free(site_escaped);
+    @memset(site_escaped, false);
+
+    const markTidSetEscaped = struct {
+        fn f(ts: TidSet, esc: []bool, n_types: usize, mask_mode: bool) bool {
+            if (ts.kind != 1) return false;
+            var ch = false;
+            if (mask_mode) {
+                var m = ts.mask;
+                while (m != 0) {
+                    const bit: usize = @ctz(m);
+                    m &= m - 1;
+                    if (bit < n_types and !esc[bit]) {
+                        esc[bit] = true;
+                        ch = true;
+                    }
+                }
+            } else if (ts.one < n_types and !esc[ts.one]) {
+                esc[ts.one] = true;
+                ch = true;
+            }
+            return ch;
+        }
+    }.f;
+
+    const markAbsValEscaped = struct {
+        fn f(av: AbsVal, esc: []bool, s_esc: []bool, n_types: usize, mask_mode: bool) bool {
+            var ch = markTidSetEscaped(av.tid, esc, n_types, mask_mode);
+            if (av.site < s_esc.len and !s_esc[av.site]) {
+                s_esc[av.site] = true;
+                ch = true;
+            }
+            return ch;
+        }
+    }.f;
+
+    const joinReg = struct {
+        fn f(dst: *AbsVal, val: AbsVal, esc: []bool, s_esc: []bool, n_types: usize, mask_mode: bool, changed: *bool) void {
+            const prev = dst.*;
+            const next = prev.join(val, mask_mode);
+            if (!next.eql(prev)) {
+                dst.* = next;
+                changed.* = true;
+                if (next.tid.kind == 2 and prev.tid.kind != 2) {
+                    _ = markTidSetEscaped(prev.tid, esc, n_types, mask_mode);
+                    _ = markTidSetEscaped(val.tid, esc, n_types, mask_mode);
+                }
+                if (next.site == MANY_SITE and prev.site != MANY_SITE) {
+                    if (prev.site < s_esc.len) s_esc[prev.site] = true;
+                    if (val.site < s_esc.len) s_esc[val.site] = true;
+                }
+            }
+        }
+    }.f;
+
+    var iter: usize = 0;
+    while (iter < 16) : (iter += 1) {
+        var changed = false;
+        for (functions, 0..) |f, fi| {
+            const rb = fn_reg_base[fi];
+            const rcnt = f.reg_count;
+            const ob = fn_op_site_base[fi];
+            for (f.unfused_ops, 0..) |ins, pc| {
+                const op_e: bc.Op = @enumFromInt(ins.op);
+                switch (op_e) {
+                    .const_i32, .add_i32, .sub_i32, .mul_i32, .div_i32, .rem_i32, .neg_i32, .shl_i32, .shr_i32, .ushr_i32, .narrow_i32, .get_type_id, .str_len, .str_char_code_at, .ecs_chunk_len, .macro_arith_i32 => if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], .{ .tag = .i32 }, escaped_to_many, site_escaped, num_types, use_mask, &changed),
+                    .const_u32, .div_u32, .rem_u32, .array_len, .array_push => {
+                        if (op_e == .array_push and ins.a < rcnt and ins.b < rcnt) {
+                            const arr_v = reg_abs[rb + ins.a];
+                            const val_v = reg_abs[rb + ins.b];
+                            if (arr_v.site < site_elems.len) {
+                                joinReg(&site_elems[arr_v.site], val_v, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                                if (site_escaped[arr_v.site] and markAbsValEscaped(val_v, escaped_to_many, site_escaped, num_types, use_mask)) changed = true;
+                            } else if (arr_v.site == MANY_SITE) {
+                                if (markAbsValEscaped(val_v, escaped_to_many, site_escaped, num_types, use_mask)) changed = true;
+                            }
+                        }
+                        if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], .{ .tag = .u32 }, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                    },
+                    .str_view_len, .str_view_byte_at, .scratch_span_len, .scratch_write => if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], .{ .tag = .u32 }, escaped_to_many, site_escaped, num_types, use_mask, &changed),
+                    .const_i64, .add_i64, .sub_i64, .mul_i64, .div_i64, .rem_i64, .shl_i64, .shr_i64, .ushr_i64 => if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], .{ .tag = .i64 }, escaped_to_many, site_escaped, num_types, use_mask, &changed),
+                    .const_u64, .div_u64, .rem_u64, .scratch_mark => if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], .{ .tag = .u64 }, escaped_to_many, site_escaped, num_types, use_mask, &changed),
+                    .const_f32, .add_f32, .sub_f32, .mul_f32, .div_f32, .rem_f32, .neg_f32, .f32_round, .macro_arith_f32, .vec_field_get => if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], .{ .tag = .f32 }, escaped_to_many, site_escaped, num_types, use_mask, &changed),
+                    .const_f64, .add_f64, .sub_f64, .mul_f64, .div_f64, .neg_f64 => if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], .{ .tag = .f64 }, escaped_to_many, site_escaped, num_types, use_mask, &changed),
+                    .const_bool, .bool_not, .strict_eq, .lt_i32, .le_i32, .gt_i32, .ge_i32, .lt_u32, .le_u32, .gt_u32, .ge_u32, .lt_i64, .le_i64, .gt_i64, .ge_i64, .lt_u64, .le_u64, .gt_u64, .ge_u64, .lt_f32, .le_f32, .gt_f32, .ge_f32, .lt_f64, .le_f64, .gt_f64, .ge_f64, .lt_dyn, .le_dyn, .gt_dyn, .ge_dyn, .instanceof_op, .map_has, .map_delete, .set_has, .set_delete => if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], .{ .tag = .bool }, escaped_to_many, site_escaped, num_types, use_mask, &changed),
+                    .const_undef => if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], .{ .has_undef = true }, escaped_to_many, site_escaped, num_types, use_mask, &changed),
+                    .const_null => if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], .{ .has_null = true }, escaped_to_many, site_escaped, num_types, use_mask, &changed),
+                    .const_str, .str_concat, .str_slice, .str_view, .str_to_string, .str_to_case, .typeof_op => if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], .{ .tag = .string }, escaped_to_many, site_escaped, num_types, use_mask, &changed),
+                    .make_closure => if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], .{ .tag = .closure }, escaped_to_many, site_escaped, num_types, use_mask, &changed),
+                    .set_new => if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], .{ .tag = .set }, escaped_to_many, site_escaped, num_types, use_mask, &changed),
+                    .map_new => if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], .{ .tag = .map, .site = op_site[ob + pc] }, escaped_to_many, site_escaped, num_types, use_mask, &changed),
+                    .span_new, .span_mut_new => {
+                        if (ins.dst < rcnt and ins.a < rcnt) {
+                            joinReg(&reg_abs[rb + ins.dst], .{ .tag = .span, .site = reg_abs[rb + ins.a].site }, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                        }
+                    },
+                    .array_new => if (ins.dst < rcnt) {
+                        const sid = op_site[ob + pc];
+                        joinReg(&reg_abs[rb + ins.dst], .{ .tag = .array, .site = sid }, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                        if (sid < site_elems.len) {
+                            for (0..ins.b) |k| {
+                                if (ins.a + k < rcnt) {
+                                    const ev = reg_abs[rb + ins.a + k];
+                                    joinReg(&site_elems[sid], ev, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                                    if (site_escaped[sid] and markAbsValEscaped(ev, escaped_to_many, site_escaped, num_types, use_mask)) changed = true;
+                                }
+                            }
+                        } else if (ins.imm32 <= 0 or ins.imm32 == 12) {
+                            for (0..ins.b) |k| {
+                                if (ins.a + k < rcnt and markAbsValEscaped(reg_abs[rb + ins.a + k], escaped_to_many, site_escaped, num_types, use_mask)) changed = true;
+                            }
+                        }
+                    },
+                    .array_set, .span_set => if (ins.a < rcnt and ins.dst < rcnt) {
+                        const arr_v = reg_abs[rb + ins.a];
+                        const val_v = reg_abs[rb + ins.dst];
+                        if (arr_v.site < site_elems.len) {
+                            joinReg(&site_elems[arr_v.site], val_v, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                            if (site_escaped[arr_v.site] and markAbsValEscaped(val_v, escaped_to_many, site_escaped, num_types, use_mask)) changed = true;
+                        } else if (arr_v.site == MANY_SITE or arr_v.tag == .conflict) {
+                            if (markAbsValEscaped(val_v, escaped_to_many, site_escaped, num_types, use_mask)) changed = true;
+                        }
+                    },
+                    .array_get => if (ins.a < rcnt and ins.dst < rcnt) {
+                        const arr_v = reg_abs[rb + ins.a];
+                        if (arr_v.site < site_elems.len and !site_escaped[arr_v.site]) {
+                            joinReg(&reg_abs[rb + ins.dst], site_elems[arr_v.site], escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                        } else {
+                            // Check if this is a packed scalar array_new directly in this fn, otherwise conservative unknown.
+                            var packed_tag: AbsTag = .bottom;
+                            var found_other = false;
+                            for (f.unfused_ops) |dins| {
+                                if (opKillsRegOnNormalFlow(dins, ins.a)) {
+                                    if (dins.op == @intFromEnum(bc.Op.array_new) and dins.imm32 > 0 and dins.imm32 <= 11) {
+                                        const pt = packedKindToAbs(dins.imm32);
+                                        if (packed_tag == .bottom) packed_tag = pt else if (packed_tag != pt) found_other = true;
+                                    } else {
+                                        found_other = true;
+                                    }
+                                }
+                            }
+                            if (packed_tag != .bottom and !found_other) {
+                                joinReg(&reg_abs[rb + ins.dst], .{ .tag = packed_tag }, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                            } else {
+                                joinReg(&reg_abs[rb + ins.dst], AbsVal.unknownAll(), escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                            }
+                        }
+                    },
+                    .array_pop => if (ins.a < rcnt and ins.dst < rcnt) {
+                        const arr_v = reg_abs[rb + ins.a];
+                        if (arr_v.site < site_elems.len and !site_escaped[arr_v.site]) {
+                            var popped = site_elems[arr_v.site];
+                            popped.has_undef = true;
+                            joinReg(&reg_abs[rb + ins.dst], popped, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                        } else {
+                            joinReg(&reg_abs[rb + ins.dst], AbsVal.unknownAll(), escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                        }
+                    },
+                    .map_set => if (ins.a < rcnt and ins.dst < rcnt) {
+                        const mv = reg_abs[rb + ins.a];
+                        const vv = reg_abs[rb + ins.dst];
+                        if (mv.site < site_elems.len) {
+                            joinReg(&site_elems[mv.site], vv, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                            if (site_escaped[mv.site] and markAbsValEscaped(vv, escaped_to_many, site_escaped, num_types, use_mask)) changed = true;
+                        } else if (markAbsValEscaped(vv, escaped_to_many, site_escaped, num_types, use_mask)) {
+                            changed = true;
+                        }
+                        if (ins.b < rcnt and markAbsValEscaped(reg_abs[rb + ins.b], escaped_to_many, site_escaped, num_types, use_mask)) changed = true;
+                    },
+                    .map_get => if (ins.a < rcnt and ins.dst < rcnt) {
+                        const mv = reg_abs[rb + ins.a];
+                        if (mv.site < site_elems.len and !site_escaped[mv.site]) {
+                            var got = site_elems[mv.site];
+                            got.has_undef = true;
+                            joinReg(&reg_abs[rb + ins.dst], got, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                        } else {
+                            joinReg(&reg_abs[rb + ins.dst], AbsVal.unknownAll(), escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                        }
+                    },
+                    .set_add => if (ins.b < rcnt and markAbsValEscaped(reg_abs[rb + ins.b], escaped_to_many, site_escaped, num_types, use_mask)) {
+                        changed = true;
+                    },
+                    .mov, .assert_non_null, .clone_obj => if (ins.a < rcnt and ins.dst < rcnt) {
+                        var src_v = reg_abs[rb + ins.a];
+                        if (op_e == .assert_non_null) {
+                            src_v.has_null = false;
+                            src_v.has_undef = false;
+                        }
+                        joinReg(&reg_abs[rb + ins.dst], src_v, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                    },
+                    .bit_and, .bit_or, .bit_xor, .bit_not => if (ins.dst < rcnt and ins.a < rcnt) {
+                        const ta = reg_abs[rb + ins.a].tag;
+                        const out_t: AbsTag = if (ta == .u32 or ta == .i64 or ta == .u64) ta else .i32;
+                        joinReg(&reg_abs[rb + ins.dst], .{ .tag = out_t }, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                    },
+                    .int_wrap => if (ins.dst < rcnt) {
+                        const wt: AbsTag = switch (ins.imm32) {
+                            -8, -16, -32 => .u32,
+                            64 => .i64,
+                            -64 => .u64,
+                            else => .i32,
+                        };
+                        joinReg(&reg_abs[rb + ins.dst], .{ .tag = wt }, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                    },
+                    .f16_round => if (ins.dst < rcnt) {
+                        joinReg(&reg_abs[rb + ins.dst], .{ .tag = if (ins.imm32 == 1) .u32 else .f32 }, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                    },
+                    .math_unary => if (ins.dst < rcnt) {
+                        const mt: AbsTag = switch (@as(bc.MathUnaryOp, @enumFromInt(@as(u32, @intCast(ins.imm32))))) {
+                            .clz32 => .i32,
+                            .is_nan, .is_finite, .is_integer => .bool,
+                            else => .f64,
+                        };
+                        joinReg(&reg_abs[rb + ins.dst], .{ .tag = mt }, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                    },
+                    .math_binary => if (ins.dst < rcnt) {
+                        const mt: AbsTag = if (@as(bc.MathBinaryOp, @enumFromInt(@as(u32, @intCast(ins.imm32)))) == .imul) .i32 else .f64;
+                        joinReg(&reg_abs[rb + ins.dst], .{ .tag = mt }, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                    },
+                    .conv_scalar => if (ins.dst < rcnt) {
+                        const ct: AbsTag = switch (@as(bc.ConvCode, @enumFromInt(@as(u32, @intCast(ins.imm32))))) {
+                            .checked_to_i8, .checked_to_i16, .checked_to_i32, .wrap_to_i8, .wrap_to_i16, .wrap_to_i32, .bits_f32_to_i32 => .i32,
+                            .checked_to_u8, .checked_to_u16, .checked_to_u32, .wrap_to_u8, .wrap_to_u16, .wrap_to_u32, .bits_f32_to_u32 => .u32,
+                            .checked_to_i64, .wrap_to_i64, .bits_f64_to_i64 => .i64,
+                            .checked_to_u64, .wrap_to_u64, .bits_f64_to_u64 => .u64,
+                            .checked_to_f32, .bits_u32_to_f32, .bits_i32_to_f32 => .f32,
+                            .checked_to_f64, .bits_u64_to_f64, .bits_i64_to_f64 => .f64,
+                        };
+                        joinReg(&reg_abs[rb + ins.dst], .{ .tag = ct }, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                    },
+                    .map_size, .set_size => if (ins.dst < rcnt) {
+                        joinReg(&reg_abs[rb + ins.dst], if (ins.imm32 == 0) .{ .tag = .u32 } else .{ .has_undef = true }, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                    },
+                    .global_set => if (ins.a < rcnt and @as(usize, @intCast(ins.imm32)) < global_count) {
+                        joinReg(&global_abs[@intCast(ins.imm32)], reg_abs[rb + ins.a], escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                    },
+                    .global_get => if (ins.dst < rcnt and @as(usize, @intCast(ins.imm32)) < global_count) {
+                        joinReg(&reg_abs[rb + ins.dst], global_abs[@intCast(ins.imm32)], escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                    },
+                    .new_obj => {
+                        if (ins.dst < rcnt) {
+                            if (ins.imm32 > 0 and ins.imm32 <= max_tid) {
+                                const ti = tid_to_tidx[@intCast(ins.imm32)];
+                                if (ti != NO_COMPACT_DESC) {
+                                    const tot = @as(usize, type_table[ti].scalar_fields) + @as(usize, type_table[ti].ref_fields);
+                                    if (@as(usize, ins.a) + @as(usize, ins.b) > tot) disqualified[ti] = true;
+                                    joinReg(&reg_abs[rb + ins.dst], .{ .tag = .ref, .tid = TidSet.single(ti, use_mask) }, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                                } else {
+                                    joinReg(&reg_abs[rb + ins.dst], .{ .tag = .ref, .tid = .{ .kind = 2 } }, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                                }
+                            } else {
+                                joinReg(&reg_abs[rb + ins.dst], .{ .tag = .ref, .tid = .{ .kind = 2 } }, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                            }
+                        }
+                    },
+                    .new_obj_dyn => {
+                        has_unknown_new_obj_dyn = true;
+                        if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], .{ .tag = .ref, .tid = .{ .kind = 2 } }, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                    },
+                    .mark_uninit => {
+                        if (ins.a < rcnt) {
+                            const ts = reg_abs[rb + ins.a].tid;
+                            if (ts.kind == 1) {
+                                if (use_mask) {
+                                    var m = ts.mask;
+                                    while (m != 0) {
+                                        const bit: usize = @ctz(m);
+                                        m &= m - 1;
+                                        if (bit < num_types) disqualified[bit] = true;
+                                    }
+                                } else if (ts.one < num_types) {
+                                    disqualified[ts.one] = true;
+                                }
+                            } else {
+                                has_unknown_mark_uninit = true;
+                            }
+                        } else {
+                            has_unknown_mark_uninit = true;
+                        }
+                    },
+                    .field_set => if (ins.a < rcnt and ins.dst < rcnt) {
+                        const obj_v = reg_abs[rb + ins.a];
+                        const val_v = reg_abs[rb + ins.dst];
+                        const fidx: usize = ins.b;
+                        if (obj_v.tid.kind == 1) {
+                            if (use_mask) {
+                                var m = obj_v.tid.mask;
+                                while (m != 0) {
+                                    const ti: usize = @ctz(m);
+                                    m &= m - 1;
+                                    if (ti < num_types and !disqualified[ti]) {
+                                        const foff = field_offsets[ti];
+                                        const fcnt = field_offsets[ti + 1] - foff;
+                                        if (fidx < fcnt) {
+                                            joinReg(&field_abs[foff + fidx], val_v, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                                        } else {
+                                            disqualified[ti] = true;
+                                        }
+                                    }
+                                }
+                            } else {
+                                const ti: usize = obj_v.tid.one;
+                                if (ti < num_types and !disqualified[ti]) {
+                                    const foff = field_offsets[ti];
+                                    const fcnt = field_offsets[ti + 1] - foff;
+                                    if (fidx < fcnt) {
+                                        joinReg(&field_abs[foff + fidx], val_v, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                                    } else {
+                                        disqualified[ti] = true;
+                                    }
+                                }
+                            }
+                        } else if (obj_v.tid.kind == 2 or obj_v.tag == .conflict) {
+                            if (fidx < wildcard_writes.len) {
+                                const prev = wildcard_writes[fidx];
+                                const next = prev.join(val_v, use_mask);
+                                if (!next.eql(prev)) {
+                                    wildcard_writes[fidx] = next;
+                                    changed = true;
+                                }
+                            } else {
+                                wildcard_overflow = true;
+                            }
+                        }
+                    },
+                    .field_get => if (ins.a < rcnt and ins.dst < rcnt) {
+                        const obj_v = reg_abs[rb + ins.a];
+                        const fidx: usize = ins.b;
+                        if (obj_v.tid.kind == 1) {
+                            if (use_mask) {
+                                var m = obj_v.tid.mask;
+                                while (m != 0) {
+                                    const ti: usize = @ctz(m);
+                                    m &= m - 1;
+                                    if (ti < num_types and !disqualified[ti]) {
+                                        const foff = field_offsets[ti];
+                                        const fcnt = field_offsets[ti + 1] - foff;
+                                        if (fidx < fcnt) {
+                                            joinReg(&reg_abs[rb + ins.dst], field_abs[foff + fidx], escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                                        }
+                                    }
+                                }
+                            } else {
+                                const ti: usize = obj_v.tid.one;
+                                if (ti < num_types and !disqualified[ti]) {
+                                    const foff = field_offsets[ti];
+                                    const fcnt = field_offsets[ti + 1] - foff;
+                                    if (fidx < fcnt) {
+                                        joinReg(&reg_abs[rb + ins.dst], field_abs[foff + fidx], escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                                    }
+                                }
+                            }
+                        } else if (obj_v.tid.kind == 2 or obj_v.tag == .conflict) {
+                            joinReg(&reg_abs[rb + ins.dst], AbsVal.unknownAll(), escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                        }
+                    },
+                    .call_direct, .call_method, .call_hot => if (ins.imm32 >= 0 and @as(usize, @intCast(ins.imm32)) < fn_count) {
+                        const cf: usize = @intCast(ins.imm32);
+                        const cbase = fn_reg_base[cf];
+                        const n_arg = @min(@as(usize, ins.b), functions[cf].param_count);
+                        for (0..n_arg) |k| {
+                            if (ins.a + k < rcnt) {
+                                joinReg(&reg_abs[cbase + k], reg_abs[rb + ins.a + k], escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                            }
+                        }
+                        if (ins.dst < rcnt) {
+                            joinReg(&reg_abs[rb + ins.dst], fn_ret_abs[cf], escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                        }
+                    },
+                    .call_vtable => {
+                        const vslot: u32 = @intCast(ins.imm32);
+                        const recv_v = if (ins.a < rcnt) reg_abs[rb + ins.a] else AbsVal.unknownAll();
+                        var matched_any = false;
+                        for (type_table, 0..) |te, ti| {
+                            if (recv_v.tid.kind == 1) {
+                                const in_set = if (use_mask) ((recv_v.tid.mask & (@as(u64, 1) << @intCast(ti))) != 0) else (recv_v.tid.one == ti);
+                                if (!in_set) continue;
+                            }
+                            if (vslot >= te.vtable_fn_indices.len) continue;
+                            const target = te.vtable_fn_indices[vslot];
+                            if (target == 0xFFFF_FFFF or target >= fn_count) continue;
+                            matched_any = true;
+                            const cbase = fn_reg_base[target];
+                            const n_arg = @min(@as(usize, ins.b), functions[target].param_count);
+                            for (0..n_arg) |k| {
+                                if (ins.a + k < rcnt) {
+                                    const av = if (k == 0 and recv_v.tid.kind != 1)
+                                        AbsVal{ .tag = .ref, .tid = TidSet.single(ti, use_mask) }
+                                    else
+                                        reg_abs[rb + ins.a + k];
+                                    joinReg(&reg_abs[cbase + k], av, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                                }
+                            }
+                            if (ins.dst < rcnt) {
+                                joinReg(&reg_abs[rb + ins.dst], fn_ret_abs[target], escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                            }
+                        }
+                        if (!matched_any and ins.dst < rcnt) {
+                            joinReg(&reg_abs[rb + ins.dst], AbsVal.unknownAll(), escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                        }
+                    },
+                    .call_indirect, .call_host, .host_call => {
+                        if (op_e == .call_indirect) {
+                            for (0..ins.b) |k| {
+                                if (ins.a + 1 + k < rcnt and markAbsValEscaped(reg_abs[rb + ins.a + 1 + k], escaped_to_many, site_escaped, num_types, use_mask)) changed = true;
+                            }
+                        } else {
+                            for (0..ins.b) |k| {
+                                if (ins.a + k < rcnt and markAbsValEscaped(reg_abs[rb + ins.a + k], escaped_to_many, site_escaped, num_types, use_mask)) changed = true;
+                            }
+                        }
+                        if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], AbsVal.unknownAll(), escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                    },
+                    .env_set => {
+                        if (ins.dst < rcnt and markAbsValEscaped(reg_abs[rb + ins.dst], escaped_to_many, site_escaped, num_types, use_mask)) changed = true;
+                    },
+                    .macro_field_ic => {
+                        const sub: bc.MacroFieldIc = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+                        const dst_tag: AbsTag = switch (sub) {
+                            .field_get_i32_add, .field_add_i32_store, .field_get2_add_i32, .field_get_mul_add_i32 => .i32,
+                            .field_get_f32_add, .field_add_f32_store, .field_get2_madd_f32 => .f32,
+                            .field_get_f64_add => .f64,
+                        };
+                        if (sub == .field_add_i32_store or sub == .field_add_f32_store) {
+                            const fidx: usize = bc.unpackMacroRegC(ins.imm32);
+                            const val_v = AbsVal{ .tag = if (sub == .field_add_i32_store) .i32 else .f32 };
+                            if (ins.a < rcnt) {
+                                const obj_v = reg_abs[rb + ins.a];
+                                if (obj_v.tid.kind == 1) {
+                                    if (use_mask) {
+                                        var m = obj_v.tid.mask;
+                                        while (m != 0) {
+                                            const ti: usize = @ctz(m);
+                                            m &= m - 1;
+                                            if (ti < num_types and !disqualified[ti]) {
+                                                const foff = field_offsets[ti];
+                                                const fcnt = field_offsets[ti + 1] - foff;
+                                                if (fidx < fcnt) {
+                                                    joinReg(&field_abs[foff + fidx], val_v, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                                                } else {
+                                                    disqualified[ti] = true;
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        const ti: usize = obj_v.tid.one;
+                                        if (ti < num_types and !disqualified[ti]) {
+                                            const foff = field_offsets[ti];
+                                            const fcnt = field_offsets[ti + 1] - foff;
+                                            if (fidx < fcnt) {
+                                                joinReg(&field_abs[foff + fidx], val_v, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                                            } else {
+                                                disqualified[ti] = true;
+                                            }
+                                        }
+                                    }
+                                } else if (obj_v.tid.kind == 2 or obj_v.tag == .conflict) {
+                                    if (fidx < wildcard_writes.len) {
+                                        const prev = wildcard_writes[fidx];
+                                        const next = prev.join(val_v, use_mask);
+                                        if (!next.eql(prev)) {
+                                            wildcard_writes[fidx] = next;
+                                            changed = true;
+                                        }
+                                    } else {
+                                        wildcard_overflow = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (ins.dst != 0xFFFF and ins.dst < rcnt) {
+                            joinReg(&reg_abs[rb + ins.dst], .{ .tag = dst_tag }, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                        }
+                    },
+                    .env_get, .catch_take, .add_dyn, .sub_dyn, .mul_dyn, .div_dyn, .rem_dyn, .neg_dyn, .byte_op, .ecs_col_get, .scratch_span_get, .macro_array_span, .macro_soa_ecs => {
+                        if (ins.dst < rcnt) joinReg(&reg_abs[rb + ins.dst], AbsVal.unknownAll(), escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                    },
+                    .ret => {
+                        const rv = if (ins.a == 0xFFFF) AbsVal{ .has_undef = true } else if (ins.a < rcnt) reg_abs[rb + ins.a] else AbsVal{};
+                        joinReg(&fn_ret_abs[fi], rv, escaped_to_many, site_escaped, num_types, use_mask, &changed);
+                        if (f.is_exported and markAbsValEscaped(rv, escaped_to_many, site_escaped, num_types, use_mask)) changed = true;
+                    },
+                    .throw_exc => {
+                        if (ins.a < rcnt and markAbsValEscaped(reg_abs[rb + ins.a], escaped_to_many, site_escaped, num_types, use_mask)) changed = true;
+                    },
+                    else => {},
+                }
+            }
+        }
+        // Transitively close `escaped_to_many` / `site_escaped` over escaped object fields and containers.
+        for (0..num_types) |ti| {
+            if (!escaped_to_many[ti]) continue;
+            const foff = field_offsets[ti];
+            const fcnt = field_offsets[ti + 1] - foff;
+            for (0..fcnt) |fidx| {
+                if (markAbsValEscaped(field_abs[foff + fidx], escaped_to_many, site_escaped, num_types, use_mask)) changed = true;
+            }
+        }
+        for (0..next_site) |sid| {
+            if (!site_escaped[sid]) continue;
+            if (markAbsValEscaped(site_elems[sid], escaped_to_many, site_escaped, num_types, use_mask)) changed = true;
+        }
+        if (!changed) break;
+    }
+
+    // Apply escape-gated wildcard writes & unknown mark_uninit / new_obj_dyn checks.
+    for (type_table, 0..) |_, ti| {
+        if (has_unknown_new_obj_dyn) {
+            disqualified[ti] = true;
+            continue;
+        }
+        if (disqualified[ti]) continue;
+        if (escaped_to_many[ti]) {
+            if (has_unknown_mark_uninit or wildcard_overflow) {
+                disqualified[ti] = true;
+                continue;
+            }
+            const foff = field_offsets[ti];
+            const fcnt = field_offsets[ti + 1] - foff;
+            for (0..fcnt) |fidx| {
+                if (fidx < wildcard_writes.len) {
+                    field_abs[foff + fidx] = field_abs[foff + fidx].join(wildcard_writes[fidx], use_mask);
+                }
+            }
+        }
+    }
+
+    // Must-init check for `new_obj` + constructors + struct literals so fields can never be read as `.undefined` prior to init!
+    const computeCtorMustInit = struct {
+        fn run(
+            alloc: std.mem.Allocator,
+            fns: []const bc.VerifiedFunction,
+            ctor_fi: usize,
+            ti: usize,
+            foff: usize,
+            fcnt: usize,
+            maybe_uninit: []bool,
+            depth: u8,
+        ) bc.VerifyError!u32 {
+            if (depth > 4 or ctor_fi >= fns.len or fcnt == 0) return 0;
+            const ops = fns[ctor_fi].unfused_ops;
+            const n = ops.len;
+            if (n == 0 or n > 512) return 0;
+            const all_bits: u32 = if (fcnt >= 32) ~@as(u32, 0) else (@as(u32, 1) << @intCast(fcnt)) - 1;
+            const in_mask = alloc.alloc(u32, n) catch return error.OutOfMemory;
+            defer alloc.free(in_mask);
+            const vis = alloc.alloc(bool, n) catch return error.OutOfMemory;
+            defer alloc.free(vis);
+            @memset(in_mask, all_bits);
+            @memset(vis, false);
+            in_mask[0] = 0;
+            vis[0] = true;
+
+            var ret_mask: u32 = all_bits;
+            var saw_ret = false;
+            var changed_any = true;
+            while (changed_any) {
+                changed_any = false;
+                for (0..n) |pc| {
+                    if (!vis[pc]) continue;
+                    var cur = in_mask[pc];
+                    const ins = ops[pc];
+                    const op_e: bc.Op = @enumFromInt(ins.op);
+                    if (op_e == .field_set and ins.a == 0 and ins.b < fcnt) {
+                        cur |= (@as(u32, 1) << @intCast(ins.b));
+                    } else if (op_e == .field_get and ins.a == 0 and ins.b < fcnt) {
+                        if ((cur & (@as(u32, 1) << @intCast(ins.b))) == 0) {
+                            maybe_uninit[foff + ins.b] = true;
+                        }
+                    } else if ((op_e == .call_direct or op_e == .call_hot) and ins.b > 0 and ins.a == 0 and ins.imm32 >= 0) {
+                        const sub_fi: usize = @intCast(ins.imm32);
+                        if (sub_fi != ctor_fi) {
+                            cur |= try run(alloc, fns, sub_fi, ti, foff, fcnt, maybe_uninit, depth + 1);
+                        }
+                    }
+                    const propSucc = struct {
+                        fn p(s: usize, m: u32, im: []u32, v: []bool, ch: *bool) void {
+                            if (s >= im.len) return;
+                            if (!v[s]) {
+                                v[s] = true;
+                                im[s] = m;
+                                ch.* = true;
+                            } else {
+                                const nm = im[s] & m;
+                                if (nm != im[s]) {
+                                    im[s] = nm;
+                                    ch.* = true;
+                                }
+                            }
+                        }
+                    }.p;
+                    if (opCanThrow(op_e)) {
+                        if (findHandlerForPc(fns[ctor_fi].handlers, pc)) |hpc| {
+                            propSucc(hpc, cur, in_mask, vis, &changed_any);
+                        }
+                    }
+                    switch (op_e) {
+                        .ret => {
+                            saw_ret = true;
+                            ret_mask &= cur;
+                        },
+                        .br => propSucc(@intCast(ins.imm32), cur, in_mask, vis, &changed_any),
+                        .cond_br => {
+                            propSucc(@intCast(ins.imm32), cur, in_mask, vis, &changed_any);
+                            propSucc(pc + 1, cur, in_mask, vis, &changed_any);
+                        },
+                        .guard_fn_id, .guard_shape, .macro_branch_loop => {
+                            propSucc(ins.dst, cur, in_mask, vis, &changed_any);
+                            propSucc(pc + 1, cur, in_mask, vis, &changed_any);
+                        },
+                        .throw_exc, .unreachable_trap => {},
+                        else => propSucc(pc + 1, cur, in_mask, vis, &changed_any),
+                    }
+                }
+            }
+            return if (saw_ret) ret_mask else 0;
+        }
+    }.run;
+
+    for (functions) |f| {
+        const ops = f.unfused_ops;
+        for (ops, 0..) |ins, pc| {
+            if (ins.op != @intFromEnum(bc.Op.new_obj) or ins.imm32 <= 0 or ins.imm32 > max_tid) continue;
+            const ti = tid_to_tidx[@intCast(ins.imm32)];
+            if (ti == NO_COMPACT_DESC or disqualified[ti]) continue;
+            const foff = field_offsets[ti];
+            const fcnt = field_offsets[ti + 1] - foff;
+            if (fcnt == 0) continue;
+            const all_bits: u32 = if (fcnt >= 32) ~@as(u32, 0) else (@as(u32, 1) << @intCast(fcnt)) - 1;
+            var aliases: [8]u16 = undefined;
+            var alias_len: usize = 1;
+            aliases[0] = ins.dst;
+            var inited: u32 = 0;
+            var have_fb = false;
+            var fb_inited: u32 = all_bits;
+            var p = pc + 1;
+            while (p < ops.len and inited != all_bits) : (p += 1) {
+                const s = ops[p];
+                const sop: bc.Op = @enumFromInt(s.op);
+                var is_a_alias = false;
+                for (aliases[0..alias_len]) |ar| {
+                    if (ar == s.a) {
+                        is_a_alias = true;
+                        break;
+                    }
+                }
+                if (sop == .mov and is_a_alias) {
+                    if (s.dst != s.a and alias_len < aliases.len) {
+                        var exists = false;
+                        for (aliases[0..alias_len]) |ar| {
+                            if (ar == s.dst) exists = true;
+                        }
+                        if (!exists) {
+                            aliases[alias_len] = s.dst;
+                            alias_len += 1;
+                        }
+                    }
+                    continue;
+                }
+                if (sop == .field_set and is_a_alias and s.b < fcnt) {
+                    inited |= (@as(u32, 1) << @intCast(s.b));
+                    continue;
+                }
+                if (sop == .field_get and is_a_alias and s.b < fcnt) {
+                    if ((inited & (@as(u32, 1) << @intCast(s.b))) == 0) {
+                        field_maybe_uninit[foff + s.b] = true;
+                    }
+                    continue;
+                }
+                if (sop == .mark_init and is_a_alias) break;
+                if ((sop == .call_direct or sop == .call_hot) and s.b > 0 and is_a_alias and s.imm32 >= 0) {
+                    const ctor_fi: usize = @intCast(s.imm32);
+                    inited |= try computeCtorMustInit(allocator, functions, ctor_fi, ti, foff, fcnt, field_maybe_uninit, 0);
+                    break;
+                }
+                if (sop == .guard_fn_id and s.b == @intFromEnum(bc.GuardFnMode.direct_fn_unpatched) and s.dst < ops.len) {
+                    const fb = ops[s.dst];
+                    var fb_a_alias = false;
+                    for (aliases[0..alias_len]) |ar| {
+                        if (ar == fb.a) {
+                            fb_a_alias = true;
+                            break;
+                        }
+                    }
+                    if ((fb.op == @intFromEnum(bc.Op.call_hot) or fb.op == @intFromEnum(bc.Op.call_direct)) and
+                        fb.b > 0 and fb.imm32 >= 0 and @as(usize, @intCast(fb.imm32)) < functions.len and fb_a_alias)
+                    {
+                        const fb_ctor_fi: usize = @intCast(fb.imm32);
+                        fb_inited &= (inited | try computeCtorMustInit(allocator, functions, fb_ctor_fi, ti, foff, fcnt, field_maybe_uninit, 0));
+                        have_fb = true;
+                        continue;
+                    }
+                    break;
+                }
+                if (sop == .br or sop == .cond_br or sop == .ret or sop == .throw_exc or sop == .unreachable_trap or sop == .guard_fn_id or sop == .guard_shape or sop == .macro_branch_loop) break;
+                if (sop == .call_direct or sop == .call_hot or sop == .call_method) {
+                    var arg_hit = false;
+                    var ai: usize = 0;
+                    while (ai < s.b) : (ai += 1) {
+                        const areg: u16 = s.a +| @as(u16, @intCast(ai));
+                        for (aliases[0..alias_len]) |ar| {
+                            if (ar == areg) arg_hit = true;
+                        }
+                    }
+                    if (arg_hit) break;
+                    var k: usize = 0;
+                    while (k < alias_len) {
+                        if (opKillsRegOnNormalFlow(s, aliases[k])) {
+                            alias_len -= 1;
+                            aliases[k] = aliases[alias_len];
+                        } else {
+                            k += 1;
+                        }
+                    }
+                    if (alias_len == 0) break;
+                    continue;
+                }
+                var read_hit = false;
+                for (aliases[0..alias_len]) |ar| {
+                    if (opReadsReg(s, ar)) {
+                        read_hit = true;
+                        break;
+                    }
+                }
+                if (read_hit) break;
+                var k: usize = 0;
+                while (k < alias_len) {
+                    if (opKillsRegOnNormalFlow(s, aliases[k])) {
+                        alias_len -= 1;
+                        aliases[k] = aliases[alias_len];
+                    } else {
+                        k += 1;
+                    }
+                }
+                if (alias_len == 0) break;
+            }
+            if (have_fb) inited &= fb_inited;
+            if (inited != all_bits) {
+                for (0..fcnt) |fidx| {
+                    if ((inited & (@as(u32, 1) << @intCast(fidx))) == 0) {
+                        field_maybe_uninit[foff + fidx] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Build final `VmCompactClassDesc` entries.
+    var desc_list: std.ArrayListUnmanaged(VmCompactClassDesc) = .empty;
+    errdefer {
+        for (desc_list.items) |d| {
+            if (d.fields.len > 0) allocator.free(d.fields);
+        }
+        desc_list.deinit(allocator);
+    }
+
+    const idx_by_tid = allocator.alloc(u32, max_tid + 1) catch return error.OutOfMemory;
+    errdefer allocator.free(idx_by_tid);
+    @memset(idx_by_tid, NO_COMPACT_DESC);
+
+    for (type_table, 0..) |te, ti| {
+        if (disqualified[ti]) continue;
+        const foff = field_offsets[ti];
+        const fcnt = field_offsets[ti + 1] - foff;
+        var num_scalars: u8 = 0;
+        var num_edges: u8 = 0;
+        var ok = true;
+
+        const fmaps: []VmFieldSlotMap = if (fcnt > 0) (allocator.alloc(VmFieldSlotMap, fcnt) catch return error.OutOfMemory) else &.{};
+        errdefer if (fmaps.len > 0) allocator.free(fmaps);
+
+        for (0..fcnt) |fidx| {
+            const fa = field_abs[foff + fidx];
+            if (fa.has_undef or field_maybe_uninit[foff + fidx]) {
+                ok = false;
+                break;
+            }
+            if (fa.tag.isScalar() and !fa.has_null) {
+                fmaps[fidx] = .{
+                    .word_offset = 0,
+                    .is_edge = 0,
+                    .static_tag = fa.tag.toValTag(),
+                };
+                num_scalars += 1;
+            } else if (fa.tag.isManagedRef()) {
+                fmaps[fidx] = .{
+                    .word_offset = 0,
+                    .is_edge = 1,
+                    .static_tag = fa.tag.toValTag(),
+                };
+                num_edges += 1;
+            } else if (fa.tag == .bottom and fa.has_null) {
+                fmaps[fidx] = .{
+                    .word_offset = 0,
+                    .is_edge = 1,
+                    .static_tag = .ref,
+                };
+                num_edges += 1;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok or num_scalars > 15 or num_edges > 15) {
+            if (fmaps.len > 0) allocator.free(fmaps);
+            continue;
+        }
+        var s_cur: u8 = 0;
+        for (fmaps) |*fm| {
+            if (fm.is_edge == 0) {
+                fm.word_offset = 1 + s_cur;
+                s_cur += 1;
+            }
+        }
+        var e_cur: u8 = 0;
+        for (fmaps) |*fm| {
+            if (fm.is_edge == 1) {
+                fm.word_offset = 1 + num_scalars + e_cur;
+                e_cur += 1;
+            }
+        }
+        const tid16: u16 = @intCast(te.numeric_type_id);
+        const shape = gc_mod.CompactObj8.packShape(num_scalars, num_edges);
+        const words: u16 = @max(@as(u16, 1), @as(u16, num_scalars) + @as(u16, num_edges));
+        const alloc_bytes: u8 = @intCast(8 + words * 8);
+        const is_vbox = (te.kind == .value or te.kind == .struct_lit or te.kind == .tuple);
+        const flags: u8 = if (is_vbox) 0x20 else 0x00;
+        const header_word: u64 = @as(u64, tid16) |
+            (@as(u64, flags) << 16) |
+            (@as(u64, shape) << 24) |
+            (@as(u64, gc_mod.CompactObj8.HI32_TAG_BITS) << 32);
+
+        const didx: u32 = @intCast(desc_list.items.len);
+        desc_list.append(allocator, .{
+            .eligible = true,
+            .is_value_box = is_vbox,
+            .type_id16 = tid16,
+            .num_scalars = num_scalars,
+            .num_edges = num_edges,
+            .shape = shape,
+            .alloc_bytes = alloc_bytes,
+            .header_word = header_word,
+            .fields = fmaps,
+        }) catch {
+            if (fmaps.len > 0) allocator.free(fmaps);
+            return error.OutOfMemory;
+        };
+        idx_by_tid[tid16] = didx;
+    }
+
+    const descs = desc_list.toOwnedSlice(allocator) catch return error.OutOfMemory;
+    errdefer {
+        for (descs) |d| {
+            if (d.fields.len > 0) allocator.free(d.fields);
+        }
+        allocator.free(descs);
+    }
+
+    if (descs.len == 0) {
+        allocator.free(idx_by_tid);
+        allocator.free(descs);
+        return .{};
+    }
+
+    const site_tids = allocator.alloc([]u16, fn_count) catch return error.OutOfMemory;
+    var filled_sites: usize = 0;
+    errdefer {
+        for (site_tids[0..filled_sites]) |st| {
+            if (st.len > 0) allocator.free(st);
+        }
+        allocator.free(site_tids);
+    }
+
+    for (functions, 0..) |f, fi| {
+        const rb = fn_reg_base[fi];
+        const rcnt = f.reg_count;
+        const st = allocator.alloc(u16, f.unfused_ops.len) catch return error.OutOfMemory;
+        @memset(st, 0);
+        for (f.unfused_ops, 0..) |ins, pc| {
+            const op_e: bc.Op = @enumFromInt(ins.op);
+            if (op_e == .field_get or op_e == .field_set or op_e == .clone_obj) {
+                if (ins.a < rcnt) {
+                    if (reg_abs[rb + ins.a].tid.exactOne(use_mask)) |ti| {
+                        const tid_u = type_table[ti].numeric_type_id;
+                        if (tid_u > 0 and tid_u < idx_by_tid.len and idx_by_tid[tid_u] != NO_COMPACT_DESC) {
+                            st[pc] = @intCast(tid_u);
+                        }
+                    }
+                }
+            }
+        }
+        site_tids[fi] = st;
+        filled_sites += 1;
+    }
+
+    return .{
+        .descs = descs,
+        .idx_by_tid = idx_by_tid,
+        .site_tids = site_tids,
+    };
+}
+
+fn fnHasByteViewNew(ops: []const bc.DecodedOp) bool {
+    for (ops) |ins| {
+        if (ins.op == @intFromEnum(bc.Op.byte_view_new)) return true;
+    }
+    return false;
+}
+
+/// Cross-function `Inst8` finalization (runs once all functions have built `predecoded`):
+///   1. Pre-biases `call_vtable` `Inst8.imm32` to the global `vtable_ic_idx` (zero `side16` load).
+///   2. Rewrites eligible intra-module pure-scalar `call_direct`/`call_method`/`call_hot` sites to
+///      `OP_CALL_INTRA_SCALAR_FAST` (keeping `CALL_IMM_OVERLAP_BIT` in bit 30 and `side16` intact).
+pub fn finalizeInst8CrossFnHints(functions: []bc.VerifiedFunction) void {
+    // 1. Fixed-point soundness proof for `can_elide_active_frame`:
+    //    `opMayWriteManagedRefStatic` excludes `call_direct`/`call_hot`/`call_host`/`host_call`,
+    //    so a pure-looking wrapper calling a ref-returning function MUST keep an `ActiveRegFrame`
+    //    for `promoteSlotToRef` (never `NO_ACTIVE_FRAME`).
+    for (functions) |*f| {
+        var ok = f.predecoded.is_pure_scalar_frame;
+        if (ok) {
+            for (f.unfused_ops) |uins| {
+                const u_op: bc.Op = @enumFromInt(uins.op);
+                switch (u_op) {
+                    .call_host, .host_call, .call_indirect, .call_vtable, .call_method, .byte_view_new => {
+                        ok = false;
+                        break;
+                    },
+                    .call_direct, .call_hot => {
+                        if (uins.imm32 < 0 or @as(usize, @intCast(uins.imm32)) >= functions.len) {
+                            ok = false;
+                            break;
+                        }
+                    },
+                    else => {},
+                }
+            }
+        }
+        f.predecoded.can_elide_active_frame = ok;
+    }
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (functions) |*f| {
+            if (!f.predecoded.can_elide_active_frame) continue;
+            for (f.unfused_ops) |uins| {
+                const u_op: bc.Op = @enumFromInt(uins.op);
+                if (u_op == .call_direct or u_op == .call_hot) {
+                    const tidx: usize = @intCast(uins.imm32);
+                    if (!functions[tidx].predecoded.can_elide_active_frame) {
+                        f.predecoded.can_elide_active_frame = false;
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    var running_ic_base: u32 = 0;
+    for (functions) |*f| {
+        const fn_ic_base = running_ic_base;
+        running_ic_base +|= f.predecoded.vtable_ic_count;
+        if (f.reg_count > 255) f.predecoded.has_inst8 = false;
+        if (!f.predecoded.has_inst8) continue;
+        const inst8_mut = @constCast(f.predecoded.inst8_stream);
+        const s16_slice = f.predecoded.fused_stream;
+        for (inst8_mut, 0..) |*inst8_p, pc| {
+            const s16 = s16_slice[pc];
+            switch (s16.op) {
+                @intFromEnum(bc.Op.call_vtable) => {
+                    const g_idx: u32 = fn_ic_base +| s16.extra;
+                    if (g_idx <= 0x7FFF_FFFF) {
+                        inst8_p.imm32 = @bitCast(g_idx);
+                    }
+                },
+                @intFromEnum(bc.Op.call_direct),
+                @intFromEnum(bc.Op.call_method),
+                @intFromEnum(bc.Op.call_hot),
+                => {
+                    if (s16.imm32 >= 0 and @as(usize, @intCast(s16.imm32)) < functions.len) {
+                        const callee = &functions[@intCast(s16.imm32)];
+                        if (callee.predecoded.can_elide_active_frame and
+                            callee.predecoded.has_inst8 and
+                            !callee.predecoded.has_uninit_nonparam_scalars and
+                            s16.b == callee.param_count and
+                            !fnHasByteViewNew(callee.unfused_ops))
+                        {
+                            inst8_p.op = regtypes.OP_CALL_INTRA_SCALAR_FAST;
+                        }
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+}
+
+/// Sound proof that `reg` is dead along all reachable paths from BOTH `pc_a` and `pc_b`.
+pub fn isRegDeadAtBoth(
+    allocator: std.mem.Allocator,
+    ops: []const bc.DecodedOp,
+    handlers: []const bc.ExceptionHandler,
+    pc_a: usize,
+    pc_b: usize,
+    reg: u16,
+) bc.VerifyError!bool {
+    if (!try isRegDeadAfter(allocator, ops, handlers, pc_a, reg)) return false;
+    return isRegDeadAfter(allocator, ops, handlers, pc_b, reg);
+}
+
+test "Inst8 layout is compact 8 bytes, PredecodedInst is 16 bytes, and cold side table resolves exact spans" {
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(Inst8));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(PredecodedInst));
+
+    const alloc = std.testing.allocator;
+    const ops = [_]bc.DecodedOp{
+        .{ .op = @intFromEnum(bc.Op.fuel), .a = 1, .aux = 0 },
+        .{ .op = @intFromEnum(bc.Op.const_i32), .dst = 1, .imm32 = 7, .aux = 1 },
+        .{ .op = @intFromEnum(bc.Op.add_i32), .dst = 0, .a = 0, .b = 1, .aux = 2 },
+        .{ .op = @intFromEnum(bc.Op.ret), .a = 0, .aux = 3 },
+    };
+    const spans = [_]bc.SourceSpan{
+        .{ .start = 0, .end = 5 },
+        .{ .start = 10, .end = 15 },
+        .{ .start = 16, .end = 24 },
+        .{ .start = 25, .end = 30 },
+    };
+    const targets = [_]bool{ true, false, false, false };
+
+    var pf = try buildPredecodedFunction(alloc, &ops, &spans, &.{}, &targets);
+    defer pf.deinit(alloc);
+
+    try std.testing.expect(pf.has_inst8);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(pf.unfused_stream.ptr) % 16);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(pf.inst8_stream.ptr) % 16);
+    try std.testing.expectEqual(@as(usize, 4), pf.stats.unfused_inst_count);
+    try std.testing.expectEqual(@as(usize, 3), pf.stats.fused_inst_count);
+    try std.testing.expectEqual(@as(u32, 1), pf.stats.superinstructions_fused);
+    try std.testing.expectEqual(@as(usize, 64), pf.stats.hot_unfused_bytes);
+    try std.testing.expectEqual(@as(usize, 24), pf.stats.hot_fused_bytes);
+    try std.testing.expect(pf.stats.cold_side_table_bytes > 0);
+    try std.testing.expectEqual(
+        pf.stats.hot_unfused_bytes + pf.stats.hot_fused_bytes + pf.stats.cold_side_table_bytes,
+        pf.stats.total_predecode_bytes,
+    );
+
+    const s0 = pf.spanAt(true, 1, 0);
+    const s1 = pf.spanAt(true, 1, 1);
+    try std.testing.expectEqual(@as(u32, 10), s0.start);
+    try std.testing.expectEqual(@as(u32, 16), s1.start);
+    try std.testing.expectEqual(@as(u32, 24), s1.end);
+}

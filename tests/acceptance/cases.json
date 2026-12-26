@@ -1,0 +1,1379 @@
+{
+  "schema": "tsfg-conformance-cases/1",
+  "about": "Oracle 来自 SDK 用户文档集：docs/language-guide.md、docs/cli-and-project.md、docs/embedding-c-abi.md、docs/getting-started.md，以及 contracts/traps.json。deviation 字段标注实现与文档不一致的已知偏差。",
+  "cases": [
+    {
+      "id": "num-010",
+      "group": "numeric",
+      "rule": "language-guide §2",
+      "title": "i32 乘法按 32 位回绕",
+      "file": "cases/010_i32_mul_wrap.ts",
+      "expect": {
+        "status": "ok",
+        "tag": 3,
+        "i32": 1410065408
+      }
+    },
+    {
+      "id": "num-011",
+      "group": "numeric",
+      "rule": "language-guide §2",
+      "title": "i32 加法回绕，常量折叠不得改成编译错误",
+      "file": "cases/011_i32_add_wrap.ts",
+      "expect": {
+        "status": "ok",
+        "tag": 3,
+        "i32": -2147483648
+      }
+    },
+    {
+      "id": "num-012",
+      "group": "numeric",
+      "rule": "language-guide §2",
+      "title": "除法向零截断、余数符号随被除数",
+      "file": "cases/012_i32_div_trunc.ts",
+      "expect": {
+        "status": "ok",
+        "i32": -301
+      }
+    },
+    {
+      "id": "num-013",
+      "group": "numeric",
+      "rule": "language-guide §2",
+      "title": "INT_MIN/-1 == INT_MIN",
+      "file": "cases/013_i32_min_div.ts",
+      "args": [
+        "-2147483648"
+      ],
+      "expect": {
+        "status": "ok",
+        "i32": -2147483648
+      }
+    },
+    {
+      "id": "num-014",
+      "group": "numeric",
+      "rule": "language-guide §2",
+      "title": "INT_MIN%-1 == 0",
+      "file": "cases/014_i32_min_rem.ts",
+      "args": [
+        "-2147483648"
+      ],
+      "expect": {
+        "status": "ok",
+        "i32": 0
+      }
+    },
+    {
+      "id": "num-015",
+      "group": "numeric",
+      "rule": "language-guide §2",
+      "title": ">> 符号扩展，>>> 零填充，结果仍为 i32",
+      "file": "cases/015_shift_sign.ts",
+      "expect": {
+        "status": "ok",
+        "i32": -8
+      }
+    },
+    {
+      "id": "num-016",
+      "group": "numeric",
+      "rule": "language-guide §2",
+      "title": "移位计数 0..31 合法",
+      "file": "cases/016_shift_max.ts",
+      "args": [
+        "31"
+      ],
+      "expect": {
+        "status": "ok",
+        "i32": -2147483648
+      }
+    },
+    {
+      "id": "num-017",
+      "group": "numeric",
+      "rule": "language-guide §2",
+      "title": "位宽规则推广到 i8",
+      "file": "cases/017_i8_wrap.ts",
+      "expect": {
+        "status": "ok",
+        "i32": -128
+      }
+    },
+    {
+      "id": "num-018",
+      "group": "numeric",
+      "rule": "language-guide §2",
+      "title": "u32 上下文下 0xffffffff 合法",
+      "file": "cases/018_u32_hex_max.ts",
+      "expect": {
+        "status": "ok",
+        "tag": 11,
+        "u32": 4294967295
+      }
+    },
+    {
+      "id": "num-019",
+      "group": "numeric",
+      "rule": "language-guide §2",
+      "title": "混合位宽算术被拒绝",
+      "file": "cases/019_mixed_width_reject.ts",
+      "expect": {
+        "status": "reject",
+        "codes": [
+          "r01-d-scalar-type"
+        ]
+      }
+    },
+    {
+      "id": "num-020",
+      "group": "numeric",
+      "rule": "language-guide §2",
+      "title": "正整数字面量超范围是编译错误",
+      "file": "cases/020_lit_out_of_range.ts",
+      "expect": {
+        "status": "reject",
+        "codes": [
+          "r01-d-integer-range"
+        ]
+      }
+    },
+    {
+      "id": "num-021",
+      "group": "numeric",
+      "rule": "language-guide §2",
+      "title": "0xffffffff 不自动解释为 -1",
+      "file": "cases/021_hex_not_negated.ts",
+      "expect": {
+        "status": "reject",
+        "codes": [
+          "r01-d-integer-range"
+        ]
+      }
+    },
+    {
+      "id": "num-022",
+      "group": "numeric",
+      "rule": "language-guide §2",
+      "title": "-2147483648 合法",
+      "file": "cases/022_minint_literal.ts",
+      "expect": {
+        "status": "ok",
+        "i32": -2147483648
+      }
+    },
+    {
+      "id": "num-023",
+      "group": "numeric",
+      "rule": "language-guide §2",
+      "title": "未执行路径的 trap 不得提前触发",
+      "file": "cases/023_dead_trap_not_folded.ts",
+      "expect": {
+        "status": "ok",
+        "i32": 7
+      }
+    },
+    {
+      "id": "num-024",
+      "group": "numeric",
+      "rule": "language-guide §2",
+      "title": "已知运行期 trap 不得改为编译拒绝",
+      "file": "cases/024_lit_divzero_is_trap.ts",
+      "expect": {
+        "status": "trap",
+        "code": "r01-t-divide-zero"
+      }
+    },
+    {
+      "id": "num-025",
+      "group": "numeric",
+      "rule": "language-guide §2",
+      "title": "整数除零 trap",
+      "file": "cases/025_divzero_param.ts",
+      "args": [
+        "0"
+      ],
+      "expect": {
+        "status": "trap",
+        "code": "r01-t-divide-zero"
+      }
+    },
+    {
+      "id": "num-026",
+      "group": "numeric",
+      "rule": "language-guide §2",
+      "title": "整数余零 trap",
+      "file": "cases/026_remzero_param.ts",
+      "args": [
+        "0"
+      ],
+      "expect": {
+        "status": "trap",
+        "code": "r01-t-remainder-zero"
+      }
+    },
+    {
+      "id": "num-027",
+      "group": "numeric",
+      "rule": "language-guide §2",
+      "title": "移位计数 32 trap",
+      "file": "cases/027_shift_oob.ts",
+      "args": [
+        "32"
+      ],
+      "expect": {
+        "status": "trap",
+        "code": "r01-t-shift-count"
+      }
+    },
+    {
+      "id": "num-028",
+      "group": "numeric",
+      "rule": "language-guide §2",
+      "title": "负移位计数 trap",
+      "file": "cases/028_shift_negative.ts",
+      "args": [
+        "-1"
+      ],
+      "expect": {
+        "status": "trap",
+        "code": "r01-t-shift-count"
+      }
+    },
+    {
+      "id": "num-029",
+      "group": "numeric",
+      "rule": "language-guide §2",
+      "title": "boolean 是 bool 的别名",
+      "file": "cases/029_bool_alias.ts",
+      "expect": {
+        "status": "ok",
+        "tag": 2,
+        "bool": true
+      }
+    },
+    {
+      "id": "num-030",
+      "group": "numeric",
+      "rule": "language-guide §2",
+      "title": "无 bool 与整数之间的隐式转换",
+      "file": "cases/030_bool_to_i32_reject.ts",
+      "expect": {
+        "status": "reject",
+        "codes": [
+          "r01-d-scalar-type"
+        ]
+      }
+    },
+    {
+      "id": "num-031",
+      "group": "numeric",
+      "rule": "language-guide §2",
+      "title": "number 固定为 f64",
+      "file": "cases/031_number_is_f64.ts",
+      "expect": {
+        "status": "ok",
+        "tag": 4,
+        "f64Bits": "4004000000000000"
+      }
+    },
+    {
+      "id": "num-032",
+      "group": "numeric",
+      "rule": "language-guide §2",
+      "title": "整数字面量按 f64 上下文定型",
+      "file": "cases/032_intlit_in_f64_context.ts",
+      "expect": {
+        "status": "ok",
+        "tag": 4,
+        "f64Bits": "3ff0000000000000"
+      }
+    },
+    {
+      "id": "num-033",
+      "group": "numeric",
+      "rule": "language-guide §2",
+      "title": "浮点除零产生 +Inf，不 trap",
+      "file": "cases/033_f64_div_zero.ts",
+      "expect": {
+        "status": "ok",
+        "tag": 4,
+        "f64Bits": "7ff0000000000000"
+      }
+    },
+    {
+      "id": "num-034",
+      "group": "numeric",
+      "rule": "language-guide §2",
+      "title": "0.0/0.0 产生规范 quiet NaN",
+      "file": "cases/034_f64_nan.ts",
+      "expect": {
+        "status": "ok",
+        "tag": 4,
+        "f64Bits": "7ff8000000000000"
+      }
+    },
+    {
+      "id": "num-035",
+      "group": "conversion",
+      "rule": "language-guide §2",
+      "title": "浮点 Inf 转整数 trap",
+      "file": "cases/035_inf_to_int.ts",
+      "expect": {
+        "status": "trap",
+        "code": "r01-t-narrow"
+      }
+    },
+    {
+      "id": "num-036",
+      "group": "conversion",
+      "rule": "language-guide §2",
+      "title": "浮点转整数先向零截断",
+      "file": "cases/036_f64_to_i32_trunc.ts",
+      "expect": {
+        "status": "ok",
+        "i32": 3
+      }
+    },
+    {
+      "id": "num-037",
+      "group": "conversion",
+      "rule": "language-guide §2",
+      "title": "浮点窄化就近取偶",
+      "file": "cases/037_f32_round_even.ts",
+      "expect": {
+        "status": "ok",
+        "tag": 13,
+        "f32Bits": "4b800000"
+      }
+    },
+    {
+      "id": "num-038",
+      "group": "conversion",
+      "rule": "language-guide §2",
+      "title": "wrap 转换按目标位宽截位",
+      "file": "cases/038_wrap_i32.ts",
+      "expect": {
+        "status": "ok",
+        "i32": 1
+      }
+    },
+    {
+      "id": "num-039",
+      "group": "conversion",
+      "rule": "language-guide §2",
+      "title": "无损加宽转换",
+      "file": "cases/039_to_i64.ts",
+      "expect": {
+        "status": "ok",
+        "tag": 10,
+        "i64": 7
+      }
+    },
+    {
+      "id": "num-040",
+      "group": "conversion",
+      "rule": "language-guide §2",
+      "title": "范围检查转换越界 trap",
+      "file": "cases/040_range_check_trap.ts",
+      "expect": {
+        "status": "trap",
+        "code": "r01-t-narrow"
+      }
+    },
+    {
+      "id": "num-041",
+      "group": "conversion",
+      "rule": "language-guide §2",
+      "title": "等宽标量位重解释",
+      "file": "cases/041_reinterpret_bits.ts",
+      "expect": {
+        "status": "ok",
+        "tag": 11,
+        "u32": 1065353216
+      }
+    },
+    {
+      "id": "num-042",
+      "group": "numeric",
+      "rule": "language-guide §2",
+      "title": "&& 短路使右侧 trap 不触发",
+      "file": "cases/042_short_circuit.ts",
+      "args": [
+        "0"
+      ],
+      "expect": {
+        "status": "ok",
+        "tag": 2,
+        "bool": false
+      }
+    },
+    {
+      "id": "num-043",
+      "group": "numeric",
+      "rule": "language-guide §2",
+      "title": "布尔运算产生 bool",
+      "file": "cases/043_bool_ops.ts",
+      "expect": {
+        "status": "ok",
+        "tag": 2,
+        "bool": true
+      }
+    },
+    {
+      "id": "num-044",
+      "group": "numeric",
+      "rule": "language-guide §6",
+      "title": "=== 用于同型比较",
+      "file": "cases/044_strict_eq.ts",
+      "args": [
+        "3"
+      ],
+      "expect": {
+        "status": "ok",
+        "tag": 2,
+        "bool": true
+      }
+    },
+    {
+      "id": "num-045",
+      "group": "numeric",
+      "rule": "language-guide §6",
+      "title": "== 被禁止（含同型）",
+      "file": "cases/045_loose_eq_reject.ts",
+      "expect": {
+        "status": "reject",
+        "codes": [
+          "r01-forbid-loose-eq"
+        ]
+      }
+    },
+    {
+      "id": "ctl-050",
+      "group": "control",
+      "rule": "language-guide §4",
+      "title": "while + 局部赋值",
+      "file": "cases/050_while_sum.ts",
+      "expect": {
+        "status": "ok",
+        "i32": 3
+      }
+    },
+    {
+      "id": "ctl-051",
+      "group": "control",
+      "rule": "language-guide §4",
+      "title": "for 语句",
+      "file": "cases/051_for_sum.ts",
+      "expect": {
+        "status": "ok",
+        "i32": 3
+      }
+    },
+    {
+      "id": "ctl-052",
+      "group": "control",
+      "rule": "language-guide §4",
+      "title": "直接递归",
+      "file": "cases/052_recursion.ts",
+      "expect": {
+        "status": "ok",
+        "i32": 120
+      }
+    },
+    {
+      "id": "ctl-053",
+      "group": "control",
+      "rule": "language-guide §4",
+      "title": "相互递归与前向调用",
+      "file": "cases/053_mutual_recursion.ts",
+      "expect": {
+        "status": "ok",
+        "i32": 1
+      }
+    },
+    {
+      "id": "ctl-054",
+      "group": "control",
+      "rule": "language-guide §4",
+      "title": "默认参数",
+      "file": "cases/054_default_param.ts",
+      "expect": {
+        "status": "ok",
+        "i32": 15
+      }
+    },
+    {
+      "id": "ctl-055",
+      "group": "control",
+      "rule": "language-guide §4",
+      "title": "可选参数",
+      "file": "cases/055_optional_param.ts",
+      "expect": {
+        "status": "ok",
+        "i32": 1
+      }
+    },
+    {
+      "id": "ctl-056",
+      "group": "control",
+      "rule": "language-guide §4",
+      "title": "复合赋值与自增",
+      "file": "cases/056_compound_assign.ts",
+      "expect": {
+        "status": "ok",
+        "i32": 4
+      }
+    },
+    {
+      "id": "ctl-057",
+      "group": "control",
+      "rule": "language-guide §4",
+      "title": "条件表达式",
+      "file": "cases/057_ternary.ts",
+      "args": [
+        "0"
+      ],
+      "expect": {
+        "status": "ok",
+        "i32": -1
+      }
+    },
+    {
+      "id": "obj-058",
+      "group": "object",
+      "rule": "language-guide §4",
+      "title": "闭包捕获逻辑绑定，写入可见",
+      "file": "cases/058_closure_counter.ts",
+      "expect": {
+        "status": "ok",
+        "i32": 3
+      }
+    },
+    {
+      "id": "obj-059",
+      "group": "object",
+      "rule": "language-guide §4",
+      "title": "普通 class 字段与方法",
+      "file": "cases/059_class_field.ts",
+      "expect": {
+        "status": "ok",
+        "i32": 1
+      }
+    },
+    {
+      "id": "obj-060",
+      "group": "object",
+      "rule": "language-guide §4",
+      "title": "单继承与覆写",
+      "file": "cases/060_class_inherit.ts",
+      "expect": {
+        "status": "ok",
+        "i32": 2
+      }
+    },
+    {
+      "id": "obj-061",
+      "group": "object",
+      "rule": "language-guide §4",
+      "title": "get/set 访问器",
+      "file": "cases/061_getter_setter.ts",
+      "expect": {
+        "status": "ok",
+        "i32": 5
+      }
+    },
+    {
+      "id": "obj-062",
+      "group": "object",
+      "rule": "language-guide §4",
+      "title": "泛型按实参特化",
+      "file": "cases/062_generic_specialization.ts",
+      "expect": {
+        "status": "ok",
+        "i32": 7
+      }
+    },
+    {
+      "id": "obj-063",
+      "group": "object",
+      "rule": "language-guide §4",
+      "title": "interface 不产生运行时对象",
+      "file": "cases/063_interface_object.ts",
+      "expect": {
+        "status": "ok",
+        "i32": 3
+      }
+    },
+    {
+      "id": "obj-064",
+      "group": "object",
+      "rule": "language-guide §4",
+      "title": "enum",
+      "file": "cases/064_enum.ts",
+      "expect": {
+        "status": "ok",
+        "i32": 1
+      }
+    },
+    {
+      "id": "obj-065",
+      "group": "object",
+      "rule": "language-guide §4",
+      "title": "静态 import / 跨模块调用",
+      "file": "cases/065_module_import.ts",
+      "expect": {
+        "status": "ok",
+        "i32": 10
+      }
+    },
+    {
+      "id": "obj-066",
+      "group": "object",
+      "rule": "language-guide §4",
+      "title": "throw/catch/finally",
+      "file": "cases/066_try_catch.ts",
+      "expect": {
+        "status": "ok",
+        "i32": 2
+      }
+    },
+    {
+      "id": "obj-067",
+      "group": "object",
+      "rule": "language-guide §2 / cli-and-project §1.1",
+      "title": "trap 不被用户 catch 捕获",
+      "file": "cases/067_trap_not_catchable.ts",
+      "args": [
+        "0"
+      ],
+      "expect": {
+        "status": "trap",
+        "code": "r01-t-divide-zero"
+      }
+    },
+    {
+      "id": "obj-068",
+      "group": "object",
+      "rule": "language-guide §4",
+      "title": "严格空值检查",
+      "file": "cases/068_strict_null.ts",
+      "expect": {
+        "status": "ok",
+        "i32": 1
+      }
+    },
+    {
+      "id": "ctl-069",
+      "group": "control",
+      "rule": "language-guide §3",
+      "title": "文档原样示例 sumSlice（u32 下标 + as i32）",
+      "file": "cases/069_doc_sumslice.ts",
+      "expect": {
+        "status": "ok",
+        "i32": 5
+      }
+    },
+    {
+      "id": "box-087",
+      "group": "container",
+      "rule": "language-guide §3",
+      "title": "Map 的 set/has/delete/size/clear",
+      "file": "cases/087_map_surface.ts",
+      "expect": {
+        "status": "ok",
+        "i32": 210
+      }
+    },
+    {
+      "id": "box-088",
+      "group": "container",
+      "rule": "language-guide §3",
+      "title": "Set 的 add/has/delete/size",
+      "file": "cases/088_set_surface.ts",
+      "expect": {
+        "status": "ok",
+        "i32": 2
+      }
+    },
+    {
+      "id": "txt-089",
+      "group": "text",
+      "rule": "language-guide §3",
+      "title": "string 保持 UTF-16 码元长度与切片语义",
+      "file": "cases/089_string_utf16.ts",
+      "expect": {
+        "status": "ok",
+        "i32": 42
+      }
+    },
+    {
+      "id": "txt-090",
+      "group": "text",
+      "rule": "language-guide §3",
+      "title": "文档列举的 15 个字符串方法全部可用",
+      "file": "cases/090_string_methods.ts",
+      "expect": {
+        "status": "ok",
+        "i32": 15
+      }
+    },
+    {
+      "id": "num-091",
+      "group": "conversion",
+      "rule": "language-guide §2.1",
+      "title": "to*/checked_*_from_*/wrap*/bitcast 四种转换形式",
+      "file": "cases/091_conversion_forms.ts",
+      "expect": {
+        "status": "ok",
+        "i32": 903
+      }
+    },
+    {
+      "id": "txt-092",
+      "group": "text",
+      "rule": "language-guide §3",
+      "title": "StringView 严格 UTF-8 往返",
+      "file": "cases/092_stringview_roundtrip.ts",
+      "expect": {
+        "status": "ok",
+        "i32": 3
+      }
+    },
+    {
+      "id": "bud-093",
+      "group": "budget",
+      "rule": "language-guide §2",
+      "title": "默认 maxDepth=64：64 层帧可用",
+      "file": "cases/093_budget_depth_default.ts",
+      "args": [
+        "62"
+      ],
+      "expect": {
+        "status": "ok",
+        "i32": 0
+      }
+    },
+    {
+      "id": "bud-094",
+      "group": "budget",
+      "rule": "language-guide §2",
+      "title": "默认 maxDepth=64：第 65 层被拒（r01-t-depth）",
+      "file": "cases/094_budget_depth_exceeded.ts",
+      "args": [
+        "63"
+      ],
+      "expect": {
+        "status": "trap",
+        "code": "r01-t-depth"
+      }
+    },
+    {
+      "id": "bud-095",
+      "group": "budget",
+      "rule": "language-guide §2",
+      "title": "默认 fuel=100000：第 100001 步触发 r01-t-fuel",
+      "file": "cases/095_budget_fuel_default.ts",
+      "args": [
+        "99999"
+      ],
+      "expect": {
+        "status": "trap",
+        "code": "r01-t-fuel"
+      }
+    },
+    {
+      "id": "bnd-096",
+      "group": "boundary",
+      "rule": "language-guide §2",
+      "title": "@system 内禁止宿主 I/O",
+      "file": "cases/096_system_forbids_io.ts",
+      "expect": {
+        "status": "reject",
+        "codes": [
+          "r10-kernel-illegal-effect"
+        ]
+      }
+    },
+    {
+      "id": "txt-097",
+      "group": "text",
+      "rule": "language-guide §3",
+      "title": "StringView.byteLength / byteAt 可用",
+      "file": "cases/097_stringview_members.ts",
+      "expect": {
+        "status": "ok",
+        "i32": 3
+      }
+    },
+    {
+      "id": "box-070",
+      "group": "container",
+      "rule": "language-guide §3",
+      "title": "密集数组下标读",
+      "file": "cases/070_arr_read.ts",
+      "args": [
+        "1"
+      ],
+      "expect": {
+        "status": "ok",
+        "i32": 20
+      }
+    },
+    {
+      "id": "box-071",
+      "group": "container",
+      "rule": "language-guide §3",
+      "title": "越界读在原生访问前 trap",
+      "file": "cases/071_arr_oob_trap.ts",
+      "args": [
+        "3"
+      ],
+      "expect": {
+        "status": "trap",
+        "code": "r01-t-bounds"
+      }
+    },
+    {
+      "id": "box-072",
+      "group": "container",
+      "rule": "language-guide §3",
+      "title": "负下标 trap",
+      "file": "cases/072_arr_negative_trap.ts",
+      "args": [
+        "-1"
+      ],
+      "expect": {
+        "status": "trap",
+        "code": "r01-t-bounds"
+      }
+    },
+    {
+      "id": "box-073",
+      "group": "container",
+      "rule": "language-guide §3",
+      "title": "末尾追加",
+      "file": "cases/073_arr_push.ts",
+      "expect": {
+        "status": "ok",
+        "i32": 2
+      }
+    },
+    {
+      "id": "box-074",
+      "group": "container",
+      "rule": "language-guide §3",
+      "title": "末尾缩短",
+      "file": "cases/074_arr_pop.ts",
+      "expect": {
+        "status": "ok",
+        "i32": 22
+      }
+    },
+    {
+      "id": "box-075",
+      "group": "container",
+      "rule": "language-guide §3",
+      "title": "静态 holes 编译期拒绝",
+      "file": "cases/075_sparse_reject.ts",
+      "expect": {
+        "status": "reject",
+        "codes": [
+          "r01-unsupported-expr"
+        ]
+      }
+    },
+    {
+      "id": "box-076",
+      "group": "container",
+      "rule": "language-guide §3",
+      "title": "数组预分配入口缺失（能力缺口，无文档冲突）",
+      "file": "cases/076_new_array_reject.ts",
+      "expect": {
+        "status": "reject",
+        "codes": [
+          "r01-unsupported-expr"
+        ]
+      }
+    },
+    {
+      "id": "box-077",
+      "group": "container",
+      "rule": "language-guide §3",
+      "title": "Span 串行写入可见",
+      "file": "cases/077_span_write.ts",
+      "expect": {
+        "status": "ok",
+        "i32": 9
+      }
+    },
+    {
+      "id": "box-078",
+      "group": "container",
+      "rule": "language-guide §3",
+      "title": "Span 越界 trap",
+      "file": "cases/078_span_oob_trap.ts",
+      "expect": {
+        "status": "trap",
+        "code": "r01-t-bounds"
+      }
+    },
+    {
+      "id": "box-079",
+      "group": "container",
+      "rule": "language-guide §3",
+      "title": "活跃借用期间禁止结构性变更",
+      "file": "cases/079_span_borrow_conflict.ts",
+      "expect": {
+        "status": "reject",
+        "codes": [
+          "r01-span-borrow-conflict"
+        ]
+      }
+    },
+    {
+      "id": "txt-080",
+      "group": "text",
+      "rule": "language-guide §3",
+      "title": "字符串拼接",
+      "file": "cases/080_string_concat.ts",
+      "expect": {
+        "status": "ok",
+        "tag": 9,
+        "str": "abcd"
+      }
+    },
+    {
+      "id": "txt-081",
+      "group": "text",
+      "rule": "language-guide §3",
+      "title": "length 为 UTF-16 码元数",
+      "file": "cases/081_string_length.ts",
+      "expect": {
+        "status": "ok",
+        "i32": 4
+      }
+    },
+    {
+      "id": "txt-082",
+      "group": "text",
+      "rule": "language-guide §4",
+      "title": "indexOf",
+      "file": "cases/082_string_indexof.ts",
+      "expect": {
+        "status": "ok",
+        "i32": 2
+      }
+    },
+    {
+      "id": "txt-083",
+      "group": "text",
+      "rule": "language-guide §4",
+      "title": "slice",
+      "file": "cases/083_string_slice.ts",
+      "expect": {
+        "status": "ok",
+        "tag": 9,
+        "str": "bc"
+      }
+    },
+    {
+      "id": "txt-084",
+      "group": "text",
+      "rule": "language-guide §4",
+      "title": "toUpperCase 返回大写字符串",
+      "file": "cases/084_string_upper.ts",
+      "expect": {
+        "status": "ok",
+        "tag": 9,
+        "str": "ABC"
+      }
+    },
+    {
+      "id": "txt-085",
+      "group": "text",
+      "rule": "language-guide §4",
+      "title": "模板字符串",
+      "file": "cases/085_string_template.ts",
+      "expect": {
+        "status": "ok",
+        "tag": 9,
+        "str": "v=3"
+      }
+    },
+    {
+      "id": "bud-090",
+      "group": "budget",
+      "rule": "language-guide §2 / cli-and-project §1.1",
+      "title": "fuel 耗尽产生语义 trap",
+      "file": "cases/090_fuel_exhausted.ts",
+      "fuel": 20,
+      "expect": {
+        "status": "trap",
+        "code": "r01-t-fuel"
+      }
+    },
+    {
+      "id": "bud-091",
+      "group": "budget",
+      "rule": "language-guide §2 / cli-and-project §1.1",
+      "title": "超过活动调用深度先拒绝",
+      "file": "cases/091_depth_exceeded.ts",
+      "expect": {
+        "status": "trap",
+        "code": "r01-t-depth"
+      }
+    },
+    {
+      "id": "bud-092",
+      "group": "budget",
+      "rule": "language-guide §2 / cli-and-project §1.1",
+      "title": "fuel 计费点：入口 + while 条件",
+      "file": "cases/092_fuel_accounting.ts",
+      "expect": {
+        "status": "ok",
+        "i32": 3,
+        "fuelConsumed": 5
+      }
+    },
+    {
+      "id": "bnd-100",
+      "group": "boundary",
+      "rule": "language-guide §6",
+      "title": "any 被禁止",
+      "file": "cases/100_forbid_any.ts",
+      "expect": {
+        "status": "reject",
+        "codes": [
+          "r01-forbid-any"
+        ]
+      }
+    },
+    {
+      "id": "bnd-101",
+      "group": "boundary",
+      "rule": "language-guide §6",
+      "title": "eval 被禁止",
+      "file": "cases/101_forbid_eval.ts",
+      "expect": {
+        "status": "reject",
+        "codes": [
+          "r01-forbid-eval"
+        ]
+      }
+    },
+    {
+      "id": "bnd-102",
+      "group": "boundary",
+      "rule": "language-guide §6",
+      "title": "async 报告能力状态",
+      "file": "cases/102_forbid_async.ts",
+      "expect": {
+        "status": "reject",
+        "codes": [
+          "r01-unsupported-async"
+        ]
+      }
+    },
+    {
+      "id": "bnd-103",
+      "group": "boundary",
+      "rule": "cli-and-project §1.1",
+      "title": "语法错误可定位",
+      "file": "cases/103_syntax_error.ts",
+      "expect": {
+        "status": "reject",
+        "codes": [
+          "TS1109"
+        ]
+      }
+    },
+    {
+      "id": "bud-098",
+      "group": "budget",
+      "rule": "language-guide §2",
+      "title": "默认 fuel=100000：恰好用满 100000 步不 trap",
+      "file": "cases/095_budget_fuel_default.ts",
+      "args": [
+        "99998"
+      ],
+      "expect": {
+        "status": "ok",
+        "i32": 99998,
+        "fuelConsumed": 100000
+      }
+    }
+  ],
+  "cliChecks": [
+    {
+      "id": "cli-01",
+      "title": "编译失败返回非零退出码",
+      "run": [
+        "run",
+        "cases/020_lit_out_of_range.ts",
+        "--entry",
+        "main"
+      ],
+      "expect": {
+        "exitCode": 2,
+        "stderrIncludes": "r01-d-integer-range"
+      }
+    },
+    {
+      "id": "cli-02",
+      "title": "运行期 trap 的退出码（文档：2）",
+      "run": [
+        "run",
+        "cases/025_divzero_param.ts",
+        "--entry",
+        "main",
+        "--args",
+        "0"
+      ],
+      "expect": {
+        "exitCode": 2
+      }
+    },
+    {
+      "id": "cli-03",
+      "title": "i64 参数用文档规定的类型前缀传入",
+      "run": [
+        "run",
+        "cases/cli/i64arg.ts",
+        "--entry",
+        "main",
+        "--args",
+        "i64:2147483648"
+      ],
+      "expect": {
+        "status": "ok",
+        "tag": 10,
+        "i64": 2147483649
+      }
+    },
+    {
+      "id": "cli-04",
+      "title": "f64 参数用文档规定的类型前缀传入",
+      "run": [
+        "run",
+        "cases/cli/f64arg.ts",
+        "--entry",
+        "main",
+        "--args",
+        "f64:2.5"
+      ],
+      "expect": {
+        "status": "ok",
+        "tag": 4,
+        "f64Bits": "4014000000000000"
+      }
+    },
+    {
+      "id": "cli-05",
+      "title": "未知选项应被拒绝",
+      "run": [
+        "run",
+        "cases/010_i32_mul_wrap.ts",
+        "--entry",
+        "main",
+        "--bogus",
+        "1"
+      ],
+      "expect": {
+        "exitCode": 2
+      }
+    },
+    {
+      "id": "cli-06",
+      "title": "--args 缺值应给出用法错误",
+      "run": [
+        "run",
+        "cases/025_divzero_param.ts",
+        "--entry",
+        "main",
+        "--args"
+      ],
+      "expect": {
+        "exitCode": 2,
+        "stderrIncludes": "usage"
+      }
+    },
+    {
+      "id": "cli-07",
+      "title": "源文件不存在给出结构化诊断",
+      "run": [
+        "run",
+        "cases/does-not-exist.ts",
+        "--entry",
+        "main"
+      ],
+      "expect": {
+        "exitCode": 2,
+        "stderrIncludes": "r01-d-input"
+      }
+    },
+    {
+      "id": "cli-09",
+      "title": "console.log 应产生可见输出",
+      "run": [
+        "run",
+        "cases/086_console_log.ts",
+        "--entry",
+        "main"
+      ],
+      "expect": {
+        "exitCode": 0,
+        "stdoutIncludes": "hello"
+      }
+    },
+    {
+      "id": "cli-08",
+      "title": ".tbc 可直接执行（--entry 支持函数名）",
+      "run": [
+        "run",
+        "out/demo.tbc",
+        "--entry",
+        "main"
+      ],
+      "expect": {
+        "status": "ok",
+        "i32": 42
+      }
+    },
+    {
+      "id": "cli-10",
+      "title": "--args 的 string 前缀",
+      "run": [
+        "run",
+        "cases/cli/strarg.ts",
+        "--entry",
+        "main",
+        "--args",
+        "string:hello"
+      ],
+      "expect": {
+        "status": "ok",
+        "tag": 9,
+        "str": "hello"
+      }
+    },
+    {
+      "id": "cli-11",
+      "title": "--profile-trace 应写出 Chrome Trace 文件",
+      "run": [
+        "run",
+        "cases/010_i32_mul_wrap.ts",
+        "--entry",
+        "main",
+        "--profile-trace",
+        "out/trace.json"
+      ],
+      "expect": {
+        "exitCode": 0,
+        "fileCreated": "out/trace.json"
+      }
+    },
+    {
+      "id": "cli-12",
+      "title": "工程依赖使用文档规定的 dependencies[].path",
+      "needs": "proj-demo",
+      "run": [
+        "build",
+        "proj-consumer",
+        "--out",
+        "proj-consumer/dist"
+      ],
+      "expect": {
+        "exitCode": 0
+      }
+    },
+    {
+      "id": "cli-13",
+      "title": "实参类型与形参类型不符应被拒绝",
+      "run": [
+        "run",
+        "cases/cli/i32arg.ts",
+        "--entry",
+        "main",
+        "--args",
+        "i64:4294967297"
+      ],
+      "expect": {
+        "status": "reject",
+        "code": "r05-arg-type-mismatch",
+        "exitCode": 2
+      }
+    },
+    {
+      "id": "cli-14",
+      "title": "console.warn / console.error 写入 stderr",
+      "run": [
+        "run",
+        "cases/cli/warn.ts",
+        "--entry",
+        "main"
+      ],
+      "expect": {
+        "exitCode": 0,
+        "stderrIncludes": "W"
+      }
+    },
+    {
+      "id": "cli-15",
+      "title": "AOT trap 与 VM 统一输出 code 与 fuelConsumed",
+      "run": [
+        "aot",
+        "cases/025_divzero_param.ts",
+        "--entry",
+        "main",
+        "--mode",
+        "exe",
+        "--profile",
+        "release",
+        "--args",
+        "0",
+        "--out",
+        "out/aot-trap.exe",
+        "--run"
+      ],
+      "expect": {
+        "status": "trap",
+        "code": "r01-t-divide-zero",
+        "exitCode": 2
+      }
+    },
+    {
+      "id": "cli-16",
+      "title": "未知子命令给出明确用法错误",
+      "run": [
+        "frobnicate"
+      ],
+      "expect": {
+        "exitCode": 2,
+        "stderrIncludes": "unknown command"
+      }
+    },
+    {
+      "id": "cli-17",
+      "title": "VM 与 AOT 的 fuelConsumed 一致",
+      "run": [
+        "aot",
+        "cases/010_i32_mul_wrap.ts",
+        "--entry",
+        "main",
+        "--mode",
+        "exe",
+        "--profile",
+        "release",
+        "--out",
+        "out/aot-fuel.exe",
+        "--run"
+      ],
+      "expect": {
+        "status": "ok",
+        "fuelConsumed": 1
+      }
+    }
+  ]
+}

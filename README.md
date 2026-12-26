@@ -2,194 +2,212 @@
 
 # tsfg
 
-## R00 Hermetic Build Entry and Tier 1 smoke profiles
+**Static TypeScript for Games & Real-Time Engines.**
 
-`prefetch` is the only operation that may use the network. It downloads the
-target's complete content-locked tool closure from
-`eng/toolchains.lock.json`, verifies both archive and unpacked-tree identities,
-binds the authoritative `pnpm-lock.yaml` digest into the target projection, and
-atomically activates the completed cache.
+`tsfg` compiles a strict, deterministic TypeScript 7.0.2 subset into **verified register bytecode (`.tbc`)**, **native AOT machine code** (`x86-64` & `ARM64`), **WebAssembly (`wasm32-web`)**, and **Vulkan 1.3 SPIR-V compute shaders** — all sharing a single pure-Zig embeddable runtime with bit-exact `VM === AOT` semantics and zero Node.js, Go, or LLVM runtime dependencies.
 
-On Windows:
+[Why tsfg](#why-tsfg) · [Platform Matrix](#platform-support) · [Benchmarks](#benchmarks) · [Quick Start](#quick-start) · [Architecture](#architecture) · [CLI](#cli-reference) · [Documentation](#documentation)
 
-```text
-set TSFG_BOOTSTRAP_NODE=C:\absolute\path\to\reviewed-bootstrap-node.exe
-set TSFG_BOOTSTRAP_NODE_SHA256=<full-lowercase-sha256>
-set TSFG_BOOTSTRAP_GIT=C:\absolute\path\to\reviewed-git.exe
-set TSFG_BOOTSTRAP_GIT_SHA256=<full-lowercase-sha256>
-eng\tsfg-build.cmd prefetch --report out\prefetch-report.json
-eng\tsfg-build.cmd verify-workspace ^
-  --workspace <repo-workspace> ^
-  --manifest-url https://github.com/xuelongling/manifests.git ^
-  --manifest-revision <complete-manifest-commit-oid> ^
-  --manifest bootstrap/r00.xml ^
-  --report out\workspace-report.json
-eng\tsfg-build.cmd build ^
-  --target windows-x86_64-msvc ^
-  --profile release ^
-  --workspace . ^
-  --out out\windows-release ^
-  --report out\windows-release-build-report.json
+---
+
+## Why tsfg
+
+- **Bit-Exact `VM === AOT` Determinism**: One C++20/MLIR/LLVM Core IR lowers `.ts` modules to both predecoded bytecode (`.tbc`) and zero-FMA native/Wasm AOT (`x86-64-v2`/`AVX2`, `ARMv8.0-A`+`NEON`, `Wasm32 SIMD128`) with canonical `+qNaN` normalization and 0-ULP deterministic math.
+- **Desktop, Mobile (App Store Safe), and Web/Minigames**: Ships standalone Binary SDKs for Desktop (`Windows x64`, `Linux x64/ARM64`), a 9-target cross-platform runtime matrix, Apple `TsfgRuntime.xcframework` (zero JIT, zero `dlopen` on iOS), Android 16 KB page-aligned artifacts, and `wasm32-web` packages for browsers and WeChat/Douyin Minigames.
+- **Live Hot-Reload & Signed `.tpak` Live-Patching**: Develop with three-phase `FunctionCell` live hot-reload (`old native -> VM -> new native`) and `.tweak.json` ECS parameter tuning; ship multi-module static AOT `.o`, `@interpreted` mixed-tier fallback, and Ed25519-signed `.tpak` quiescent frame-end live patching with atomic rollback.
+- **Zero-GC Value Plane, Native ECS & GPU Compute**: Fixed-layout `@value` structs, borrow-checked `Span<T>`, epoch-guarded `withScratch` frame arenas, compile-time `@no_alloc`/`@no_gc`/`@no_host_io` effect gates, built-in SoA/AoS `@component`/`@system` ECS, and `@gpu_kernel` SPIR-V compute.
+- **Embeddable Pure-Zig C-ABI Runtime**: Link `tsfg_runtime` statically or dynamically via [`include/tsfg_runtime.h`](include/tsfg_runtime.h) (ABI v1, 209 exported `tsfg_*` symbols) from C, C++, Zig, CMake, or Swift/ObjC with custom host allocator delegation and fuel/memory quotas.
+
+> `tsfg` is a statically compiled language and runtime, not a JavaScript engine. It rejects `.js`, `any`, `eval`, dynamic prototype mutation, and implicit boxing at compile time.
+
+---
+
+## Platform Support
+
+| Platform | Target ID | Tier | Baseline & Compliance | Execution Modes | Distribution Artifact |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Windows x64** | `windows-x86_64-msvc` | Tier 1 | `x86-64-v2` + runtime `AVX2` (0-FMA) | `.tbc`, `exe`, `dll`, `hot-dll`, `static-obj`, `.tpak` | Windows SDK (`sdk:windows`) |
+| **Linux x64** | `linux-x86_64-gnu` | Tier 1 | `glibc 2.36`, `x86-64-v2` + `AVX2` (0-FMA) | `.tbc`, `exe`, `so`, `hot-so`, `static-obj`, `.tpak` | `tsfg-sdk-linux-x64.tar.gz` + `tsfg-aot-toolchain-linux-x64.tar.gz` |
+| **Linux ARM64** | `linux-aarch64-gnu` | Tier 1 | `glibc 2.36`, `ARMv8.0-A` + `NEON` (0-FMA) | `.tbc`, `exe`, `so`, `hot-so`, `static-obj`, `.tpak` | `tsfg-sdk-linux-arm64.tar.gz` + `tsfg-aot-toolchain-linux-arm64.tar.gz` |
+| **Web / Minigames** | `wasm32-web` | Tier 1 | Wasm32 + SIMD128 (`auto` / `single`, iOS 16.4+) | `.tbc`, `static-obj`, `wasm`, `hot-wasm`, `.tpak` | `tsfg-v*-wasm32-web-{auto,single}-release.tar.zst` |
+| **macOS ARM64** | `macos-arm64` | Tier 2 | macOS 13.0+, DarwinPCS, ad-hoc codesigned | `.tbc`, `exe`, `dylib`, `hot-dylib`, `static-obj`, `.tpak` | `tsfg-runtime-targets-1.0.0.tar.gz` + `TsfgRuntime.xcframework.tar.gz` |
+| **Android ARM64** | `android-arm64` | Tier 2 | API 24+, `arm64-v8a`, mandatory 16 KB `PT_LOAD` | `.tbc`, `hot-so`, `static-obj`, `.tpak` (+ NDK `so`/`exe`) | `tsfg-runtime-targets-1.0.0.tar.gz` |
+| **iOS & Simulator** | `ios-arm64` / `ios-arm64-sim` | Tier 2 | iOS 16.0+, **zero JIT / zero `dlopen`** | `.tbc`, `static-obj`, `.tpak` (dynamic AOT fail-closed) | `TsfgRuntime.xcframework.tar.gz` + `tsfg-runtime-targets-1.0.0.tar.gz` |
+| **OpenHarmony ARM64** | `ohos-arm64` | Tier 2 | `aarch64-linux-ohos`, `ARMv8.0-A` + `NEON` | `.tbc`, `static-obj`, `.tpak` | `tsfg-runtime-targets-1.0.0.tar.gz` |
+
+See [Web Platform Guide](docs/tsfg-web-platform.md) and [ARM64, macOS & Mobile Platforms](docs/tsfg-arm64-platforms.md) for ABI, signing, and packaging specifications.
+
+---
+
+## Benchmarks
+
+Cross-language dual-baseline suite (**22 deterministic workloads**: full 14-benchmark **AreWeFastYet** + 3 **CLBG** + 5 **Game Compute / Host-ABI**, plus **100k-entity `@component + @system` ECS SoA** and **7-mode C11 Host-ABI**, 100% bit-exact checksum & 0-ULP SHA-256 parity on single-core `Intel Xeon Platinum 8481C`, `taskset -c 0`):
+
+| Suite / Metric | `tsfg-vm` (Safe / Fast) | `QuickJS` (`-O2`) | `V8 --jitless` | `LuaJIT -joff` | `tsfg-aot` (Best) | `LuaJIT 2.1 JIT` | `clang++ -O2` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Game Suite (5, GeoMean)** | 15.45 / **13.46–15.34 ms** | 57.16 ms | 60.10 ms | 44.51 ms | **1.907 ms** (`1.91x` faster than LuaJIT JIT) | 3.644 ms | 0.645 ms |
+| **AWFY Micro (9, GeoMean)** | 13.19 / **11.43–12.71 ms** | 20.63 ms | 18.34 ms | 9.60 ms | **1.827 ms** (`1.08x` faster than LuaJIT JIT) | 1.981 ms | 0.461 ms |
+| **AWFY Macro (5, GeoMean)** | 17.21 / **14.53–15.84 ms** | 22.43 ms | 15.93 ms | 11.64 ms | **2.951 ms** (`1.42x` faster than LuaJIT JIT) | 4.202 ms | 0.560 ms |
+| **CLBG Suite (3, GeoMean)** | 19.87 / **16.95–18.94 ms** | 32.49 ms | 27.27 ms | 10.53 ms | **2.967–3.546 ms** | 2.421 ms | 1.244 ms |
+| **Overall 22-Bench GeoMean** | **13.79–15.36** / **13.22–14.73 ms** (`22/22` over QJS) | 28.20 ms | 24.55 ms | 13.64 ms | **2.252 ms** (`1.22x` faster than LuaJIT JIT) | 2.739 ms | 0.595 ms |
+| **100k ECS SoA × 60 Frames** | **28.29–34.55 ms** (`23.7x–29.0x` over QJS) | 820.41 ms | 885.53 ms | 135.97 ms | **7.499 ms** strict (0-ULP) / **6.563 ms** `@fast_math` | 8.530 ms | 1.835 ms |
+| **C11 Host-ABI (50k calls + 8 KiB)** | **6.63 ms** (`bindgen`) | 10.33 ms (C-API) | — | — | **1.066–1.138 ms** (`eval_i32` / `bindgen`, ~21 ns/call) | — | 0.102 ms (`cpp-virt`) |
+
+- Full 22-workload matrix, 6-round (`R0` -> `R5`) architectural evolution, 0-ULP vs opt-in `@fast_math` AVX2 FMA breakdown, and C11 Host-ABI 7-mode results: **[`docs/benchmarks.md`](docs/benchmarks.md)**
+- Harness, workload sources (`suites/`, `suites-tsfg/`, `suites-ablation/`, `native-extra/`) & local reproduction: **[`tests/bench/README.md`](tests/bench/README.md)**
+---
+
+## Quick Start
+
+Download a Binary SDK from GitHub Releases (`tsfg-sdk-linux-x64.tar.gz` or `tsfg-sdk-linux-arm64.tar.gz`, plus the matching `tsfg-aot-toolchain-*.tar.gz` for native/cross AOT linking) and add `bin/` to `PATH`:
+
+```sh
+# 1. Scaffold a project (templates: minimal | ecs-game | c-host)
+tsfgc init ./my-game --template ecs-game
+
+# 2. Build bytecode (.tbc), metadata (.tmeta), ABI (.tsfgabi), and package (.tpkg)
+tsfgc build ./my-game --out ./my-game/dist --timings
+
+# 3. Run immediately on the in-process Zig VM
+tsfgc run ./my-game/src/main.ts --entry main
+
+# 4. Compile to native AOT (host or cross-target)
+tsfgc aot ./my-game/src/main.ts --entry main --mode exe --profile release --run
+tsfgc aot ./my-game/src/main.ts --target linux-arm64 --mode static-obj --static-module my_game --profile release-patchable
+tsfgc aot ./my-game/src/main.ts --target ios-arm64   --mode static-obj --static-module my_game --profile release-patchable
+tsfgc aot ./my-game/src/main.ts --target wasm32-web  --mode static-obj --static-module my_game --profile release-patchable
 ```
 
-On Linux:
+### Example: Zero-GC Frame-Scratch Compute
 
-```text
-export TSFG_BOOTSTRAP_NODE=/absolute/path/to/reviewed-bootstrap-node
-export TSFG_BOOTSTRAP_NODE_SHA256=<full-lowercase-sha256>
-export TSFG_BOOTSTRAP_GIT=/absolute/path/to/reviewed-git
-export TSFG_BOOTSTRAP_GIT_SHA256=<full-lowercase-sha256>
-eng/tsfg-build prefetch --report out/prefetch-report.json
-eng/tsfg-build verify-workspace \
-  --workspace <repo-workspace> \
-  --manifest-url https://github.com/xuelongling/manifests.git \
-  --manifest-revision <complete-manifest-commit-oid> \
-  --manifest bootstrap/r00.xml \
-  --report out/workspace-report.json
-eng/tsfg-build build \
-  --target linux-x86_64-gnu \
-  --profile debug \
-  --out out/linux-debug \
-  --report out/build-report.json
-eng/tsfg-build test \
-  --target linux-x86_64-gnu \
-  --profile debug \
-  --out out/linux-debug \
-  --report out/test-report.json
-eng/tsfg-build test \
-  --target linux-x86_64-gnu \
-  --compatibility-baseline /absolute/path/to/baseline-artifact.json \
-  --compatibility-candidate /absolute/path/to/candidate-artifact.json \
-  --report out/compatibility-report.json
-eng/tsfg-build package \
-  --target linux-x86_64-gnu \
-  --profile debug \
-  --input out/linux-debug \
-  --out out/linux-package \
-  --report out/package-report.json
-eng/tsfg-build test \
-  --target linux-x86_64-gnu \
-  --profile debug \
-  --workspace /absolute/path/to/clean-candidate-checkout \
-  --package out/linux-package \
-  --report out/package-runtime-report.json
-eng/tsfg-build repro-check \
-  --target linux-x86_64-gnu \
-  --profile debug \
-  --producer-a /absolute/path/to/producer-a-package \
-  --producer-b /different/absolute/path/to/producer-b-package \
-  --workspace /absolute/path/to/clean-comparator-checkout \
-  --report out/repro-report.json
+```ts
+@no_alloc
+@no_gc
+@no_host_io
+export function histogramSum(src: ReadSpan<u32>): u32 {
+  return withScratch((arena: ScratchArena): u32 => {
+    const counts: ScratchSpan<u32> = arena.allocSpan<u32>(16);
+    for (let i: u32 = 0; i < src.length; i++) {
+      const bucket: u32 = src[i] & 15;
+      counts[bucket] = counts[bucket] + 1;
+    }
+    let acc: u32 = 0;
+    for (let i: u32 = 0; i < counts.length; i++) {
+      acc = acc + counts[i] * (i + 1);
+    }
+    return acc;
+  });
+}
 ```
 
-Both Tier 1 targets accept `--profile debug` and `--profile release` on
-`build`, `test`, and `package`. Debug maps to C/C++ `-O0` (or `/Od`) and Zig
-Debug; release maps to C/C++ `-O2` (or `/O2`) and Zig ReleaseSafe. Both retain
-assertions, safety checks, and full debug information. Packages contain
-detached `.debug` or PDB symbols. The Build Report, build metadata, and package
-Artifact Manifest carry the same canonical build-policy evidence.
+### End-to-End Showcase: 100,000-Entity Swarm Sim
 
-Every normative payload is compiled for `x86-64-v2` with generic tuning. LTO,
-PGO, fast-math, native tuning, and static higher-SIMD injection are rejected
-from ambient build flags and declared smoke build descriptions. The optional
-payload setting `--simd-dispatch runtime-detected|baseline-only` is part of
-Build Identity and defaults to `runtime-detected`. In that mode the C++ smoke
-can select its isolated AVX2 implementation only after CPUID and OS state
-checks. `test --cpu-fixture x86-64-v2` forces and verifies the safe baseline
-fallback without changing Build Identity.
+[`examples/flagship-swarm-sim/`](examples/flagship-swarm-sim/README.md) combines `withScratch` spatial hashing, `Vec2f` steering, binary snapshots (`ByteWriter`/`ByteReader`), parallel ECS `CommandBuffer` waves, Vulkan `@gpu_kernel` pipelines, live hot-reload, and a C11 host:
 
-The compatibility form of `test` accepts two canonical, test-only synthetic
-artifacts and executes baseline/baseline, candidate/baseline,
-baseline/candidate, and candidate/candidate producer/consumer combinations.
-Only serialized payloads cross the seam. The report binds both artifact
-digests and product commit OIDs, derives the product Contract Set from the
-empty registry, and records every combination and version gate. Synthetic
-families remain outside `contracts/registry.json`, the Build Input Set, and
-release packages. Product SemVer and synthetic Contract SemVer are reported
-separately and never substitute for one another.
-
-The bootstrap Node is an explicit acquisition prerequisite: its absolute path
-and complete SHA-256 must be supplied for `prefetch`. Windows offline commands
-also require an absolute Bootstrap Git path and complete SHA-256. The launchers
-never select either bootstrap executable from `PATH`.
-
-After prefetch, both launchers execute the cached Node binary by absolute path;
-the launcher verifies its pinned executable digest before first execution, and
-the control plane then re-verifies the complete closure. They never fall back
-to a `node` or `pnpm` found on `PATH`. Set
-`TSFG_CACHE_DIR` before both operations to use a cache outside the repository.
-`verify-workspace` is offline and read-only apart from its Build Report. It
-checks the manifest repository identity and selected manifest, the exact
-project set/paths/HEADs/remotes/clean state, and every manifest-managed Agent
-Activation Surface link and pinned content identity.
-
-The Linux closure contains the pinned archive extractor, CMake, Ninja,
-LLVM/Clang/LLD, Debian sysroot, and Zig in addition to the Node.js control
-plane. `build` invokes those tools only by verified closure paths under a
-sanitized environment. It builds private C++ and Zig smoke programs according
-to the selected safe profile. `test` executes both artifacts and checks their
-fixed observable output. `package` validates
-the build's identity and payload digests, splits debug symbols with the locked
-LLVM tools, and emits a deterministic `tar.zst`, an Artifact Manifest, and an
-external checksums file. It also emits `producer-attestation.json` as an
-external sidecar. The attestation records the producer's absolute workspace,
-fresh private compilation-state root, build execution identity, and complete
-Toolchain Closure object verification; none of those host-specific fields
-enter the archive or checksums.
-
-The `test --package` form verifies that complete package bundle, binds its
-Build Identity to the selected candidate workspace and verified Toolchain
-Closure, extracts the packaged C++ and Zig payloads, and runs them through the
-target host's native runtime. Its report records observed OS, architecture,
-kernel/build and libc facts plus network canaries before and after execution.
-Windows additionally records and applies the locked process-level WFP
-isolation policy. Minimum-OS acceptance and virtual-network isolation remain
-external VM evidence checks; missing or mismatched evidence must fail closed.
-
-`repro-check` is the build-free third comparator. It requires two package
-directories from different absolute workspaces and build executions, verifies
-that neither producer shared or warmed incremental state, independently
-recomputes Build Input Set, Build Identity, Contract Set, member, Artifact
-Manifest, archive, and external checksum digests, and then compares their
-canonical Reproducibility Sets byte for byte. Signatures, trusted timestamps,
-Build Reports, logs, and external attestations are classified sidecars and are
-excluded; unclassified bundle files fail closed. A difference returns exit 23
-and reports the first payload member and byte offset that can localize it.
-Neither smoke exposes a product API or establishes a C/Zig ABI.
-
-Linux result-producing commands require a loopback-only network namespace and
-refuse to start while any non-loopback route remains. The build creates a
-static sandbox runner with the locked Zig compiler. The runner creates fresh
-user, mount, and network namespaces for build, test, and package subprocesses,
-then pivots into a tmpfs root exposing only the materialized Build Input Set,
-the verified Toolchain Closure, and explicit working/output roots. Its ptrace
-supervisor audits path syscalls, fails even ignored undeclared reads or writes
-to read-only roots, and owns statuses 123, 124, and 125 for network boundary,
-undeclared-input, and setup failures. Colliding child statuses are remapped, so
-stable report categories never depend on tool cooperation or human stderr.
-
-Build Reports are versioned canonical JSON, written through a same-directory
-temporary file and atomic rename. Human diagnostics go only to stderr. This
-slice uses exit 2 for usage/configuration, 10 for workspace mismatch, and 11
-for lock/cache integrity failure, 12 for offline or sandbox input-boundary
-failure, 20 for build failure, 21 for test/compatibility failure, and 22 for
-package failure.
-It uses 23 for a reproducibility mismatch. It emits no telemetry.
-
-## Engineering Change Proposals
-
-Changes to an engineering boundary use the two-stage ECP process documented in
-[`docs/proposals/README.md`](docs/proposals/README.md). Submit and merge the
-proposal first. After it is accepted, implementation pull requests identify the
-base-commit proposal with an exact line in the pull request body:
-
-```text
-ECP: docs/proposals/2026-0001-example.md
+```sh
+tsfgc build examples/flagship-swarm-sim
+tsfgc run examples/flagship-swarm-sim/src/main.ts --entry runZeroGcTileSimulation --args 256,10
+tsfgc aot examples/flagship-swarm-sim/src/main.ts --entry runSwarmSimulation --args 4096,20 --run
 ```
 
-The independent `ECP Governance / trusted base ECP gate` required check
-classifies governed changes with the gate from the pull request base commit,
-validates the preceding accepted proposal in both base and head, and archives
-`ecp-report.json` for 90 days. It never checks out or executes candidate code.
-Ordinary implementation changes and patch-level tool updates do not need a
-proposal; use `ECP: none` in their pull request body.
+---
+
+## Architecture
+
+```text
+.ts / .d.ts Source
+  │
+  ▼  tsfg-frontend (TypeScript 7.0.2 Go fork, --serve-native / --lsp)
+TSFGHIR2 Binary HIR
+  │
+  ▼  libtsfg_core_ir (C++20 / MLIR / LLVM 22 unified backend)
+  ├──► Verified .tbc + .tmeta / .tpak ──► Zig Predecoded VM (all 9 targets)
+  ├──► MLIR -> LLVM (-O2, zero-FMA)   ──► x86-64 / ARM64 / Wasm32 (exe, dll/so/dylib, static-obj, wasm)
+  └──► SPIR-V Compute v2              ──► Vulkan 1.3 / Lavapipe GPU Backend
+                                                │
+                                                ▼
+                       Unified Pure-Zig Runtime (tsfg_runtime, include/tsfg_runtime.h)
+              [Shared Core Ops | GenGC | FunctionCell Hot-Reload & .tpak | ECS & Job Pool]
+```
+
+### Embedding Integrations
+
+Every SDK ships ready-to-use native integration descriptors:
+- **C / C++**: [`include/tsfg_runtime.h`](include/tsfg_runtime.h), [`include/tsfg_val_helpers.h`](include/tsfg_val_helpers.h), `tsfgConfig.cmake` (`find_package(tsfg)` with `TSFG_RUNTIME_TARGETS_DIR`), and `tsfg.pc` (`pkg-config`).
+- **Zig**: `zig/tsfg_sdk.zig` (target-aware linking across the 9-target runtime matrix).
+- **Apple (iOS / macOS)**: `TsfgRuntime.xcframework` with `Headers/module.modulemap` (`@import TsfgRuntime;` / Swift Clang importer).
+- **VS Code IDE**: [`tooling/vscode-tsfg/`](tooling/vscode-tsfg/) (zero-dependency extension with LSP, inferred-effect CodeLens, DAP debugging, `.tbc`/`.tmeta` disassembly, and live tweak panel).
+
+---
+
+## CLI Reference
+
+| Command | Purpose |
+| :--- | :--- |
+| `tsfgc init <dir> [--template minimal\|ecs-game\|c-host]` | Scaffold a project with `tsfg.project.json`, `tsconfig.json`, and editor config |
+| `tsfgc check <file.ts>` | Static type, borrow, effect (`@no_alloc`/`@no_gc`/`@no_host_io`), and Core IR check |
+| `tsfgc run <file.ts\|.tbc> [--entry fn] [--args ...]` | Compile (if `.ts`), verify, and execute in the in-process Zig VM |
+| `tsfgc aot <file.ts> [--target ...] [--mode ...] [--profile ...]` | Emit native/Wasm AOT (`exe`, `dll`/`so`/`dylib`, `hot-*`, `static-obj`, `wasm`) |
+| `tsfgc build <project-dir> [--target ...] [--emit ...]` | Build multi-module project artifacts (`.tbc`, `.tmeta`, `.tsfgabi`, `.tpkg`, AOT) |
+| `tsfgc pkg verify <file.tpkg>` | Verify `.tpkg` integrity, contract schemas, and exported effect summaries |
+| `tsfgc service --watch <entry.ts> [--tier three_phase]` | Live file-watching hot-reload and `.tweak.json` ECS tuning server |
+| `tsfgc bench` / `tsfgc trace` / `tsfgc inspect` | Assert `VM === AOT` equivalence, export Chrome/Perfetto traces, inspect artifacts |
+| `tsfgc lsp` / `tsfgc dap` | Launch stdio Language Server or VM Debug Adapter Protocol server |
+| `tsfgc audit --sdk <dir> [--aot-toolchain <dir>]` | Audit SDKs and binaries (manifests, zero-Node, zero-symlink, GLIBC/ISA, Mach-O, 16 KB ELF) |
+
+For production hosting without compiler binaries, use `tsfg-runtime` (`--info`, `--verify`, `--run`, `--serve`) or link `libtsfg_runtime.a` directly. See [CLI & Project Workflow](docs/sdk/cli-and-project.md) for all flags.
+
+---
+
+## Repository Layout
+
+| Directory | Responsibility |
+| :--- | :--- |
+| [`compiler/`](compiler/README.md) | `libtsfg_core_ir` C++20/MLIR/LLVM backend, bytecode/AOT/SPIR-V lowering, `stdlib/tsfg-prelude.d.ts` |
+| [`runtime/`](runtime/README.md) | Pure-Zig runtime (`build.zig`), bytecode verifier, predecoded VM, GenGC, hot-reload, `.tpak`, ECS, Vulkan 1.3 |
+| [`tooling/`](tooling/README.md) | Native Zig CLI (`tooling/tsfgc/`), VS Code extension (`tooling/vscode-tsfg/`), conformance/release auditors |
+| `include/` | Public C-ABI v1 headers (`tsfg_runtime.h`, `tsfg_val_helpers.h`, `tsfg_core_ir.h`) |
+| `contracts/` | Versioned cross-layer schemas (`1.3.0`), opcodes, diagnostics, traps, and `contracts/registry.json` |
+| `examples/` | End-to-end sample projects including [`examples/flagship-swarm-sim/`](examples/flagship-swarm-sim/README.md) |
+| [`docs/`](docs/README.md) | SDK guides (`docs/sdk/`), platform guides, architecture specs, ADRs (`docs/adr/`), and ECPs (`docs/proposals/`) |
+| `tests/` | Compiler, ABI, VM/AOT differential, ARM64/Web platform, hot-reload, ECS, GPU, and acceptance suites |
+| `eng/` | Hermetic control plane (`tsfg-build`), `toolchains.lock.json`, SDK/matrix/XCFramework packagers, CI gates |
+
+---
+
+## Building & Testing from Source
+
+```sh
+# Package standalone zero-Node SDKs & cross-platform runtime artifacts
+npm run sdk:linux                                              # Linux x64 SDK + AOT toolchain
+node eng/build-linux-sdk.mjs --arch arm64                      # Linux ARM64 SDK + AOT toolchain
+npm run sdk:windows                                            # Windows x64 SDK
+node eng/build-runtime-matrix.mjs                              # 9-target stripped libtsfg_runtime.a matrix
+node eng/build-apple-xcframework.mjs                           # Apple TsfgRuntime.xcframework
+
+# Run control-plane, contract, product, and acceptance tests
+npm test
+npm run typecheck
+npm run test:product
+npm run test:acceptance
+```
+
+Hermetic CI builds run through `eng/tsfg-build` (`prefetch` -> `verify-workspace` -> `build` / `test` / `package` -> `repro-check`) against `eng/toolchains.lock.json`. For Windows host checks, see [Windows Host Development](docs/windows-development.md).
+
+---
+
+## Documentation
+
+- **SDK Guides** ([`docs/sdk/README.md`](docs/sdk/README.md)): [Getting Started](docs/sdk/getting-started.md) · [Language & Types](docs/sdk/language-guide.md) · [CLI & Projects](docs/sdk/cli-and-project.md) · [C/C++ Embedding & ABI](docs/sdk/embedding-c-abi.md) · [GPU & Deployment](docs/sdk/gpu-and-deployment.md)
+- **Platform Specs**: [Web & Minigames (`wasm32-web`)](docs/tsfg-web-platform.md) · [ARM64 Linux, macOS, Android & iOS](docs/tsfg-arm64-platforms.md)
+- **Architecture & Contracts** ([`docs/README.md`](docs/README.md)): [System Architecture](docs/tsfg-architecture.md) · [Language Contract (R01)](docs/r01-language-contract.md) · [Interpreter Design](docs/interpreter-execution-design.md) · [Benchmarks](docs/benchmarks.md) · [Engineering Charter (R00)](docs/r00-engineering-charter.md) · [Roadmap](docs/tsfg-roadmap.md)
+
+---
+
+## Contributing & Governance
+
+All repository files must pass `eng/workspace-policy.json` (UTF-8 without BOM, LF endings, MIT SPDX headers, approved path casing). Changes crossing governed engineering boundaries (contract schemas, compatibility windows, locked toolchain versions, Tier-1 targets, ADRs, or governed charter sections) follow the two-stage **ECP** process in [`docs/proposals/README.md`](docs/proposals/README.md) (`ECP: docs/proposals/<id>.md`; ordinary fixes and docs use `ECP: none`).
+
+## License
+
+Licensed under the [MIT License](LICENSE). Third-party attributions are recorded in [NOTICE](NOTICE) and `third_party/notices/`.

@@ -1,0 +1,11 @@
+{
+  "components": {
+    "SimParams": {
+      "separationWeight": 1.85,
+      "alignmentWeight": 0.95,
+      "cohesionWeight": 0.65,
+      "gravityWeight": 2.4,
+      "maxSpeed": 18.0
+    }
+  }
+}

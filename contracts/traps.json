@@ -1,0 +1,23 @@
+{
+  "schema": "tsfg-traps/1",
+  "header": "include/tsfg_runtime.h",
+  "traps": [
+    { "value": 0, "enum": "TSFG_TRAP_NONE", "code": "", "rule": "", "description": "No trap" },
+    { "value": 1, "enum": "TSFG_TRAP_FUEL", "code": "r01-t-fuel", "rule": "r01-fuel", "description": "Semantic fuel budget exhausted" },
+    { "value": 2, "enum": "TSFG_TRAP_DEPTH", "code": "r01-t-depth", "rule": "r01-depth", "description": "Maximum active call stack depth exceeded" },
+    { "value": 3, "enum": "TSFG_TRAP_DIVIDE_ZERO", "code": "r01-t-divide-zero", "rule": "r01-integer-div-rem", "description": "Integer division by zero" },
+    { "value": 4, "enum": "TSFG_TRAP_BOUNDS", "code": "r01-t-bounds", "rule": "r01-bounds", "description": "Array, Span, or string index out of bounds" },
+    { "value": 5, "enum": "TSFG_TRAP_BORROW_CONFLICT", "code": "r01-t-borrow-conflict", "rule": "r01-spans", "description": "Conflicting mutable/structural access during active Span borrow" },
+    { "value": 6, "enum": "TSFG_TRAP_SPAN_EXPIRED", "code": "r01-t-span-expired", "rule": "r01-spans", "description": "Access through an expired Span or ReadSpan" },
+    { "value": 7, "enum": "TSFG_TRAP_SPAN_READONLY", "code": "r01-t-span-readonly", "rule": "r01-spans", "description": "Write attempt through a ReadSpan" },
+    { "value": 8, "enum": "TSFG_TRAP_SPAN_ESCAPE", "code": "r01-t-span-escape", "rule": "r01-spans", "description": "Non-escaping Span escaped its lexical frame" },
+    { "value": 9, "enum": "TSFG_TRAP_UNDEF_NUMERIC", "code": "r01-t-undefined-numeric-use", "rule": "r01-unions", "description": "Undefined value used where a numeric scalar is required" },
+    { "value": 10, "enum": "TSFG_TRAP_TDZ", "code": "r01-t-tdz", "rule": "r01-tdz", "description": "Temporal dead zone / uninitialized binding or object access" },
+    { "value": 11, "enum": "TSFG_TRAP_NARROW", "code": "r01-t-narrow", "rule": "r01-conversions", "description": "Checked scalar narrowing out of range or non-null assertion failed" },
+    { "value": 12, "enum": "TSFG_TRAP_OOM", "code": "r05-execution-abort-oom", "rule": "r05-memory", "description": "Managed heap or memory budget exhausted" },
+    { "value": 13, "enum": "TSFG_TRAP_INVALID_HANDLE", "code": "r01-t-invalid-handle", "rule": "r01-handles", "description": "Invalid, null, or mismatched managed object/string/container handle" },
+    { "value": 14, "enum": "TSFG_TRAP_REMAINDER_ZERO", "code": "r01-t-remainder-zero", "rule": "r01-integer-div-rem", "description": "Integer remainder by zero" },
+    { "value": 15, "enum": "TSFG_TRAP_SHIFT_COUNT", "code": "r01-t-shift-count", "rule": "r01-shifts", "description": "Shift count negative or >= target bit width" },
+    { "value": 16, "enum": "TSFG_TRAP_INVALID_UTF8", "code": "r01-t-invalid-utf8", "rule": "r01-strings", "description": "Strict UTF-8 view conversion failed due to lone surrogate" }
+  ]
+}
