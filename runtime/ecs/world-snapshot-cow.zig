@@ -1171,9 +1171,9 @@ test "SnapshotRing 8192-entity page-boundary spawn/despawn rollback" {
 }
 
 test "SnapshotRing separate allocators, schema_epoch invalidation, tick overflow, tweak-tx CoW, and pooled zeroRow" {
-    var world_gpa = std.heap.SafeAllocator.init(std.heap.page_allocator, .{});
+    var world_gpa = std.heap.SafeAllocator.init(std.heap.page_allocator, .{ .canary = 0x574f524c });
     defer std.debug.assert(world_gpa.deinit() == 0);
-    var ring_gpa = std.heap.SafeAllocator.init(std.heap.page_allocator, .{});
+    var ring_gpa = std.heap.SafeAllocator.init(std.heap.page_allocator, .{ .canary = 0x52494e47 });
     defer std.debug.assert(ring_gpa.deinit() == 0);
 
     var world = DynamicEcsWorld.init(world_gpa.allocator());

@@ -209,7 +209,7 @@ const SingleWasmGrowAllocator = struct {
 };
 
 /// Thread-safe power-of-two slab allocator for `wasm32` `+atomics` (`shared`) builds
-/// (Zig 0.16's `std.heap.WasmAllocator` is single-threaded only).
+/// (Zig 0.17.1's `std.heap.WasmAllocator` is single-threaded only).
 /// Protected by an atomic spinlock and emits `tsfg_host.on_memory_grow` after unlocking.
 pub const SharedWasmSlabAllocator = struct {
     pub const page_size: comptime_int = 65536;

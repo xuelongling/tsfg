@@ -136,6 +136,12 @@ function zigTypeName(name, typeMap) {
   return t.name;
 }
 
+function zigExternFieldType(name, typeMap) {
+  // Zig 0.17.1 rejects @Vector fields inside extern struct / extern union; [4]u32 align(16) preserves 16/16 ABI layout.
+  if (name === 'v128') return '[4]u32 align(16)';
+  return zigTypeName(name, typeMap);
+}
+
 function cTypeName(name, typeMap, isWasm32 = false) {
   if (name === 'f16' && isWasm32) return 'tsfg_f16_bits_t';
   if (C_SCALARS[name]) return C_SCALARS[name];
@@ -256,7 +262,7 @@ export function generateZigBindings(abiPayload, opts = {}) {
     } else if (t.kind === 'struct') {
       lines.push(`pub const ${t.name} = extern struct {`);
       for (const f of t.fields) {
-        lines.push(`    ${f.name}: ${zigTypeName(f.type, typeMap)},`);
+        lines.push(`    ${f.name}: ${zigExternFieldType(f.type, typeMap)},`);
       }
       lines.push('};');
       lines.push('');
@@ -269,7 +275,7 @@ export function generateZigBindings(abiPayload, opts = {}) {
       const tagZ = ZIG_SCALARS[t.tagType];
       lines.push(`pub const ${t.name}Payload = extern union {`);
       for (const v of t.variants) {
-        lines.push(`    ${v.name}: ${zigTypeName(v.type, typeMap)},`);
+        lines.push(`    ${v.name}: ${zigExternFieldType(v.type, typeMap)},`);
       }
       lines.push('};');
       lines.push(`pub const ${t.name} = extern struct {`);

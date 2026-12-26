@@ -252,7 +252,7 @@ pub const AotModuleBindings = struct {
     str_from_u16_fn: vm.NativeAotStrFromU16Fn,
 };
 
-/// SpinLock using atomics (portable across Zig 0.16 Windows without std.Thread.Mutex churn).
+/// SpinLock using atomics (portable across Zig 0.17.1 Windows without std.Thread.Mutex churn).
 pub const SpinLock = struct {
     state: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 

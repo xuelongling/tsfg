@@ -288,7 +288,7 @@ function mutateE1E2OpcodeCase(baseBuf, layout, rng, seedTag) {
   if (candidates.length === 0) {
     const fn = rng.pick(layout.functions);
     const ins = rng.pick(fn.ops);
-    b[ins.off] = rng.pick([172, 200, 207, 212]);
+    b[ins.off] = rng.pick([196, 200, 207, 212]);
     return { category: 'e1_e2_opcodes', seedTag, detail: 'fallback_super_op', bytes: resignTbc(b) };
   }
 
@@ -372,10 +372,10 @@ function mutateE1E2OpcodeCase(baseBuf, layout, rng, seedTag) {
     case 170: // byte_view_release: a >= reg_count
       b.writeUInt16LE(badReg, ins.off + 4);
       return { category: 'e1_e2_opcodes', seedTag, detail: 'op170_a_oob', bytes: resignTbc(b) };
-    default: { // 171 byte_op: imm32 < 0 || > 38, or a/dst/b oob
+    default: { // 171 byte_op: imm32 < 0 || > 40, or a/dst/b oob
       const m = rng.nextInt(0, 3);
       if (m === 0) {
-        b.writeInt32LE(rng.pick([-1, 39, 40, 128]), ins.off + 8);
+        b.writeInt32LE(rng.pick([-1, 41, 42, 128]), ins.off + 8);
         return { category: 'e1_e2_opcodes', seedTag, detail: 'op171_bad_byte_op', bytes: resignTbc(b) };
       }
       if (m === 1) {
@@ -520,8 +520,8 @@ function buildBytecodeMutationCase(baseBuf, layout, category, rng, seedTag) {
     if (mode === 4) {
       const fn = rng.pick(layout.functions);
       const ins = rng.pick(fn.ops);
-      // Strictly invalid disk opcodes (gap 8..9, post-E2 gap 172..199, internal superinstructions 200..212, 255)
-      b[ins.off] = rng.pick([8, 9, 172, 199, 200, 205, 207, 210, 212, 255]);
+      // Strictly invalid disk opcodes (gap 8..9, post-v3 gap 196..199, internal superinstructions 200..212, 255)
+      b[ins.off] = rng.pick([8, 9, 196, 199, 200, 205, 207, 210, 212, 255]);
       return { category, seedTag, detail: 'invalid_or_super_opcode', bytes: resignTbc(b) };
     }
     if (mode === 5) {

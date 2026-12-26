@@ -1143,7 +1143,15 @@ fn runBgNativePatch(job: *const BgNativeJob) void {
     if (job.edit_gen.load(.acquire) != job.my_gen) return;
     // Thread-owned allocator: background thread NEVER mutates main thread's allocator!
     var bg_gpa: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
-    defer _ = bg_gpa.deinit();
+    defer {
+        const leaked = bg_gpa.deinit();
+        if (leaked != 0) {
+            var leak_buf: [128]u8 = undefined;
+            if (std.fmt.bufPrint(&leak_buf, "tsfgc watch: warning: background native patch leaked {d} allocations\n", .{leaked})) |msg| {
+                writeStderrLocked(job.stdout_mu, job.io, msg);
+            } else |_| {}
+        }
+    }
     const bg_alloc = bg_gpa.allocator();
 
     // Thread-local SdkPaths copy so every `resolve*Alloc` allocates and frees on `bg_alloc`.

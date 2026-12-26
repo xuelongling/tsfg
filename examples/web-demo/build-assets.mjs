@@ -3,7 +3,7 @@
  * Builds `wasm32-web` demo payloads (`single` + `shared` runtimes, deterministic `.wasm.br`,
  * and `dylink.0` native hot-patch side modules) into `examples/web-demo/out/`.
  *
- * Uses locked tools from `TSFG_TOOLS_DIR` when present, or falls back to local Zig 0.16
+ * Uses locked tools from `TSFG_TOOLS_DIR` when present, or falls back to local Zig 0.17.1
  * (`zig build-obj`, `zig cc`, `zig wasm-ld`) with zero external build dependencies.
  */
 
@@ -79,7 +79,7 @@ function probeZigExecutable() {
   }
   candidates.push(
     path.join(os.homedir(), ".cache", "tsfg-tools", "zig", `zig${exeSuffix}`),
-    path.join(os.homedir(), ".zvm", "0.16.0", `zig${exeSuffix}`),
+    path.join(os.homedir(), ".zvm", "0.17.1", `zig${exeSuffix}`),
     path.join(os.homedir(), ".zvm", "bin", `zig${exeSuffix}`),
     `zig${exeSuffix}`,
   );
@@ -101,7 +101,7 @@ function probeZigExecutable() {
     }
   }
   throw new Error(
-    "Could not locate Zig 0.16 executable. Set ZIG_EXE or TSFG_TOOLS_DIR, or install Zig 0.16 in PATH.",
+    "Could not locate Zig 0.17.1 executable. Set ZIG_EXE or TSFG_TOOLS_DIR, or install Zig 0.17.1 in PATH.",
   );
 }
 
@@ -218,7 +218,7 @@ async function buildRuntimeVariant(tools, variant, zigEnv, jobs, force = false) 
       "wasm32-freestanding",
       "-mcpu",
       mcpu,
-      "-OReleaseSafe",
+      "-Osafe",
       variant === "single" ? "-fsingle-threaded" : "-fno-single-threaded",
       "-fcompiler-rt",
       "-fno-lto",

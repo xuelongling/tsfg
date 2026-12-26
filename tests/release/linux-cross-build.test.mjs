@@ -6,10 +6,12 @@
 // and full portable Linux x64 Product SDK packaging + Ed25519 provenance.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, linkSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { compileTsToLinuxAot } from '../../compiler/tsfg-aot-driver.mjs';
-import { resolveTempDir } from '../../compiler/tsfg-paths.mjs';
+import { resolveTempDir, resolveZigCacheEnv, resolveZigExe } from '../../compiler/tsfg-paths.mjs';
+import { renderZigSdkHelper } from '../../eng/sdk-descriptors.mjs';
 import {
   buildLinuxX64ProductSdk,
   inspectElf64Binary,
@@ -217,5 +219,123 @@ test('Linux x86_64 GNU cross-build: complete portable Linux SDK assembly, ELF64 
     }
   } finally {
     rmSync(path.dirname(sdkDir), { recursive: true, force: true });
+  }
+});
+
+test('Linux x86_64 GNU external consumer: build.zig + tsfg_sdk.zig cross-links libtsfg_runtime.a under GLIBC 2.36 with no symbol drift', async (t) => {
+  const buildRoot = process.env.TSFG_BUILD_ROOT ?? 'E:\\tsfg-build';
+  const archivePath = [
+    process.env.TSFG_LINUX_RUNTIME_LIB,
+    path.join(buildRoot, 'runtime-linux-x64-fast', 'lib', 'libtsfg_runtime.a'),
+    path.join(buildRoot, 'runtime-linux-x64', 'lib', 'libtsfg_runtime.a'),
+  ].filter(Boolean).find((p) => existsSync(p));
+  if (!archivePath) {
+    t.skip('prebuilt Linux x64 libtsfg_runtime.a not found');
+    return;
+  }
+
+  const workDir = path.join(resolveTempDir('r13-linux-glibc-consumer'), `run-${process.pid}-${Date.now()}`);
+  const fakeSdkDir = path.join(workDir, 'sdk');
+  const consumerDir = path.join(workDir, 'consumer');
+  try {
+    mkdirSync(path.join(fakeSdkDir, 'include'), { recursive: true });
+    mkdirSync(path.join(fakeSdkDir, 'lib'), { recursive: true });
+    mkdirSync(path.join(consumerDir, 'src'), { recursive: true });
+
+    copyFileSync(path.join(REPO_ROOT, 'include', 'tsfg_runtime.h'), path.join(fakeSdkDir, 'include', 'tsfg_runtime.h'));
+    const stagedArchive = path.join(fakeSdkDir, 'lib', 'libtsfg_runtime.a');
+    try {
+      linkSync(archivePath, stagedArchive);
+    } catch {
+      copyFileSync(archivePath, stagedArchive);
+    }
+
+    writeFileSync(
+      path.join(consumerDir, 'tsfg_sdk.zig'),
+      renderZigSdkHelper({ platform: 'linux', arch: 'x64', version: '1.0.0' }),
+      'utf8',
+    );
+    writeFileSync(
+      path.join(consumerDir, 'build.zig'),
+      [
+        '// SPDX-License-Identifier: MIT',
+        'const std = @import("std");',
+        'const tsfg_sdk = @import("tsfg_sdk.zig");',
+        '',
+        'pub fn build(b: *std.Build) void {',
+        '    const target = b.standardTargetOptions(.{});',
+        '    const optimize = b.standardOptimizeOption(.{});',
+        '    const sdk_root = b.option([]const u8, "sdk-root", "Path to extracted tsfg SDK") orelse "../sdk";',
+        '    const mod = b.createModule(.{',
+        '        .target = target,',
+        '        .optimize = optimize,',
+        '        .link_libc = true,',
+        '    });',
+        '    mod.addCSourceFile(.{',
+        '        .file = b.path("src/main.c"),',
+        '        .flags = &.{"-std=c11"},',
+        '    });',
+        '    tsfg_sdk.addTsfgRuntime(b, mod, .{ .sdk_root = sdk_root });',
+        '    const exe = b.addExecutable(.{ .name = "tsfg_consumer", .root_module = mod });',
+        '    b.installArtifact(exe);',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    writeFileSync(
+      path.join(consumerDir, 'src', 'main.c'),
+      [
+        '/* SPDX-License-Identifier: MIT */',
+        '#include "tsfg_runtime.h"',
+        'int main(void) {',
+        '  TsfgEngineHandle eng = tsfg_engine_create(4u * 1024u * 1024u, 65536u, 1u);',
+        '  if (!eng) return 1;',
+        '  tsfg_engine_destroy(eng);',
+        '  return 0;',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const zigExe = resolveZigExe();
+    const zigEnv = resolveZigCacheEnv();
+    const prefixDir = path.join(consumerDir, 'zig-out');
+    const buildRes = spawnSync(
+      zigExe,
+      [
+        'build',
+        '-Dtarget=x86_64-linux-gnu.2.36',
+        '--release=safe',
+        `-Dsdk-root=${fakeSdkDir}`,
+        '--prefix',
+        prefixDir,
+        ...(zigEnv.ZIG_LOCAL_CACHE_DIR ? ['--cache-dir', zigEnv.ZIG_LOCAL_CACHE_DIR] : []),
+      ],
+      {
+        cwd: consumerDir,
+        env: zigEnv,
+        windowsHide: true,
+        encoding: 'utf8',
+        maxBuffer: 16 * 1024 * 1024,
+      },
+    );
+    assert.equal(buildRes.status, 0, `external consumer zig build failed:\n${buildRes.stdout}\n${buildRes.stderr}`);
+
+    const exePath = path.join(prefixDir, 'bin', 'tsfg_consumer');
+    assert.ok(existsSync(exePath), `missing cross-linked consumer ELF64 binary at ${exePath}`);
+    const audit = await inspectElf64Binary(exePath);
+    assert.equal(audit.ok, true, `consumer ELF64 GLIBC 2.36 audit failed: ${JSON.stringify(audit)}`);
+    assert.equal(audit.isElf64, true);
+    assert.equal(audit.isX86_64, true);
+    assert.deepEqual(audit.forbidden, []);
+    assert.deepEqual(audit.glibcViolations, []);
+    assert.ok(audit.glibcVersions.length > 0, 'expected versioned GLIBC imports on consumer binary');
+    const [maj, min] = (audit.maxGlibcVersion ?? '99.99').replace(/^GLIBC_/, '').split('.').map(Number);
+    const [bMaj, bMin] = R13_LINUX_GLIBC_BASELINE.split('.').map(Number);
+    assert.ok(maj < bMaj || (maj === bMaj && min <= bMin), `consumer GLIBC ${audit.maxGlibcVersion} exceeds ${R13_LINUX_GLIBC_BASELINE}`);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
   }
 });

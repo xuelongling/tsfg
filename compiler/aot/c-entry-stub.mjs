@@ -630,6 +630,7 @@ typedef struct TsfgHostApi {
   uint32_t        (*scratch_write_op)(void *eng, uint32_t op_code, uint64_t span_h, uint32_t offset, const TsfgVal *val);
   void            (*record_aot_frame)(void *eng, const char *file, uint32_t line, uint32_t column, const char *function_name);
   void*           (*alloc_byte_array)(void *eng, uint32_t initial_len);
+  void*           (*alloc_packed_array)(void *eng, uint32_t elem_kind, uint32_t initial_len);
 } TsfgHostApi;
 
 extern uint32_t tsfg_hot_module_fn_count(void);
@@ -702,6 +703,7 @@ ${exportAttr} void tsfg_hot_bind_cell_map(const uint32_t *map, uint32_t count) {
 
 /* Forward every tsfg_rt_* symbol invoked by module.obj straight to the host's TsfgHostApi! */
 void tsfg_rt_reset_call(void *eng, uint64_t fuel, uint32_t max_depth) { if (g_host_api) g_host_api->reset_call(eng, fuel, max_depth); }
+uint64_t tsfg_rt_get_fuel(void *eng) { return g_host_api ? g_host_api->get_fuel(eng) : 0ULL; }
 uint32_t tsfg_rt_enter_nested_budget(void *eng, uint64_t fuel, uint32_t rem_depth) { return g_host_api ? g_host_api->enter_nested_budget(eng, fuel, rem_depth) : 64u; }
 void tsfg_rt_leave_nested_budget(void *eng, uint32_t prev_max_depth) { if (g_host_api) g_host_api->leave_nested_budget(eng, prev_max_depth); }
 int32_t tsfg_rt_fuel_step(void *eng, uint32_t cost) { return g_host_api ? g_host_api->fuel_step(eng, cost) : 13; }
@@ -843,6 +845,7 @@ int32_t tsfg_rt_call_host_fn(void *eng, const uint8_t *name_ptr, size_t name_len
 uint32_t tsfg_rt_scratch_write_op(void *eng, uint32_t op_code, uint64_t span_h, uint32_t offset, const TsfgVal *val) { return g_host_api ? g_host_api->scratch_write_op(eng, op_code, span_h, offset, val) : 0u; }
 void tsfg_rt_record_aot_frame(void *eng, const char *file, uint32_t line, uint32_t column, const char *function_name) { if (g_host_api && g_host_api->record_aot_frame) g_host_api->record_aot_frame(eng, file, line, column, function_name); }
 void *tsfg_rt_alloc_byte_array(void *eng, uint32_t initial_len) { return (g_host_api && g_host_api->alloc_byte_array) ? g_host_api->alloc_byte_array(eng, initial_len) : NULL; }
+void *tsfg_rt_alloc_packed_array(void *eng, uint32_t elem_kind, uint32_t initial_len) { return (g_host_api && g_host_api->alloc_packed_array) ? g_host_api->alloc_packed_array(eng, elem_kind, initial_len) : NULL; }
 ${exportWrappers.join('\n')}
 ${descDef}
 `;
