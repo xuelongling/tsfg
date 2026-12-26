@@ -22,13 +22,13 @@ const vk = @import("vk-loader.zig");
 // SPIR-V 1.3 Generators for External Compute & W5 Conformance Kernels
 // ============================================================================
 
-fn pushSpv(alloc: std.mem.Allocator, words: *std.ArrayListUnmanaged(u32), op: u16, ops: []const u32) !void {
+fn pushSpv(alloc: std.mem.Allocator, words: *std.ArrayList(u32), op: u16, ops: []const u32) !void {
     const wc: u32 = @intCast(1 + ops.len);
     try words.append(alloc, (wc << 16) | op);
     try words.appendSlice(alloc, ops);
 }
 
-fn finalizeSpv(alloc: std.mem.Allocator, words: *std.ArrayListUnmanaged(u32)) ![]u8 {
+fn finalizeSpv(alloc: std.mem.Allocator, words: *std.ArrayList(u32)) ![]u8 {
     const bytes = try alloc.alloc(u8, words.items.len * 4);
     for (words.items, 0..) |w, i| {
         std.mem.writeInt(u32, bytes[i * 4 ..][0..4], w, .little);
@@ -40,7 +40,7 @@ fn finalizeSpv(alloc: std.mem.Allocator, words: *std.ArrayListUnmanaged(u32)) ![
 /// SPIR-V 1.3: `if (gid < elem_count) out[gid] = in[gid] * pc.scale + pc.bias;`
 /// Binding 0: StorageBuffer (NonWritable) f32[], Binding 1: StorageBuffer f32[], PushConstant { f32, f32 }.
 pub fn emitScaleAddSpirv(alloc: std.mem.Allocator, elem_count: u32, wg_x: u32) ![]u8 {
-    var words: std.ArrayListUnmanaged(u32) = .empty;
+    var words: std.ArrayList(u32) = .empty;
     errdefer words.deinit(alloc);
 
     const ID_FN: u32 = 1;
@@ -162,7 +162,7 @@ pub fn emitScaleAddSpirv(alloc: std.mem.Allocator, elem_count: u32, wg_x: u32) !
 /// Tests 16-byte-aligned `WorkgroupShared` `uvec4[64]` boundary alignment AND `OpControlBarrier`
 /// workgroup memory visibility across partner (`lid ^ 1`) and mirror (`63 - lid`) lanes.
 pub fn emitW5SharedBarrierSpirv(alloc: std.mem.Allocator) ![]u8 {
-    var words: std.ArrayListUnmanaged(u32) = .empty;
+    var words: std.ArrayList(u32) = .empty;
     errdefer words.deinit(alloc);
 
     const ID_FN: u32 = 1;
@@ -308,7 +308,7 @@ pub fn emitW5SharedBarrierSpirv(alloc: std.mem.Allocator) ![]u8 {
 /// W5 Conformance Shader 3:
 /// `OpAtomicIAdd` concurrent reduction across multiple workgroups into `out[0]` (sum) & `out[1]` (count).
 pub fn emitW5AtomicAddSpirv(alloc: std.mem.Allocator, elem_count: u32, wg_x: u32) ![]u8 {
-    var words: std.ArrayListUnmanaged(u32) = .empty;
+    var words: std.ArrayList(u32) = .empty;
     errdefer words.deinit(alloc);
 
     const ID_FN: u32 = 1;
@@ -474,7 +474,7 @@ const MockVkState = struct {
     last_dispatch_groups: [3]u32 = .{ 0, 0, 0 },
     last_push_bytes: u32 = 0,
     last_writes_count: u32 = 0,
-    last_written_bufs: [8]vk.VkDescriptorBufferInfo = [_]vk.VkDescriptorBufferInfo{.{ .buffer = 0, .offset = 0, .range = 0 }} ** 8,
+    last_written_bufs: [8]vk.VkDescriptorBufferInfo = @splat(.{ .buffer = 0, .offset = 0, .range = 0 }),
     last_barrier_count: u32 = 0,
     last_barriers: [8]vk.VkBufferMemoryBarrier = std.mem.zeroes([8]vk.VkBufferMemoryBarrier),
     wait_fences_result: vk.VkResult = vk.VK_SUCCESS,
@@ -1108,7 +1108,7 @@ fn emitMemberDecoTestSpirv(
     in_readonly_members: u32,
     extra_dummy_vars: u32,
 ) ![]u8 {
-    var words: std.ArrayListUnmanaged(u32) = .empty;
+    var words: std.ArrayList(u32) = .empty;
     errdefer words.deinit(alloc);
 
     const ID_FN: u32 = 1;

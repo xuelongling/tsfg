@@ -351,7 +351,7 @@ pub const SlotDescriptor = struct {
     native_patch: ?*NativePatchHandle = null,
     bc_module: ?*const bc.VerifiedModule = null,
     bc_module_owned: ?*OwnedBcModule = null,
-    bc_fn_id: [32]u8 = [_]u8{0} ** 32,
+    bc_fn_id: [32]u8 = @splat(0),
     bc_fn_idx: u32 = 0,
     /// Active `__indirect_function_table` slot index (`0` = none) on `wasm32-web`.
     web_table_slot: u32 = 0,
@@ -389,8 +389,8 @@ pub const WebTableSlotAllocator = struct {
     pub const INVALID_SLOT: u32 = 0xFFFF_FFFF;
 
     lock: SpinLock = .{},
-    free_list: std.ArrayListUnmanaged(u32) = .empty,
-    retired_list: std.ArrayListUnmanaged(u32) = .empty,
+    free_list: std.ArrayList(u32) = .empty,
+    retired_list: std.ArrayList(u32) = .empty,
 
     pub fn deinit(self: *WebTableSlotAllocator, allocator: std.mem.Allocator) void {
         self.lock.lock();
@@ -512,8 +512,8 @@ pub const HotClosure = struct {
 /// (e.g. during `TsfgEngine.create`) never invalidates the `GenGc` `HandleHook` pointer.
 pub const HotRootState = struct {
     allocator: std.mem.Allocator,
-    closures: std.ArrayListUnmanaged(HotClosure) = .empty,
-    static_typed: std.ArrayListUnmanaged(TsfgVal) = .empty,
+    closures: std.ArrayList(HotClosure) = .empty,
+    static_typed: std.ArrayList(TsfgVal) = .empty,
 
     pub fn visitRoots(ctx: *anyopaque, updater: *const fn (*gc_mod.GenGc, *?*gc_mod.GcObject) gc_mod.GcError!void, gc: *gc_mod.GenGc) gc_mod.GcError!void {
         const self: *HotRootState = @ptrCast(@alignCast(ctx));
@@ -654,10 +654,10 @@ pub const FunctionCell = struct {
     function_id: u32,
     kind: FunctionKind = .function,
     is_exported: bool = true,
-    name_buf: [128]u8 = [_]u8{0} ** 128,
+    name_buf: [128]u8 = @splat(0),
     name_len: u8 = 0,
     current: std.atomic.Value(*SlotDescriptor),
-    history: std.ArrayListUnmanaged(*SlotDescriptor) = .empty,
+    history: std.ArrayList(*SlotDescriptor) = .empty,
 
     pub fn setName(self: *FunctionCell, n: []const u8) void {
         const len: usize = @min(n.len, self.name_buf.len);

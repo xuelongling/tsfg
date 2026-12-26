@@ -248,13 +248,13 @@ pub fn stageMultiModuleBytecodeBatch(
     }
 
     // Phase 2: Verify EACH module `.tbc` ONCE outside publish_lock into ONE refcounted `OwnedBcModule`.
-    var shared_mods: std.ArrayListUnmanaged(*OwnedBcModule) = .empty;
+    var shared_mods: std.ArrayList(*OwnedBcModule) = .empty;
     errdefer {
         for (shared_mods.items) |bm| bm.release(self.allocator);
         shared_mods.deinit(self.allocator);
     }
 
-    var swaps: std.ArrayListUnmanaged(StagedSlotSwap) = .empty;
+    var swaps: std.ArrayList(StagedSlotSwap) = .empty;
     errdefer {
         for (swaps.items) |sw| _ = sw.new_desc.destroyOwned(self.allocator, &self.rt.gc);
         swaps.deinit(self.allocator);
@@ -685,7 +685,7 @@ fn buildAndStageNativeBatch(
         self.allocator.free(shared_nps);
     }
 
-    var swaps: std.ArrayListUnmanaged(StagedSlotSwap) = .empty;
+    var swaps: std.ArrayList(StagedSlotSwap) = .empty;
     errdefer {
         for (swaps.items) |sw| _ = sw.new_desc.destroyOwned(self.allocator, &self.rt.gc);
         swaps.deinit(self.allocator);

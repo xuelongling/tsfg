@@ -98,7 +98,7 @@ fn verifyFuelStrippedCfgAcyclic(
         node: usize,
         edge_idx: u8,
     };
-    var stack: std.ArrayListUnmanaged(Frame) = .empty;
+    var stack: std.ArrayList(Frame) = .empty;
     defer stack.deinit(allocator);
 
     for (0..n) |start| {
@@ -414,9 +414,9 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
         var is_exported = false;
         var fn_name: []u8 = &.{};
         errdefer if (fn_name.len > 0) allocator.free(fn_name);
-        var sig_hash: [32]u8 = [_]u8{0} ** 32;
-        var effect_hash: [32]u8 = [_]u8{0} ** 32;
-        var capture_layout_hash: [32]u8 = [_]u8{0} ** 32;
+        var sig_hash: [32]u8 = @splat(0);
+        var effect_hash: [32]u8 = @splat(0);
+        var capture_layout_hash: [32]u8 = @splat(0);
         if (ver >= VERSION_V3) {
             const exp_b = try cur.readInt(u8);
             if (exp_b > 1) return error.InvalidOpcode;
@@ -1061,7 +1061,7 @@ pub const CapabilityCheckResult = struct {
     ok: bool = true,
     denied_cap_id: u32 = 0,
     code: []const u8 = "",
-    message_buf: [160]u8 = [_]u8{0} ** 160,
+    message_buf: [160]u8 = @splat(0),
     message_len: usize = 0,
 
     pub fn message(self: *const CapabilityCheckResult) []const u8 {

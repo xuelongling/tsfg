@@ -413,8 +413,7 @@ test "wasm32-web 32-bit ABI target profile and layout validation" {
     const fn_id = id.typeIdFnPtr(&sig);
     const abi_hash = id.abiHashFromCanonical("wasm32-web-test-core");
 
-    const payload = try std.fmt.allocPrint(
-        alloc,
+    const payload = try alloc.print(
         "{{\"abiHash\":\"{s}\",\"callingConvention\":\"wasm32_c\",\"functions\":[],\"handleLayout\":{{\"align\":4,\"fields\":[],\"size\":8,\"stride\":8}},\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":32,\"target\":\"wasm32-web\",\"triple\":\"wasm32-unknown-unknown\"}},\"types\":[{{\"align\":4,\"byteSize\":4,\"id\":\"{s}\",\"kind\":\"scalar\",\"name\":\"usize\",\"stride\":4}},{{\"align\":4,\"byteSize\":8,\"id\":\"{s}\",\"kind\":\"string_view\",\"name\":\"StringView\",\"stride\":8}},{{\"align\":4,\"byteSize\":8,\"id\":\"{s}\",\"kind\":\"span\",\"name\":\"Span<i32>\",\"stride\":8}},{{\"align\":4,\"byteSize\":8,\"id\":\"{s}\",\"kind\":\"handle\",\"name\":\"Handle<i32>\",\"stride\":8}},{{\"align\":4,\"byteSize\":4,\"id\":\"{s}\",\"kind\":\"fn_ptr\",\"name\":\"FunctionEntry\",\"stride\":4}}]}}",
         .{ abi_hash, id.WASM32_WEB_DATALAYOUT, usize_id, sv_id, sp_id, h_id, fn_id },
     );
@@ -430,7 +429,7 @@ test "wasm32-web 32-bit ABI target profile and layout validation" {
     };
     const env_json = try std.json.Stringify.valueAlloc(alloc, env_obj, .{});
     defer alloc.free(env_json);
-    const env_lf = try std.fmt.allocPrint(alloc, "{s}\n", .{env_json});
+    const env_lf = try alloc.print("{s}\n", .{env_json});
     defer alloc.free(env_lf);
 
     var verified = try validateAbiEnvelope(alloc, env_lf);
@@ -448,8 +447,7 @@ test "abi validator rejects per-function callingConvention mismatch and struct u
     const sig_hash = id.signatureHash("i32", &.{"i32"});
 
     // 1. Function with mismatched callingConvention (`win64_c` inside `wasm32-web` payload) MUST fail
-    const bad_cc_payload = try std.fmt.allocPrint(
-        alloc,
+    const bad_cc_payload = try alloc.print(
         "{{\"abiHash\":\"{s}\",\"callingConvention\":\"wasm32_c\",\"functions\":[{{\"callingConvention\":\"win64_c\",\"functionId\":\"{s}\",\"name\":\"f\",\"params\":[],\"returnClass\":{{\"extension\":\"none\",\"mode\":\"direct\",\"register\":\"r0\",\"type\":\"i32\"}},\"signatureHash\":\"{s}\",\"sourcePath\":\"m.ts\",\"symbol\":\"f\"}}],\"handleLayout\":{{\"align\":4,\"fields\":[],\"size\":8,\"stride\":8}},\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":32,\"target\":\"wasm32-web\",\"triple\":\"wasm32-unknown-unknown\"}},\"types\":[]}}",
         .{ abi_hash, fn_id, sig_hash, id.WASM32_WEB_DATALAYOUT },
     );
@@ -463,7 +461,7 @@ test "abi validator rejects per-function callingConvention mismatch and struct u
         .version = 1,
     }, .{});
     defer alloc.free(bad_cc_env);
-    const bad_cc_lf = try std.fmt.allocPrint(alloc, "{s}\n", .{bad_cc_env});
+    const bad_cc_lf = try alloc.print("{s}\n", .{bad_cc_env});
     defer alloc.free(bad_cc_lf);
     try std.testing.expectError(error.UnsupportedCallingConvention, validateAbiEnvelope(alloc, bad_cc_lf));
 

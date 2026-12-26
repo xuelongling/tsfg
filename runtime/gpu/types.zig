@@ -106,7 +106,7 @@ pub const SpirvInfo = struct {
     version: u32,
     bound: u32,
     instruction_count: u32,
-    entry_point_buf: [128]u8 = [_]u8{0} ** 128,
+    entry_point_buf: [128]u8 = @splat(0),
     entry_point_len: usize = 0,
     workgroup_size: [3]u32 = .{ 64, 1, 1 },
 

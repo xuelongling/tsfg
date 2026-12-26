@@ -115,9 +115,9 @@ pub const TsfgModule = struct {
     native_lib: ?platform.DynLibHandle = null,
     hot_desc: ?*const TsfgHotModuleDesc = null,
     bound_redirect_table: ?[*]?*anyopaque = null,
-    aot_cell_ids: std.ArrayListUnmanaged(u32) = .empty,
-    aot_fallback_exports: std.ArrayListUnmanaged(AotExportCacheEntry) = .empty,
-    aot_desc_fast_i32: std.ArrayListUnmanaged(DescFastI32Cache) = .empty,
+    aot_cell_ids: std.ArrayList(u32) = .empty,
+    aot_fallback_exports: std.ArrayList(AotExportCacheEntry) = .empty,
+    aot_desc_fast_i32: std.ArrayList(DescFastI32Cache) = .empty,
 };
 
 pub fn vmEngineHotDispatchHook(
@@ -1618,12 +1618,22 @@ pub fn callHot(
         }
         switch (res.status) {
             .ok => {
-                if (out_val) |dst| dst.* = @bitCast(res.value);
+                if (out_val) |dst| dst.* = .{
+                    .tag = res.value.tag,
+                    .flags = res.value.flags,
+                    .aux = res.value.aux,
+                    .payload = res.value.payload,
+                };
                 return 0;
             },
             .managed_exception => {
                 eng.aot.has_exc = true;
-                eng.aot.exc_val = @bitCast(res.value);
+                eng.aot.exc_val = .{
+                    .tag = res.value.tag,
+                    .flags = res.value.flags,
+                    .aux = res.value.aux,
+                    .payload = res.value.payload,
+                };
                 return 1;
             },
             .trap, .execution_abort => {

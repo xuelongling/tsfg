@@ -265,7 +265,7 @@ test "HostAllocator tracks aligned alloc/realloc/free, over-aligned remap fallba
     };
     const ha2 = try HostAllocator.createSelf(&desc_no_realloc);
     const alloc2 = ha2.allocator();
-    var list: std.ArrayListUnmanaged(u64) = .empty;
+    var list: std.ArrayList(u64) = .empty;
     for (0..64) |i| try list.append(alloc2, i * 3);
     for (0..64) |i| try std.testing.expectEqual(@as(u64, i * 3), list.items[i]);
     list.deinit(alloc2);

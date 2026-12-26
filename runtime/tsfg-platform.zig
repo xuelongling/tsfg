@@ -9,17 +9,17 @@ const web_host = @import("web-host.zig");
 pub const DynLibHandle = *anyopaque;
 pub const SymbolPtr = *const anyopaque;
 
-pub const IS_WASM = (builtin.cpu.arch == .wasm32);
-pub const IS_AARCH64 = (builtin.cpu.arch == .aarch64);
+pub const IS_WASM = (builtin.target.cpu.arch == .wasm32);
+pub const IS_AARCH64 = (builtin.target.cpu.arch == .aarch64);
 pub const IS_SHARED_WASM = web_host.IS_SHARED_WASM;
-pub const IS_WINDOWS = !IS_WASM and builtin.os.tag == .windows;
-pub const IS_LINUX = !IS_WASM and builtin.os.tag == .linux;
-pub const IS_MACOS = !IS_WASM and builtin.os.tag == .macos;
-pub const IS_IOS = !IS_WASM and builtin.os.tag == .ios;
-pub const IS_IOS_SIMULATOR = IS_IOS and builtin.abi == .simulator;
+pub const IS_WINDOWS = !IS_WASM and builtin.target.os.tag == .windows;
+pub const IS_LINUX = !IS_WASM and builtin.target.os.tag == .linux;
+pub const IS_MACOS = !IS_WASM and builtin.target.os.tag == .macos;
+pub const IS_IOS = !IS_WASM and builtin.target.os.tag == .ios;
+pub const IS_IOS_SIMULATOR = IS_IOS and builtin.target.abi == .simulator;
 pub const IS_DARWIN = IS_MACOS or IS_IOS;
-pub const IS_ANDROID = IS_LINUX and builtin.abi.isAndroid();
-pub const IS_OHOS = IS_LINUX and builtin.abi.isOpenHarmony();
+pub const IS_ANDROID = IS_LINUX and builtin.target.abi.isAndroid();
+pub const IS_OHOS = IS_LINUX and builtin.target.abi.isOpenHarmony();
 pub const IS_POSIX = !IS_WINDOWS and !IS_WASM;
 
 /// Dynamic native library loading (`dlopen` / `LoadLibrary`) policy.
@@ -54,8 +54,8 @@ else if (IS_OHOS)
     "ohos-arm64"
 else if (IS_LINUX)
     (if (IS_AARCH64)
-        (if (builtin.abi.isMusl()) "linux-aarch64-musl" else "linux-aarch64-gnu")
-    else if (builtin.abi.isMusl())
+        (if (builtin.target.abi.isMusl()) "linux-aarch64-musl" else "linux-aarch64-gnu")
+    else if (builtin.target.abi.isMusl())
         "linux-x86_64-musl"
     else
         "linux-x86_64-gnu")
@@ -78,8 +78,8 @@ else if (IS_OHOS)
     "aarch64-linux-ohos"
 else if (IS_LINUX)
     (if (IS_AARCH64)
-        (if (builtin.abi.isMusl()) "aarch64-unknown-linux-musl" else "aarch64-unknown-linux-gnu")
-    else if (builtin.abi.isMusl())
+        (if (builtin.target.abi.isMusl()) "aarch64-unknown-linux-musl" else "aarch64-unknown-linux-gnu")
+    else if (builtin.target.abi.isMusl())
         "x86_64-unknown-linux-musl"
     else
         "x86_64-unknown-linux-gnu")
@@ -98,7 +98,7 @@ else if (IS_LINUX)
 else
     "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128";
 
-pub const VK_CALLCONV: std.builtin.CallingConvention = if (IS_WINDOWS) .winapi else .c;
+pub const VK_CALLCONV: std.lang.CallingConvention = if (IS_WINDOWS) .winapi else .c;
 
 const Win32 = if (!IS_WASM and IS_WINDOWS) struct {
     extern "kernel32" fn LoadLibraryW(lpLibFileName: [*:0]const u16) callconv(.winapi) ?DynLibHandle;
@@ -173,19 +173,19 @@ else
             mu.store(0, .release);
         }
 
-        pub fn load(self: *const @This(), _: std.builtin.AtomicOrder) u64 {
+        pub fn load(self: *const @This(), _: std.lang.AtomicOrder) u64 {
             self.acquireLock();
             defer self.releaseLock();
             return self.val;
         }
 
-        pub fn store(self: *@This(), v: u64, _: std.builtin.AtomicOrder) void {
+        pub fn store(self: *@This(), v: u64, _: std.lang.AtomicOrder) void {
             self.acquireLock();
             defer self.releaseLock();
             self.val = v;
         }
 
-        pub fn fetchAdd(self: *@This(), delta: u64, _: std.builtin.AtomicOrder) u64 {
+        pub fn fetchAdd(self: *@This(), delta: u64, _: std.lang.AtomicOrder) u64 {
             self.acquireLock();
             defer self.releaseLock();
             const prev = self.val;
@@ -193,7 +193,7 @@ else
             return prev;
         }
 
-        pub fn fetchSub(self: *@This(), delta: u64, _: std.builtin.AtomicOrder) u64 {
+        pub fn fetchSub(self: *@This(), delta: u64, _: std.lang.AtomicOrder) u64 {
             self.acquireLock();
             defer self.releaseLock();
             const prev = self.val;
@@ -310,7 +310,7 @@ pub const X86Features = struct {
     }
 };
 
-const X86Probe = if (!IS_WASM and builtin.cpu.arch == .x86_64) struct {
+const X86Probe = if (!IS_WASM and builtin.target.cpu.arch == .x86_64) struct {
     fn x86Cpuid(leaf: u32, subleaf: u32) struct { eax: u32, ebx: u32, ecx: u32, edx: u32 } {
         var eax: u32 = undefined;
         var ebx: u32 = undefined;
@@ -342,7 +342,7 @@ const X86Probe = if (!IS_WASM and builtin.cpu.arch == .x86_64) struct {
 } else struct {};
 
 pub fn probeX86Features() X86Features {
-    if (comptime IS_WASM or builtin.cpu.arch != .x86_64) {
+    if (comptime IS_WASM or builtin.target.cpu.arch != .x86_64) {
         return .{};
     }
     const leaf0 = X86Probe.x86Cpuid(0, 0);
@@ -491,10 +491,10 @@ test "platform dynamic native code policy and target metadata" {
     try std.testing.expect(TARGET_NAME.len > 0);
     try std.testing.expect(TARGET_TRIPLE.len > 0);
     try std.testing.expect(LLVM_DATALAYOUT.len > 0);
-    if (comptime IS_AARCH64 and IS_LINUX and !IS_ANDROID and !IS_OHOS and !builtin.abi.isMusl()) {
+    if (comptime IS_AARCH64 and IS_LINUX and !IS_ANDROID and !IS_OHOS and !builtin.target.abi.isMusl()) {
         try std.testing.expectEqualStrings("aarch64-unknown-linux-gnu", TARGET_TRIPLE);
         try std.testing.expectEqualStrings("e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32", LLVM_DATALAYOUT);
-    } else if (comptime IS_AARCH64 and IS_LINUX and builtin.abi.isMusl()) {
+    } else if (comptime IS_AARCH64 and IS_LINUX and builtin.target.abi.isMusl()) {
         try std.testing.expectEqualStrings("linux-aarch64-musl", TARGET_NAME);
         try std.testing.expectEqualStrings("aarch64-unknown-linux-musl", TARGET_TRIPLE);
         try std.testing.expectEqualStrings("e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32", LLVM_DATALAYOUT);

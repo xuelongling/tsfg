@@ -133,7 +133,7 @@ pub fn parseTmetaCoroutinesAlloc(allocator: std.mem.Allocator, tmeta_json: []con
     if (cv == .null) return .{ .arena = arena, .coroutines = &.{} };
     if (cv != .array) return error.InvalidTmetaCoroutine;
 
-    var list: std.ArrayListUnmanaged(CoroReflectionDesc) = .empty;
+    var list: std.ArrayList(CoroReflectionDesc) = .empty;
     for (cv.array.items) |item| {
         if (item != .object) return error.InvalidTmetaCoroutine;
         const co = item.object;
@@ -143,7 +143,7 @@ pub fn parseTmetaCoroutinesAlloc(allocator: std.mem.Allocator, tmeta_json: []con
         const state_count_u64 = jsonOptU64(co, "stateCount") orelse return error.InvalidTmetaCoroutine;
         if (state_count_u64 > coro.MAX_SUSPEND_STATE) return error.InvalidTmetaCoroutine;
 
-        var sps: std.ArrayListUnmanaged(CoroSuspendPoint) = .empty;
+        var sps: std.ArrayList(CoroSuspendPoint) = .empty;
         if (co.get("suspendPoints")) |spv| {
             if (spv != .array) return error.InvalidTmetaCoroutine;
             for (spv.array.items) |sp_item| {
@@ -153,7 +153,7 @@ pub fn parseTmetaCoroutinesAlloc(allocator: std.mem.Allocator, tmeta_json: []con
                 if (sid_u64 < 1 or sid_u64 > coro.MAX_SUSPEND_STATE) return error.InvalidTmetaCoroutine;
                 const anchor_key = jsonOptStr(spo, "anchorKey") orelse return error.InvalidTmetaCoroutine;
 
-                var slots: std.ArrayListUnmanaged(CoroLiveSlot) = .empty;
+                var slots: std.ArrayList(CoroLiveSlot) = .empty;
                 if (spo.get("liveSlots")) |lsv| {
                     if (lsv != .array) return error.InvalidTmetaCoroutine;
                     for (lsv.array.items) |ls_item| {
@@ -442,7 +442,7 @@ pub fn buildCoroMigrationPlan(
     errdefer arena.deinit();
     const a = arena.allocator();
 
-    var entries: std.ArrayListUnmanaged(CoroMigrationEntry) = .empty;
+    var entries: std.ArrayList(CoroMigrationEntry) = .empty;
     var all_compatible = true;
 
     for (old_coros) |old_c| {
@@ -529,7 +529,7 @@ pub fn buildCoroMigrationPlan(
         for (old_c.suspend_points, 0..) |osp, si| {
             const nsp = findSuspendPointByAnchor(new_c.suspend_points, osp.anchor_key) orelse {
                 coro_compatible = false;
-                const msg = try std.fmt.allocPrint(a, "missing suspend anchor '{s}'", .{osp.anchor_key});
+                const msg = try a.print("missing suspend anchor '{s}'", .{osp.anchor_key});
                 if (first_reason == null) first_reason = msg;
                 state_plans[si] = .{
                     .old_state_id = osp.state_id,
@@ -540,8 +540,8 @@ pub fn buildCoroMigrationPlan(
                 continue;
             };
 
-            var ops: std.ArrayListUnmanaged(SlotMigrationOp) = .empty;
-            var rem_refs: std.ArrayListUnmanaged(usize) = .empty;
+            var ops: std.ArrayList(SlotMigrationOp) = .empty;
+            var rem_refs: std.ArrayList(usize) = .empty;
             var sp_ok = true;
             var sp_reason: ?[]const u8 = null;
 
@@ -569,8 +569,7 @@ pub fn buildCoroMigrationPlan(
                         });
                     } else {
                         sp_ok = false;
-                        sp_reason = try std.fmt.allocPrint(
-                            a,
+                        sp_reason = try a.print(
                             "incompatible live slot '{s}' at anchor '{s}': '{s}' -> '{s}'",
                             .{ nls.name, osp.anchor_key, ols.type_name, nls.type_name },
                         );

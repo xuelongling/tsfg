@@ -122,7 +122,7 @@ pub const TpakBuildEntry = struct {
     param_count: u16 = 0,
     entry_flags: u16 = TPAK_ENTRY_FLAG_EXPORT,
     sig_hash: u64 = 0,
-    sig_sha256: [32]u8 = [_]u8{0} ** 32,
+    sig_sha256: [32]u8 = @splat(0),
     module_name: []const u8,
     fn_name: []const u8,
     bytecode_bytes: []const u8,
@@ -132,7 +132,7 @@ pub const TpakBuildInput = struct {
     patch_epoch: u64 = 1,
     flags: u16 = 0,
     min_runtime_abi_version: u32 = TPAK_RUNTIME_ABI_VERSION,
-    base_build_hash: [32]u8 = [_]u8{0} ** 32,
+    base_build_hash: [32]u8 = @splat(0),
     entries: []const TpakBuildEntry,
     tmeta_json: []const u8 = &.{},
     native_payload: []const u8 = &.{},
@@ -171,7 +171,7 @@ fn validateUtf8Name(name: []const u8) bool {
 }
 
 pub fn isWxStrictHost() bool {
-    return switch (builtin.os.tag) {
+    return switch (builtin.target.os.tag) {
         .ios, .tvos, .watchos, .visionos, .ps4, .ps5 => true,
         else => false,
     };
@@ -184,7 +184,7 @@ pub fn checkWxPolicy(flags: u16, native_len: usize) TpakError!void {
     if ((flags & forbidden) != 0 or isWxStrictHost()) return error.NativeSectionForbidden;
 }
 
-fn appendIntLe(comptime T: type, list: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, v: T) TpakError!void {
+fn appendIntLe(comptime T: type, list: *std.ArrayList(u8), allocator: std.mem.Allocator, v: T) TpakError!void {
     var buf: [@sizeOf(T)]u8 = undefined;
     std.mem.writeInt(T, &buf, v, .little);
     list.appendSlice(allocator, &buf) catch return error.OutOfMemory;
@@ -237,9 +237,9 @@ pub fn encodeTpakAlloc(
     try checkWxPolicy(flags, input.native_payload.len);
 
     const UniqueSlice = struct { bytes: []const u8, offset: u32, len: u32, sha: [32]u8 };
-    var unique_mods: std.ArrayListUnmanaged(UniqueSlice) = .empty;
+    var unique_mods: std.ArrayList(UniqueSlice) = .empty;
     defer unique_mods.deinit(allocator);
-    var bc_section: std.ArrayListUnmanaged(u8) = .empty;
+    var bc_section: std.ArrayList(u8) = .empty;
     defer bc_section.deinit(allocator);
 
     var seen_slots: ModIdSet = .empty;
@@ -302,7 +302,7 @@ pub fn encodeTpakAlloc(
     var content_sha: [32]u8 = undefined;
     ch.final(&content_sha);
 
-    var manifest: std.ArrayListUnmanaged(u8) = .empty;
+    var manifest: std.ArrayList(u8) = .empty;
     defer manifest.deinit(allocator);
     manifest.appendSlice(allocator, &input.base_build_hash) catch return error.OutOfMemory;
     manifest.appendSlice(allocator, &content_sha) catch return error.OutOfMemory;

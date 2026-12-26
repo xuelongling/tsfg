@@ -379,7 +379,7 @@ pub fn commitVmModuleMigration(self: *HotReloadRuntime) HotReloadError!ReclaimSt
         // Retire all existing regular module cells' descriptors and history, preserving
         // dynamically registered closure cells (`>= 0x1000_0000`) until unreferenced in GC.
         const ep = self.global_epoch.fetchAdd(1, .acq_rel) + 1;
-        var regular_ids: std.ArrayListUnmanaged(u32) = .empty;
+        var regular_ids: std.ArrayList(u32) = .empty;
         defer regular_ids.deinit(self.allocator);
         var cit = self.cells.keyIterator();
         while (cit.next()) |kp| {

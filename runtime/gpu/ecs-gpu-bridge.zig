@@ -183,7 +183,7 @@ pub fn executeEcsMultiPassPipeline(
     }
 
     // 2. Collect all matching chunks across archetypes.
-    var matched_chunks: std.ArrayListUnmanaged(ChunkRef) = .empty;
+    var matched_chunks: std.ArrayList(ChunkRef) = .empty;
     defer matched_chunks.deinit(allocator);
     var total_entities: usize = 0;
 
@@ -199,7 +199,7 @@ pub fn executeEcsMultiPassPipeline(
     if (total_entities == 0) return .{};
 
     // 3. Build canonical deduplicated lock set across `(comp_id, arch_idx, chunk_idx)` and acquire borrows.
-    var locks: std.ArrayListUnmanaged(ColumnLock) = .empty;
+    var locks: std.ArrayList(ColumnLock) = .empty;
     defer locks.deinit(allocator);
     for (matched_chunks.items) |cref| {
         for (column_slots) |slot| {
@@ -385,10 +385,10 @@ pub fn executeEcsMultiPassPipeline(
 /// Emit a SPIR-V 1.3 compute shader:
 ///   if (gid < count) dst[gid] = dst[gid] + src[gid] * scale; (or dst[gid] = dst[gid] + scale when add_const)
 fn emitEcsTestSpirv(allocator: std.mem.Allocator, elem_count: u32, wg_x: u32, scale_val: f32, add_const_only: bool) ![]u8 {
-    var words: std.ArrayListUnmanaged(u32) = .empty;
+    var words: std.ArrayList(u32) = .empty;
     errdefer words.deinit(allocator);
     const ins = struct {
-        fn push(alloc: std.mem.Allocator, w: *std.ArrayListUnmanaged(u32), op: u16, ops: []const u32) !void {
+        fn push(alloc: std.mem.Allocator, w: *std.ArrayList(u32), op: u16, ops: []const u32) !void {
             const wc: u32 = @intCast(1 + ops.len);
             try w.append(alloc, (wc << 16) | op);
             try w.appendSlice(alloc, ops);
@@ -533,7 +533,7 @@ test "E6 DynamicEcsWorld SoA <-> Multi-Pass Vulkan Compute Bridge dual-layer syn
         try world.setFieldF32(handles[i], vel_id, 1, -1.0);
     }
 
-    const is_win = @import("builtin").os.tag == .windows;
+    const is_win = @import("builtin").target.os.tag == .windows;
     var dev = try VulkanGpuDevice.init(
         alloc,
         if (is_win) "E:\\tsfg-cache\\lavapipe\\vulkan-1.dll" else "libvulkan.so.1",

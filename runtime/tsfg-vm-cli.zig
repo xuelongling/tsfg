@@ -110,7 +110,7 @@ fn parseVmArgToken(rt: *rt_mod.R06Runtime, tok: []const u8) !vm.TypedVal {
     return vm.TypedVal.fromI32(n);
 }
 
-fn appendFusionBreakdownJson(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, h: bc.predecode.FusionHistogram) !void {
+fn appendFusionBreakdownJson(out: *std.ArrayList(u8), allocator: std.mem.Allocator, h: bc.predecode.FusionHistogram) !void {
     try out.print(
         allocator,
         "{{\"addI32Imm\":{d},\"subMulI32Imm\":{d},\"localArithMov\":{d},\"brIfCmp\":{d},\"fuelBrIfCmp\":{d},\"forIncLtBackedge\":{d},\"spanGetConst\":{d},\"spanGetAdd\":{d},\"fieldGetIcArith\":{d},\"fieldIncIc\":{d},\"ecsColGetArith\":{d},\"arith2\":{d}}}",
@@ -190,7 +190,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, args[1], "--verify-only")) {
-        var out: std.ArrayListUnmanaged(u8) = .empty;
+        var out: std.ArrayList(u8) = .empty;
         defer out.deinit(allocator);
         const ps = mod.predecode_stats;
         try out.print(
@@ -229,13 +229,13 @@ pub fn main(init: std.process.Init) !void {
     var warmup_iters: usize = 0;
     var profile_trace = false;
     var debug_step = false;
-    var init_fn_indices: std.ArrayListUnmanaged(usize) = .empty;
+    var init_fn_indices: std.ArrayList(usize) = .empty;
     defer init_fn_indices.deinit(allocator);
-    var breakpoints: std.ArrayListUnmanaged(vm.DebugBreakpoint) = .empty;
+    var breakpoints: std.ArrayList(vm.DebugBreakpoint) = .empty;
     defer breakpoints.deinit(allocator);
-    var raw_arg_tokens: std.ArrayListUnmanaged([]const u8) = .empty;
+    var raw_arg_tokens: std.ArrayList([]const u8) = .empty;
     defer raw_arg_tokens.deinit(allocator);
-    var call_args: std.ArrayListUnmanaged(vm.TypedVal) = .empty;
+    var call_args: std.ArrayList(vm.TypedVal) = .empty;
     defer call_args.deinit(allocator);
 
     var ai: usize = 3;
@@ -300,7 +300,7 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(5);
     }
 
-    var init_fids: std.ArrayListUnmanaged([32]u8) = .empty;
+    var init_fids: std.ArrayList([32]u8) = .empty;
     defer init_fids.deinit(allocator);
     for (init_fn_indices.items) |ii| {
         if (ii >= mod.functions.len) {
@@ -357,7 +357,7 @@ pub fn main(init: std.process.Init) !void {
         const ps = mod.predecode_stats;
         const expanded_bytes = ps.total_predecode_bytes;
 
-        var out: std.ArrayListUnmanaged(u8) = .empty;
+        var out: std.ArrayList(u8) = .empty;
         defer out.deinit(allocator);
         try out.print(
             allocator,
@@ -406,7 +406,7 @@ pub fn main(init: std.process.Init) !void {
     defer debug_hook.deinit(allocator);
     const use_debug = debug_step or breakpoints.items.len > 0;
 
-    var str_buf: std.ArrayListUnmanaged(u8) = .empty;
+    var str_buf: std.ArrayList(u8) = .empty;
     defer str_buf.deinit(allocator);
     const gc_allocs_run_before = rt.gc.next_id;
     const res = vm.eval_bytecode_with_inits(rt, &mod, init_fids.items, mod.functions[fn_idx].function_id, call_args.items, &rt.capabilities, .{
@@ -420,7 +420,7 @@ pub fn main(init: std.process.Init) !void {
     }, &str_buf);
     const gc_allocs_run = rt.gc.next_id - gc_allocs_run_before;
 
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     try out.print(
         allocator,

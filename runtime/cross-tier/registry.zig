@@ -48,7 +48,7 @@ pub const CrossTierFnCell = struct {
     global_block_idx: u32 = 0,
     env_param_shift: bool = false,
     param_count: u16 = 0,
-    sig_hash: [32]u8 = [_]u8{0} ** 32,
+    sig_hash: [32]u8 = @splat(0),
     active: bool = true,
 };
 

@@ -48,7 +48,7 @@ fn makeBatchTbcAlloc(
     defer allocator.free(names);
 
     for (0..fn_count) |i| {
-        var fid: [32]u8 = [_]u8{0} ** 32;
+        var fid: [32]u8 = @splat(0);
         fid[0] = @intCast(i + 1);
         fid[1] = 0x55;
         ops_all[i] = .{
@@ -69,8 +69,8 @@ fn makeBatchTbcAlloc(
     }
 
     return bc.encodeModule(allocator, .{
-        .module_id = [_]u8{0x10} ** 32,
-        .abi_hash = [_]u8{abi_byte} ** 32,
+        .module_id = @as([32]u8, @splat(0x10)),
+        .abi_hash = @as([32]u8, @splat(abi_byte)),
         .static_schema_hash = schema_bytes,
         .functions = fn_specs,
         .force_v3 = true,
@@ -97,8 +97,8 @@ fn hotNativeAdd200(_: ?*anyopaque, _: ?*anyopaque, args: ?[*]const TsfgVal, argc
 
 test "S5: 15-function VM batch verifies .tbc ONCE, shares ONE refcounted OwnedBcModule, and commits atomically at frame end" {
     const alloc = std.testing.allocator;
-    const schema_raw: [32]u8 = [_]u8{0xaa} ** 32;
-    const abi_raw: [32]u8 = [_]u8{0x22} ** 32;
+    const schema_raw: [32]u8 = @splat(0xaa);
+    const abi_raw: [32]u8 = @splat(0x22);
     const abi_str = r04_id.formatDigest(abi_raw);
 
     const base_bc = try makeBatchTbcAlloc(alloc, 15, 100, 0x22, schema_raw, null);
@@ -180,8 +180,8 @@ test "S5: 15-function VM batch verifies .tbc ONCE, shares ONE refcounted OwnedBc
 
 test "S5: 3-module 12-function batch All-or-Nothing rollback on 12th function conflict and 60 FPS zero-tearing" {
     const alloc = std.testing.allocator;
-    const schema_raw: [32]u8 = [_]u8{0xaa} ** 32;
-    const abi_raw: [32]u8 = [_]u8{0x33} ** 32;
+    const schema_raw: [32]u8 = @splat(0xaa);
+    const abi_raw: [32]u8 = @splat(0x33);
     const abi_str = r04_id.formatDigest(abi_raw);
 
     const base_bc = try makeBatchTbcAlloc(alloc, 12, 10, 0x33, schema_raw, null);
@@ -370,8 +370,8 @@ test "S5: non-quiescent commit returns ExecutionBusy preserving pending batch + 
 
 test "S5: VmInstance patchFunctionsBytecodeBatch shares ONE OwnedPatchMod and rejects atomically on Nth failure" {
     const alloc = std.testing.allocator;
-    const schema_raw: [32]u8 = [_]u8{0xaa} ** 32;
-    const abi_raw: [32]u8 = [_]u8{0x44} ** 32;
+    const schema_raw: [32]u8 = @splat(0xaa);
+    const abi_raw: [32]u8 = @splat(0x44);
     const abi_str = r04_id.formatDigest(abi_raw);
 
     const base_bc = try makeBatchTbcAlloc(alloc, 8, 10, 0x44, schema_raw, null);
@@ -637,7 +637,7 @@ test "S5 regressions: rollback depth shrinkage eviction, ecs_migration_hook outs
     }
 
     // 3. Empty `abi_hash` rejected fail-closed when `has_attached_abi == true`!
-    const base_bc = try makeBatchTbcAlloc(allocator, 1, 10, 0x22, [_]u8{0xaa} ** 32, null);
+    const base_bc = try makeBatchTbcAlloc(allocator, 1, 10, 0x22, @as([32]u8, @splat(0xaa)), null);
     defer allocator.free(base_bc);
     var vmod = try bc.verifyAndPredecode(allocator, base_bc, null);
     defer vmod.deinit();

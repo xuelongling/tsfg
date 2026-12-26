@@ -46,13 +46,13 @@ pub fn reflectExternStruct(comptime name: []const u8, comptime T: type) Exported
     if (ti != .@"struct" or ti.@"struct".layout != .@"extern") {
         @compileError("reflectExternStruct requires an `extern struct`");
     }
-    const fields_info = ti.@"struct".fields;
-    comptime var out_fields: [fields_info.len]ExportedField = undefined;
-    inline for (fields_info, 0..) |f, i| {
+    const s = ti.@"struct";
+    comptime var out_fields: [s.field_names.len]ExportedField = undefined;
+    inline for (s.field_names, s.field_types, 0..) |fname, ftype, i| {
         out_fields[i] = .{
-            .name = f.name,
-            .offset = @offsetOf(T, f.name),
-            .type_name = comptime tsfgScalarName(f.type),
+            .name = fname,
+            .offset = @offsetOf(T, fname),
+            .type_name = comptime tsfgScalarName(ftype),
         };
     }
     const frozen = out_fields;
@@ -79,7 +79,7 @@ pub fn reflectBackedEnum(comptime name: []const u8, comptime E: type) ExportedTy
 }
 
 /// Append canonical JSON describing Zig `extern` types into `out`.
-pub fn appendExportedSpecsJson(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), types: []const ExportedType) !void {
+pub fn appendExportedSpecsJson(allocator: std.mem.Allocator, out: *std.ArrayList(u8), types: []const ExportedType) !void {
     try out.appendSlice(allocator, "{\"target\":\"");
     try out.appendSlice(allocator, id.TARGET_NAME);
     try out.appendSlice(allocator, "\",\"triple\":\"");
@@ -128,7 +128,7 @@ test "Zig comptime ABI exporter reflects extern struct and enum layouts accurate
     try std.testing.expectEqual(@as(u32, 2), specs[3].byte_size);
     try std.testing.expectEqualStrings("u16", specs[3].underlying_type.?);
 
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(std.testing.allocator);
     try appendExportedSpecsJson(std.testing.allocator, &buf, &specs);
     try std.testing.expect(std.mem.indexOf(u8, buf.items, "\"name\":\"LargePose\"") != null);

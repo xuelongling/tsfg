@@ -167,7 +167,7 @@ pub fn compileKernelVersion(
     if (dev.vk.CreateShaderModule(dev.device, &sm_ci, null, &shader) != vk.VK_SUCCESS) return error.InvalidSpirv;
     errdefer dev.vk.DestroyShaderModule(dev.device, shader, null);
 
-    var entry_buf: [128]u8 = [_]u8{0} ** 128;
+    var entry_buf: [128]u8 = @splat(0);
     const entry_z: [*:0]const u8 = if (layout_spec != null and layout_spec.?.entry_point != null) blk: {
         const ep = layout_spec.?.entry_point.?;
         if (ep.len == 0 or ep.len >= entry_buf.len) return error.InvalidSpirv;
@@ -207,7 +207,7 @@ pub const GpuKernelCell = struct {
     allocator: std.mem.Allocator,
     name: []u8,
     current: ?*KernelVersion = null,
-    retired: std.ArrayListUnmanaged(*KernelVersion) = .empty,
+    retired: std.ArrayList(*KernelVersion) = .empty,
     reclaimed_kernels: u64 = 0,
     deferred_reclaims: u64 = 0,
 

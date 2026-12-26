@@ -104,7 +104,7 @@ fn runDispatchSpecMode(allocator: std.mem.Allocator, io: std.Io, json_bytes: []c
         null;
 
     // Push constants (f32 or u32 arrays)
-    var push_bytes: std.ArrayListUnmanaged(u8) = .empty;
+    var push_bytes: std.ArrayList(u8) = .empty;
     defer push_bytes.deinit(allocator);
     if (root.get("pushConstantsF32")) |pcv| {
         if (pcv == .array) {
@@ -167,7 +167,7 @@ fn runDispatchSpecMode(allocator: std.mem.Allocator, io: std.Io, json_bytes: []c
         const kind = gpu.DescriptorKind.fromAddressSpace(as_str) orelse return error.InvalidSpec;
         layout_bindings[bi] = .{ .binding = b_idx, .kind = kind };
 
-        var init_bytes: std.ArrayListUnmanaged(u8) = .empty;
+        var init_bytes: std.ArrayList(u8) = .empty;
         defer init_bytes.deinit(allocator);
         if (bo.get("f32Data")) |dv| {
             if (dv == .array) {
@@ -279,7 +279,7 @@ fn runDispatchSpecMode(allocator: std.mem.Allocator, io: std.Io, json_bytes: []c
     }
 
     const dev_name = std.mem.sliceTo(&dev.device_name, 0);
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     try out.print(
         allocator,
@@ -337,7 +337,7 @@ fn runMultiPassSpecMode(allocator: std.mem.Allocator, io: std.Io, json_bytes: []
         buf_names[bi] = (bo.get("name") orelse return error.InvalidSpec).string;
         const is_uniform = if (bo.get("kind")) |kv| std.mem.eql(u8, kv.string, "uniform") else false;
 
-        var init_bytes: std.ArrayListUnmanaged(u8) = .empty;
+        var init_bytes: std.ArrayList(u8) = .empty;
         defer init_bytes.deinit(allocator);
         if (bo.get("f32Data")) |dv| {
             for (dv.array.items) |it| {
@@ -476,7 +476,7 @@ fn runMultiPassSpecMode(allocator: std.mem.Allocator, io: std.Io, json_bytes: []
     }
 
     const dev_name = std.mem.sliceTo(&dev.device_name, 0);
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     try out.print(
         allocator,
@@ -631,7 +631,7 @@ pub fn main(init: std.process.Init) !void {
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_v2_path, .data = std.mem.sliceAsBytes(&res_v2) });
 
     const dev_name = std.mem.sliceTo(&dev.device_name, 0);
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     try out.print(
         allocator,

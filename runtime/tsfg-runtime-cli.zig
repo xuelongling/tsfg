@@ -31,7 +31,7 @@ fn writeStdout(io: std.Io, bytes: []const u8) !void {
     try writer.interface.flush();
 }
 
-fn appendJsonEscaped(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, s: []const u8) !void {
+fn appendJsonEscaped(out: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
     try out.append(allocator, '"');
     for (s) |c| {
         switch (c) {
@@ -156,7 +156,7 @@ const ServeReq = struct {
 
 const MAX_SERVE_LINE_BYTES: usize = 16 * 1024 * 1024;
 
-fn readNextLine(reader: anytype, allocator: std.mem.Allocator, line_buf: *std.ArrayListUnmanaged(u8)) !bool {
+fn readNextLine(reader: anytype, allocator: std.mem.Allocator, line_buf: *std.ArrayList(u8)) !bool {
     while (true) {
         line_buf.clearRetainingCapacity();
         var saw_any = false;
@@ -215,9 +215,9 @@ fn runServeMode(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
     const bc_bytes = try std.Io.Dir.cwd().readFileAlloc(io, args[2], allocator, .limited(8 * 1024 * 1024));
     defer allocator.free(bc_bytes);
 
-    var init_indices: std.ArrayListUnmanaged(usize) = .empty;
+    var init_indices: std.ArrayList(usize) = .empty;
     defer init_indices.deinit(allocator);
-    var bindings: std.ArrayListUnmanaged(FunctionBinding) = .empty;
+    var bindings: std.ArrayList(FunctionBinding) = .empty;
     defer {
         for (bindings.items) |*b| b.deinit(allocator);
         bindings.deinit(allocator);
@@ -319,7 +319,7 @@ fn runServeMode(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
         export_count += 1;
     };
 
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     try out.print(
         allocator,
@@ -336,7 +336,7 @@ fn runServeMode(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
     try writeStdout(io, out.items);
 
     const stdin_file = std.Io.File.stdin();
-    var line_buf: std.ArrayListUnmanaged(u8) = .empty;
+    var line_buf: std.ArrayList(u8) = .empty;
     defer line_buf.deinit(allocator);
     var read_chunk: [1024]u8 = undefined;
     var reader = stdin_file.reader(io, &read_chunk);
@@ -462,7 +462,7 @@ fn runServeMode(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
         };
 
         if (std.mem.eql(u8, req.op, "call")) {
-            var call_args: std.ArrayListUnmanaged(engine.vm.TypedVal) = .empty;
+            var call_args: std.ArrayList(engine.vm.TypedVal) = .empty;
             defer call_args.deinit(allocator);
             var arg_err = false;
             if (req.args) |raw_args| {
@@ -502,7 +502,7 @@ fn runServeMode(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
                 limits.debug_hook = &dbg_hook;
             }
 
-            var str_buf: std.ArrayListUnmanaged(u8) = .empty;
+            var str_buf: std.ArrayList(u8) = .empty;
             defer str_buf.deinit(allocator);
             const res = eng.hot.invokeVmFunction(target_idx, call_args.items, limits, &str_buf) catch |err| {
                 try out.print(allocator, "{{\"ok\":false,\"error\":\"{s}\"}}\n", .{@errorName(err)});
@@ -733,7 +733,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     if (args.len >= 2 and std.mem.eql(u8, args[1], "--version")) {
-        var out: std.ArrayListUnmanaged(u8) = .empty;
+        var out: std.ArrayList(u8) = .empty;
         defer out.deinit(allocator);
         try out.print(
             allocator,
@@ -745,7 +745,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (args.len < 2 or std.mem.eql(u8, args[1], "--info")) {
-        var out: std.ArrayListUnmanaged(u8) = .empty;
+        var out: std.ArrayList(u8) = .empty;
         defer out.deinit(allocator);
         try out.print(
             allocator,
@@ -769,7 +769,7 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(4);
         };
         defer mod.deinit();
-        var out: std.ArrayListUnmanaged(u8) = .empty;
+        var out: std.ArrayList(u8) = .empty;
         defer out.deinit(allocator);
         try out.print(allocator, "{{\"status\":\"verified\",\"functions\":{d},\"globals\":{d}}}\n", .{ mod.functions.len, mod.global_count });
         try writeStdout(io, out.items);
@@ -783,9 +783,9 @@ pub fn main(init: std.process.Init) !void {
 
         var frames: usize = 1;
         var profile = false;
-        var init_indices: std.ArrayListUnmanaged(usize) = .empty;
+        var init_indices: std.ArrayList(usize) = .empty;
         defer init_indices.deinit(allocator);
-        var call_args: std.ArrayListUnmanaged(engine.vm.TypedVal) = .empty;
+        var call_args: std.ArrayList(engine.vm.TypedVal) = .empty;
         defer call_args.deinit(allocator);
 
         const schema = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
@@ -842,7 +842,7 @@ pub fn main(init: std.process.Init) !void {
         }
 
         var last = engine.vm.ExecutionOutcome{ .status = .ok };
-        var str_buf: std.ArrayListUnmanaged(u8) = .empty;
+        var str_buf: std.ArrayList(u8) = .empty;
         defer str_buf.deinit(allocator);
         for (0..frames) |_| {
             str_buf.clearRetainingCapacity();
@@ -850,7 +850,7 @@ pub fn main(init: std.process.Init) !void {
             if (last.status != .ok) break;
         }
 
-        var out: std.ArrayListUnmanaged(u8) = .empty;
+        var out: std.ArrayList(u8) = .empty;
         defer out.deinit(allocator);
         try out.print(
             allocator,

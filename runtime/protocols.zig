@@ -662,13 +662,12 @@ test "validateNativePatch enforces wasm32-web format/callconv/tierAdapter cross-
                 .version = 1,
             }, .{});
             defer a.free(env_json);
-            return std.fmt.allocPrint(a, "{s}\n", .{env_json});
+            return a.print("{s}\n", .{env_json});
         }
     }.make;
 
     // 1. Valid wasm32-web patch (`wasm-dylink` + `wasm32_c` + `wasm_table_slot` + slotOffset=12 + 4 <= frameSize=16)
-    const ok_p = try std.fmt.allocPrint(
-        alloc,
+    const ok_p = try alloc.print(
         "{{\"abiHash\":\"{s}\",\"artifact\":{{\"byteSize\":64,\"format\":\"wasm-dylink\",\"sha256\":\"{s}\"}},\"codeVersion\":1,\"epoch\":1,\"forbidDataMigration\":true,\"functions\":[{{\"abiCallConv\":\"wasm32_c\",\"captureLayoutHash\":\"{s}\",\"effectHash\":\"{s}\",\"entrySymbol\":\"f\",\"functionId\":\"{s}\",\"signatureHash\":\"{s}\",\"stackMap\":[{{\"frameSize\":16,\"pcOffset\":0,\"roots\":[{{\"kind\":\"live_ref\",\"slotOffset\":12,\"tagOffset\":-1}}]}}],\"tierAdapter\":\"wasm_table_slot\"}}],\"moduleId\":\"{s}\",\"patchId\":\"{s}\",\"staticSchemaHash\":\"{s}\",\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":32,\"target\":\"wasm32-web\",\"triple\":\"wasm32-unknown-unknown\"}}}}",
         .{ d, d, d, d, d, d, d, d, d, id.WASM32_WEB_DATALAYOUT },
     );
@@ -706,8 +705,7 @@ test "validateNativePatch enforces wasm32-web format/callconv/tierAdapter cross-
     try std.testing.expectError(error.InvalidRootSlot, validateNativePatch(alloc, bad_slot_env, null));
 
     // 5. ios-arm64 with macho-static-obj + darwin_arm64_c passes, while macho-dylib and wasm_table_slot fail closed
-    const ios_ok_p = try std.fmt.allocPrint(
-        alloc,
+    const ios_ok_p = try alloc.print(
         "{{\"abiHash\":\"{s}\",\"artifact\":{{\"byteSize\":64,\"format\":\"macho-static-obj\",\"sha256\":\"{s}\"}},\"codeVersion\":1,\"epoch\":1,\"forbidDataMigration\":true,\"functions\":[{{\"abiCallConv\":\"darwin_arm64_c\",\"captureLayoutHash\":\"{s}\",\"effectHash\":\"{s}\",\"entrySymbol\":\"f\",\"functionId\":\"{s}\",\"signatureHash\":\"{s}\",\"stackMap\":[{{\"frameSize\":16,\"pcOffset\":0,\"roots\":[{{\"kind\":\"live_ref\",\"slotOffset\":8,\"tagOffset\":-1}}]}}],\"tierAdapter\":\"direct_c_abi\"}}],\"moduleId\":\"{s}\",\"patchId\":\"{s}\",\"staticSchemaHash\":\"{s}\",\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":64,\"target\":\"ios-arm64\",\"triple\":\"aarch64-apple-ios16.0\"}}}}",
         .{ d, d, d, d, d, d, d, d, d, id.ARM64_MACHO_DATALAYOUT },
     );
@@ -729,8 +727,7 @@ test "validateNativePatch enforces wasm32-web format/callconv/tierAdapter cross-
     try std.testing.expectError(error.InvalidTierAdapter, validateNativePatch(alloc, ios_bad_adapter_env, null));
 
     // 6. Explicit x86_64 format & callingConvention locks
-    const win_ok_p = try std.fmt.allocPrint(
-        alloc,
+    const win_ok_p = try alloc.print(
         "{{\"abiHash\":\"{s}\",\"artifact\":{{\"byteSize\":64,\"format\":\"coff-dll\",\"sha256\":\"{s}\"}},\"codeVersion\":1,\"epoch\":1,\"forbidDataMigration\":true,\"functions\":[{{\"abiCallConv\":\"win64_c\",\"captureLayoutHash\":\"{s}\",\"effectHash\":\"{s}\",\"entrySymbol\":\"f\",\"functionId\":\"{s}\",\"signatureHash\":\"{s}\",\"stackMap\":[],\"tierAdapter\":\"direct_c_abi\"}}],\"moduleId\":\"{s}\",\"patchId\":\"{s}\",\"staticSchemaHash\":\"{s}\",\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":64,\"target\":\"windows-x86_64-msvc\",\"triple\":\"x86_64-pc-windows-msvc\"}}}}",
         .{ d, d, d, d, d, d, d, d, d, id.WINDOWS_X64_DATALAYOUT },
     );
@@ -751,8 +748,7 @@ test "validateNativePatch enforces wasm32-web format/callconv/tierAdapter cross-
     defer alloc.free(win_bad_cc_env);
     try std.testing.expectError(error.UnsupportedCallingConvention, validateNativePatch(alloc, win_bad_cc_env, null));
 
-    const lin_ok_p = try std.fmt.allocPrint(
-        alloc,
+    const lin_ok_p = try alloc.print(
         "{{\"abiHash\":\"{s}\",\"artifact\":{{\"byteSize\":64,\"format\":\"elf-so\",\"sha256\":\"{s}\"}},\"codeVersion\":1,\"epoch\":1,\"forbidDataMigration\":true,\"functions\":[{{\"abiCallConv\":\"sysv_c\",\"captureLayoutHash\":\"{s}\",\"effectHash\":\"{s}\",\"entrySymbol\":\"f\",\"functionId\":\"{s}\",\"signatureHash\":\"{s}\",\"stackMap\":[],\"tierAdapter\":\"direct_c_abi\"}}],\"moduleId\":\"{s}\",\"patchId\":\"{s}\",\"staticSchemaHash\":\"{s}\",\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":64,\"target\":\"linux-x86_64-gnu\",\"triple\":\"x86_64-unknown-linux-gnu\"}}}}",
         .{ d, d, d, d, d, d, d, d, d, id.LINUX_X64_DATALAYOUT },
     );

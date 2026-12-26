@@ -104,7 +104,7 @@ pub fn mapHotErrorName(err: hr.HotReloadError) []const u8 {
 
 pub fn upsertBinding(
     allocator: std.mem.Allocator,
-    bindings: *std.ArrayListUnmanaged(FunctionBinding),
+    bindings: *std.ArrayList(FunctionBinding),
     fn_idx: u32,
     name: []const u8,
     hir_id: []const u8,
@@ -142,7 +142,7 @@ pub fn upsertBinding(
 pub fn fillRemainingCells(
     allocator: std.mem.Allocator,
     eng: *engine.TsfgEngine,
-    bindings: *std.ArrayListUnmanaged(FunctionBinding),
+    bindings: *std.ArrayList(FunctionBinding),
     fn_count: usize,
 ) !void {
     for (0..fn_count) |fi| {
@@ -204,10 +204,10 @@ pub fn tryHandleLine(
     io: std.Io,
     eng: *engine.TsfgEngine,
     inst: *engine.vm.VmInstance,
-    bindings: *std.ArrayListUnmanaged(FunctionBinding),
+    bindings: *std.ArrayList(FunctionBinding),
     parse_arg_fn: ParseArgFn,
     line: []const u8,
-    out: *std.ArrayListUnmanaged(u8),
+    out: *std.ArrayList(u8),
 ) !bool {
     if (comptime @import("../tsfg-platform.zig").IS_WASM) return false;
     const parsed = std.json.parseFromSlice(BatchServeReq, allocator, line, .{ .ignore_unknown_fields = true }) catch return false;
@@ -274,20 +274,20 @@ fn handlePatchBatchStage(
     inst: *engine.vm.VmInstance,
     bindings: []const FunctionBinding,
     req: BatchServeReq,
-    out: *std.ArrayListUnmanaged(u8),
+    out: *std.ArrayList(u8),
 ) !void {
     const tx_id = req.txId orelse 0;
-    var owned_bc_bufs: std.ArrayListUnmanaged([]u8) = .empty;
+    var owned_bc_bufs: std.ArrayList([]u8) = .empty;
     defer {
         for (owned_bc_bufs.items) |b| allocator.free(b);
         owned_bc_bufs.deinit(allocator);
     }
-    var owned_spec_slices: std.ArrayListUnmanaged([]hr.BatchFnSpec) = .empty;
+    var owned_spec_slices: std.ArrayList([]hr.BatchFnSpec) = .empty;
     defer {
         for (owned_spec_slices.items) |s| allocator.free(s);
         owned_spec_slices.deinit(allocator);
     }
-    var mod_inputs: std.ArrayListUnmanaged(hr.BytecodeModuleBatchInput) = .empty;
+    var mod_inputs: std.ArrayList(hr.BytecodeModuleBatchInput) = .empty;
     defer mod_inputs.deinit(allocator);
 
     var tmeta_bytes: ?[]u8 = null;
@@ -446,7 +446,7 @@ fn handlePatchBatchNative(
     inst: *engine.vm.VmInstance,
     bindings: []const FunctionBinding,
     req: BatchServeReq,
-    out: *std.ArrayListUnmanaged(u8),
+    out: *std.ArrayList(u8),
 ) !void {
     const tx_id = req.txId orelse 0;
     const dll_path = req.dllPath orelse {
@@ -458,7 +458,7 @@ fn handlePatchBatchNative(
         return;
     };
 
-    var syms_owned: std.ArrayListUnmanaged([:0]u8) = .empty;
+    var syms_owned: std.ArrayList([:0]u8) = .empty;
     defer {
         for (syms_owned.items) |s| allocator.free(s);
         syms_owned.deinit(allocator);
@@ -560,7 +560,7 @@ fn handlePatchBatchNative(
 fn handleCommitPending(
     allocator: std.mem.Allocator,
     eng: *engine.TsfgEngine,
-    out: *std.ArrayListUnmanaged(u8),
+    out: *std.ArrayList(u8),
 ) !void {
     const cstats = hot_abi.commitEnginePendingHotReload(eng) catch |err| {
         try out.print(
@@ -593,7 +593,7 @@ fn handleMigrateBegin(
     allocator: std.mem.Allocator,
     eng: *engine.TsfgEngine,
     req: BatchServeReq,
-    out: *std.ArrayListUnmanaged(u8),
+    out: *std.ArrayList(u8),
 ) !void {
     const new_schema = req.staticSchemaHash orelse {
         try out.appendSlice(allocator, "{\"ok\":false,\"error\":\"missing-staticSchemaHash\"}\n");
@@ -618,7 +618,7 @@ fn handleMigrateStage(
     inst: *engine.vm.VmInstance,
     parse_arg_fn: ParseArgFn,
     req: BatchServeReq,
-    out: *std.ArrayListUnmanaged(u8),
+    out: *std.ArrayList(u8),
 ) !void {
     const bc_path = req.bcPath orelse {
         try out.appendSlice(allocator, "{\"ok\":false,\"error\":\"missing-bcPath\"}\n");
@@ -641,13 +641,13 @@ fn handleMigrateStage(
         };
     }
 
-    var preserve_list: std.ArrayListUnmanaged(hr.SlotCopyMapping) = .empty;
+    var preserve_list: std.ArrayList(hr.SlotCopyMapping) = .empty;
     defer preserve_list.deinit(allocator);
     if (req.preserveSlots) |ps| {
         for (ps) |m| try preserve_list.append(allocator, .{ .from_slot = m.fromSlot, .to_slot = m.toSlot });
     }
 
-    var default_list: std.ArrayListUnmanaged(hr.SlotDefaultTyped) = .empty;
+    var default_list: std.ArrayList(hr.SlotDefaultTyped) = .empty;
     defer default_list.deinit(allocator);
     if (req.defaultValues) |dvs| {
         for (dvs) |dv| {
@@ -701,9 +701,9 @@ fn handleMigrateCommit(
     io: std.Io,
     eng: *engine.TsfgEngine,
     inst: *engine.vm.VmInstance,
-    bindings: *std.ArrayListUnmanaged(FunctionBinding),
+    bindings: *std.ArrayList(FunctionBinding),
     req: BatchServeReq,
-    out: *std.ArrayListUnmanaged(u8),
+    out: *std.ArrayList(u8),
 ) !void {
     if (!hot_abi.isEngineQuiescent(eng)) {
         try out.print(allocator, "{{\"ok\":false,\"error\":\"ExecutionBusy\",\"staticEpoch\":{d}}}\n", .{eng.hot.static_state.epoch});

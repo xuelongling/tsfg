@@ -88,7 +88,7 @@ fn runHotValMode(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]con
 
     hr.stop();
 
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     try out.print(
         allocator,
@@ -198,7 +198,7 @@ pub fn main(init: std.process.Init) !void {
     // Reclaim Phase 2 bytecode descriptor!
     const rec_after_v3 = hr.reclaimRetired();
 
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     try out.print(
         allocator,

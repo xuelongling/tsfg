@@ -383,7 +383,7 @@ pub const ValueArena = struct {
     next_gen: u64 = 1,
     peak_bytes: usize = 0,
     rewind_epoch: u64 = 1,
-    active_marks: std.ArrayListUnmanaged(ArenaMark) = .empty,
+    active_marks: std.ArrayList(ArenaMark) = .empty,
     allocator: std.mem.Allocator,
 
     pub fn defaultSlotCapacity(capacity: usize) usize {
@@ -401,7 +401,7 @@ pub const ValueArena = struct {
         const slots = allocator.alloc(ScratchSlotMeta, slot_capacity) catch return error.OutOfMemory;
         errdefer allocator.free(slots);
         @memset(slots, .{ .generation = 0, .byte_offset = 0, .byte_len = 0, .len = 0, .elem_kind = 0, .is_mut = 0 });
-        var marks: std.ArrayListUnmanaged(ArenaMark) = .empty;
+        var marks: std.ArrayList(ArenaMark) = .empty;
         marks.ensureTotalCapacity(allocator, 32) catch return error.OutOfMemory;
         return .{
             .buf = buf,
@@ -795,8 +795,8 @@ const HandleSlot = struct {
 
 pub const HandleTable = struct {
     allocator: std.mem.Allocator,
-    slots: std.ArrayListUnmanaged(HandleSlot) = .empty,
-    free_list: std.ArrayListUnmanaged(u32) = .empty,
+    slots: std.ArrayList(HandleSlot) = .empty,
+    free_list: std.ArrayList(u32) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) HandleTable {
         return .{ .allocator = allocator };

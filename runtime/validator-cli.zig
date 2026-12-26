@@ -55,7 +55,7 @@ pub fn main(init: std.process.Init) !void {
         const fnptr_id = id.typeIdFnPtr(&sig_id);
         const eff_id = id.effectHashFromCanonical("{\"capabilities\":[\"host.log\"],\"mayAllocate\":false,\"mayCallHost\":true,\"mayThrow\":false,\"reads\":[\"Position\"],\"writes\":[\"Velocity\"]}");
 
-        var out: std.ArrayListUnmanaged(u8) = .empty;
+        var out: std.ArrayList(u8) = .empty;
         defer out.deinit(allocator);
         try out.print(
             allocator,
@@ -89,7 +89,7 @@ pub fn main(init: std.process.Init) !void {
             abi_export.reflectExternStruct("LargePose", ProbeLargePose),
             abi_export.reflectBackedEnum("Mode", ProbeMode),
         };
-        var out: std.ArrayListUnmanaged(u8) = .empty;
+        var out: std.ArrayList(u8) = .empty;
         defer out.deinit(allocator);
         try abi_export.appendExportedSpecsJson(allocator, &out, &specs);
         try out.append(allocator, '\n');

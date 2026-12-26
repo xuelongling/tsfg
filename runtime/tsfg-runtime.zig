@@ -36,7 +36,7 @@ comptime {
 
 comptime {
     const builtin = @import("builtin");
-    if (builtin.cpu.arch == .x86_64 and (builtin.os.tag == .linux or builtin.os.tag == .windows)) {
+    if (builtin.target.cpu.arch == .x86_64 and (builtin.target.os.tag == .linux or builtin.target.os.tag == .windows)) {
         if (@offsetOf(TsfgEngine, "fast_hdr") != 0) @compileError("TsfgEngine.fast_hdr must be at offset 0");
         if (@sizeOf(c_eng.FastAotHeader) != 280) @compileError("FastAotHeader size must be 280");
         if (@offsetOf(c_eng.FastAotHeader, "nursery_base_ptr") != 128) @compileError("FastAotHeader.nursery_base_ptr offset drift");
@@ -837,7 +837,7 @@ test "tsfg_rt_gc_safepoint gates AOT polls on young pressure while preserving ex
     eng.rt.gc.young_gc_threshold = 4096;
     eng.rt.gc.young_gc_object_threshold = 32;
 
-    var shadow_slots: [2]TsfgVal align(8) = [_]TsfgVal{TsfgVal.undef()} ** 2;
+    var shadow_slots: [2]TsfgVal align(8) = @splat(TsfgVal.undef());
     var sf = TsfgAotShadowFrame{
         .code_id = 0,
         .pc_offset = 1, // compiler-emitted AOT safepoint poll

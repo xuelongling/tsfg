@@ -58,9 +58,9 @@ pub const HotReloadRuntime = struct {
     roots: *HotRootState,
     cells: std.AutoHashMapUnmanaged(u32, *FunctionCell) = .empty,
     vtables: std.AutoHashMapUnmanaged(u64, []u32) = .empty,
-    retired: std.ArrayListUnmanaged(*SlotDescriptor) = .empty,
+    retired: std.ArrayList(*SlotDescriptor) = .empty,
     /// Owned migrated base modules (retained while closures in attached_vm may reference them).
-    owned_migrated_mods: std.ArrayListUnmanaged(*OwnedBcModule) = .empty,
+    owned_migrated_mods: std.ArrayList(*OwnedBcModule) = .empty,
     /// Pre-M2 bridge contexts allowing attached_vm intra-VM calls to enter `.unified_val` cells.
     hot_val_bridges: std.AutoHashMapUnmanaged(u32, *HotValVmBridge) = .empty,
     static_state: StaticStateBlock,
@@ -530,7 +530,7 @@ pub const HotReloadRuntime = struct {
         env_obj: ?*gc_mod.GcObject,
         args: []const TsfgVal,
         limits: vm.RequestLimits,
-        out_str_utf8: ?*std.ArrayListUnmanaged(u8),
+        out_str_utf8: ?*std.ArrayList(u8),
     ) ValCallOutcome {
         return cross_tier.invokeWithLeaseVal(self, lease, env_obj, args, limits, out_str_utf8);
     }
@@ -567,7 +567,7 @@ pub const HotReloadRuntime = struct {
         function_id: u32,
         typed_args: []const vm.TypedVal,
         limits: vm.RequestLimits,
-        out_str_utf8: ?*std.ArrayListUnmanaged(u8),
+        out_str_utf8: ?*std.ArrayList(u8),
     ) HotReloadError!ValCallOutcome {
         var lease = try self.acquireLease(function_id);
         defer lease.release();

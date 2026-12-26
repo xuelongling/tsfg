@@ -26,7 +26,7 @@ const TRAP_FUEL = rt.TRAP_FUEL;
 const TRAP_TDZ = rt.TRAP_TDZ;
 
 fn makeId(tag: u8) [32]u8 {
-    var out = [_]u8{0} ** 32;
+    var out: [32]u8 = @splat(0);
     out[0] = tag;
     return out;
 }

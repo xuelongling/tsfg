@@ -6,12 +6,12 @@ const bc = @import("tsfg-bytecode.zig");
 const vm = @import("tsfg-vm.zig");
 const rt_mod = @import("tsfg-core-runtime.zig");
 
-const MOD_ID = [_]u8{0x11} ** 32;
-const ABI_HASH = [_]u8{0x22} ** 32;
-const SCHEMA_HASH = [_]u8{0x33} ** 32;
+const MOD_ID: [32]u8 = @splat(0x11);
+const ABI_HASH: [32]u8 = @splat(0x22);
+const SCHEMA_HASH: [32]u8 = @splat(0x33);
 
 fn makeFnId(tag: u8) [32]u8 {
-    var out = [_]u8{0} ** 32;
+    var out: [32]u8 = @splat(0);
     out[0] = tag;
     return out;
 }
@@ -1226,7 +1226,7 @@ test "P2 1.3 Wave A regressions: truncated TSFGDBG1 leak-free rejection, direct 
     defer c_abi.tsfg_engine_destroy(eng);
 
     c_abi.tsfg_rt_set_trap(eng, 11);
-    var small_buf: [24]u8 align(@alignOf(rt_mod.values.TsfgTrapInfo)) = [_]u8{0xAA} ** 24;
+    var small_buf: [24]u8 align(@alignOf(rt_mod.values.TsfgTrapInfo)) = @splat(0xAA);
     try std.testing.expect(c_abi.tsfg_engine_get_last_trap_info_sized(eng, @ptrCast(&small_buf), small_buf.len));
     // First 4 bytes = trap_code (11)
     try std.testing.expectEqual(@as(i32, 11), std.mem.readInt(i32, small_buf[0..4], .little));

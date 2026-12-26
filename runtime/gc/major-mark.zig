@@ -115,7 +115,7 @@ pub fn finishMajorSweep(self: *GenGc) GcError!void {
         obj.setColor(.black);
     }
 
-    var survivors: std.ArrayListUnmanaged(*GcObject) = .empty;
+    var survivors: std.ArrayList(*GcObject) = .empty;
     errdefer survivors.deinit(self.allocator);
     try survivors.ensureTotalCapacity(self.allocator, self.old.items.len);
 

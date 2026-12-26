@@ -264,7 +264,7 @@ pub fn reclaimRetired(self: *HotReloadRuntime) ReclaimStats {
     //    cell or retired descriptor, and no live `GenGc` `.closure_obj` references them!
     self.publish_lock.lock();
     defer self.publish_lock.unlock();
-    var dead_dyn: std.ArrayListUnmanaged(u32) = .empty;
+    var dead_dyn: std.ArrayList(u32) = .empty;
     defer dead_dyn.deinit(self.allocator);
     var cit = self.cells.iterator();
     while (cit.next()) |kv| {
