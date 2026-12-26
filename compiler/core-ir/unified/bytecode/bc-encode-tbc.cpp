@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "bc-builder.h"
 #include "coro-liveness.h"
+#include "ecs-v3-lower.h"
+#include "value-types-lower.h"
 
 namespace tsfg::unified::bc {
 
@@ -654,7 +656,8 @@ std::optional<llvm::json::Value> extractConstDefaultJson(const HirExpr *expr, ll
   return std::nullopt;
 }
 
-llvm::json::Object buildTypeDescriptorObj(const HirTypeDecl &td, const HirProgram &prog) {
+llvm::json::Object buildTypeDescriptorObj(const HirTypeDecl &td, const HirProgram &prog,
+                                           const ValueTypesModuleInfo *vtInfo) {
   std::set<std::string> visiting;
   const std::string effectiveId = !td.id.empty() ? td.id : td.name;
   if (!effectiveId.empty()) visiting.insert(effectiveId);
@@ -683,6 +686,9 @@ llvm::json::Object buildTypeDescriptorObj(const HirTypeDecl &td, const HirProgra
         {"size", static_cast<int64_t>(fm.size)},
         {"type", f.type},
     };
+    if (vtInfo && !vtInfo->empty()) {
+      enrichFieldJsonWithValueTypes(fobj, effectiveId, f.name, f.type, *vtInfo);
+    }
     llvm::json::Object hfobj{
         {"align", static_cast<int64_t>(fm.align)},
         {"name", f.name},
@@ -978,9 +984,9 @@ bool emitUnifiedBytecodeImpl(const HirProgram &prog, const VerifiedEffects &effe
     return a->id < b->id;
   });
   for (const HirTypeDecl *td : sortedTypes) {
-    typesArr.push_back(buildTypeDescriptorObj(*td, prog));
+    typesArr.push_back(buildTypeDescriptorObj(*td, prog, opts.valueTypesInfo));
     if (td->kind == "component") {
-      compArr.push_back(buildTypeDescriptorObj(*td, prog));
+      compArr.push_back(buildTypeDescriptorObj(*td, prog, opts.valueTypesInfo));
     }
   }
   for (const auto &hf : prog.functions) {
@@ -1018,6 +1024,9 @@ bool emitUnifiedBytecodeImpl(const HirProgram &prog, const VerifiedEffects &effe
       }
       if (!hf.ecsSystem->changedComponents.empty()) {
         sysObj["changedComponents"] = encodeFilters(hf.ecsSystem->changedComponents);
+      }
+      if (opts.ecsV3Info && !opts.ecsV3Info->empty()) {
+        enrichEcsSystemJson(sysObj, hf.id, *opts.ecsV3Info);
       }
       ecsArr.push_back(std::move(sysObj));
     }
@@ -1102,6 +1111,12 @@ bool emitUnifiedBytecodeImpl(const HirProgram &prog, const VerifiedEffects &effe
   };
   if (!corosArr.empty()) {
     tmetaObj["coroutines"] = std::move(corosArr);
+  }
+  if (opts.ecsV3Info && !opts.ecsV3Info->empty()) {
+    tmetaObj["ecsSchedule"] = buildEcsV3ScheduleJson(*opts.ecsV3Info);
+  }
+  if (opts.valueTypesInfo && !opts.valueTypesInfo->empty()) {
+    tmetaObj["valueTypes"] = buildValueTypesJson(*opts.valueTypesInfo);
   }
   out.tmetaJson = std::move(tmetaObj);
   return true;

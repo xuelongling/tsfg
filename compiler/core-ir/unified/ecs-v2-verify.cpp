@@ -98,6 +98,9 @@ void verifyFilterList(const std::vector<HirEcsFilterComponent> &filters, llvm::S
                       const HirFunction &fn, const HirProgram &prog,
                       std::vector<HirDiagnostic> &diags) {
   for (const auto &f : filters) {
+    if (llvm::StringRef(f.component).starts_with("Pair<")) {
+      continue;
+    }
     const HirTypeDecl *td = !f.componentId.empty() ? prog.findType(f.componentId) : nullptr;
     if (!td && !f.component.empty()) td = prog.findType(f.component);
     if (!td || td->kind != "component") {

@@ -40,8 +40,13 @@
       "unified/coro-lower.cpp",
       "unified/coro-verify.cpp",
       "unified/ecs-v2-verify.cpp",
+      "unified/ecs-v3-lower.cpp",
       "unified/hir-opt-sroa.cpp",
+      "unified/schema-codec-json.cpp",
+      "unified/schema-codec-lower.cpp",
       "unified/spirv/spirv-shared-atomics.cpp",
+      "unified/value-types-layout.cpp",
+      "unified/value-types-lower.cpp",
       "unified/verify-scratch-vec.cpp"
     ],
     "headers": [
@@ -71,8 +76,11 @@
       "unified/coro-lower.h",
       "unified/coro-verify.h",
       "unified/ecs-v2-verify.h",
+      "unified/ecs-v3-lower.h",
       "unified/hir-opt-sroa.h",
+      "unified/schema-codec-lower.h",
       "unified/spirv/spirv-shared-atomics.h",
+      "unified/value-types-lower.h",
       "unified/verify-scratch-vec.h"
     ],
     "externalHeaders": [
