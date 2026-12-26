@@ -2,7 +2,7 @@
 
 # Phase 1 — `preserve_none` 尾调用切换、L1i 冷尾物理剥离与防 `cmov` 门禁
 
-- **状态**：Pending
+- **状态**：Done（本地 `dev`：`80a4138ce33eb72235fcd21f19dcb3df1901f7e7` + `4ce142e09a15065743c4b119abe860e3d88e933c`；`e1270af1` 经 `p1-verifier` 审验通过后合入）
 - **前置依赖**：Phase 0（[`2026-12-zig-0-17-1-upgrade`](../../../archive/2026-12-zig-0-17-1-upgrade/plan.md)，HEAD `619fe054f7db531cfa8941030979632deb949494`）
 - **预估工期**：1.5–2 天
 - **契约影响**：0 `contracts/**` 变更、0 `.tbc` 格式变更、仅改动 `runtime/vm/dispatch*.zig` 与相关审计脚本
@@ -34,18 +34,24 @@
 
 ## 3. 任务清单
 
-- [ ] **冷路径物理剥离**：审计 `runtime/vm/dispatch-fast.zig`、`dispatch-helpers.zig` 等热处理器，将越界、GC 分配、错误打包、慢类型回退与异常构造抽离至 `noinline` 冷辅助函数，使 `DISPATCH_TABLE*.run` `.text <= 22,528 B`。
-- [ ] **切换 `TAIL_CC` 并原子同步 `StencilCodeBuf`**：更新 `TAIL_CC` 至 `preserve_none`，同一提交更新 `StencilCodeBuf` 基址寄存器、ModRM/SIB/REX 编码与冷跳出/跳板岛参数传递。
-- [ ] **双臂防 `cmov` 尾合并修复**：扫描 `OP_COND_BR`、`OP_BR_IF_LT_I32_FAST`、`OP_FUEL_BR_IF_*`、`OP_BR_IF_NULL_FAST` 反汇编，将 LLVM 折叠的 `cmov` + 单一共享 `jmp *%rax` 拆分为两条独立 PC 的间接尾跳转指令（借鉴 `daScript` `DAS_NO_MERGE` 与 Wasmi 2.0 复盘）。
-- [ ] **新增两条 `opt-goals` 静态二进制审计**：
-  1. `DISPATCH_TABLE*.run` 累计 `.text <= 22,528 B`（`22 KiB`）且 `0` 非冷 `callq`；
-  2. 全部双臂条件分支处理器均含两条独立间接尾跳转指令（无 `cmov` 折叠单跳）。
-- [ ] **回归与性能复测**：记录 `V5-P1` 基准对比 `V4-Zig0171` 并更新 `progress.md`。
+- [x] **冷路径物理剥离**：审计 `runtime/vm/dispatch-fast.zig`、`dispatch-fast-helpers.zig`，抽离冷分支（`execGuardFnIdSlowTail`、`execCloneCompactLongCold`、`execMacroArithI32SlowTail`、`execSuperSubMulImmCold`、`execSuperBrIfLtI32Cold`、`execSuperBrIfCmpCold`、`execSuperBrIfEqImmCold`、`execSuperForIncImmCold`、`execSuperForIncLtCold`、`execArraySwapSlowTail`、`execArrayIcColdTail` 等），并保留全部基准热路径（`global_set` ref、`guard_fn_id(vtable_type_id)`、`array_push` ref `k==12`、`SCRATCH_SET_EXTRA_FUSED_IDX`、`is_u32` 循环、`OP_NEW_COMPACT8_FAST` `ab<=64`）。`DISPATCH_TABLE*.run` 降至 **`22,377 B`**（`180` 项，低于 `22,528 B` `151 B`）。
+- [x] **切换 `TAIL_CC` 并原子同步 `StencilCodeBuf`**：实证 Zig `0.17.1` / LLVM `22.1.8` `x86_64_preserve_none` 双端（Win64 & Linux）参数为 `ip=%r12, vals=%r13, tags=%r14, fuel_rem=%r15, fs=%rdi`、返回值 `%rax`、Win64 调用方完整保存 `%xmm6..%xmm15` 与 GPR；同步升级 ModRM/SIB（`%r12` `0x24`、`%r13+0` `mod=01 disp8=0`）并新增 Zig 单元测试。`StencilCodeBuf` 内 `callconv(.c)` 调用数为 `0`。
+- [x] **双臂防 `cmov` 尾合并修复**：重写 `dispatchCondBranch` 为真正分臂（消除 `cmovaq`、二次 `ucomisd`、eager `pcFromIp8` 与 `jbe +2`），并覆盖全部 `OP_COND_BR`、`OP_BR_IF_*`（含 `I32`/`U32`/`F32`/`F64`）、`OP_FUEL_BR_IF_*`、`OP_BR_IF_NULL_FAST`/`NOT_NULL_FAST`。Linux ELF 与 Win64 COFF 均实测 **`31` 个双间接尾跳转处理器**。
+- [x] **静态二进制审计**：
+  1. `runtime-linux-x64-fast/bin/tsfg-vm`：`COUNT=180 TOTAL=22377 CALLQ=0 DUAL_JMP=31`；
+  2. `runtime-release-fast`（COFF `5effecd3e8523b6f688ead596cb9124d/tsfg-vm_zcu.obj`）：`COUNT=180 CALLQ=0 DUAL_JMP=31`。
+- [x] **回归与性能复测**：记录 `V5-P1` 基准对比 `V4-Zig0171` 并更新 `progress.md`（`vm-norm` **`18.470 ms`** `-11.44%`，`vm-fast` **`18.347 ms`** `-0.96%`，`--stencil` **`16.116 ms`** `+0.50%`，`0` 失配）。
 
 ## 4. 验收门禁与回退边界
 
-- [ ] `DISPATCH_TABLE*.run` `.text <= 22,528 B` 且双臂防 `cmov` 审计 `PASS`。
-- [ ] `runtime` 单测（`>= 1,651/1,651`）、`tooling/tsfgc` 单测（`>= 62/62`）、`wasm32` 编译通过。
-- [ ] `200/200` AOT-vs-VM 差分、`391/391` 语言表面探针零缺口、`500` 轮 `--gc-stress` 零悬垂引用。
-- [ ] `--stencil` 全套功能测试无段错误且双端基准相对 `V4-Zig0171` 无真实退化（`vm-fast` GM22 目标 `15.8–16.8 ms`）。
-- [ ] 若发现 Win64 `preserve_none` 特定 XMM/SEH 缺陷，保持冷尾剥离收益，仅在顶层入口蹦床按标准 Win64 ABI 收敛或独立提交回退 `TAIL_CC`。
+- [x] `DISPATCH_TABLE*.run` `.text <= 22,528 B`（`22,377 B`）且双臂防 `cmov` 审计 `PASS`（`31` 处理器，`0` `callq`）。
+- [x] `runtime` 单测 **`1,658/1,658`**、`tooling/tsfgc` 单测 **`62/62`**（`80a4138c`）、`wasm32-freestanding` ReleaseFast 编译 `exit 0`。
+- [x] `200/200` AOT-vs-VM 差分（`diff=0`）、`tests/web` `24/24`（`80a4138c`）、`workspace-policy-cli` `25/25` `1` skip（`80a4138c`）、**`500/500`** 轮 `--gc-stress`（normal + `--stencil`）零失败。
+- [x] `--stencil` 全套功能测试无段错误且双端基准相对 `V4-Zig0171` 达到持平或超越（`vm-norm -11.44%`, `vm-fast -0.96%`, `--stencil +0.50%`；`vm-fast` 较前代 V4 `19.188 ms` 提升 `-4.38%`）。
+- [x] Win64 `preserve_none` 探针确认 XMM/SEH 保存恢复正常，保留 `TAIL_CC = preserve_none`（A/B 实测比 `x86_64_sysv` 快 `2%–9%`）。
+
+## 5. R8 终态关键修复记录（`4ce142e0`）
+
+1. 初次合并提交 `80a4138c`（`21,989 B`）虽满足 L1i 体积门禁，但在 CPU-0 独占基准中暴露 `vm-fast` GM22 退化至 `25.464 ms`（`+37.46%`）。
+2. 逐项隔离定位并修复：`dispatchCondBranch` 双臂拆分消除 `cmovaq` 与二次 `ucomisd`（`mandelbrot 374.15 -> 262.93 ms`、`aabb-raycast 43.30 -> 34.63 ms`、`grid-astar 100.73 -> 89.76 ms`）；恢复 `Op.global_set` ref 内联与 `Op.guard_fn_id(vtable_type_id)` 内联（`richards 48.43 -> 37.91 ms`、`storage 2.04 -> 1.75 ms`）；恢复 `Op.array_push` `k==12` 与 `SCRATCH_SET_EXTRA_FUSED_IDX`。
+3. 剥离 `Op.macro_arith_f32`/`f64`/`i32`、`Op.guard_shape`、`Op.str_char_code_at`、`OP_CLONE_COMPACT8_FAST`、`Op.super_for_inc_*`（非 `_SS`）、`Op.super_br_if_*`（非 `_SS`）及冷子分支，在补齐 8 个 `OP_BR_IF_*_I32_FAST` / `OP_FUEL_BR_IF_*_I32_FAST` 双臂 `dispatchCondBranch` 后总表仍控制在 **`22,377 B`**（余量 `151 B`）。

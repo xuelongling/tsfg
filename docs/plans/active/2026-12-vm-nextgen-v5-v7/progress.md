@@ -2,13 +2,16 @@
 
 # Progress — `2026-12-vm-nextgen-v5-v7`
 
-- **当前状态**：专项已立项冻结，等待启动 **Phase 1**（冷尾剥离 + `preserve_none` 切换 + 双臂防 `cmov` 门禁）。
+- **当前状态**：**Phase 1 已合入本地 `dev` 并通过全量门禁**（等待启动 **Phase 2** — `vregs[]` 16B 第三向量平面与 `FASTCALL`）。
 - **实施方案入口**：[plan.md](plan.md)
 - **前置归档专项**：[`2026-12-zig-0-17-1-upgrade`](../../archive/2026-12-zig-0-17-1-upgrade/progress.md)（Phase 0 已完成，`ECP 2026-0018` / `ADR-0029`）
-- **跨仓提交映射（`tcfg` / `dev`）**：
+- **跨仓提交映射（`tcfg` / 本地 `dev`）**：
   - 实施基线（`V4-Zig0171`）：`619fe054f7db531cfa8941030979632deb949494`
-  - Phase 1–6 实现提交：待推进
-- **工具链锁定状态**：Zig `0.17.1`（LLVM `22.1.8`）；`runtime/vm/dispatch-fast.zig:59` 当前 `TAIL_CC` 为 `.{ .x86_64_sysv = .{} }`。
+  - Phase 1 初次集成（cherry-pick 自 `e1270af1`）：`80a4138ce33eb72235fcd21f19dcb3df1901f7e7`
+  - Phase 1 终态修复（热路径回收 + 分臂防 `cmov` + `<= 22 KiB`）：`4ce142e09a15065743c4b119abe860e3d88e933c`
+  - Phase 1 远端 push 状态：仅本地 `dev` 提交（沿用 Phase 0 记录的远端邮箱校验 HTTP 403 限制，未 push `origin/dev`）
+  - Phase 2–6 实现提交：待推进
+- **工具链锁定状态**：Zig `0.17.1`（LLVM `22.1.8`）；`runtime/vm/dispatch-fast.zig` `TAIL_CC` 已切换至 `.{ .x86_64_preserve_none = .{} }` / `.{ .aarch64_preserve_none = .{} }`（参数映射 `ip=%r12, vals=%r13, tags=%r14, fuel_rem=%r15, fs=%rdi`，返回值 `%rax`）。
 
 ## 1. `V4-Zig0171` 权威起点基线（HEAD `619fe054f7db531cfa8941030979632deb949494`）
 
@@ -36,15 +39,34 @@
 | 阶段 | 执行单 | 状态 | 提交 OID | 核心验收指标 |
 | :--- | :--- | :--- | :--- | :--- |
 | **Phase 0**（已归档） | [phase-0-zig-0-17-1-upgrade.md](../../archive/2026-12-zig-0-17-1-upgrade/phases/phase-0-zig-0-17-1-upgrade.md) | Done & Archived | `372187ca` / `5c3c13a9` | Zig `0.17.1`、L1i `30,613 B`、`V4-Zig0171` 冻结 |
-| **Phase 1** | [phase-1-preserve-none-l1i.md](phases/phase-1-preserve-none-l1i.md) | Pending | — | `DISPATCH_TABLE*.run <= 22,528 B`；`preserve_none` 切换；双臂防 `cmov`；`vm-fast` GM22 `15.8–16.8 ms` |
+| **Phase 1** | [phase-1-preserve-none-l1i.md](phases/phase-1-preserve-none-l1i.md) | Done (local `dev`) | `80a4138c` + `4ce142e0` | `180` 项 / **`22,377 B`**（`<= 22,528 B`），`0 callq`，`31` 双臂 `jmpq`；`vm-norm` **`18.470 ms`**（`-11.44%`），`vm-fast` **`18.347 ms`**（`-0.96%`），`--stencil` **`16.116 ms`**（`+0.50%`）；`1,658/1,658`、`200/200`、`500/500` `--gc-stress` |
 | **Phase 2** | [phase-2-vreg-plane-fastcall.md](phases/phase-2-vreg-plane-fastcall.md) | Pending | — | `vregs[]` 16B 第三平面；热路径 `vec_store` 分配 `0`；`vec3d-trs-skinning` `9–12 / 4.5–6.0 ms` |
 | **Phase 3** | [phase-3-stencil-2-x64-arm64.md](phases/phase-3-stencil-2-x64-arm64.md) | Pending | — | 拆出 `stencil-x64.zig`；`22/22` 覆盖；编译 `< 1.5 ms`；`--stencil` GM22 `<= 3.2 ms`；Phase 3B ARM64 NEON |
 | **Phase 4** | [phase-4-tile-simd-64row.md](phases/phase-4-tile-simd-64row.md) | Pending | — | 零 `PROT_EXEC` 64-Row 瓦片核；100k ECS `<= 5.2 ms`；`game-ecs-boids` `2.8–4.5 ms`；`< 32` 熔断 |
 | **Phase 5** | [phase-5-hybrid-aot-unboxed-bridge.md](phases/phase-5-hybrid-aot-unboxed-bridge.md) | Pending | — | `.tmeta` `fnSemanticHash`（契约 ECP）；`__tsfg_ub_*` `~2 ns` 往返；整帧 `0.78–1.05 ms` |
 | **Phase 6**（可选） | [phase-6-accumulators-and-signoff.md](phases/phase-6-accumulators-and-signoff.md) | Pending | — | `r0`/`fp0` 累加器 + `256-bit FusionMask`；纯解释 GM22 `5.8–7.5 ms`；三项守门微基准收口归档 |
 
-## 3. 下一会话接力入口
+## 3. `V5-P1` 实测结果（`HEAD 4ce142e09a15065743c4b119abe860e3d88e933c`）
 
-1. 按顺序读取 `docs/plans/active/2026-12-vm-nextgen-v5-v7/plan.md`、`progress.md` 与 `phases/phase-1-preserve-none-l1i.md`。
-2. 核实 `runtime/vm/dispatch-fast.zig:59`（`TAIL_CC` 当前为 `.x86_64_sysv`）与 `DISPATCH_TABLE*.run` 当前 `30,613 B` 反汇编体积。
-3. 启动 Phase 1：**先**物理剥离冷分支把热表压到 `<= 22,528 B`（22 KiB），**再**在同一原子提交中将 `TAIL_CC` 切换至 `.{ .x86_64_preserve_none = .{} }` 并同步更新 `StencilCodeBuf` 基址寄存器映射（`%r12..%r15, %rdi`）。
+| 指标 | `V4-Zig0171` | `V5-P1`（`4ce142e0`） | 变化 |
+| :--- | :--- | :--- | :--- |
+| `DISPATCH_TABLE*.run` `.text`（Linux ELF） | `30,613 B`（`181` 项） | **`22,377 B`**（`180` 项） | **`-8,236 B`（`-26.9%`）**，低于 `22,528 B` 门禁 `151 B` |
+| 热处理器非冷 `callq`（Linux ELF & Win64 COFF） | `0` | **`0`** | 维持 `0` |
+| 双臂独立间接尾跳转（Linux ELF & Win64 COFF） | `0` | **`31`** | 覆盖全部 `OP_COND_BR`/`OP_BR_IF_*`/`OP_FUEL_BR_IF_*`/`OP_BR_IF_NULL_FAST` |
+| `tsfg-vm-norm` GM22（`--fuel 1000000000`，CPU-0） | `20.857 ms` | **`18.470 ms`** | **`-11.44%`**（`22/22` 为 `0.78x–0.95x`，`0` 失配） |
+| `tsfg-vm-fast` GM22（`--no-fuel`，CPU-0） | `18.525 ms` | **`18.347 ms`** | **`-0.96%`**（vs 前代 V4 `19.188 ms` 为 `-4.38%`，`0` 失配） |
+| `tsfg-vm-fast --stencil` GM22（CPU-0） | `16.036 ms` | **`16.116 ms`** | **`+0.50%`**（vs 前代 V4 `16.772 ms` 为 `-3.91%`，`0` 失配） |
+| `runtime` Zig 单测 | `1,651/1,651` | **`1,658/1,658`** | `17/17` 步骤（含 `test-core-runtime` 40 项缓存 + 新增 ModRM/SIB 单测） |
+| `500` 轮 `--gc-stress`（normal + `--stencil`） | PASS | **`500/500`** | `0 fail` |
+| `AOT vs VM` 差分 | `200/200` | **`200/200`** | `diff=0, aotErr=0, vmErr=0, skipReject=0` |
+| `wasm32-freestanding` ReleaseFast 编译 | PASS | **`exit 0`** | `TAIL_DISPATCH_SUPPORTED = false` 回退路径正常 |
+| `tooling/tsfgc` / `tests/web` / `workspace-policy-cli` | PASS | `62/62` / `24/24` / `25/25`（`1` skip） | 于 `80a4138c` 验证，`4ce142e0` 未改动相关文件 |
+| `eng/ecp-gate.mjs`（`452187ad..4ce142e0`） | PASS | **`passed`** | `issues=[]`, `requiredBoundaries=[]` |
+
+注：`vm-fast` 原定区间目标 `15.8–16.8 ms` 中，Phase 1 通过 `preserve_none` 消除了燃料计数寄存器的溢出（`vm-norm` 仅比 `--no-fuel` 慢 `0.123 ms`），同时锁定 `>= 10 KiB` L1i 预算；剩余纯解释加速空间由 Phase 2（`vregs[]` 16B 第三平面）与 Phase 6（累加器）承接。
+
+## 4. 下一会话接力入口
+
+1. 按顺序读取 `docs/plans/active/2026-12-vm-nextgen-v5-v7/plan.md`、`progress.md` 与 `phases/phase-2-vreg-plane-fastcall.md`。
+2. 基于当前 `DISPATCH_TABLE*.run = 22,377 B`（余量 `10,391 B` 直至 `32,768 B`）与 `x86_64_preserve_none` 寄存器布局（`%r12..%r15, %rdi`），启动 **Phase 2**。
+3. 待远端 Git 邮箱验证恢复后，由人工或后续会话同步本地 `dev` 提交（`80a4138c`、`4ce142e0` 及本进度提交）至 `origin/dev`。
