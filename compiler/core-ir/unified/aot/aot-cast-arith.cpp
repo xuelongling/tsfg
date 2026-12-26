@@ -704,6 +704,9 @@ BoxedVal FnLowerer::lowerCastConvertExpr(const HirExpr *e) {
     if (srcTy == "i64" || srcTy == "u64" || srcTy == "isize" || srcTy == "usize") {
       return {mb.cI16(TAG_U64), v.pay};
     }
+    if (srcTy == "i32" || srcTy == "i16" || srcTy == "i8") {
+      return {mb.cI16(TAG_U64), mlir::arith::ExtSIOp::create(mb.b, loc(), mb.i64Ty, mb.payToI32(v.pay))};
+    }
     return {mb.cI16(TAG_U64), mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i64Ty, mb.payToI32(v.pay))};
   }
   if (dstTy == "i32" || dstTy == "i8" || dstTy == "i16") {

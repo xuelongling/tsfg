@@ -560,11 +560,12 @@ FieldLayoutMetrics computeTypeSizeAlign(llvm::StringRef rawType, const HirProgra
   t.consume_front("ro:");
   if (t == "bool" || t == "boolean" || t == "i8" || t == "u8") return {1, 1};
   if (t == "i16" || t == "u16" || t == "f16") return {2, 2};
-  if (t == "i32" || t == "u32" || t == "f32") return {4, 4};
-  if (t == "i64" || t == "u64" || t == "f64" || t == "number" || t == "isize" || t == "usize") return {8, 8};
-  if (t == "Vec2f") return {8, 4};
-  if (t == "Vec3f") return {12, 4};
+  if (t == "i32" || t == "u32" || t == "f32" || t == "fx32") return {4, 4};
+  if (t == "i64" || t == "u64" || t == "f64" || t == "number" || t == "isize" || t == "usize" || t == "fx64") return {8, 8};
+  if (t == "Vec2f" || t == "Vec2fx") return {8, 4};
+  if (t == "Vec3f" || t == "Vec3fx") return {12, 4};
   if (t == "Vec4f") return {16, 4};
+  if (t == "Pcg32" || t == "Xoroshiro128Plus") return {16, 8};
   if (t == "Mat4f") return {64, 4};
   if (isHandleType(t)) return {8, 4};
   if (isSpanType(t) || isStringViewType(t)) return {16, 8};
@@ -702,6 +703,15 @@ llvm::json::Object buildTypeDescriptorObj(const HirTypeDecl &td, const HirProgra
     };
     if (faMeta) {
       enrichFieldJsonWithValueTypes(fobj, effectiveId, f.name, f.type, *vtInfo);
+    }
+    if (f.netSync || f.hasNetBits || f.hasNetQuantize) {
+      fobj["netSync"] = true;
+      if (f.hasNetBits) fobj["netBits"] = static_cast<int64_t>(f.netBits);
+      if (f.hasNetQuantize) {
+        fobj["quantMin"] = f.quantMin;
+        fobj["quantMax"] = f.quantMax;
+        fobj["quantStep"] = f.quantStep;
+      }
     }
     llvm::json::Object hfobj{
         {"align", static_cast<int64_t>(fAlign)},
