@@ -323,6 +323,7 @@ const Parser = struct {
                 break;
             }
             _ = self.advance();
+            if (self.peek().kind == .other and std.mem.eql(u8, self.peek().text, "!")) _ = self.advance();
             if (self.peek().kind != .colon) {
                 valid = false;
                 break;
@@ -417,7 +418,7 @@ const Parser = struct {
         }
         if (self.peek().kind != .lbrace) return null;
 
-        const body = (try self.parseStructFieldsInBraces(is_class, dec.is_value or is_class)) orelse return null;
+        const body = (try self.parseStructFieldsInBraces(is_class, dec.is_value or is_class or !is_type_alias)) orelse return null;
         if (is_type_alias and (self.peek().kind == .lbracket or self.peek().kind == .pipe or self.peek().kind == .other)) {
             self.allocator.free(body.fields);
             return null;

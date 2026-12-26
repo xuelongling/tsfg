@@ -428,7 +428,7 @@ pub fn isSafeNumericWidening(from_raw: []const u8, to_raw: []const u8) bool {
         .u16 => t == .u32 or t == .u64 or t == .i32 or t == .i64 or t == .f32 or t == .f64,
         .u32 => t == .u64 or t == .i64 or t == .f64,
         .f32 => t == .f64,
-        .f64, .i64, .u64, .bool => false,
+        else => false,
     };
 }
 
@@ -617,7 +617,7 @@ fn parseTypeObjectAlloc(a: std.mem.Allocator, obj: std.json.ObjectMap, force_com
             const fname = jsonOptStr(fo, "name") orelse continue;
             const ftype = jsonOptStr(fo, "type") orelse jsonOptStr(fo, "kind") orelse continue;
             const def_m = defaultTypeSizeAlign(ftype);
-            const falign = jsonOptU64(fo, "align") orelse jsonOptU64(fo, "alignment") orelse def_m.alignment;
+            const falign = jsonOptU64(fo, "align") orelse jsonOptU64(fo, "alignment") orelse jsonOptU64(fo, "alignBytes") orelse def_m.alignment;
             const fsize = jsonOptU64(fo, "size") orelse jsonOptU64(fo, "byteSize") orelse def_m.size;
             const foff = jsonOptU64(fo, "offset") orelse alignUpU64(cursor, falign);
             const fdef = if (fo.get("defaultVal")) |dv| parseDefaultValue(dv) else .none;
