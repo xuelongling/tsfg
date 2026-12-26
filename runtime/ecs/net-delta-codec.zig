@@ -134,7 +134,7 @@ fn validateBitWidth(bits: u32) NetCodecError!u7 {
 // ============================================================================
 pub const BitWriter = struct {
     allocator: std.mem.Allocator,
-    bytes: std.ArrayListUnmanaged(u8) = .empty,
+    bytes: std.ArrayList(u8) = .empty,
     cur_byte: u8 = 0,
     cur_bits: u4 = 0, // 0..7
     total_bits: usize = 0,
@@ -815,8 +815,8 @@ test "net-delta-codec @net_sync skips unchanged fields and entities and compress
     // 16b count + 1b any + 1b r0 + 1b r1 + 3b mask + 15b quantX + 1b alive = 38 bits = 5 bytes!
     try std.testing.expect(pkt.len <= 6);
 
-    var out0 = [_]NetValue{undefined} ** 4;
-    var out1 = [_]NetValue{undefined} ** 4;
+    var out0: [4]NetValue = undefined;
+    var out1: [4]NetValue = undefined;
     var out_rows = [_][]NetValue{ &out0, &out1 };
     var r = BitReader.init(pkt);
     const dec_dirty = try decodeChunkDelta(allocator, &r, &specs, &base_rows, &out_rows);

@@ -147,7 +147,7 @@ const ScrambledHostPool = struct {
         };
 
         const active_workers = @min(self.worker_slots, 8);
-        var threads: [8]?std.Thread = [_]?std.Thread{null} ** 8;
+        var threads: [8]?std.Thread = @splat(null);
         for (1..active_workers) |w| {
             threads[w] = std.Thread.spawn(.{}, WorkerArg.run, .{WorkerArg{
                 .slot = @intCast(w),

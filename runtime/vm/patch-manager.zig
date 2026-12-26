@@ -792,8 +792,8 @@ pub fn execFunctionArgs(self: *VmInstance, fn_idx: u32, call_args: @import("reg-
                         break :blk mat_buf[0..argc];
                     },
                 };
-                var arg_tags: [32]u16 = [_]u16{0} ** 32;
-                var arg_pays: [32]u64 = [_]u64{0} ** 32;
+                var arg_tags: [32]u16 = @splat(0);
+                var arg_pays: [32]u64 = @splat(0);
                 for (0..argc) |i| {
                     if (args[i].tag.isManagedRef() and args[i].tag != .string) {
                         self.setTrap("r09-native-abi-unsupported", "r09-native-boundary", self.mod.functions[fn_idx].cold_spans[0]);

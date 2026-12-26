@@ -54,8 +54,8 @@ const writeDyn = helpers.writeDyn;
 const writeRefKeepTag = helpers.writeRefKeepTag;
 const toTypedInline = helpers.toTypedInline;
 
-const TAIL_MOD: std.builtin.CallModifier = .always_tail;
-pub const TAIL_CC: std.builtin.CallingConvention = if (@import("builtin").cpu.arch == .x86_64) .{ .x86_64_sysv = .{} } else .auto;
+const TAIL_MOD: std.lang.CallModifier = .always_tail;
+pub const TAIL_CC: std.lang.CallingConvention = if (@import("builtin").target.cpu.arch == .x86_64) .{ .x86_64_sysv = .{} } else .auto;
 
 pub const TrapCtx = struct {
     func: *const bc.VerifiedFunction,
@@ -4592,8 +4592,8 @@ fn execDispatchBridge(ip: [*]const Inst8, vals: [*]u64, tags: [*]ValTag, fuel_re
     @call(TAIL_MOD, &execColdDispatchArm, .{ ip, vals, tags, fuel_rem, fs });
 }
 
-const STENCIL_ENABLED_PLATFORM = @import("builtin").cpu.arch == .x86_64 and
-    (@import("builtin").os.tag == .windows or @import("builtin").os.tag == .linux or @import("builtin").os.tag == .macos);
+const STENCIL_ENABLED_PLATFORM = @import("builtin").target.cpu.arch == .x86_64 and
+    (@import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .linux or @import("builtin").target.os.tag == .macos);
 
 pub const StencilFnEntry = struct {
     slab_base: ?[*]const u8 = null,
@@ -4608,7 +4608,7 @@ pub const StencilSlab = struct {
         if (!STENCIL_ENABLED_PLATFORM) return null;
         const page_size: usize = 4096;
         const aligned = (size + page_size - 1) & ~(page_size - 1);
-        if (@import("builtin").os.tag == .windows) {
+        if (@import("builtin").target.os.tag == .windows) {
             const Win = struct {
                 extern "kernel32" fn VirtualAlloc(lpAddress: ?*anyopaque, dwSize: usize, flAllocationType: u32, flProtect: u32) callconv(.winapi) ?*anyopaque;
             };
@@ -4629,7 +4629,7 @@ pub const StencilSlab = struct {
 
     fn makeRx(self: *StencilSlab) bool {
         if (!STENCIL_ENABLED_PLATFORM) return false;
-        if (@import("builtin").os.tag == .windows) {
+        if (@import("builtin").target.os.tag == .windows) {
             const Win = struct {
                 extern "kernel32" fn VirtualProtect(lpAddress: *anyopaque, dwSize: usize, flNewProtect: u32, lpflOldProtect: *u32) callconv(.winapi) i32;
                 extern "kernel32" fn FlushInstructionCache(hProcess: *anyopaque, lpBaseAddress: ?*const anyopaque, dwSize: usize) callconv(.winapi) i32;
@@ -4643,7 +4643,7 @@ pub const StencilSlab = struct {
             const builtin = @import("builtin");
             if (builtin.link_libc) {
                 return std.c.mprotect(@ptrCast(self.ptr), self.size, .{ .READ = true, .EXEC = true }) == 0;
-            } else if (builtin.os.tag == .linux) {
+            } else if (builtin.target.os.tag == .linux) {
                 return std.posix.errno(std.os.linux.mprotect(self.ptr, self.size, .{ .READ = true, .EXEC = true })) == .SUCCESS;
             } else {
                 return false;
@@ -4653,7 +4653,7 @@ pub const StencilSlab = struct {
 
     fn free(self: StencilSlab) void {
         if (!STENCIL_ENABLED_PLATFORM) return;
-        if (@import("builtin").os.tag == .windows) {
+        if (@import("builtin").target.os.tag == .windows) {
             const Win = struct {
                 extern "kernel32" fn VirtualFree(lpAddress: *anyopaque, dwSize: usize, dwFreeType: u32) callconv(.winapi) i32;
             };
@@ -4669,10 +4669,10 @@ pub const StencilCache = struct {
     compiled_mod: ?*const bc.VerifiedModule = null,
     compiled_epoch: u64 = 0,
     attempted: bool = false,
-    slabs: std.ArrayListUnmanaged(StencilSlab) = .empty,
-    retired_slabs: std.ArrayListUnmanaged(StencilSlab) = .empty,
+    slabs: std.ArrayList(StencilSlab) = .empty,
+    retired_slabs: std.ArrayList(StencilSlab) = .empty,
     entries: []StencilFnEntry = &.{},
-    retired_offset_lists: std.ArrayListUnmanaged([]u64) = .empty,
+    retired_offset_lists: std.ArrayList([]u64) = .empty,
 
     pub fn deinit(self: *StencilCache, allocator: std.mem.Allocator) void {
         self.releaseActiveEntries(allocator, true);
@@ -4931,8 +4931,8 @@ fn probeHotHookLayout() HotHookCheckInfo {
     }
     return .{ .off = OFF_VM_HOT_HOOK, .null_val = 0 };
 }
-const OFF_VM_BORROWS_LEN: i32 = @offsetOf(VmInstance, "active_borrows") + @offsetOf(std.ArrayListUnmanaged(?*gc_mod.GcObject), "items") + 8;
-const OFF_VM_BVS_LEN: i32 = @offsetOf(VmInstance, "active_byte_views") + @offsetOf(std.ArrayListUnmanaged(rt_mod.TsfgVal), "items") + 8;
+const OFF_VM_BORROWS_LEN: i32 = @offsetOf(VmInstance, "active_borrows") + @offsetOf(std.ArrayList(?*gc_mod.GcObject), "items") + 8;
+const OFF_VM_BVS_LEN: i32 = @offsetOf(VmInstance, "active_byte_views") + @offsetOf(std.ArrayList(rt_mod.TsfgVal), "items") + 8;
 
 const OFF_SCE_HANDLE: i32 = @offsetOf(interp.ScratchCacheEntry, "handle");
 const OFF_SCE_EPOCH: i32 = @offsetOf(interp.ScratchCacheEntry, "arena_epoch");
@@ -4988,9 +4988,9 @@ comptime {
     assertSliceLayout([]align(16) u64);
     assertSliceLayout([]call_frames_mod.VmCallFrame);
     assertSliceLayout([]call_frames_mod.VtableCallSiteIc);
-    assertSliceLayout(std.ArrayListUnmanaged(?*gc_mod.GcObject).Slice);
-    assertSliceLayout(std.ArrayListUnmanaged(rt_mod.TsfgVal).Slice);
-    if (@sizeOf(@TypeOf((@as(gc_mod.GcObject, undefined)).id)) != 8 or @import("builtin").cpu.arch.endian() != .little) {
+    assertSliceLayout(std.ArrayList(?*gc_mod.GcObject).Slice);
+    assertSliceLayout(std.ArrayList(rt_mod.TsfgVal).Slice);
+    if (@sizeOf(@TypeOf((@as(gc_mod.GcObject, undefined)).id)) != 8 or @import("builtin").target.cpu.arch.endian() != .little) {
         @compileError("OFF_OBJ_ID + 4 requires little-endian u64 GcObject.id");
     }
     if (@sizeOf(predecode.PredecodedInst) != 16) {
@@ -5048,9 +5048,9 @@ const StencilCodeBuf = struct {
     buf: []u8,
     pos: usize = 0,
     overflow: bool = false,
-    cold_fixups: std.ArrayListUnmanaged(ColdExitFixup) = .empty,
-    bc_fixups: std.ArrayListUnmanaged(BcJumpFixup) = .empty,
-    self_fixups: std.ArrayListUnmanaged(SelfAddrFixup) = .empty,
+    cold_fixups: std.ArrayList(ColdExitFixup) = .empty,
+    bc_fixups: std.ArrayList(BcJumpFixup) = .empty,
+    self_fixups: std.ArrayList(SelfAddrFixup) = .empty,
 
     fn deinit(self: *StencilCodeBuf, alloc: std.mem.Allocator) void {
         self.cold_fixups.deinit(alloc);

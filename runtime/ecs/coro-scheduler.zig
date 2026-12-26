@@ -1075,9 +1075,9 @@ test "coro-scheduler signal wake, ticks_or_signal, fixed_seconds, aos_dirty/sync
     try std.testing.expectEqual(@as(f32, 0.0), rem_big);
 
     // prefilterReadyRows clamps row_count to signal_masks.len when non-null.
-    const short_hdrs = [_]u32{0} ** 10;
-    const short_wakes = [_]u32{0} ** 10;
-    const short_smasks = [_]u32{0} ** 4;
+    const short_hdrs: [10]u32 = @splat(0);
+    const short_wakes: [10]u32 = @splat(0);
+    const short_smasks: [4]u32 = @splat(0);
     var short_out: [10]usize = undefined;
     try std.testing.expectEqual(@as(usize, 4), prefilterReadyRows(&short_hdrs, &short_wakes, &short_smasks, 10, 0, .{ .signal_mask = 1 }, &short_out));
 

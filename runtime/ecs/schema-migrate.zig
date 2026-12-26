@@ -124,7 +124,7 @@ pub const MigrationStats = struct {
     fields_removed: usize = 0,
     commit_tick: u64 = 0,
     last_schema_version: u64 = 0,
-    last_schema_hash: [32]u8 = [_]u8{0} ** 32,
+    last_schema_hash: [32]u8 = @splat(0),
 };
 
 /// Returns true iff `from -> to` is a strictly lossless numeric widening with zero precision/range loss.
@@ -173,7 +173,7 @@ const FieldPlan = struct {
     byte_size: u32 = 0,
     align_bytes: u16 = 0,
     new_offset: usize = 0,
-    default_bytes: [8]u8 = [_]u8{0} ** 8,
+    default_bytes: [8]u8 = @splat(0),
     default_nonzero: bool = false,
     default_blob: ?[]const u8 = null,
 };
@@ -181,16 +181,16 @@ const FieldPlan = struct {
 const ComputedLayout = struct {
     stride: usize,
     alignment: usize,
-    offsets: [MAX_FIELDS_PER_COMPONENT]usize = [_]usize{0} ** MAX_FIELDS_PER_COMPONENT,
-    byte_sizes: [MAX_FIELDS_PER_COMPONENT]u32 = [_]u32{0} ** MAX_FIELDS_PER_COMPONENT,
-    align_bytes: [MAX_FIELDS_PER_COMPONENT]u16 = [_]u16{0} ** MAX_FIELDS_PER_COMPONENT,
-    default_bytes: [MAX_FIELDS_PER_COMPONENT][8]u8 = [_][8]u8{[_]u8{0} ** 8} ** MAX_FIELDS_PER_COMPONENT,
-    default_nonzero: [MAX_FIELDS_PER_COMPONENT]bool = [_]bool{false} ** MAX_FIELDS_PER_COMPONENT,
-    default_blobs: [MAX_FIELDS_PER_COMPONENT]?[]const u8 = [_]?[]const u8{null} ** MAX_FIELDS_PER_COMPONENT,
+    offsets: [MAX_FIELDS_PER_COMPONENT]usize = @splat(0),
+    byte_sizes: [MAX_FIELDS_PER_COMPONENT]u32 = @splat(0),
+    align_bytes: [MAX_FIELDS_PER_COMPONENT]u16 = @splat(0),
+    default_bytes: [MAX_FIELDS_PER_COMPONENT][8]u8 = @splat(@splat(0)),
+    default_nonzero: [MAX_FIELDS_PER_COMPONENT]bool = @splat(false),
+    default_blobs: [MAX_FIELDS_PER_COMPONENT]?[]const u8 = @splat(null),
 };
 
 fn encodeDefaultBytes(kind: ComponentFieldKind, default_val: ?FieldValue, out: *[8]u8) MigrationError!bool {
-    out.* = [_]u8{0} ** 8;
+    out.* = @splat(0);
     const dv = default_val orelse return false;
     if (std.meta.activeTag(dv) != kind) return error.InvalidDefaultValue;
     if (kind == .fixed_blob) return false;
@@ -285,7 +285,7 @@ fn validateAndComputeLayout(
 
 fn diffAppend(
     allocator: std.mem.Allocator,
-    list: *std.ArrayListUnmanaged(FieldDiffItem),
+    list: *std.ArrayList(FieldDiffItem),
     item: FieldDiffItem,
 ) MigrationError!void {
     list.append(allocator, item) catch return error.OutOfMemory;
@@ -314,7 +314,7 @@ pub fn diffComponentSchema(
     }
     const new_hash = computeSchemaHash(old_schema.name, layout.stride, layout.alignment, temp_specs[0..target_fields.len]);
 
-    var entries_list: std.ArrayListUnmanaged(FieldDiffItem) = .empty;
+    var entries_list: std.ArrayList(FieldDiffItem) = .empty;
     errdefer entries_list.deinit(allocator);
 
     var res = SchemaDiffResult{
@@ -524,7 +524,7 @@ const StagedComponent = struct {
     is_noop: bool = false,
     new_stride: usize = 0,
     new_alignment: usize = 1,
-    new_schema_hash: [32]u8 = [_]u8{0} ** 32,
+    new_schema_hash: [32]u8 = @splat(0),
     new_specs: []ComponentFieldSpec = &.{},
     chunks: []StagedChunkColumn = &.{},
     entities_migrated: usize = 0,
@@ -871,7 +871,7 @@ pub fn applyBatchSchemaMigrations(
 
     // Acquire write borrows in deterministic canonical order across ALL affected columns
     // BEFORE reading/staging buffers and release via `defer` AFTER Phase 2 commits!
-    var locked_cols: std.ArrayListUnmanaged(*DynamicColumn) = .empty;
+    var locked_cols: std.ArrayList(*DynamicColumn) = .empty;
     defer {
         var li = locked_cols.items.len;
         while (li > 0) {
@@ -1038,7 +1038,7 @@ fn appendTmetaTargetsFromArray(
     items: []const std.json.Value,
     from_types: bool,
     seen_comp_mask: *u64,
-    targets: *std.ArrayListUnmanaged(TargetComponentSchema),
+    targets: *std.ArrayList(TargetComponentSchema),
 ) MigrationError!void {
     for (items) |item| {
         if (item != .object) continue;
@@ -1131,7 +1131,7 @@ pub fn applyTmetaSchemaMigrations(
         }
     }
 
-    var targets: std.ArrayListUnmanaged(TargetComponentSchema) = .empty;
+    var targets: std.ArrayList(TargetComponentSchema) = .empty;
     var seen_comp_mask: u64 = 0;
     var saw_section = false;
 

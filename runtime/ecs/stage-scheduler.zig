@@ -107,7 +107,7 @@ pub fn ResMutGuard(comptime T: type) type {
 
 pub const ResourceStore = struct {
     allocator: std.mem.Allocator,
-    slots: std.ArrayListUnmanaged(*ResourceSlot) = .empty,
+    slots: std.ArrayList(*ResourceSlot) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) ResourceStore {
         return .{ .allocator = allocator };
@@ -183,7 +183,7 @@ pub const ResourceStore = struct {
 pub const StageDiagnostic = struct {
     code: []const u8 = "",
     stage: ?Stage = null,
-    msg_buf: [160]u8 = [_]u8{0} ** 160,
+    msg_buf: [160]u8 = @splat(0),
     msg_len: usize = 0,
 
     pub fn message(self: *const StageDiagnostic) []const u8 {
@@ -301,7 +301,7 @@ pub fn buildStageSchedule(
         single_thread[i] = (sys.lookup_writes.len > 0 or sys.res_writes.len > 0);
     }
 
-    var adj = allocator.alloc(std.ArrayListUnmanaged(usize), n) catch return error.OutOfMemory;
+    var adj = allocator.alloc(std.ArrayList(usize), n) catch return error.OutOfMemory;
     for (adj) |*l| l.* = .empty;
     defer {
         for (adj) |*l| l.deinit(allocator);
@@ -349,7 +349,7 @@ pub fn buildStageSchedule(
 
     for (0..STAGE_COUNT) |si| {
         const stage_enum: Stage = @enumFromInt(si);
-        var stage_nodes: std.ArrayListUnmanaged(usize) = .empty;
+        var stage_nodes: std.ArrayList(usize) = .empty;
         defer stage_nodes.deinit(allocator);
         for (systems, 0..) |sys, i| {
             if (@intFromEnum(sys.stage) == si) {
@@ -365,7 +365,7 @@ pub fn buildStageSchedule(
         defer allocator.free(picked);
         @memset(picked, false);
 
-        var out_order: std.ArrayListUnmanaged(usize) = .empty;
+        var out_order: std.ArrayList(usize) = .empty;
         errdefer out_order.deinit(allocator);
 
         // Deterministic Kahn sort selecting the smallest declaration index among ready nodes.

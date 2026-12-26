@@ -14,8 +14,8 @@ pub fn isPureValueType(comptime T: type) bool {
     return switch (@typeInfo(T)) {
         .bool, .int, .float, .@"enum" => true,
         .array => |a| isPureValueType(a.child),
-        .@"struct" => |s| inline for (s.fields) |f| {
-            if (!isPureValueType(f.type)) break false;
+        .@"struct" => |s| inline for (s.field_types) |FT| {
+            if (!isPureValueType(FT)) break false;
         } else true,
         .vector => |v| isPureValueType(v.child),
         else => false,
@@ -61,8 +61,8 @@ pub fn EventChannel(comptime E: type) type {
         };
 
         allocator: std.mem.Allocator,
-        front: std.ArrayListUnmanaged(E) = .empty,
-        back: std.ArrayListUnmanaged(E) = .empty,
+        front: std.ArrayList(E) = .empty,
+        back: std.ArrayList(E) = .empty,
         epoch: u64 = 0,
 
         pub fn init(allocator: std.mem.Allocator) Self {
@@ -137,8 +137,8 @@ pub const RawEventChannel = struct {
     event_id: u32,
     stride: usize,
     alignment: usize,
-    front: std.ArrayListUnmanaged(u8) = .empty,
-    back: std.ArrayListUnmanaged(u8) = .empty,
+    front: std.ArrayList(u8) = .empty,
+    back: std.ArrayList(u8) = .empty,
     epoch: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, event_id: u32, stride: usize, alignment: usize) EcsError!RawEventChannel {
@@ -226,8 +226,8 @@ pub const ObserverFlushStats = struct {
 /// in-flight archetype structural mutations in deterministic `(seq, priority, observer_id)` order.
 pub const ObserverRegistry = struct {
     allocator: std.mem.Allocator,
-    observers: std.ArrayListUnmanaged(ObserverEntry) = .empty,
-    pending: std.ArrayListUnmanaged(ObserverEvent) = .empty,
+    observers: std.ArrayList(ObserverEntry) = .empty,
+    pending: std.ArrayList(ObserverEvent) = .empty,
     next_observer_id: u32 = 1,
     next_seq: u64 = 1,
 

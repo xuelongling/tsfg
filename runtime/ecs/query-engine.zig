@@ -328,7 +328,7 @@ pub fn buildConflictGraphSchedule(allocator: std.mem.Allocator, systems: []const
         if (sys.uses_command_buffer) any_cmd_buf = true;
     }
 
-    var conflicts_list: std.ArrayListUnmanaged(SystemConflictEdge) = .empty;
+    var conflicts_list: std.ArrayList(SystemConflictEdge) = .empty;
     errdefer conflicts_list.deinit(allocator);
 
     const sys_wave = allocator.alloc(usize, n) catch return error.OutOfMemory;
@@ -926,12 +926,12 @@ pub fn executeScheduleWithBackend(
     const cmd_queue_ptr: ?*WaveCommandQueue = if (owned_cmd_queue) |*cq| cq else null;
 
     for (schedule.waves) |wave| {
-        var tasks: std.ArrayListUnmanaged(TaskItem) = .empty;
+        var tasks: std.ArrayList(TaskItem) = .empty;
         defer tasks.deinit(world.allocator);
 
         var wave_has_writes = false;
         for (wave) |sys_idx| {
-            var chunks: std.ArrayListUnmanaged(*DynamicChunk) = .empty;
+            var chunks: std.ArrayList(*DynamicChunk) = .empty;
             defer chunks.deinit(world.allocator);
             const fq = try query_filters.queryFilteredChunks(
                 world,

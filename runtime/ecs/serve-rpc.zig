@@ -15,7 +15,7 @@ const HeldLock = struct {
 pub const ServeEcsState = struct {
     allocator: std.mem.Allocator,
     loaded_dlls: std.StringHashMapUnmanaged(platform.DynLibHandle) = .empty,
-    held_locks: std.ArrayListUnmanaged(HeldLock) = .empty,
+    held_locks: std.ArrayList(HeldLock) = .empty,
     system_ticks: ecs.SystemTickTracker = .{},
 
     pub fn init(allocator: std.mem.Allocator) ServeEcsState {
@@ -55,7 +55,7 @@ pub const ServeEcsState = struct {
     }
 };
 
-fn appendJsonEscaped(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, s: []const u8) !void {
+fn appendJsonEscaped(out: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
     try out.append(allocator, '"');
     for (s) |c| {
         switch (c) {
@@ -76,7 +76,7 @@ fn appendJsonEscaped(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Alloca
     try out.append(allocator, '"');
 }
 
-fn appendRpcPrefix(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, req_obj: std.json.ObjectMap, method: []const u8, ok: bool) !void {
+fn appendRpcPrefix(out: *std.ArrayList(u8), allocator: std.mem.Allocator, req_obj: std.json.ObjectMap, method: []const u8, ok: bool) !void {
     try out.append(allocator, '{');
     if (req_obj.get("jsonrpc") != null or req_obj.get("id") != null) {
         try out.appendSlice(allocator, "\"jsonrpc\":\"2.0\",");
@@ -97,7 +97,7 @@ fn appendRpcPrefix(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocato
 }
 
 fn writeRpcError(
-    out: *std.ArrayListUnmanaged(u8),
+    out: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
     req_obj: std.json.ObjectMap,
     method: []const u8,
@@ -186,8 +186,9 @@ fn parseFieldRef(val: std.json.Value) !ecs.FieldRef {
 }
 
 fn parseBatchOpKind(name: []const u8) !ecs.ChunkBatchOpKind {
-    inline for (@typeInfo(ecs.ChunkBatchOpKind).@"enum".fields) |f| {
-        if (std.mem.eql(u8, name, f.name)) return @enumFromInt(f.value);
+    const enum_info = @typeInfo(ecs.ChunkBatchOpKind).@"enum";
+    inline for (enum_info.field_names, enum_info.field_values) |fname, fval| {
+        if (std.mem.eql(u8, name, fname)) return @enumFromInt(fval);
     }
     return error.UnknownBatchOpKind;
 }
@@ -289,7 +290,7 @@ pub fn loadTmetaFileIntoWorld(
 fn appendBroadcastTweaks(
     allocator: std.mem.Allocator,
     world: *const ecs.DynamicEcsWorld,
-    tweak_list: *std.ArrayListUnmanaged(ecs.ComponentFieldTweak),
+    tweak_list: *std.ArrayList(ecs.ComponentFieldTweak),
     comp_name: ?[]const u8,
     comp_id_opt: ?u32,
     field_name: ?[]const u8,
@@ -335,9 +336,9 @@ fn handleTweakComponents(
     eng: *engine.TsfgEngine,
     req_obj: std.json.ObjectMap,
     params: std.json.ObjectMap,
-    out: *std.ArrayListUnmanaged(u8),
+    out: *std.ArrayList(u8),
 ) !void {
-    var tweak_list: std.ArrayListUnmanaged(ecs.ComponentFieldTweak) = .empty;
+    var tweak_list: std.ArrayList(ecs.ComponentFieldTweak) = .empty;
     defer tweak_list.deinit(allocator);
 
     if (params.get("tweaks")) |tweaks_v| {
@@ -496,9 +497,9 @@ fn handleEcsSpawn(
     eng: *engine.TsfgEngine,
     req_obj: std.json.ObjectMap,
     params: std.json.ObjectMap,
-    out: *std.ArrayListUnmanaged(u8),
+    out: *std.ArrayList(u8),
 ) !void {
-    var spawned: std.ArrayListUnmanaged(ecs.EntityHandle) = .empty;
+    var spawned: std.ArrayList(ecs.EntityHandle) = .empty;
     defer spawned.deinit(allocator);
 
     if (params.get("entities")) |ents_v| {
@@ -582,7 +583,7 @@ fn handleEcsLockUnlock(
     req_obj: std.json.ObjectMap,
     params: std.json.ObjectMap,
     method: []const u8,
-    out: *std.ArrayListUnmanaged(u8),
+    out: *std.ArrayList(u8),
 ) !void {
     if (std.mem.eql(u8, method, "ecs_unlock_column")) {
         state.releaseAllLocks();
@@ -604,7 +605,7 @@ fn handleEcsLockUnlock(
         return;
     };
     const is_write = if (params.get("mode")) |mv| (mv == .string and std.mem.eql(u8, mv.string, "write")) else false;
-    var chunks: std.ArrayListUnmanaged(*ecs.DynamicChunk) = .empty;
+    var chunks: std.ArrayList(*ecs.DynamicChunk) = .empty;
     defer chunks.deinit(allocator);
     try eng.dynamic_world.queryChunks(ecs.DynamicEcsWorld.maskFor(comp_id), &chunks);
     const chunk_idx: usize = if (params.get("chunkIdx")) |cv| @intCast(try jsonAsU64(cv)) else 0;
@@ -638,7 +639,7 @@ fn handleEcsStep(
     state: *ServeEcsState,
     req_obj: std.json.ObjectMap,
     params: std.json.ObjectMap,
-    out: *std.ArrayListUnmanaged(u8),
+    out: *std.ArrayList(u8),
 ) !void {
     const syss_v = params.get("systems") orelse {
         try writeRpcError(out, allocator, req_obj, "ecs_step", "MissingSystems", "MissingSystems");
@@ -652,29 +653,29 @@ fn handleEcsStep(
     const deterministic: bool = if (params.get("deterministic")) |dv| (dv == .bool and dv.bool) else false;
     const workers: usize = if (params.get("workers")) |wv| @intCast(@max(1, try jsonAsU64(wv))) else 4;
 
-    var sys_descs: std.ArrayListUnmanaged(ecs.SystemDesc) = .empty;
+    var sys_descs: std.ArrayList(ecs.SystemDesc) = .empty;
     defer sys_descs.deinit(allocator);
-    var alloc_accesses: std.ArrayListUnmanaged([]ecs.ColumnAccess) = .empty;
+    var alloc_accesses: std.ArrayList([]ecs.ColumnAccess) = .empty;
     defer {
         for (alloc_accesses.items) |a| allocator.free(a);
         alloc_accesses.deinit(allocator);
     }
-    var alloc_ops: std.ArrayListUnmanaged([]ecs.ChunkBatchOp) = .empty;
+    var alloc_ops: std.ArrayList([]ecs.ChunkBatchOp) = .empty;
     defer {
         for (alloc_ops.items) |o| allocator.free(o);
         alloc_ops.deinit(allocator);
     }
-    var alloc_f32s: std.ArrayListUnmanaged([]f32) = .empty;
+    var alloc_f32s: std.ArrayList([]f32) = .empty;
     defer {
         for (alloc_f32s.items) |p| allocator.free(p);
         alloc_f32s.deinit(allocator);
     }
-    var alloc_i32s: std.ArrayListUnmanaged([]i32) = .empty;
+    var alloc_i32s: std.ArrayList([]i32) = .empty;
     defer {
         for (alloc_i32s.items) |p| allocator.free(p);
         alloc_i32s.deinit(allocator);
     }
-    var alloc_filters: std.ArrayListUnmanaged([]u32) = .empty;
+    var alloc_filters: std.ArrayList([]u32) = .empty;
     defer {
         for (alloc_filters.items) |f| allocator.free(f);
         alloc_filters.deinit(allocator);
@@ -920,7 +921,7 @@ fn handleEcsStep(
     );
 }
 
-fn appendFloatJson(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, v: f64) !void {
+fn appendFloatJson(out: *std.ArrayList(u8), allocator: std.mem.Allocator, v: f64) !void {
     if (std.math.isNan(v)) {
         try out.appendSlice(allocator, "\"NaN\"");
     } else if (std.math.isPositiveInf(v)) {
@@ -932,7 +933,7 @@ fn appendFloatJson(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocato
     }
 }
 
-fn appendFieldValueJson(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, fv: ecs.FieldValue) !void {
+fn appendFieldValueJson(out: *std.ArrayList(u8), allocator: std.mem.Allocator, fv: ecs.FieldValue) !void {
     switch (fv) {
         .f32 => |v| try appendFloatJson(out, allocator, @as(f64, v)),
         .f64 => |v| try appendFloatJson(out, allocator, v),
@@ -962,12 +963,12 @@ fn handleEcsInspect(
     eng: *engine.TsfgEngine,
     req_obj: std.json.ObjectMap,
     params: std.json.ObjectMap,
-    out: *std.ArrayListUnmanaged(u8),
+    out: *std.ArrayList(u8),
 ) !void {
     const world = &eng.dynamic_world;
     const mismatches = ecs.countSoaPackedMismatches(world);
 
-    var targets: std.ArrayListUnmanaged(ecs.EntityHandle) = .empty;
+    var targets: std.ArrayList(ecs.EntityHandle) = .empty;
     defer targets.deinit(allocator);
 
     if (params.get("entities")) |ev| {
@@ -1042,7 +1043,7 @@ pub fn tryHandleLine(
     eng: *engine.TsfgEngine,
     state: *ServeEcsState,
     line_bytes: []const u8,
-    out: *std.ArrayListUnmanaged(u8),
+    out: *std.ArrayList(u8),
 ) !bool {
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, line_bytes, .{}) catch return false;
     defer parsed.deinit();

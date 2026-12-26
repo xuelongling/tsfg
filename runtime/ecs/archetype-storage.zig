@@ -114,7 +114,7 @@ pub const ComponentSchema = struct {
     fields: []ComponentFieldSpec,
     metadata_stripped: bool = false,
     schema_version: u64 = 1,
-    schema_hash: [32]u8 = [_]u8{0} ** 32,
+    schema_hash: [32]u8 = @splat(0),
 
     pub fn findField(self: *const ComponentSchema, field_name: []const u8) ?usize {
         for (self.fields, 0..) |f, i| {
@@ -404,9 +404,9 @@ pub const DynamicChunk = struct {
 
 pub const DynamicArchetype = struct {
     mask: u64,
-    chunks: std.ArrayListUnmanaged(*DynamicChunk) = .empty,
-    pooled_chunks: std.ArrayListUnmanaged(*DynamicChunk) = .empty,
-    super_slabs: std.ArrayListUnmanaged([]align(64) u8) = .empty,
+    chunks: std.ArrayList(*DynamicChunk) = .empty,
+    pooled_chunks: std.ArrayList(*DynamicChunk) = .empty,
+    super_slabs: std.ArrayList([]align(64) u8) = .empty,
     next_batch_chunks: usize = 1,
 
     fn deinit(self: *DynamicArchetype, allocator: std.mem.Allocator) void {
@@ -444,7 +444,7 @@ fn alignUp(val: usize, align_val: usize) usize {
     return (val + align_val - 1) & ~(align_val - 1);
 }
 
-fn appendInt(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), comptime T: type, v: T) EcsError!void {
+fn appendInt(allocator: std.mem.Allocator, out: *std.ArrayList(u8), comptime T: type, v: T) EcsError!void {
     var buf: [@sizeOf(T)]u8 = undefined;
     std.mem.writeInt(T, &buf, v, .little);
     out.appendSlice(allocator, &buf) catch return error.OutOfMemory;
@@ -477,10 +477,10 @@ pub const CowDetachHook = struct {
 
 pub const DynamicEcsWorld = struct {
     allocator: std.mem.Allocator,
-    schemas: std.ArrayListUnmanaged(ComponentSchema) = .empty,
-    archetypes: std.ArrayListUnmanaged(DynamicArchetype) = .empty,
-    records: std.ArrayListUnmanaged(EntityRecord) = .empty,
-    free_indices: std.ArrayListUnmanaged(u32) = .empty,
+    schemas: std.ArrayList(ComponentSchema) = .empty,
+    archetypes: std.ArrayList(DynamicArchetype) = .empty,
+    records: std.ArrayList(EntityRecord) = .empty,
+    free_indices: std.ArrayList(u32) = .empty,
     live_count: usize = 0,
     change_tick: u64 = 0,
     next_chunk_id: u64 = 1,
@@ -1180,7 +1180,7 @@ pub const DynamicEcsWorld = struct {
         self.structure_epoch +%= 1;
     }
 
-    pub fn queryChunks(self: *DynamicEcsWorld, required_mask: u64, out: *std.ArrayListUnmanaged(*DynamicChunk)) EcsError!void {
+    pub fn queryChunks(self: *DynamicEcsWorld, required_mask: u64, out: *std.ArrayList(*DynamicChunk)) EcsError!void {
         for (self.archetypes.items) |*arch| {
             if ((arch.mask & required_mask) == required_mask) {
                 for (arch.chunks.items) |c| {
@@ -1192,7 +1192,7 @@ pub const DynamicEcsWorld = struct {
 
     /// Deterministic SHA-256 sealed binary snapshot (`TSFGDECS` v1) preserving all schemas and live entities.
     pub fn serialize(self: *const DynamicEcsWorld, allocator: std.mem.Allocator) EcsError![]u8 {
-        var payload: std.ArrayListUnmanaged(u8) = .empty;
+        var payload: std.ArrayList(u8) = .empty;
         defer payload.deinit(allocator);
 
         // 1. Schemas
@@ -1243,7 +1243,7 @@ pub const DynamicEcsWorld = struct {
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(payload.items, &digest, .{});
 
-        var out: std.ArrayListUnmanaged(u8) = .empty;
+        var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
         out.appendSlice(allocator, "TSFGDECS") catch return error.OutOfMemory; // 8
         try appendInt(allocator, &out, u32, 1); // 4

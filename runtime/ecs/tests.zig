@@ -57,7 +57,7 @@ test "R10 ECS archetype storage, generation handles, structural migration, seria
     std.mem.writeInt(u32, bad_snap[12..16], 0x8000, .little);
     try std.testing.expectError(error.CorruptSnapshot, EcsWorld.deserialize(allocator, bad_snap));
 
-    var chunks: std.ArrayListUnmanaged(*Chunk) = .empty;
+    var chunks: std.ArrayList(*Chunk) = .empty;
     defer chunks.deinit(allocator);
     try world.queryChunks(COMP_POS | COMP_VEL, &chunks);
     try std.testing.expect(chunks.items.len == 1);
@@ -104,7 +104,7 @@ test "R10 PersistentThreadPool reuse (zero per-dispatch OS thread spawn), determ
     defer pool.deinit();
 
     try std.testing.expectEqual(@as(usize, 3), pool.getSpawnedThreadCount());
-    var sums = [_]std.atomic.Value(u32){std.atomic.Value(u32).init(0)} ** 64;
+    var sums: [64]std.atomic.Value(u32) = @splat(std.atomic.Value(u32).init(0));
     const PoolCtx = struct {
         out: *[64]std.atomic.Value(u32),
         fn run(c: @This(), idx: usize) !void {
@@ -233,7 +233,7 @@ test "R10 DynamicEcsWorld arbitrary ComponentSchema, SoA storage, structural add
     try std.testing.expectError(error.ComponentMissing, world.removeComponent(e0, buff_id));
 
     // Borrow conflict guard on structural operations & concurrent column locks
-    var chunks: std.ArrayListUnmanaged(*DynamicChunk) = .empty;
+    var chunks: std.ArrayList(*DynamicChunk) = .empty;
     defer chunks.deinit(allocator);
     try world.queryChunks(DynamicEcsWorld.maskFor(transform_id), &chunks);
     const tcol = chunks.items[0].findColumn(transform_id).?;
@@ -829,7 +829,7 @@ test "S3 DynamicEcsWorld.applyComponentTweaks multi-entry transactional rollback
     try std.testing.expectEqual(@as(f32, 3.5), try world.getFieldF32(e0, vel_id, 0));
 
     // 4. Active column borrow lock on entry 2 -> error.BorrowConflict, entry 1 unlocked & ZERO bytes written!
-    var chunks: std.ArrayListUnmanaged(*DynamicChunk) = .empty;
+    var chunks: std.ArrayList(*DynamicChunk) = .empty;
     defer chunks.deinit(allocator);
     try world.queryChunks(mask, &chunks);
     const vel_col = chunks.items[0].findColumn(vel_id).?;

@@ -132,7 +132,7 @@ pub fn queryFilteredChunks(
     world: *DynamicEcsWorld,
     filter: QueryFilter,
     last_seen_tick: u64,
-    out: *std.ArrayListUnmanaged(*DynamicChunk),
+    out: *std.ArrayList(*DynamicChunk),
 ) EcsError!FilteredQueryStats {
     var stats = FilteredQueryStats{};
     for (world.archetypes.items) |*arch| {

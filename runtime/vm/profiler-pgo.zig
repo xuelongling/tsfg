@@ -150,7 +150,7 @@ pub fn computeModuleSha256(raw_tbc_bytes: []const u8) [32]u8 {
     return digest;
 }
 
-fn appendInt(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), comptime T: type, v: T) !void {
+fn appendInt(allocator: std.mem.Allocator, out: *std.ArrayList(u8), comptime T: type, v: T) !void {
     var buf: [@sizeOf(T)]u8 = undefined;
     std.mem.writeInt(T, &buf, v, .little);
     try out.appendSlice(allocator, &buf);
@@ -181,7 +181,7 @@ const Reader = struct {
 /// Deterministic canonical `.tprof` (`TSFGTPRF` v1) binary serializer.
 /// Expects functions sorted ascending by `fn_idx` and per-function PC entries sorted ascending by `pc`.
 pub fn encodeProfileAlloc(allocator: std.mem.Allocator, profile: *const PgoProfile) ![]u8 {
-    var payload: std.ArrayListUnmanaged(u8) = .empty;
+    var payload: std.ArrayList(u8) = .empty;
     defer payload.deinit(allocator);
 
     try appendInt(allocator, &payload, u64, profile.total_samples);
@@ -216,7 +216,7 @@ pub fn encodeProfileAlloc(allocator: std.mem.Allocator, profile: *const PgoProfi
         return error.OutOfMemory;
     }
 
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.ensureTotalCapacity(allocator, total_len_usize);
 
@@ -365,8 +365,8 @@ pub fn decodeProfile(
 /// Once a function exceeds `threshold` (default 8) guard misses, it is permanently pinned
 /// to `unfused_stream` so polymorphic inputs never thrash between fused and unfused tiers.
 pub const PgoDeoptState = struct {
-    deopt_counts: [bc.MAX_FUNCTIONS]u8 = [_]u8{0} ** bc.MAX_FUNCTIONS,
-    pinned_unfused: std.bit_set.StaticBitSet(bc.MAX_FUNCTIONS) = std.bit_set.StaticBitSet(bc.MAX_FUNCTIONS).empty,
+    deopt_counts: [bc.MAX_FUNCTIONS]u8 = @splat(0),
+    pinned_unfused: std.bit_set.Static(bc.MAX_FUNCTIONS) = std.bit_set.Static(bc.MAX_FUNCTIONS).empty,
     total_deopts: u64 = 0,
     tripwire_trips: u64 = 0,
 
@@ -415,7 +415,7 @@ pub const PgoDeoptState = struct {
 
     pub fn reset(self: *PgoDeoptState) void {
         @memset(&self.deopt_counts, 0);
-        self.pinned_unfused = std.bit_set.StaticBitSet(bc.MAX_FUNCTIONS).empty;
+        self.pinned_unfused = std.bit_set.Static(bc.MAX_FUNCTIONS).empty;
         self.total_deopts = 0;
         self.tripwire_trips = 0;
     }
@@ -492,7 +492,7 @@ pub const PgoProfiler = struct {
 
     /// Snapshot accumulated profile data into a canonical `TSFGTPRF` v1 byte buffer.
     pub fn encodeAlloc(self: *const PgoProfiler, allocator: std.mem.Allocator) ![]u8 {
-        var fns: std.ArrayListUnmanaged(FnProfile) = .empty;
+        var fns: std.ArrayList(FnProfile) = .empty;
         defer {
             for (fns.items) |f| {
                 if (f.pc_entries.len > 0) allocator.free(f.pc_entries);

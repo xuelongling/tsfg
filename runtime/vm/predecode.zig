@@ -200,7 +200,7 @@ pub const PredecodeMemoryStats = struct {
 };
 
 /// Static 512-bit register mask tracking which slots in a frame may ever hold a managed `GcObject*`.
-pub const RefBitSet = std.bit_set.StaticBitSet(bc.MAX_REGS);
+pub const RefBitSet = std.bit_set.Static(bc.MAX_REGS);
 
 /// Compact 4-byte precomputed basic-block metadata indexed by block-leader PC in `fused_stream`.
 pub const BlockMeta = extern struct {
@@ -620,7 +620,7 @@ pub fn buildPredecodedFunctionFull(
 
 fn inferLocalArrayKinds(unfused: []const bc.DecodedOp, param_count: u16) [bc.MAX_REGS]u8 {
     // 0xFF = unknown/conflict; otherwise packed array kind (3=bool, 6=i32, 11=f64, 12=packed_ref)
-    var kind: [bc.MAX_REGS]u8 = [_]u8{0} ** bc.MAX_REGS;
+    var kind: [bc.MAX_REGS]u8 = @splat(0);
     const p_lim = @min(@as(usize, param_count), bc.MAX_REGS);
     for (0..p_lim) |p| kind[p] = 0xFF;
 
@@ -771,7 +771,7 @@ pub fn buildPredecodedFunctionWithCompact(
 
     const f_len = fused_res.fused_stream.len;
     const use_inst8 = f_len > 0 and canBuildInst8Stream(unfused_decoded, fused_res.fused_stream, param_count, reg_types.entry_tags.len);
-    const local_arr_kinds: [bc.MAX_REGS]u8 = if (use_inst8) inferLocalArrayKinds(unfused_decoded, param_count) else [_]u8{0} ** bc.MAX_REGS;
+    const local_arr_kinds: [bc.MAX_REGS]u8 = if (use_inst8) inferLocalArrayKinds(unfused_decoded, param_count) else @splat(0);
     var inst8_slice: []align(16) const Inst8 = &.{};
     if (use_inst8) {
         const alloc_len = if (fused_res.has_sentinel) f_len + 1 else f_len;
@@ -1616,7 +1616,7 @@ pub fn isRegDeadAfter(
     defer allocator.free(visited);
     @memset(visited, false);
 
-    var work: std.ArrayListUnmanaged(usize) = .empty;
+    var work: std.ArrayList(usize) = .empty;
     defer work.deinit(allocator);
     visited[start_pc] = true;
     work.append(allocator, start_pc) catch return error.OutOfMemory;
@@ -1909,7 +1909,7 @@ fn classifyVmOptGoalOpcode(op_byte: u8) enum { fast_inline, untyped_dyn, cold_fa
     };
 }
 
-fn appendOptGoalJsonEscaped(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, s: []const u8) !void {
+fn appendOptGoalJsonEscaped(out: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
     try out.append(allocator, '"');
     for (s) |ch| {
         switch (ch) {
@@ -1931,7 +1931,7 @@ pub fn emitVmOptGoalsJsonAlloc(allocator: std.mem.Allocator, mod: *const bc.Veri
     var total_poly_regs: usize = 0;
     var total_dyn_array: usize = 0;
 
-    var fn_entries: std.ArrayListUnmanaged(u8) = .empty;
+    var fn_entries: std.ArrayList(u8) = .empty;
     defer fn_entries.deinit(allocator);
     var emitted_fns: usize = 0;
 
@@ -1973,7 +1973,7 @@ pub fn emitVmOptGoalsJsonAlloc(allocator: std.mem.Allocator, mod: *const bc.Veri
         var poly_cnt: usize = 0;
         const reg_lim: usize = f.reg_count;
         const param_lim: usize = f.param_count;
-        var reg_written_scalar = [_]bool{false} ** bc.MAX_REGS;
+        var reg_written_scalar: [bc.MAX_REGS]bool = @splat(false);
         for (f.unfused_ops) |uins| {
             const u_op: Op = @enumFromInt(uins.op);
             switch (u_op) {
@@ -2042,7 +2042,7 @@ pub fn emitVmOptGoalsJsonAlloc(allocator: std.mem.Allocator, mod: *const bc.Veri
     }
 
     const total_unmet = total_cold_fallback + total_poly_regs + total_dyn_array;
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.print(
         allocator,
@@ -2263,7 +2263,7 @@ pub fn inferAndBuildCompactClasses(
     defer allocator.free(field_maybe_uninit);
     @memset(field_maybe_uninit, false);
 
-    var wildcard_writes: [32]AbsVal = [_]AbsVal{.{}} ** 32;
+    var wildcard_writes: [32]AbsVal = @splat(.{});
     var wildcard_overflow = false;
     var has_unknown_mark_uninit = false;
     var has_unknown_new_obj_dyn = false;
@@ -3098,7 +3098,7 @@ pub fn inferAndBuildCompactClasses(
     }
 
     // Build final `VmCompactClassDesc` entries.
-    var desc_list: std.ArrayListUnmanaged(VmCompactClassDesc) = .empty;
+    var desc_list: std.ArrayList(VmCompactClassDesc) = .empty;
     errdefer {
         for (desc_list.items) |d| {
             if (d.fields.len > 0) allocator.free(d.fields);

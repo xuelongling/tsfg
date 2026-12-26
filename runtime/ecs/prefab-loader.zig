@@ -92,7 +92,7 @@ fn computePrefabSchemaHash(world: *const DynamicEcsWorld, comps: []const PrefabC
     return out;
 }
 
-fn appendInt(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), comptime T: type, v: T) PrefabError!void {
+fn appendInt(allocator: std.mem.Allocator, out: *std.ArrayList(u8), comptime T: type, v: T) PrefabError!void {
     var buf: [@sizeOf(T)]u8 = undefined;
     std.mem.writeInt(T, &buf, v, .little);
     out.appendSlice(allocator, &buf) catch return error.OutOfMemory;
@@ -128,9 +128,9 @@ pub fn writePrefab(allocator: std.mem.Allocator, spec: PrefabWriteSpec) PrefabEr
     const ec: usize = spec.entity_count;
 
     // Validate caller inputs and build 16B-aligned payload slabs.
-    var payload: std.ArrayListUnmanaged(u8) = .empty;
+    var payload: std.ArrayList(u8) = .empty;
     defer payload.deinit(allocator);
-    var meta: std.ArrayListUnmanaged(u8) = .empty;
+    var meta: std.ArrayList(u8) = .empty;
     defer meta.deinit(allocator);
 
     var seen_mask: u64 = 0;

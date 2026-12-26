@@ -51,11 +51,11 @@ pub const Chunk = struct {
     mask: CompMask,
     len: usize = 0,
     entities: [CHUNK_CAP]EntityHandle = undefined,
-    pos_x: [CHUNK_CAP]f32 = [_]f32{0} ** CHUNK_CAP,
-    pos_y: [CHUNK_CAP]f32 = [_]f32{0} ** CHUNK_CAP,
-    vel_x: [CHUNK_CAP]f32 = [_]f32{0} ** CHUNK_CAP,
-    vel_y: [CHUNK_CAP]f32 = [_]f32{0} ** CHUNK_CAP,
-    tag_kind: [CHUNK_CAP]i32 = [_]i32{0} ** CHUNK_CAP,
+    pos_x: [CHUNK_CAP]f32 = @splat(0),
+    pos_y: [CHUNK_CAP]f32 = @splat(0),
+    vel_x: [CHUNK_CAP]f32 = @splat(0),
+    vel_y: [CHUNK_CAP]f32 = @splat(0),
+    tag_kind: [CHUNK_CAP]i32 = @splat(0),
     // Column borrow state (atomic so concurrent race negative tests catch conflicts!)
     pos_readers: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     pos_writer: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -126,7 +126,7 @@ pub const Chunk = struct {
 
 const Archetype = struct {
     mask: CompMask,
-    chunks: std.ArrayListUnmanaged(*Chunk) = .empty,
+    chunks: std.ArrayList(*Chunk) = .empty,
 
     fn deinit(self: *Archetype, allocator: std.mem.Allocator) void {
         for (self.chunks.items) |c| allocator.destroy(c);
@@ -136,9 +136,9 @@ const Archetype = struct {
 
 pub const EcsWorld = struct {
     allocator: std.mem.Allocator,
-    archetypes: std.ArrayListUnmanaged(Archetype) = .empty,
-    records: std.ArrayListUnmanaged(EntityRecord) = .empty,
-    free_indices: std.ArrayListUnmanaged(u32) = .empty,
+    archetypes: std.ArrayList(Archetype) = .empty,
+    records: std.ArrayList(EntityRecord) = .empty,
+    free_indices: std.ArrayList(u32) = .empty,
     live_count: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator) EcsWorld {
@@ -358,7 +358,7 @@ pub const EcsWorld = struct {
         return .{ .kind = c.tag_kind[rec.row] };
     }
 
-    pub fn queryChunks(self: *EcsWorld, required_mask: CompMask, out: *std.ArrayListUnmanaged(*Chunk)) EcsError!void {
+    pub fn queryChunks(self: *EcsWorld, required_mask: CompMask, out: *std.ArrayList(*Chunk)) EcsError!void {
         for (self.archetypes.items) |*arch| {
             if ((arch.mask & required_mask) == required_mask) {
                 for (arch.chunks.items) |c| {
@@ -371,7 +371,7 @@ pub const EcsWorld = struct {
     }
 
     pub fn serialize(self: *const EcsWorld, allocator: std.mem.Allocator) EcsError![]u8 {
-        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        var buf: std.ArrayList(u8) = .empty;
         errdefer buf.deinit(allocator);
         buf.appendSlice(allocator, "TSFGECS1") catch return error.OutOfMemory;
         var count_le: [4]u8 = undefined;

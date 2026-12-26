@@ -19,7 +19,7 @@ fn finishCallOutcome(
     self: *VmInstance,
     rv: TypedVal,
     gc_delta: ?u64,
-    out_str_utf8: ?*std.ArrayListUnmanaged(u8),
+    out_str_utf8: ?*std.ArrayList(u8),
 ) ExecutionOutcome {
     if (self.failed) {
         var out = self.fail_outcome;
@@ -65,7 +65,7 @@ pub fn callFunction(
     function_id: [32]u8,
     arguments: []const TypedVal,
     limits: RequestLimits,
-    out_str_utf8: ?*std.ArrayListUnmanaged(u8),
+    out_str_utf8: ?*std.ArrayList(u8),
 ) ExecutionOutcome {
     const fn_idx = self.mod.findFunctionIndex(function_id) orelse {
         return .{ .status = .invalid_request, .code = "r05-request-function", .fuel_remaining = limits.semantic_fuel };
@@ -90,7 +90,7 @@ pub fn callFunctionReentrant(
     function_id: [32]u8,
     arguments: []const TypedVal,
     limits: RequestLimits,
-    out_str_utf8: ?*std.ArrayListUnmanaged(u8),
+    out_str_utf8: ?*std.ArrayList(u8),
 ) ExecutionOutcome {
     if (self.depth == 0) {
         return callFunction(self, function_id, arguments, limits, out_str_utf8);
@@ -135,7 +135,7 @@ pub fn callFunctionInModuleReentrant(
     target_fn_idx: u32,
     arguments: []const TypedVal,
     limits: RequestLimits,
-    out_str_utf8: ?*std.ArrayListUnmanaged(u8),
+    out_str_utf8: ?*std.ArrayList(u8),
 ) ExecutionOutcome {
     if (target_fn_idx >= target_mod.functions.len) {
         return .{
@@ -265,7 +265,7 @@ pub fn recordDebugPause(
         .source_end = span.end,
         .call_depth = self.depth,
         .call_stack_len = @intCast(@min(self.call_stack_len, 16)),
-        .call_stack = [_]u32{0} ** 16,
+        .call_stack = @splat(0),
         .local_count = 0,
         .locals = undefined,
     };
