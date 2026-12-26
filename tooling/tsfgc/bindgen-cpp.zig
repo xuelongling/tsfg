@@ -785,3 +785,43 @@ test "bindgen-parser parses FixedArray<T, N>, @value class, and inline tagged un
     try std.testing.expectEqual(@as(usize, 24), evt.byte_size);
     try std.testing.expectEqual(@as(usize, 8), evt.alignment);
 }
+
+test "bindgen handles definite-assignment fields and nominal interface discriminated unions" {
+    const alloc = std.testing.allocator;
+    const src =
+        \\export interface HitCircle {
+        \\  readonly kind: "circle";
+        \\  readonly radius: f32;
+        \\}
+        \\export interface HitBox {
+        \\  readonly kind: "box";
+        \\  readonly weights!: FixedArray<f32, 8>;
+        \\}
+        \\export type HitShape = HitCircle | HitBox;
+    ;
+    var spec = switch (try bg.parseHostSourceAlloc(alloc, src)) {
+        .ok => |s| s,
+        .err => |m| {
+            defer alloc.free(m);
+            return error.TestUnexpectedResult;
+        },
+    };
+    defer spec.deinit();
+
+    try std.testing.expectEqual(@as(usize, 2), spec.structs.len);
+    try std.testing.expectEqual(@as(usize, 1), spec.tagged_unions.len);
+
+    const cpp = try generateCppHeaderAlloc(alloc, &spec, "abi_value_types.ts", "hit", "HitHost");
+    defer alloc.free(cpp);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "std::array<float, 8> weights{};") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "static_assert(sizeof(HitBox) == 32u, \"HitBox size mismatch\");") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "static_assert(sizeof(HitShape) == 36u, \"HitShape size mismatch\");") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "static_assert(offsetof(HitShape, payload) == 4u, \"HitShape payload offset mismatch\");") != null);
+
+    const c_hdr = try bg.generateCHeaderAlloc(alloc, &spec, "abi_value_types.ts", "hit");
+    defer alloc.free(c_hdr);
+    try std.testing.expect(std.mem.indexOf(u8, c_hdr, "float weights[8];") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c_hdr, "_Static_assert(sizeof(HitBox) == 32u, \"HitBox size mismatch\");") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c_hdr, "_Static_assert(sizeof(HitShape) == 36u, \"HitShape size mismatch\");") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c_hdr, "_Static_assert(offsetof(HitShape, payload) == 4u, \"HitShape payload offset mismatch\");") != null);
+}
