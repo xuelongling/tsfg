@@ -19,6 +19,8 @@ class MLIRContext;
 
 namespace tsfg::unified {
 
+struct CoroModuleInfo;
+
 enum class RuntimeAbi {
   TsfgRt, // Frozen M2 C-ABI `tsfg_rt_*` + `TsfgVal` + `TsfgAotShadowFrame` + `tsfg_rt_call_hot`
 };
@@ -83,6 +85,7 @@ struct AotEmitOptions {
   std::vector<std::string> emitOnlyFnIds; // Empty = emit full module; non-empty = pinned fn_id partial emit
   std::vector<std::string> vmTierPackagePrefixes; // Module-path prefixes for `"vm"` `.tpkg` dependencies
   std::set<std::string> vmTierConcreteFns;        // Optional `<prefix>:<fnName>` set from `"vm"` `.tmeta`
+  const CoroModuleInfo *coroInfo = nullptr;
 };
 
 // Returns true iff function `idx` executes in VM tier under `vmTierPackagePrefixes` / `vmTierConcreteFns`

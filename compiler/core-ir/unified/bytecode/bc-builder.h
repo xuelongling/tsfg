@@ -520,6 +520,8 @@ struct FnCompiler {
     std::vector<size_t> returnPatches;
   };
   std::vector<InlineFrame> inlineFrames;
+  std::map<std::string, uint32_t> coroLabels;
+  std::vector<std::pair<size_t, std::string>> coroGotoPatches;
 
   FnCompiler(ModuleCompiler &m, const HirFunction &f);
 

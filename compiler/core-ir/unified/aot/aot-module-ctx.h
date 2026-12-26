@@ -342,6 +342,14 @@ struct FnLowerer {
     bool hasScratchMark = false;
   };
   std::vector<TryCtx> tryStack;
+  std::map<std::string, mlir::Block *> coroBlocks;
+  mlir::Block *getOrCreateCoroBlock(const std::string &lbl) {
+    auto it = coroBlocks.find(lbl);
+    if (it != coroBlocks.end()) return it->second;
+    mlir::Block *nb = createBlock();
+    coroBlocks[lbl] = nb;
+    return nb;
+  }
 
   FnLowerer(MlirModuleBuilder &m, const HirFunction &f, uint32_t idx);
 

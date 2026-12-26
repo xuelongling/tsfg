@@ -11,6 +11,8 @@
 
 namespace tsfg::unified {
 
+struct CoroModuleInfo;
+
 struct BytecodeEmitOptions {
   uint32_t wireVersion = 3; // 3 = frozen TSFGR05B v3 (default), 2 = v2 compat
   uint64_t codeVersion = 1;
@@ -18,6 +20,7 @@ struct BytecodeEmitOptions {
   std::string moduleIdOverride;
   std::string abiHashOverride;
   std::string staticSchemaHashOverride;
+  const CoroModuleInfo *coroInfo = nullptr;
 };
 
 struct BytecodeEmitResult {

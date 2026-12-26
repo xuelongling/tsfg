@@ -1718,6 +1718,41 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
     return dummy;
   }
 
+  if (e->kind == "coro_env_save") {
+    if (ownEnvLocal.payPtr) {
+      mlir::Value ep = loadOwnEnvPtr();
+      return {mb.cI16(TAG_REF), mb.ptrToPay(ep)};
+    }
+    return {mb.cI16(TAG_NULL), mb.cI64(0)};
+  }
+
+  if (e->kind == "coro_collection_entries") {
+    BoxedVal iter = lowerExpr(e->left.get());
+    auto arrPtr = mb.callRet(e->boolVal ? "tsfg_rt_set_values" : "tsfg_rt_map_entries",
+                             mb.ptrTy, {engArg, mb.payToPtr(iter.pay)});
+    emitCheckTrapOrExc();
+    return {mb.cI16(TAG_ARRAY), mb.ptrToPay(arrPtr)};
+  }
+
+  if (e->kind == "coro_bitcast_u32_f32") {
+    BoxedVal src = lowerExpr(e->left.get());
+    mlir::Value bits = mb.payToI32(src.pay);
+    return {mb.cI16(TAG_F32), mb.i32ToPay(bits)};
+  }
+
+  if (e->kind == "coro_bitcast_f32_u32") {
+    BoxedVal src = lowerExpr(e->left.get());
+    mlir::Value bits = mb.payToI32(src.pay);
+    return {mb.cI16(TAG_U32), mb.i32ToPay(bits)};
+  }
+
+  if (e->kind == "coro_get_type_id") {
+    BoxedVal src = lowerExpr(e->left.get());
+    auto tid64 = mb.callRet("tsfg_rt_obj_type_id", mb.i64Ty, {mb.payToPtr(src.pay)});
+    auto tid32 = mlir::arith::TruncIOp::create(mb.b, loc(), mb.i32Ty, tid64);
+    return {mb.cI16(TAG_I32), mb.i32ToPay(tid32)};
+  }
+
   mb.error = "[unified-mlir-unsupported-expr] unknown HIR expr kind '" + e->kind + "'";
   return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
 }

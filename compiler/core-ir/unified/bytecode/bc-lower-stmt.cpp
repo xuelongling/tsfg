@@ -906,6 +906,98 @@ void FnCompiler::compileStmt(const HirStmt &s) {
     compileScratchScopeStmt(*this, s);
     return;
   }
+  if (s.kind == "coro_label") {
+    coroLabels[s.label] = curPc();
+    return;
+  }
+  if (s.kind == "coro_goto") {
+    size_t j = emit(OP_BR, 0, 0, 0, 0, sp);
+    coroGotoPatches.push_back({j, s.label});
+    return;
+  }
+  if (s.kind == "coro_cond_br") {
+    uint16_t c = compileExpr(s.cond.get());
+    size_t jt = emit(OP_COND_BR, 0, c, 0, 0, sp);
+    coroGotoPatches.push_back({jt, s.label});
+    size_t jf = emit(OP_BR, 0, 0, 0, 0, sp);
+    coroGotoPatches.push_back({jf, s.name});
+    return;
+  }
+  if (s.kind == "coro_trap") {
+    if (s.envSlot == 5) {
+      // Cold borrow-conflict trigger using existing opcodes (zero new .tbc opcodes, unmodified VM).
+      uint16_t arr = allocRefReg();
+      uint16_t zero = allocTypedReg("i32");
+      uint16_t spn = allocRefReg();
+      uint16_t tmp = allocTypedReg("u32");
+      emit(OP_ARRAY_NEW, arr, 0, 0, 0, sp);
+      emit(OP_CONST_I32, zero, 0, 0, 0, sp);
+      emit(OP_SPAN_NEW, spn, arr, zero, static_cast<int32_t>(zero), sp);
+      emit(OP_ARRAY_PUSH, tmp, arr, zero, 0, sp);
+      emit(OP_UNREACHABLE_TRAP, 0, 0, 0, 13, sp);
+    } else {
+      emit(OP_UNREACHABLE_TRAP, 0, 0, 0, s.envSlot == 4 ? 4 : 13, sp);
+    }
+    return;
+  }
+  if (s.kind == "coro_env_load") {
+    uint16_t loaded = compileExpr(s.expr.get());
+    if (ownEnvReg == 0xFFFF) ownEnvReg = allocRefReg();
+    if (loaded != ownEnvReg) emit(OP_MOV, ownEnvReg, loaded, 0, 0, sp);
+    return;
+  }
+  if (s.kind == "coro_clone_env") {
+    emitCloneOwnEnv(sp);
+    return;
+  }
+  if (s.kind == "coro_dispatch") {
+    // Emit balanced binary comparison jump tree over state id (`O(log K)` depth, acyclic).
+    uint16_t disc = compileExpr(s.expr.get());
+    std::vector<const HirSwitchCase *> sorted;
+    sorted.reserve(s.cases.size());
+    for (const auto &c : s.cases) {
+      if (c.test) sorted.push_back(&c);
+    }
+    std::sort(sorted.begin(), sorted.end(), [](const HirSwitchCase *a, const HirSwitchCase *b) {
+      return parseInt64Val(a->test->intVal) < parseInt64Val(b->test->intVal);
+    });
+    std::vector<size_t> endJumps;
+    std::function<void(size_t, size_t)> emitTree = [&](size_t lo, size_t hi) {
+      if (lo >= hi) return;
+      if (hi - lo == 1) {
+        const HirSwitchCase *c = sorted[lo];
+        uint16_t cv = allocTypedReg("i32"), eq = allocTypedReg("bool"), neq = allocTypedReg("bool");
+        emit(OP_CONST_I32, cv, 0, 0, static_cast<int32_t>(parseInt64Val(c->test->intVal)), c->span);
+        emit(OP_STRICT_EQ, eq, disc, cv, 0, c->span);
+        emit(OP_BOOL_NOT, neq, eq, 0, 0, c->span);
+        size_t brMiss = emit(OP_COND_BR, 0, neq, 0, 0, c->span);
+        pushScope();
+        FnCompiler::compileStmts(c->body);
+        popScope(c->span);
+        if (out.ops.empty() || (out.ops.back().op != OP_BR && out.ops.back().op != OP_RET &&
+                                out.ops.back().op != OP_THROW_EXC && out.ops.back().op != OP_UNREACHABLE_TRAP)) {
+          endJumps.push_back(emit(OP_BR, 0, 0, 0, 0, c->span));
+        }
+        patchJump(brMiss, curPc());
+        return;
+      }
+      size_t mid = lo + (hi - lo) / 2;
+      int32_t pivot = static_cast<int32_t>(parseInt64Val(sorted[mid]->test->intVal));
+      uint16_t pv = allocTypedReg("i32"), lt = allocTypedReg("bool");
+      emit(OP_CONST_I32, pv, 0, 0, pivot, sp);
+      emit(OP_LT_I32, lt, disc, pv, 0, sp);
+      size_t brLeft = emit(OP_COND_BR, 0, lt, 0, 0, sp);
+      emitTree(mid, hi);
+      size_t brDoneRight = emit(OP_BR, 0, 0, 0, 0, sp);
+      endJumps.push_back(brDoneRight);
+      patchJump(brLeft, curPc());
+      emitTree(lo, mid);
+    };
+    emitTree(0, sorted.size());
+    uint32_t endPc = curPc();
+    for (size_t j : endJumps) patchJump(j, endPc);
+    return;
+  }
   if (s.kind == "try") {
     bool hasFin = !s.finallyBody.empty();
     size_t tryScopeDepth = spanScopes.size();
@@ -1033,28 +1125,40 @@ bool FnCompiler::compile() {
   // 2. Entry fuel MUST be at PC 0!
   emit(OP_FUEL, 0, 1, 0, 0, fn.span);
 
-  // 3. Allocate lexical closure environment if `needsEnv`.
+  // 3. Allocate lexical closure environment if `needsEnv` (step functions restore persisted env).
   if (fn.needsEnv) {
     ownEnvReg = allocRefReg();
-    uint16_t slotCount = static_cast<uint16_t>(std::max<size_t>(fn.ownEnvSlots.size(), 1));
-    if (mc.isV3) {
-      emit(OP_ENV_NEW, ownEnvReg, slotCount, parentEnvReg, 0, fn.span);
-    } else {
-      emit(OP_NEW_OBJ, ownEnvReg, static_cast<uint16_t>(1 + slotCount), 0, 9999, fn.span);
-      if (parentEnvReg != 0xFFFF) {
-        emit(OP_FIELD_SET, parentEnvReg, ownEnvReg, 0, static_cast<int32_t>(mc.nextCacheSlot++), fn.span);
+    if (fn.id.rfind("coro_step:", 0) != 0) {
+      uint16_t slotCount = static_cast<uint16_t>(std::max<size_t>(fn.ownEnvSlots.size(), 1));
+      if (mc.isV3) {
+        emit(OP_ENV_NEW, ownEnvReg, slotCount, parentEnvReg, 0, fn.span);
+      } else {
+        emit(OP_NEW_OBJ, ownEnvReg, static_cast<uint16_t>(1 + slotCount), 0, 9999, fn.span);
+        if (parentEnvReg != 0xFFFF) {
+          emit(OP_FIELD_SET, parentEnvReg, ownEnvReg, 0, static_cast<int32_t>(mc.nextCacheSlot++), fn.span);
+        }
       }
-    }
-    for (const auto &p : fn.params) {
-      if (p.captured && p.envSlot >= 0) {
-        uint16_t pr = lookupLocal(p.name);
-        emitEnvWrite(pr, 0, p.envSlot, p.span);
+      for (const auto &p : fn.params) {
+        if (p.captured && p.envSlot >= 0) {
+          uint16_t pr = lookupLocal(p.name);
+          emitEnvWrite(pr, 0, p.envSlot, p.span);
+        }
       }
     }
   }
 
   // 4. Lower function body.
   FnCompiler::compileStmts(fn.body);
+
+  // 4b. Patch flattened coroutine CFG label jumps.
+  for (const auto &[opIdx, lbl] : coroGotoPatches) {
+    auto lit = coroLabels.find(lbl);
+    if (lit != coroLabels.end()) {
+      patchJump(opIdx, lit->second);
+    } else {
+      error = "[unified-bc-coro] unresolved coroutine label '" + lbl + "' in '" + fn.name + "'";
+    }
+  }
 
   // 5. Ensure explicit terminator (also required whenever any branch targets `curPc()`!).
   bool hasBranchToEnd = false;
