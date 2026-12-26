@@ -824,3 +824,69 @@ pub fn parseOptimizeTbc(arena: std.mem.Allocator, raw_args: []const []const u8) 
         .json = json,
     } };
 }
+
+pub fn parseTest(arena: std.mem.Allocator, raw_args: []const []const u8) !Command {
+    if (raw_args.len >= 2 and args.isHelpFlag(raw_args[1])) {
+        return .{ .help = .{ .text = args.subcommandHelp("test"), .exit_code = 0 } };
+    }
+    var opts = args.TestOpts{};
+    var i: usize = 1;
+    if (i < raw_args.len and !std.mem.startsWith(u8, raw_args[i], "-")) {
+        opts.path = raw_args[i];
+        i += 1;
+    }
+    while (i < raw_args.len) : (i += 1) {
+        const a = raw_args[i];
+        if (std.mem.eql(u8, a, "--dual-tier")) {
+            opts.dual_tier = true;
+        } else if (std.mem.eql(u8, a, "--json")) {
+            opts.json = true;
+        } else if (std.mem.eql(u8, a, "--filter")) {
+            switch (try args.requireVal(arena, "test", raw_args, i)) {
+                .val => |v| {
+                    opts.filter = v;
+                    i += 1;
+                },
+                .err => |e| return .{ .usage_error = e },
+            }
+        } else if (std.mem.startsWith(u8, a, "--filter=")) {
+            opts.filter = a["--filter=".len..];
+        } else if (std.mem.eql(u8, a, "--seed")) {
+            switch (try args.requireVal(arena, "test", raw_args, i)) {
+                .val => |v| {
+                    opts.seed = std.fmt.parseInt(u64, v, 0) catch {
+                        return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc test usage: invalid --seed '{s}'", .{v}) };
+                    };
+                    i += 1;
+                },
+                .err => |e| return .{ .usage_error = e },
+            }
+        } else if (std.mem.startsWith(u8, a, "--seed=")) {
+            const v = a["--seed=".len..];
+            opts.seed = std.fmt.parseInt(u64, v, 0) catch {
+                return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc test usage: invalid --seed '{s}'", .{v}) };
+            };
+        } else if (std.mem.eql(u8, a, "--runs") or std.mem.eql(u8, a, "--fuzz-runs")) {
+            switch (try args.requireVal(arena, "test", raw_args, i)) {
+                .val => |v| {
+                    const n = std.fmt.parseInt(u32, v, 10) catch 0;
+                    if (n == 0) return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc test usage: invalid {s} '{s}' (expected positive integer)", .{ a, v }) };
+                    opts.runs = n;
+                    i += 1;
+                },
+                .err => |e| return .{ .usage_error = e },
+            }
+        } else if (std.mem.startsWith(u8, a, "--runs=") or std.mem.startsWith(u8, a, "--fuzz-runs=")) {
+            const eq_pos = std.mem.indexOfScalar(u8, a, '=').?;
+            const v = a[eq_pos + 1 ..];
+            const n = std.fmt.parseInt(u32, v, 10) catch 0;
+            if (n == 0) return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc test usage: invalid {s} '{s}' (expected positive integer)", .{ a[0..eq_pos], v }) };
+            opts.runs = n;
+        } else if (args.isHelpFlag(a)) {
+            return .{ .help = .{ .text = args.subcommandHelp("test"), .exit_code = 0 } };
+        } else {
+            return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc test usage: unknown option '{s}'", .{a}) };
+        }
+    }
+    return .{ .@"test" = opts };
+}
