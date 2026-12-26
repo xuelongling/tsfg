@@ -670,38 +670,54 @@ llvm::json::Object buildTypeDescriptorObj(const HirTypeDecl &td, const HirProgra
 
   for (const auto &f : td.fields) {
     if (f.isStatic) continue;
-    const auto fm = computeTypeSizeAlign(f.type, prog, visiting);
-    cursor = alignUpU64(cursor, fm.align);
+    const FixedArrayLayoutMeta *faMeta = (vtInfo && !vtInfo->empty())
+                                             ? findFieldFixedArray(effectiveId, f.name, f.type, *vtInfo)
+                                             : nullptr;
+    uint64_t fSize = 0;
+    uint64_t fAlign = 1;
+    std::string emittedType = f.type;
+    if (faMeta) {
+      fSize = faMeta->byteSize;
+      fAlign = std::min<uint32_t>(std::max<uint32_t>(faMeta->alignBytes, 1u), 16u);
+      emittedType = "fixed_blob";
+    } else {
+      const auto fm = computeTypeSizeAlign(f.type, prog, visiting);
+      fSize = fm.size;
+      fAlign = fm.align;
+    }
+    cursor = alignUpU64(cursor, fAlign);
     const uint64_t off = cursor;
-    cursor += fm.size;
-    if (fm.align > maxAlign) maxAlign = fm.align;
+    cursor += fSize;
+    if (fAlign > maxAlign) maxAlign = fAlign;
 
     llvm::json::Object fobj{
-        {"align", static_cast<int64_t>(fm.align)},
+        {"align", static_cast<int64_t>(fAlign)},
         {"fieldIndex", fieldIdx},
         {"name", f.name},
         {"offset", static_cast<int64_t>(off)},
         {"optional", f.optional},
         {"readonly", f.readonly},
-        {"size", static_cast<int64_t>(fm.size)},
-        {"type", f.type},
+        {"size", static_cast<int64_t>(fSize)},
+        {"type", emittedType},
     };
-    if (vtInfo && !vtInfo->empty()) {
+    if (faMeta) {
       enrichFieldJsonWithValueTypes(fobj, effectiveId, f.name, f.type, *vtInfo);
     }
     llvm::json::Object hfobj{
-        {"align", static_cast<int64_t>(fm.align)},
+        {"align", static_cast<int64_t>(fAlign)},
         {"name", f.name},
         {"offset", static_cast<int64_t>(off)},
         {"optional", f.optional},
-        {"size", static_cast<int64_t>(fm.size)},
-        {"type", f.type},
+        {"size", static_cast<int64_t>(fSize)},
+        {"type", emittedType},
     };
-    if (auto defv = extractConstDefaultJson(f.defaultVal.get(), f.type)) {
-      if (auto defvCopy = extractConstDefaultJson(f.defaultVal.get(), f.type)) {
-        hfobj["defaultVal"] = std::move(*defvCopy);
+    if (!faMeta) {
+      if (auto defv = extractConstDefaultJson(f.defaultVal.get(), f.type)) {
+        if (auto defvCopy = extractConstDefaultJson(f.defaultVal.get(), f.type)) {
+          hfobj["defaultVal"] = std::move(*defvCopy);
+        }
+        fobj["defaultVal"] = std::move(*defv);
       }
-      fobj["defaultVal"] = std::move(*defv);
     }
     fieldsArr.push_back(std::move(fobj));
     hashFieldsArr.push_back(std::move(hfobj));
