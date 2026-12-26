@@ -301,6 +301,7 @@ function canonicalizeLlvmIrDebugPaths(irText, replacements) {
       source,
       source.replaceAll("\\", "/"),
       source.replaceAll("/", "\\"),
+      source.replaceAll("\\", "/").replaceAll("/", "\\\\"),
       source.replaceAll("\\", "/").replaceAll("/", "\\5C"),
       source.replaceAll("\\", "/").replaceAll("/", "\\5c"),
     ]);
@@ -318,6 +319,14 @@ function canonicalizeLlvmIrDebugPaths(irText, replacements) {
   );
   normalized = normalized.replace(
     /\.build(?:\/|\\|\\5[Cc])zig-cache(?:\/|\\|\\5[Cc])b(?:\/|\\|\\5[Cc])[0-9a-f]{32}/g,
+    ".build/zig-builtin",
+  );
+  normalized = normalized.replace(
+    /\bb(?:\/|\\\\|\\|\\5[Cc])[0-9a-f]{32}(?:\/|\\\\|\\|\\5[Cc])builtin\.zig/g,
+    "b/00000000000000000000000000000000/builtin.zig",
+  );
+  normalized = normalized.replace(
+    /\.build(?:\/|\\\\|\\|\\5[Cc])(?:wasm-(?:single|shared)(?:\/|\\\\|\\|\\5[Cc]))?zig-(?:global-)?cache(?:\/|\\\\|\\|\\5[Cc])b(?:\/|\\\\|\\|\\5[Cc])[0-9a-f]{32}/g,
     ".build/zig-builtin",
   );
   return normalized;
@@ -548,6 +557,7 @@ async function compileWasmVariant({
       [workRoot, ".build"],
       [tools.zigLibDir ?? "", ".toolchain/zig/lib"],
       [zigDir, ".toolchain/zig"],
+      [path.dirname(zigDir), ".toolchain"],
     ];
     const rawIr = await readFile(llPath, "utf8");
     await writeFile(llPath, canonicalizeLlvmIrDebugPaths(rawIr, pathMappings), "utf8");
