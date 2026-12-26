@@ -23,10 +23,12 @@ pub const cross_tier_thunks = @import("cross-tier/thunks.zig");
 const c_eng = @import("c-abi/engine.zig");
 const c_coll = @import("c-abi/collections.zig");
 pub const c_ecs = @import("c-abi/ecs-abi.zig");
+pub const c_compartment = @import("c-abi/compartment-abi.zig");
 const c_vb = @import("c-abi/vec-binary-abi.zig");
 
 comptime {
     _ = c_ecs;
+    _ = c_compartment;
     _ = web_exports;
     _ = core_rt.numeric_ops.tsfg_rt_det_fmod_f64;
     _ = core_rt.numeric_ops.tsfg_rt_det_fmod_f32;
@@ -48,6 +50,9 @@ comptime {
         if (@offsetOf(c_eng.FastAotHeader, "region_cur_ptr") != 256) @compileError("FastAotHeader.region_cur_ptr offset drift");
         if (@offsetOf(c_eng.FastAotHeader, "region_end_ptr") != 264) @compileError("FastAotHeader.region_end_ptr offset drift");
         if (@offsetOf(c_eng.FastAotHeader, "region_mark_ptr") != 272) @compileError("FastAotHeader.region_mark_ptr offset drift");
+        if (@sizeOf(TsfgHostApi) != 824) @compileError("TsfgHostApi size must stay 824 bytes (102 slots) on 64-bit");
+        if (@sizeOf(c_compartment.TsfgCompartmentPolicy) != 120) @compileError("TsfgCompartmentPolicy size must be 120 bytes on 64-bit");
+        if (@sizeOf(c_compartment.TsfgCompartmentStats) != 224) @compileError("TsfgCompartmentStats size must be 224 bytes on 64-bit");
         if (@sizeOf(gc.GcObject) != 112) @compileError("GcObject size must be 112");
         if (@sizeOf(gc.CompactObj16) != 16) @compileError("CompactObj16 size must be 16");
         if (@offsetOf(gc.CompactObj16, "id_and_flag") != 0) @compileError("CompactObj16.id_and_flag offset drift");

@@ -3495,3 +3495,511 @@ test "R16 Review Regressions: 500-round Moving-GC + gc_stress, RegionArena half-
     try std.testing.expectEqual(@as(u32, 64), col.setSize(keep_roots[1].ptr.?));
     try std.testing.expect(eng.rt.gc.stats.minor_collections >= 500);
 }
+
+// ============================================================================
+// Wave 3 P1-B: Multi-Tenant UGC Compartment Isolation Tests (Spec Ch.5)
+// ============================================================================
+test "Wave 3 P1-B: TsfgCompartment isolated GenGc OOM, fuel, call depth, O(1) teardown, and ABI layouts" {
+    const alloc = std.testing.allocator;
+    const c_comp = rt.c_compartment;
+    const c_eng = @import("engine.zig");
+    const comp_core = @import("compartment.zig");
+
+    comptime {
+        if (@sizeOf(c_eng.FastAotHeader) != 280) @compileError("FastAotHeader != 280 B");
+        if (@offsetOf(c_eng.FastAotHeader, "rsv2") != 232) @compileError("FastAotHeader.rsv2 != 232");
+        if (@offsetOf(c_eng.FastAotHeader, "rsv3") != 240) @compileError("FastAotHeader.rsv3 != 240");
+        if (@offsetOf(c_eng.FastAotHeader, "rsv4") != 248) @compileError("FastAotHeader.rsv4 != 248");
+        if (@sizeOf(rt.TsfgHostApi) != 824) @compileError("TsfgHostApi != 824 B (102 slots)");
+        if (@sizeOf(c_comp.TsfgCompartmentPolicy) != 120) @compileError("TsfgCompartmentPolicy != 120 B");
+        if (@sizeOf(c_comp.TsfgCompartmentStats) != 224) @compileError("TsfgCompartmentStats != 224 B");
+        const fn_slot_bytes = @sizeOf(rt.TsfgHostApi) - 8;
+        if (fn_slot_bytes / @sizeOf(*const anyopaque) != 102) @compileError("TsfgHostApi slot count != 102");
+    }
+
+    const schema = "sha256:7777777777777777777777777777777777777777777777777777777777777777";
+    const eng = try TsfgEngine.create(alloc, 4 * 1024 * 1024, 65536, 1, schema);
+    defer eng.destroy();
+    const eng_h: ?*anyopaque = eng;
+
+    const main_live_before = eng.rt.gc.stats.live_bytes;
+    const main_next_id_before = eng.rt.gc.next_id;
+
+    // 1. Isolated GenGc max_heap_bytes: tiny compartment heap trips TRAP_OOM (12) without hurting main GC.
+    const oom_pol = c_comp.TsfgCompartmentPolicy{
+        .struct_size = @sizeOf(c_comp.TsfgCompartmentPolicy),
+        .max_heap_bytes = 256,
+        .arena_bytes = 4096,
+        .frame_fuel_limit = 5000,
+        .max_call_depth = 16,
+    };
+    const comp_oom = c_comp.tsfg_compartment_create(eng_h, &oom_pol).?;
+    var st_code: u32 = 99;
+    try std.testing.expectEqual(@as(i32, 0), c_comp.tsfg_compartment_get_status(comp_oom, &st_code));
+    try std.testing.expectEqual(c_comp.TSFG_COMPARTMENT_ACTIVE, st_code);
+
+    var fid_oom: [32]u8 = [_]u8{0} ** 32;
+    fid_oom[0] = 0x11;
+    const bc_oom = try bytecode.encodeModule(alloc, .{
+        .module_id = [_]u8{0x21} ** 32,
+        .abi_hash = [_]u8{0x22} ** 32,
+        .static_schema_hash = [_]u8{0x23} ** 32,
+        .functions = &.{.{
+            .function_id = fid_oom,
+            .param_count = 0,
+            .reg_count = 4,
+            .ops = &.{
+                .{ .op = .fuel, .a = 1 },
+                .{ .op = .new_obj, .dst = 0, .a = 64, .b = 0, .imm32 = 1 },
+                .{ .op = .ret, .a = 0 },
+            },
+        }},
+    });
+    defer alloc.free(bc_oom);
+
+    const mod_oom = c_comp.tsfg_compartment_load_module(comp_oom, bc_oom.ptr, bc_oom.len).?;
+    var out_i32: i32 = 123;
+    const oom_rc = c_comp.tsfg_compartment_call_i32(comp_oom, mod_oom, 0, 0, 0, &out_i32);
+    try std.testing.expectEqual(TRAP_OOM, oom_rc);
+    try std.testing.expectEqual(@as(i32, 1), c_comp.tsfg_compartment_is_tripped(comp_oom));
+    try std.testing.expectEqual(@as(i32, 0), c_comp.tsfg_compartment_get_status(comp_oom, &st_code));
+    try std.testing.expectEqual(c_comp.TSFG_COMPARTMENT_FAULTED, st_code);
+    // Faulted compartment refuses reset_frame (fail-closed)
+    try std.testing.expect(c_comp.tsfg_compartment_reset_frame(comp_oom) != 0);
+
+    // Main engine GC completely untouched and healthy!
+    try std.testing.expectEqual(main_live_before, eng.rt.gc.stats.live_bytes);
+    try std.testing.expectEqual(main_next_id_before, eng.rt.gc.next_id);
+    const main_obj = try eng.rt.gc.alloc(5, .class_instance, 2, 0);
+    try std.testing.expect(main_obj.getScalars().len == 2);
+
+    // O(1) bulk teardown of faulted compartment (zero leaks under testing.allocator)
+    try std.testing.expectEqual(@as(i32, 0), c_comp.tsfg_compartment_unload(comp_oom));
+    try std.testing.expectEqual(@as(i32, 0), c_comp.tsfg_compartment_get_status(comp_oom, &st_code));
+    try std.testing.expectEqual(c_comp.TSFG_COMPARTMENT_UNLOADED, st_code);
+    const comp_oom_ptr: *comp_core.Compartment = @ptrCast(@alignCast(comp_oom));
+    try std.testing.expect(comp_oom_ptr.rt == null);
+    c_comp.tsfg_compartment_destroy(comp_oom);
+
+    // 2. frame_fuel_limit + reset_frame + healthy second compartment isolation
+    const fuel_pol = c_comp.TsfgCompartmentPolicy{
+        .struct_size = @sizeOf(c_comp.TsfgCompartmentPolicy),
+        .max_heap_bytes = 256 * 1024,
+        .frame_fuel_limit = 5,
+        .max_call_depth = 16,
+    };
+    const comp_fuel = c_comp.tsfg_compartment_create(eng_h, &fuel_pol).?;
+    defer c_comp.tsfg_compartment_destroy(comp_fuel);
+
+    const ok_pol = c_comp.TsfgCompartmentPolicy{
+        .struct_size = @sizeOf(c_comp.TsfgCompartmentPolicy),
+        .max_heap_bytes = 256 * 1024,
+        .frame_fuel_limit = 1000,
+        .max_call_depth = 16,
+    };
+    const comp_ok = c_comp.tsfg_compartment_create(eng_h, &ok_pol).?;
+    defer c_comp.tsfg_compartment_destroy(comp_ok);
+
+    var fid_loop: [32]u8 = [_]u8{0} ** 32;
+    fid_loop[0] = 0x12;
+    const bc_loop = try bytecode.encodeModule(alloc, .{
+        .module_id = [_]u8{0x24} ** 32,
+        .abi_hash = [_]u8{0x25} ** 32,
+        .static_schema_hash = [_]u8{0x26} ** 32,
+        .functions = &.{.{
+            .function_id = fid_loop,
+            .param_count = 1,
+            .reg_count = 4,
+            .ops = &.{
+                .{ .op = .fuel, .a = 1 },
+                .{ .op = .const_i32, .dst = 1, .imm32 = 0 },
+                .{ .op = .fuel, .a = 2 },
+                .{ .op = .lt_i32, .dst = 2, .a = 1, .b = 0 },
+                .{ .op = .cond_br, .a = 2, .imm32 = 6 },
+                .{ .op = .ret, .a = 1 },
+                .{ .op = .const_i32, .dst = 3, .imm32 = 1 },
+                .{ .op = .add_i32, .dst = 1, .a = 1, .b = 3 },
+                .{ .op = .br, .imm32 = 2 },
+            },
+        }},
+    });
+    defer alloc.free(bc_loop);
+
+    const mod_fuel = c_comp.tsfg_compartment_load_module(comp_fuel, bc_loop.ptr, bc_loop.len).?;
+    const mod_ok = c_comp.tsfg_compartment_load_module(comp_ok, bc_loop.ptr, bc_loop.len).?;
+
+    // Within budget + reset_frame works cleanly
+    try std.testing.expectEqual(@as(i32, 0), c_comp.tsfg_compartment_call_i32(comp_fuel, mod_fuel, 0, 2, 0, &out_i32));
+    try std.testing.expectEqual(@as(i32, 2), out_i32);
+    try std.testing.expectEqual(@as(i32, 0), c_comp.tsfg_compartment_reset_frame(comp_fuel));
+    // Exceeding frame_fuel_limit trips TRAP_FUEL (1)
+    try std.testing.expectEqual(TRAP_FUEL, c_comp.tsfg_compartment_call_i32(comp_fuel, mod_fuel, 0, 100, 0, &out_i32));
+    try std.testing.expectEqual(@as(i32, 1), c_comp.tsfg_compartment_is_tripped(comp_fuel));
+
+    // Sibling compartment remains unaffected in the same frame!
+    try std.testing.expectEqual(@as(i32, 0), c_comp.tsfg_compartment_call_i32(comp_ok, mod_ok, 0, 10, 0, &out_i32));
+    try std.testing.expectEqual(@as(i32, 10), out_i32);
+    try std.testing.expectEqual(@as(i32, 0), c_comp.tsfg_compartment_is_tripped(comp_ok));
+
+    // 3. max_call_depth trips TRAP_DEPTH (2)
+    const depth_pol = c_comp.TsfgCompartmentPolicy{
+        .struct_size = @sizeOf(c_comp.TsfgCompartmentPolicy),
+        .max_heap_bytes = 256 * 1024,
+        .frame_fuel_limit = 5000,
+        .max_call_depth = 3,
+    };
+    const comp_depth = c_comp.tsfg_compartment_create(eng_h, &depth_pol).?;
+    defer c_comp.tsfg_compartment_destroy(comp_depth);
+
+    var fid_rec: [32]u8 = [_]u8{0} ** 32;
+    fid_rec[0] = 0x13;
+    const bc_rec = try bytecode.encodeModule(alloc, .{
+        .module_id = [_]u8{0x27} ** 32,
+        .abi_hash = [_]u8{0x28} ** 32,
+        .static_schema_hash = [_]u8{0x29} ** 32,
+        .functions = &.{.{
+            .function_id = fid_rec,
+            .param_count = 1,
+            .reg_count = 4,
+            .ops = &.{
+                .{ .op = .fuel, .a = 1 },
+                .{ .op = .const_i32, .dst = 1, .imm32 = 1 },
+                .{ .op = .sub_i32, .dst = 2, .a = 0, .b = 1 },
+                .{ .op = .call_direct, .dst = 3, .a = 2, .b = 1, .imm32 = 0 },
+                .{ .op = .ret, .a = 3 },
+            },
+        }},
+    });
+    defer alloc.free(bc_rec);
+
+    const mod_depth = c_comp.tsfg_compartment_load_module(comp_depth, bc_rec.ptr, bc_rec.len).?;
+    try std.testing.expectEqual(TRAP_DEPTH, c_comp.tsfg_compartment_call_i32(comp_depth, mod_depth, 0, 10, 0, &out_i32));
+    try std.testing.expectEqual(@as(i32, 1), c_comp.tsfg_compartment_is_tripped(comp_depth));
+
+    // Reject wrong struct_size on create and stats
+    var bad_pol = depth_pol;
+    bad_pol.struct_size = 4;
+    try std.testing.expect(c_comp.tsfg_compartment_create(eng_h, &bad_pol) == null);
+    var bad_stats = c_comp.TsfgCompartmentStats{ .struct_size = 4 };
+    try std.testing.expect(c_comp.tsfg_compartment_stats(comp_depth, &bad_stats) != 0);
+}
+
+test "Wave 3 P1-B: TsfgCompartment capabilities (r05-verify-cap-denied), ECS masks, and cross-compartment ref barrier" {
+    const alloc = std.testing.allocator;
+    const c_comp = rt.c_compartment;
+    const comp_core = @import("compartment.zig");
+    const verifier = @import("../bytecode/verifier.zig");
+
+    const schema = "sha256:8888888888888888888888888888888888888888888888888888888888888888";
+    const eng = try TsfgEngine.create(alloc, 2 * 1024 * 1024, 65536, 1, schema);
+    defer eng.destroy();
+    const eng_h: ?*anyopaque = eng;
+
+    const CapCb = struct {
+        fn cb(_: *anyopaque, a: i64, b: i64) i64 {
+            return a + b;
+        }
+    };
+    var dummy_ctx: u8 = 0;
+    try eng.rt.capabilities.grant(1, "uiDrawText", &dummy_ctx, &CapCb.cb);
+    try eng.rt.capabilities.grant(2, "netSendPacket", &dummy_ctx, &CapCb.cb);
+
+    const HostFns = struct {
+        fn uiDraw(_: ?*anyopaque, _: ?*anyopaque, args: ?[*]const TsfgVal, argc: u32, out: ?*TsfgVal) callconv(.c) i32 {
+            const v = if (argc >= 1 and args != null) args.?[0].asI32() else 0;
+            if (out) |o| o.* = TsfgVal.fromI32(v + 100);
+            return 0;
+        }
+    };
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_rt_register_host_fn(eng_h, "uiDrawText", &HostFns.uiDraw));
+
+    const allowed_hosts = [_]?[*:0]const u8{"uiDrawText"};
+    const read_ids = [_]u32{ 1, 7, 63, 64, 1024 };
+    const write_ids = [_]u32{ 7, 200 };
+    const pol = c_comp.TsfgCompartmentPolicy{
+        .struct_size = @sizeOf(c_comp.TsfgCompartmentPolicy),
+        .max_heap_bytes = 256 * 1024,
+        .frame_fuel_limit = 5000,
+        .max_call_depth = 16,
+        .allowed_host_fns = &allowed_hosts,
+        .allowed_host_fn_count = allowed_hosts.len,
+        .allowed_ecs_read = &read_ids,
+        .allowed_ecs_read_count = read_ids.len,
+        .allowed_ecs_write = &write_ids,
+        .allowed_ecs_write_count = write_ids.len,
+    };
+    const comp_h = c_comp.tsfg_compartment_create(eng_h, &pol).?;
+    defer c_comp.tsfg_compartment_destroy(comp_h);
+
+    // Non-destructive capability & ECS access mask checks (both <64 bitmask and >=64 sorted set)
+    try std.testing.expectEqual(@as(i32, 0), c_comp.tsfg_compartment_check_capability(comp_h, "uiDrawText"));
+    try std.testing.expectEqual(rt.TRAP_CAPABILITY_DENIED, c_comp.tsfg_compartment_check_capability(comp_h, "netSendPacket"));
+    var err_buf: [256]u8 = undefined;
+    const elen = c_comp.tsfg_compartment_get_last_error(comp_h, &err_buf, err_buf.len);
+    try std.testing.expect(std.mem.indexOf(u8, err_buf[0..elen], "r05-verify-cap-denied") != null);
+
+    // Forbidden registration on compartment rejected cleanly
+    try std.testing.expectEqual(rt.TRAP_CAPABILITY_DENIED, c_comp.tsfg_compartment_register_host_fn(comp_h, "fsWriteSave", &HostFns.uiDraw));
+
+    // ECS read/write allow-lists
+    try std.testing.expectEqual(@as(i32, 0), c_comp.tsfg_compartment_check_ecs_access(comp_h, 1, 0));
+    try std.testing.expectEqual(@as(i32, 0), c_comp.tsfg_compartment_check_ecs_access(comp_h, 64, 0));
+    try std.testing.expectEqual(@as(i32, 0), c_comp.tsfg_compartment_check_ecs_access(comp_h, 1024, 0));
+    try std.testing.expectEqual(rt.TRAP_CAPABILITY_DENIED, c_comp.tsfg_compartment_check_ecs_access(comp_h, 2, 0));
+    try std.testing.expectEqual(rt.TRAP_CAPABILITY_DENIED, c_comp.tsfg_compartment_check_ecs_access(comp_h, 2048, 0));
+    try std.testing.expectEqual(@as(i32, 0), c_comp.tsfg_compartment_check_ecs_access(comp_h, 7, 1));
+    try std.testing.expectEqual(@as(i32, 0), c_comp.tsfg_compartment_check_ecs_access(comp_h, 200, 1));
+    try std.testing.expectEqual(rt.TRAP_CAPABILITY_DENIED, c_comp.tsfg_compartment_check_ecs_access(comp_h, 1, 1));
+    try std.testing.expectEqual(rt.TRAP_CAPABILITY_DENIED, c_comp.tsfg_compartment_check_ecs_access(comp_h, 64, 1));
+
+    // Load-time rejection via `required_capabilities` emits exact `r05-verify-cap-denied`
+    var fid_cap: [32]u8 = [_]u8{0} ** 32;
+    fid_cap[0] = 0x31;
+    const bc_cap_denied = try bytecode.encodeModule(alloc, .{
+        .module_id = [_]u8{0x31} ** 32,
+        .abi_hash = [_]u8{0x32} ** 32,
+        .static_schema_hash = [_]u8{0x33} ** 32,
+        .required_capabilities = &.{ 1, 2 },
+        .functions = &.{.{
+            .function_id = fid_cap,
+            .param_count = 0,
+            .reg_count = 2,
+            .ops = &.{
+                .{ .op = .fuel, .a = 1 },
+                .{ .op = .ret, .a = 0 },
+            },
+        }},
+    });
+    defer alloc.free(bc_cap_denied);
+
+    var verified_cap = try bytecode.verifyAndPredecode(alloc, bc_cap_denied, null);
+    defer verified_cap.deinit();
+    const allow_ids = [_]u32{1};
+    const vres = verifier.verifyRequiredCapabilities(&verified_cap, &allow_ids);
+    try std.testing.expect(!vres.ok);
+    try std.testing.expectEqualStrings("r05-verify-cap-denied", vres.code);
+    try std.testing.expectEqual(@as(u32, 2), vres.denied_cap_id);
+
+    try std.testing.expect(c_comp.tsfg_compartment_load_module(comp_h, bc_cap_denied.ptr, bc_cap_denied.len) == null);
+    const elen2 = c_comp.tsfg_compartment_get_last_error(comp_h, &err_buf, err_buf.len);
+    try std.testing.expect(std.mem.indexOf(u8, err_buf[0..elen2], "r05-verify-cap-denied") != null);
+
+    // Load-time rejection via `Op.call_host` unauthorized target emits exact `r05-verify-cap-denied`
+    const s_net = [_]u16{ 'n', 'e', 't', 'S', 'e', 'n', 'd', 'P', 'a', 'c', 'k', 'e', 't' };
+    const bc_call_host_denied = try bytecode.encodeModule(alloc, .{
+        .module_id = [_]u8{0x34} ** 32,
+        .abi_hash = [_]u8{0x35} ** 32,
+        .static_schema_hash = [_]u8{0x36} ** 32,
+        .const_pool_str = &.{&s_net},
+        .force_v3 = true,
+        .functions = &.{.{
+            .function_id = fid_cap,
+            .param_count = 0,
+            .reg_count = 2,
+            .ops = &.{
+                .{ .op = .fuel, .a = 1 },
+                .{ .op = .call_host, .dst = 0, .a = 0, .b = 0, .imm32 = 0 },
+                .{ .op = .ret, .a = 0 },
+            },
+        }},
+    });
+    defer alloc.free(bc_call_host_denied);
+    try std.testing.expect(c_comp.tsfg_compartment_load_module(comp_h, bc_call_host_denied.ptr, bc_call_host_denied.len) == null);
+    const elen3 = c_comp.tsfg_compartment_get_last_error(comp_h, &err_buf, err_buf.len);
+    try std.testing.expect(std.mem.indexOf(u8, err_buf[0..elen3], "r05-verify-cap-denied") != null);
+
+    // Allowed `Op.call_host` executes cleanly, and dynamic unauthorized `call_host` hook trips with `r05-verify-cap-denied`
+    const s_ui = [_]u16{ 'u', 'i', 'D', 'r', 'a', 'w', 'T', 'e', 'x', 't' };
+    const bc_ok_host = try bytecode.encodeModule(alloc, .{
+        .module_id = [_]u8{0x37} ** 32,
+        .abi_hash = [_]u8{0x38} ** 32,
+        .static_schema_hash = [_]u8{0x39} ** 32,
+        .const_pool_str = &.{&s_ui},
+        .force_v3 = true,
+        .functions = &.{.{
+            .function_id = fid_cap,
+            .param_count = 1,
+            .reg_count = 4,
+            .is_exported = true,
+            .name = "draw",
+            .ops = &.{
+                .{ .op = .fuel, .a = 1 },
+                .{ .op = .call_host, .dst = 1, .a = 0, .b = 1, .imm32 = 0 },
+                .{ .op = .ret, .a = 1 },
+            },
+        }},
+    });
+    defer alloc.free(bc_ok_host);
+    const ok_mod = c_comp.tsfg_compartment_load_module(comp_h, bc_ok_host.ptr, bc_ok_host.len).?;
+    var call_out: TsfgVal = TsfgVal.undef();
+    const call_arg = [_]TsfgVal{TsfgVal.fromI32(23)};
+    try std.testing.expectEqual(@as(i32, 0), c_comp.tsfg_compartment_call(comp_h, ok_mod, "draw", &call_arg, 1, &call_out));
+    try std.testing.expectEqual(@as(i32, 123), call_out.asI32());
+
+    // Passing a managed GC reference from host into compartment MUST be rejected!
+    const host_obj = try eng.rt.gc.alloc(99, .class_instance, 1, 0);
+    const bad_arg = [_]TsfgVal{TsfgVal.fromManaged(core_rt.TAG_REF, host_obj)};
+    try std.testing.expectEqual(TRAP_INVALID_HANDLE, c_comp.tsfg_compartment_call(comp_h, ok_mod, "draw", &bad_arg, 1, &call_out));
+    try std.testing.expectEqual(@as(i32, 1), c_comp.tsfg_compartment_is_tripped(comp_h));
+
+    // Separate compartment dynamic `call_host` hook denial directly emits `r05-verify-cap-denied` + trips
+    const comp_dyn = c_comp.tsfg_compartment_create(eng_h, &pol).?;
+    defer c_comp.tsfg_compartment_destroy(comp_dyn);
+    const dyn_mod = c_comp.tsfg_compartment_load_module(comp_dyn, bc_ok_host.ptr, bc_ok_host.len).?;
+    const dyn_cm: *comp_core.CompartmentModule = @ptrCast(@alignCast(dyn_mod));
+    const hook = dyn_cm.inst.host_fn_hook.?;
+    const hr = hook.call_fn(hook.ctx, dyn_cm.inst, &s_net, &.{});
+    try std.testing.expect(hr.handled and hr.trapped);
+    try std.testing.expectEqualStrings("r05-verify-cap-denied", hr.trap_code);
+    try std.testing.expectEqual(@as(i32, 1), c_comp.tsfg_compartment_is_tripped(comp_dyn));
+}
+
+test "Wave 3 P1-B: ADR-0017 tripwire skips catch/finally, discards pending hooks, fires rollback token, and auto-unloads" {
+    const alloc = std.testing.allocator;
+    const c_comp = rt.c_compartment;
+
+    const schema = "sha256:9999999999999999999999999999999999999999999999999999999999999999";
+    const eng = try TsfgEngine.create(alloc, 2 * 1024 * 1024, 65536, 1, schema);
+    defer eng.destroy();
+    const eng_h: ?*anyopaque = eng;
+
+    const HookState = struct {
+        comp_h: ?*anyopaque = null,
+        handler_ran: u32 = 0,
+        discard_calls: u32 = 0,
+        rollback_calls: u32 = 0,
+        rollback_token_seen: u64 = 0,
+        fault_calls: u32 = 0,
+        fault_code_seen: i32 = 0,
+        fault_reason_buf: [128]u8 = [_]u8{0} ** 128,
+        fault_reason_len: usize = 0,
+
+        fn onDiscard(ud: ?*anyopaque) callconv(.c) void {
+            const st: *@This() = @ptrCast(@alignCast(ud.?));
+            st.discard_calls += 1;
+        }
+        fn onRollback(ud: ?*anyopaque, token: u64) callconv(.c) void {
+            const st: *@This() = @ptrCast(@alignCast(ud.?));
+            st.rollback_calls += 1;
+            st.rollback_token_seen = token;
+        }
+        fn onFault(ud: ?*anyopaque, trap_code: i32, reason_ptr: [*]const u8, reason_len: usize, _: u32, _: u32) callconv(.c) void {
+            const st: *@This() = @ptrCast(@alignCast(ud.?));
+            st.fault_calls += 1;
+            st.fault_code_seen = trap_code;
+            const n = @min(reason_len, st.fault_reason_buf.len);
+            @memcpy(st.fault_reason_buf[0..n], reason_ptr[0..n]);
+            st.fault_reason_len = n;
+        }
+        fn markHandler(_: ?*anyopaque, _: ?*anyopaque, _: ?[*]const TsfgVal, _: u32, out: ?*TsfgVal) callconv(.c) i32 {
+            // Look up via engine user_data so callback stays context-free
+            if (out) |o| o.* = TsfgVal.fromI32(1);
+            return 0;
+        }
+        fn tripNow(e: ?*anyopaque, _: ?*anyopaque, _: ?[*]const TsfgVal, _: u32, _: ?*TsfgVal) callconv(.c) i32 {
+            const eng_ptr: *TsfgEngine = @ptrCast(@alignCast(e.?));
+            const st: *@This() = @ptrCast(@alignCast(eng_ptr.user_data.?));
+            _ = c_comp.tsfg_compartment_trip(st.comp_h, rt.TRAP_FUEL, "r01-t-fuel");
+            return 0;
+        }
+        fn markHandlerWithUd(e: ?*anyopaque, _: ?*anyopaque, _: ?[*]const TsfgVal, _: u32, out: ?*TsfgVal) callconv(.c) i32 {
+            const eng_ptr: *TsfgEngine = @ptrCast(@alignCast(e.?));
+            const st: *@This() = @ptrCast(@alignCast(eng_ptr.user_data.?));
+            st.handler_ran += 1;
+            if (out) |o| o.* = TsfgVal.fromI32(1);
+            return 0;
+        }
+    };
+    var hs = HookState{};
+    rt.tsfg_engine_set_user_data(eng_h, &hs);
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_rt_register_host_fn(eng_h, "tripNow", &HookState.tripNow));
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_rt_register_host_fn(eng_h, "markHandler", &HookState.markHandlerWithUd));
+
+    const allowed_hosts = [_]?[*:0]const u8{ "tripNow", "markHandler" };
+    const pol = c_comp.TsfgCompartmentPolicy{
+        .struct_size = @sizeOf(c_comp.TsfgCompartmentPolicy),
+        .max_heap_bytes = 256 * 1024,
+        .frame_fuel_limit = 5000,
+        .max_call_depth = 16,
+        .allowed_host_fns = &allowed_hosts,
+        .allowed_host_fn_count = allowed_hosts.len,
+        .max_consecutive_faults = 1, // auto-transition faulted -> unloaded!
+        .callback_user_data = &hs,
+        .discard_pending_fn = &HookState.onDiscard,
+        .rollback_fn = &HookState.onRollback,
+        .fault_callback_fn = &HookState.onFault,
+        .mod_name = "untrusted_mod.tbc",
+    };
+    const comp_h = c_comp.tsfg_compartment_create(eng_h, &pol).?;
+    defer c_comp.tsfg_compartment_destroy(comp_h);
+    hs.comp_h = comp_h;
+    try std.testing.expectEqual(@as(i32, 0), c_comp.tsfg_compartment_set_rollback_token(comp_h, 0xCAFE_BABE_1234_5678));
+
+    // try { call_host("tripNow"); } catch { call_host("markHandler"); } finally { call_host("markHandler"); }
+    const s_trip = [_]u16{ 't', 'r', 'i', 'p', 'N', 'o', 'w' };
+    const s_mark = [_]u16{ 'm', 'a', 'r', 'k', 'H', 'a', 'n', 'd', 'l', 'e', 'r' };
+    var fid_tw: [32]u8 = [_]u8{0} ** 32;
+    fid_tw[0] = 0x41;
+    const bc_tw = try bytecode.encodeModule(alloc, .{
+        .module_id = [_]u8{0x41} ** 32,
+        .abi_hash = [_]u8{0x42} ** 32,
+        .static_schema_hash = [_]u8{0x43} ** 32,
+        .const_pool_str = &.{ &s_trip, &s_mark },
+        .force_v3 = true,
+        .functions = &.{.{
+            .function_id = fid_tw,
+            .param_count = 0,
+            .reg_count = 4,
+            .is_exported = true,
+            .name = "run",
+            .handlers = &.{
+                .{ .try_start = 1, .try_end = 2, .handler_pc = 3, .is_finally = false },
+                .{ .try_start = 1, .try_end = 2, .handler_pc = 5, .is_finally = true },
+            },
+            .ops = &.{
+                .{ .op = .fuel, .a = 1 },
+                .{ .op = .call_host, .dst = 0, .a = 0, .b = 0, .imm32 = 0 }, // pc 1: tripwire!
+                .{ .op = .ret, .a = 0 },
+                .{ .op = .call_host, .dst = 1, .a = 0, .b = 0, .imm32 = 1 }, // pc 3: catch handler (MUST SKIP)
+                .{ .op = .ret, .a = 1 },
+                .{ .op = .call_host, .dst = 2, .a = 0, .b = 0, .imm32 = 1 }, // pc 5: finally handler (MUST SKIP)
+                .{ .op = .ret, .a = 2 },
+            },
+        }},
+    });
+    defer alloc.free(bc_tw);
+
+    const mod_tw = c_comp.tsfg_compartment_load_module(comp_h, bc_tw.ptr, bc_tw.len).?;
+    var tw_out: TsfgVal = TsfgVal.undef();
+    try std.testing.expectEqual(TRAP_FUEL, c_comp.tsfg_compartment_call(comp_h, mod_tw, "run", null, 0, &tw_out));
+
+    // User catch AND finally handlers MUST have been skipped completely!
+    try std.testing.expectEqual(@as(u32, 0), hs.handler_ran);
+    // Discard, rollback (with exact SnapshotRing token), and fault telemetry each fired once!
+    try std.testing.expectEqual(@as(u32, 1), hs.discard_calls);
+    try std.testing.expectEqual(@as(u32, 1), hs.rollback_calls);
+    try std.testing.expectEqual(@as(u64, 0xCAFE_BABE_1234_5678), hs.rollback_token_seen);
+    try std.testing.expectEqual(@as(u32, 1), hs.fault_calls);
+    try std.testing.expectEqual(TRAP_FUEL, hs.fault_code_seen);
+    try std.testing.expectEqualStrings("r01-t-fuel", hs.fault_reason_buf[0..hs.fault_reason_len]);
+
+    // max_consecutive_faults == 1 auto-transitioned compartment to UNLOADED while preserving stats!
+    var st_final: u32 = 0;
+    try std.testing.expectEqual(@as(i32, 0), c_comp.tsfg_compartment_get_status(comp_h, &st_final));
+    try std.testing.expectEqual(c_comp.TSFG_COMPARTMENT_UNLOADED, st_final);
+    var stats = c_comp.TsfgCompartmentStats{ .struct_size = @sizeOf(c_comp.TsfgCompartmentStats) };
+    try std.testing.expectEqual(@as(i32, 0), c_comp.tsfg_compartment_stats(comp_h, &stats));
+    try std.testing.expectEqual(c_comp.TSFG_COMPARTMENT_UNLOADED, stats.state);
+    try std.testing.expectEqual(@as(u32, 1), stats.is_tripped);
+    try std.testing.expectEqual(@as(u32, 1), stats.fault_count);
+    try std.testing.expectEqual(TRAP_FUEL, stats.last_trap_code);
+    try std.testing.expectEqual(@as(u64, 1), stats.rollback_count);
+    try std.testing.expectEqual(@as(u64, 1), stats.discard_count);
+    try std.testing.expectEqual(@as(u32, 0), stats.loaded_modules);
+
+    // Idempotent second trip does not double-fire discard/rollback/fault callbacks.
+    try std.testing.expectEqual(@as(i32, 0), c_comp.tsfg_compartment_trip(comp_h, TRAP_OOM, "r05-execution-abort-oom"));
+    try std.testing.expectEqual(@as(u32, 1), hs.discard_calls);
+    try std.testing.expectEqual(@as(u32, 1), hs.rollback_calls);
+    try std.testing.expectEqual(@as(u32, 1), hs.fault_calls);
+}

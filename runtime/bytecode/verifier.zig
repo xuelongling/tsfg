@@ -1051,3 +1051,149 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
         .predecode_stats = mod_predecode_stats,
     };
 }
+
+// ============================================================================
+// Multi-Tenant Compartment Capability Allow-List Verification (Spec Ch.5.2)
+// ============================================================================
+pub const CAP_DENIED_CODE: []const u8 = "r05-verify-cap-denied";
+
+pub const CapabilityCheckResult = struct {
+    ok: bool = true,
+    denied_cap_id: u32 = 0,
+    code: []const u8 = "",
+    message_buf: [160]u8 = [_]u8{0} ** 160,
+    message_len: usize = 0,
+
+    pub fn message(self: *const CapabilityCheckResult) []const u8 {
+        return self.message_buf[0..self.message_len];
+    }
+};
+
+fn makeCapDeniedId(cap_id: u32) CapabilityCheckResult {
+    var res = CapabilityCheckResult{
+        .ok = false,
+        .denied_cap_id = cap_id,
+        .code = CAP_DENIED_CODE,
+    };
+    const msg = std.fmt.bufPrint(&res.message_buf, "{s}: capability id {d} is not permitted by compartment policy", .{
+        CAP_DENIED_CODE,
+        cap_id,
+    }) catch CAP_DENIED_CODE;
+    res.message_len = msg.len;
+    return res;
+}
+
+fn makeCapDeniedName(name: []const u8) CapabilityCheckResult {
+    var res = CapabilityCheckResult{
+        .ok = false,
+        .denied_cap_id = 0,
+        .code = CAP_DENIED_CODE,
+    };
+    const msg = std.fmt.bufPrint(&res.message_buf, "{s}: host function '{s}' is not permitted by compartment policy", .{
+        CAP_DENIED_CODE,
+        name,
+    }) catch CAP_DENIED_CODE;
+    res.message_len = msg.len;
+    return res;
+}
+
+fn sliceContainsU32(haystack: []const u32, needle: u32) bool {
+    for (haystack) |item| {
+        if (item == needle) return true;
+    }
+    return false;
+}
+
+fn sliceContainsStr(haystack: []const []const u8, needle: []const u8) bool {
+    for (haystack) |item| {
+        if (std.mem.eql(u8, item, needle)) return true;
+    }
+    return false;
+}
+
+/// Optional load-time capability ID allow-list check for `VerifiedModule.required_capabilities`
+/// and every `Op.host_call` instruction. Passing `null` leaves unrestricted loads unchanged.
+pub fn verifyRequiredCapabilities(
+    mod: *const VerifiedModule,
+    allowed_cap_ids: ?[]const u32,
+) CapabilityCheckResult {
+    const allow = allowed_cap_ids orelse return .{};
+    for (mod.required_capabilities) |cap_id| {
+        if (!sliceContainsU32(allow, cap_id)) return makeCapDeniedId(cap_id);
+    }
+    for (mod.functions) |f| {
+        for (f.unfused_ops) |ins| {
+            if (ins.op == @intFromEnum(Op.host_call)) {
+                const cap_id: u32 = @bitCast(ins.imm32);
+                if (!sliceContainsU32(allow, cap_id)) return makeCapDeniedId(cap_id);
+            }
+        }
+    }
+    return .{};
+}
+
+/// Optional load-time capability check mapping capability IDs to host function names via `resolve_name`.
+/// Validates every `mod.required_capabilities` entry and every `Op.host_call` instruction against
+/// `allowed_host_fns`, returning exact `r05-verify-cap-denied` on unknown or forbidden capabilities.
+pub fn verifyRequiredCapabilityNames(
+    mod: *const VerifiedModule,
+    allowed_host_fns: ?[]const []const u8,
+    ctx: ?*anyopaque,
+    resolve_name: *const fn (ctx: ?*anyopaque, cap_id: u32) ?[]const u8,
+) CapabilityCheckResult {
+    const allow = allowed_host_fns orelse return .{};
+    for (mod.required_capabilities) |cap_id| {
+        const cap_name = resolve_name(ctx, cap_id) orelse return makeCapDeniedId(cap_id);
+        if (!sliceContainsStr(allow, cap_name)) return makeCapDeniedName(cap_name);
+    }
+    for (mod.functions) |f| {
+        for (f.unfused_ops) |ins| {
+            if (ins.op == @intFromEnum(Op.host_call)) {
+                const cap_id: u32 = @bitCast(ins.imm32);
+                const cap_name = resolve_name(ctx, cap_id) orelse return makeCapDeniedId(cap_id);
+                if (!sliceContainsStr(allow, cap_name)) return makeCapDeniedName(cap_name);
+            }
+        }
+    }
+    return .{};
+}
+
+/// Optional load-time host function name allow-list check across all `Op.call_host` instructions.
+/// Passing `null` leaves unrestricted loads unchanged.
+pub fn verifyHostFnAllowList(
+    mod: *const VerifiedModule,
+    allowed_host_fns: ?[]const []const u8,
+) CapabilityCheckResult {
+    const allow = allowed_host_fns orelse return .{};
+    var stack_buf: [256]u8 = undefined;
+    for (mod.functions) |f| {
+        for (f.unfused_ops) |ins| {
+            if (ins.op != @intFromEnum(Op.call_host)) continue;
+            const str_idx: usize = @intCast(ins.imm32);
+            if (str_idx >= mod.const_pool_str.len) return makeCapDeniedName("<invalid-str-idx>");
+            const name_u16 = mod.const_pool_str[str_idx];
+            var heap_buf: ?[]u8 = null;
+            defer if (heap_buf) |hb| mod.allocator.free(hb);
+            const name_utf8: []const u8 = blk: {
+                var all_ascii = name_u16.len <= stack_buf.len;
+                if (all_ascii) {
+                    for (name_u16, 0..) |cu, i| {
+                        if (cu >= 0x80) {
+                            all_ascii = false;
+                            break;
+                        }
+                        stack_buf[i] = @intCast(cu);
+                    }
+                    if (all_ascii) break :blk stack_buf[0..name_u16.len];
+                }
+                const owned = std.unicode.utf16LeToUtf8Alloc(mod.allocator, name_u16) catch {
+                    return makeCapDeniedName("<utf8-decode-error>");
+                };
+                heap_buf = owned;
+                break :blk owned;
+            };
+            if (!sliceContainsStr(allow, name_utf8)) return makeCapDeniedName(name_utf8);
+        }
+    }
+    return .{};
+}
