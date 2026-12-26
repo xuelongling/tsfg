@@ -14,6 +14,7 @@ const rt_mod = @import("../tsfg-core-runtime.zig");
 const predecode = @import("predecode.zig");
 const reg_file_mod = @import("reg-file.zig");
 const dispatch_fast = @import("dispatch-fast.zig");
+const dispatch_fast_helpers = @import("dispatch-fast-helpers.zig");
 const types = @import("types.zig");
 const interp = @import("interpreter.zig");
 
@@ -535,6 +536,23 @@ pub fn execCallHostSlow(
                 return .{ .ret = TypedVal.undef() };
             }
             self.storeCallResult(func, fctx, ins.dst, rv);
+            return .{ .call_continue = cur_pc + 1 };
+        }
+    } else if (predecode.matchFastCallBuiltin(name_u16, ins.b)) |fc_id| {
+        if (dispatch_fast_helpers.execFastCallBuiltinById(
+            self,
+            frame.vreg_base,
+            frame.vreg_map,
+            frame.len,
+            frame.may_hold_ref,
+            frame.is_pure_scalar,
+            frame.scalars,
+            frame.tags,
+            fc_id,
+            ins.dst,
+            ins.a,
+            ins.b,
+        )) {
             return .{ .call_continue = cur_pc + 1 };
         }
     }

@@ -3458,3 +3458,181 @@ test "Phase 2 vregs[]: 16B align, zero vec_store allocs, strict Vec3f/Vec4f/Quat
     }.u;
     try dummy_rf.visitRoots(&rt.gc, &panicUpdater);
 }
+
+test "Phase 2 verifier regressions: VecStore pin-on-escape, scalar-callee vreg save, passthrough id(v), assert_non_null, Vec3f lane-3 trap, FASTCALL parity & call_host vreg slots" {
+    const alloc = std.testing.allocator;
+    const vec_math = rt_mod.vec_math;
+    const regtypes = @import("predecode-regtypes.zig");
+
+    const rt = try rt_mod.R06Runtime.create(alloc, 4 * 1024 * 1024, 8192);
+    defer rt.destroy();
+
+    const opV = struct {
+        fn pack(kind: u8, base: u8) i32 {
+            return @bitCast((@as(u32, kind) << 8) | base);
+        }
+    }.pack;
+
+    // fn 0: pure-scalar helper (vreg_stride == 0)
+    const fn_scalar = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .add_i32, .dst = 0, .a = 0, .b = 0 },
+        .{ .op = .ret, .a = 0 },
+    };
+
+    // fn 1: generic passthrough id(v) (vreg_stride == 0) returning wide vector
+    const fn_id = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .ret, .a = 0 },
+    };
+
+    // fn 2: coroutine-like step saving Vec3f/Quatf/Mat4f into object fields via field_set then returning (triggers rewind)
+    const fn_coro_save = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_f32, .dst = 1, .imm32 = @bitCast(@as(f32, 3.0)) },
+        .{ .op = .const_f32, .dst = 2, .imm32 = @bitCast(@as(f32, 4.0)) },
+        .{ .op = .const_f32, .dst = 3, .imm32 = @bitCast(@as(f32, 5.0)) },
+        .{ .op = .vec_op, .dst = 4, .a = 1, .b = 3, .imm32 = opV(0, vec_math.VEC_OP_VEC3F) },
+        .{ .op = .vec_op, .dst = 5, .a = 0, .b = 0, .imm32 = opV(0, vec_math.VEC_OP_QUATF_IDENTITY) },
+        .{ .op = .vec_op, .dst = 6, .a = 0, .b = 0, .imm32 = opV(0, vec_math.VEC_OP_MAT4F_IDENTITY) },
+        .{ .op = .field_set, .a = 0, .b = 0, .dst = 4 },
+        .{ .op = .field_set, .a = 0, .b = 1, .dst = 5 },
+        .{ .op = .field_set, .a = 0, .b = 2, .dst = 6 },
+        .{ .op = .const_i32, .dst = 7, .imm32 = 1 },
+        .{ .op = .ret, .a = 7 },
+    };
+
+    // fn 3: driver testing pin-on-escape + scalar-callee vreg save + passthrough id(v) + assert_non_null
+    const fn_driver = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .new_obj, .dst = 0, .a = 3, .b = 0, .imm32 = 1 },
+        .{ .op = .call_direct, .dst = 1, .a = 0, .b = 1, .imm32 = 2 }, // coro save & rewind
+        .{ .op = .gc_safepoint },
+        // Reload Vec3f/Quatf/Mat4f (must unbox into vregs[]!)
+        .{ .op = .field_get, .dst = 2, .a = 0, .b = 0 },
+        .{ .op = .field_get, .dst = 3, .a = 0, .b = 1 },
+        .{ .op = .field_get, .dst = 4, .a = 0, .b = 2 },
+        // Call pure-scalar helper while Vec3f is live in r2
+        .{ .op = .const_i32, .dst = 5, .imm32 = 21 },
+        .{ .op = .call_direct, .dst = 6, .a = 5, .b = 1, .imm32 = 0 },
+        // Call passthrough id(r2) into r7
+        .{ .op = .call_direct, .dst = 7, .a = 2, .b = 1, .imm32 = 1 },
+        // assert_non_null into distinct reg r8
+        .{ .op = .assert_non_null, .dst = 8, .a = 7 },
+        // Rotate r8 by q (r3) and add to r2
+        .{ .op = .mov, .dst = 9, .a = 3 },
+        .{ .op = .mov, .dst = 10, .a = 8 },
+        .{ .op = .vec_op, .dst = 11, .a = 9, .b = 2, .imm32 = opV(vec_math.VEC_KIND_QUATF, vec_math.VEC_OP_QUAT_ROTATE_VEC3) },
+        .{ .op = .vec_op, .dst = 12, .a = 2, .b = 2, .imm32 = opV(vec_math.VEC_KIND_VEC3F, vec_math.VEC_OP_ADD) }, // r2 + r3? wait use r13/r14
+        .{ .op = .mov, .dst = 13, .a = 2 },
+        .{ .op = .mov, .dst = 14, .a = 11 },
+        .{ .op = .vec_op, .dst = 15, .a = 13, .b = 2, .imm32 = opV(vec_math.VEC_KIND_VEC3F, vec_math.VEC_OP_ADD) },
+        .{ .op = .vec_field_get, .dst = 16, .a = 15, .b = 2, .imm32 = vec_math.VEC_KIND_VEC3F }, // 5 + 5 = 10.0
+        .{ .op = .conv_scalar, .dst = 17, .a = 16, .imm32 = @intFromEnum(bc.ConvCode.checked_to_i32) },
+        .{ .op = .add_i32, .dst = 18, .a = 17, .b = 6 }, // 10 + 42 = 52
+        .{ .op = .ret, .a = 18 },
+    };
+
+    // fn 4: Vec3f lane 3 trap parity
+    const fn_lane3 = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_f32, .dst = 0, .imm32 = @bitCast(@as(f32, 1.0)) },
+        .{ .op = .const_f32, .dst = 1, .imm32 = @bitCast(@as(f32, 2.0)) },
+        .{ .op = .const_f32, .dst = 2, .imm32 = @bitCast(@as(f32, 3.0)) },
+        .{ .op = .vec_op, .dst = 3, .a = 0, .b = 3, .imm32 = opV(0, vec_math.VEC_OP_VEC3F) },
+        .{ .op = .vec_field_get, .dst = 4, .a = 3, .b = 3, .imm32 = vec_math.VEC_KIND_VEC3F },
+        .{ .op = .ret, .a = 4 },
+    };
+
+    // fn 5: call_host vector builtins allocate vreg_map slots + FASTCALL unfused/fused/stencil parity
+    const str_vec3 = [_]u16{ 'v', 'e', 'c', '3', 'f' };
+    const str_vadd = [_]u16{ 'v', 'e', 'c', 'A', 'd', 'd' };
+    const str_mabs = [_]u16{ 'M', 'a', 't', 'h', '.', 'a', 'b', 's' };
+    const str_bad = [_]u16{ 'h', 'i' };
+    const fn_host_vec = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_f32, .dst = 0, .imm32 = @bitCast(@as(f32, 2.0)) },
+        .{ .op = .const_f32, .dst = 1, .imm32 = @bitCast(@as(f32, 3.0)) },
+        .{ .op = .const_f32, .dst = 2, .imm32 = @bitCast(@as(f32, 4.0)) },
+        .{ .op = .call_host, .dst = 3, .a = 0, .b = 3, .imm32 = 0 }, // vec3f
+        .{ .op = .mov, .dst = 4, .a = 3 },
+        .{ .op = .mov, .dst = 5, .a = 3 },
+        .{ .op = .call_host, .dst = 6, .a = 4, .b = 2, .imm32 = 1 }, // vecAdd
+        .{ .op = .vec_field_get, .dst = 7, .a = 6, .b = 2, .imm32 = vec_math.VEC_KIND_VEC3F }, // 8.0
+        .{ .op = .conv_scalar, .dst = 8, .a = 7, .imm32 = @intFromEnum(bc.ConvCode.checked_to_i32) },
+        .{ .op = .ret, .a = 8 },
+    };
+
+    // fn 6: Math.abs("hi") MUST reject non-numeric tag
+    const fn_fc_bad = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_str, .dst = 0, .imm32 = 3 },
+        .{ .op = .call_host, .dst = 1, .a = 0, .b = 1, .imm32 = 2 },
+        .{ .op = .ret, .a = 1 },
+    };
+
+    var driver_ops = fn_driver;
+    // Remove accidental unused vec_op on r12 (r2 + r3 type mismatch) by turning pc 14 into nop.
+    driver_ops[14] = .{ .op = .nop };
+
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = @splat(0xF3),
+        .abi_hash = @splat(0x01),
+        .static_schema_hash = @splat(0x02),
+        .const_pool_str = &.{ &str_vec3, &str_vadd, &str_mabs, &str_bad },
+        .type_table = &.{
+            .{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 3, .ref_fields = 0 },
+        },
+        .functions = &.{
+            .{ .function_id = makeFnId(20), .param_count = 1, .reg_count = 2, .ops = &fn_scalar },
+            .{ .function_id = makeFnId(21), .param_count = 1, .reg_count = 1, .ops = &fn_id },
+            .{ .function_id = makeFnId(22), .param_count = 1, .reg_count = 8, .ops = &fn_coro_save },
+            .{ .function_id = makeFnId(23), .param_count = 0, .reg_count = 19, .ops = &driver_ops },
+            .{ .function_id = makeFnId(24), .param_count = 0, .reg_count = 5, .ops = &fn_lane3 },
+            .{ .function_id = makeFnId(25), .param_count = 0, .reg_count = 9, .ops = &fn_host_vec },
+            .{ .function_id = makeFnId(26), .param_count = 0, .reg_count = 2, .ops = &fn_fc_bad },
+        },
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0x01)));
+    defer mod.deinit();
+
+    // Verify call_host vector builtins allocated vreg_map slots (fn 5 has no Op.vec_op!)
+    try std.testing.expect(mod.functions[5].predecoded.vreg_stride > 0);
+    // Verify Vec3f lane 3 did NOT get VEC_FIELD_IMM_VREG_BIT
+    for (mod.functions[4].predecoded.inst8_stream) |ins8| {
+        if (ins8.op == @intFromEnum(bc.Op.vec_field_get)) {
+            try std.testing.expectEqual(@as(u32, 0), @as(u32, @bitCast(ins8.imm32)) & regtypes.VEC_FIELD_IMM_VREG_BIT);
+        }
+    }
+
+    const modes = [_]types.RequestLimits{
+        .{ .semantic_fuel = 10_000, .use_superinstructions = false },
+        .{ .semantic_fuel = 10_000, .use_superinstructions = true, .enable_stencil = false },
+        .{ .semantic_fuel = 10_000, .use_superinstructions = true, .enable_stencil = true },
+    };
+    for (modes) |lim| {
+        // 1. pin-on-escape + scalar-callee vreg save + passthrough id(v) + assert_non_null
+        const r_drv = vm_eval.eval_bytecode(rt, &mod, makeFnId(23), &.{}, &rt.capabilities, lim);
+        try std.testing.expectEqual(OutcomeStatus.ok, r_drv.status);
+        try std.testing.expectEqual(@as(i32, 52), r_drv.value.asI32());
+        try std.testing.expect(rt.vec_store.pinned_vec4_len >= 2);
+        try std.testing.expect(rt.vec_store.pinned_mat4_len >= 1);
+
+        // 2. Vec3f lane 3 trap parity
+        const r_l3 = vm_eval.eval_bytecode(rt, &mod, makeFnId(24), &.{}, &rt.capabilities, lim);
+        try std.testing.expectEqual(OutcomeStatus.trap, r_l3.status);
+
+        // 3. call_host vector FASTCALL parity + zero vec_store allocs
+        rt.vec_store.resetAllocCount();
+        const r_hv = vm_eval.eval_bytecode(rt, &mod, makeFnId(25), &.{}, &rt.capabilities, lim);
+        try std.testing.expectEqual(OutcomeStatus.ok, r_hv.status);
+        try std.testing.expectEqual(@as(i32, 8), r_hv.value.asI32());
+        try std.testing.expectEqual(@as(u64, 0), rt.vec_store.getAllocCount());
+
+        // 4. Math.abs("hi") rejects non-numeric tag
+        const r_bad = vm_eval.eval_bytecode(rt, &mod, makeFnId(26), &.{}, &rt.capabilities, lim);
+        try std.testing.expectEqual(OutcomeStatus.trap, r_bad.status);
+    }
+}

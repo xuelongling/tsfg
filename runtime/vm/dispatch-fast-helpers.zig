@@ -409,6 +409,7 @@ pub inline fn execFieldGetLeafFast(active_mod: *const bc.VerifiedModule, base_mo
             const child: ?*gc_mod.GcObject = if (fidx < obj.edges.len) obj.edges.ptr[fidx] else null;
             writeRefOrNull(vals, tags, ins.dst, tag, child);
         } else {
+            if (reg_file_mod.isWideVecTag(tag)) return false;
             writeDyn(vals, tags, ins.dst, tag, sp[1 + 2 * fidx + 1]);
         }
         return true;
@@ -423,6 +424,7 @@ pub inline fn execFieldGetLeafFast(active_mod: *const bc.VerifiedModule, base_mo
         const child: ?*gc_mod.GcObject = if (fidx < obj.edges.len) obj.edges[fidx] else null;
         writeRefOrNull(vals, tags, ins.dst, tag, child);
     } else {
+        if (reg_file_mod.isWideVecTag(tag)) return false;
         writeDyn(vals, tags, ins.dst, tag, obj.scalars[1 + 2 * fidx + 1]);
     }
     return true;
@@ -528,6 +530,7 @@ pub inline fn execArrayGetIcLeaf(array_ics: [*]const u8, ic_idx: u32, vals: [*]u
             if (tag.isManagedRef()) {
                 writeRefKeepTag(vals, tags, dst, tag, arr.edges.ptr[idx]);
             } else {
+                if (reg_file_mod.isWideVecTag(tag)) return false;
                 writeDyn(vals, tags, dst, tag, sp[2 * idx + 1]);
             }
             return true;
@@ -589,6 +592,7 @@ pub inline fn execArraySetIcLeaf(gc: *gc_mod.GenGc, array_ics: [*]const u8, ic_i
                 if (!canWriteEdgeLeaf(gc, arr, idx, null)) return false;
                 arr.edges.ptr[idx] = null;
             }
+            if (reg_file_mod.isWideVecTag(vt) and reg_file_mod.isInlineVregRaw(vals[val_reg])) return false;
             sp[2 * idx] = @intFromEnum(vt);
             sp[2 * idx + 1] = vals[val_reg];
             return true;
@@ -1269,6 +1273,7 @@ pub inline fn execArrayPushLeaf(gc: *gc_mod.GenGc, vals: [*]u64, tags: [*]ValTag
                     if (!canWriteEdgeLeaf(gc, arr, len, null)) return false;
                     arr.edges.ptr[len] = null;
                 }
+                if (reg_file_mod.isWideVecTag(vt) and reg_file_mod.isInlineVregRaw(raw)) return false;
                 arr.scalars.ptr[2 * len] = @intFromEnum(vt);
                 arr.scalars.ptr[2 * len + 1] = raw;
             }
@@ -1556,6 +1561,7 @@ pub fn execArrayGetFull(self: *VmInstance, array_ics_opt: ?[*]u8, ic_idx: u32, v
     if (tag.isManagedRef()) {
         writeRefKeepTag(vals, tags, dst, tag, arr.edges[idx]);
     } else {
+        if (reg_file_mod.isWideVecTag(tag)) return false;
         writeDyn(vals, tags, dst, tag, arr.scalars[2 * idx + 1]);
     }
     return true;
@@ -2235,6 +2241,7 @@ pub fn execMapGetFast(gc: *const gc_mod.GenGc, vals: [*]u64, tags: [*]ValTag, in
     if (rtv.tag.isManagedRef()) {
         writeRefKeepTag(vals, tags, ins.dst, rtv.tag, rtv.obj_ptr);
     } else {
+        if (reg_file_mod.isWideVecTag(rtv.tag)) return false;
         writeDyn(vals, tags, ins.dst, rtv.tag, rtv.payload);
     }
     return true;
@@ -3150,6 +3157,7 @@ pub fn execArrayPopFast(self: *VmInstance, vals: [*]u64, tags: [*]ValTag, cur_pu
         if (cur_pure or !cur_mask.isSet(ins.dst)) return false;
         writeRefKeepTag(vals, tags, ins.dst, tag, arr.edges[last]);
     } else {
+        if (reg_file_mod.isWideVecTag(tag)) return false;
         writeDyn(vals, tags, ins.dst, tag, arr.scalars[2 * last + 1]);
     }
     arr.scalars[2 * last] = 0;
@@ -3268,22 +3276,35 @@ pub fn execMathBinaryFast(vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) bo
     }
 }
 
-/// Zero-frame `OP_FASTCALL_BUILTIN` executor operating directly on caller `vals[]`/`tags[]`/`vregs[]`.
-pub fn execFastCallBuiltin(
+inline fn isNumericFastCallTag(t: ValTag) bool {
+    return switch (t) {
+        .i32, .u32, .i64, .u64, .f32, .f64 => true,
+        else => false,
+    };
+}
+
+/// Shared zero-frame builtin executor used by `OP_FASTCALL_BUILTIN` and `execCallHostSlow`.
+pub fn execFastCallBuiltinById(
     self: *VmInstance,
-    fs: *dispatch_fast.LoopFrameState,
+    vreg_base: usize,
+    vreg_map: []const u16,
+    reg_count: usize,
+    mask: *const RefBitSet,
+    is_pure: bool,
     vals: [*]u64,
     tags: [*]ValTag,
-    ins: Inst8,
+    fc: regtypes.FastCallId,
+    dst_u: u16,
+    a_u: u16,
+    argc: u16,
 ) bool {
     @setFloatMode(.strict);
     @setRuntimeSafety(false);
-    if (self.host_fn_hook != null) return false;
-    const fc: regtypes.FastCallId = std.enums.fromInt(regtypes.FastCallId, @as(u8, @truncate(@as(u32, @bitCast(ins.imm32))))) orelse return false;
-    const a: usize = ins.a;
-    const dst: usize = ins.dst;
+    const a: usize = a_u;
+    const dst: usize = dst_u;
     switch (fc) {
         .math_sin, .math_cos, .math_sqrt, .math_abs, .math_floor, .math_ceil => {
+            if (argc < 1 or !isNumericFastCallTag(tags[a])) return false;
             const x = rF64(vals, tags, a);
             const r: f64 = switch (fc) {
                 .math_sin => numeric_ops.detSinF64(x),
@@ -3298,25 +3319,29 @@ pub fn execFastCallBuiltin(
             return true;
         },
         .math_fround => {
+            if (argc < 1 or !isNumericFastCallTag(tags[a])) return false;
             const f: f32 = @floatCast(rF64(vals, tags, a));
             writeDyn(vals, tags, dst, .f32, numeric_ops.canonF32(f));
             return true;
         },
         .math_clz32 => {
+            if (argc < 1 or !isNumericFastCallTag(tags[a])) return false;
             writeDyn(vals, tags, dst, .i32, @as(u32, @clz(rU32(vals, a))));
             return true;
         },
         .math_imul => {
+            if (argc < 2 or !isNumericFastCallTag(tags[a]) or !isNumericFastCallTag(tags[a + 1])) return false;
             writeDyn(vals, tags, dst, .i32, @as(u32, @bitCast(rI32(vals, a) *% rI32(vals, a + 1))));
             return true;
         },
         .math_min, .math_max => {
+            if (argc < 2 or !isNumericFastCallTag(tags[a]) or !isNumericFastCallTag(tags[a + 1])) return false;
             const mop: bc.MathBinaryOp = if (fc == .math_min) .min else .max;
             return execMathBinaryFast(vals, tags, .{
                 .op = @intFromEnum(Op.math_binary),
-                .dst = ins.dst,
-                .a = ins.a,
-                .b = ins.a + 1,
+                .dst = dst_u,
+                .a = a_u,
+                .b = a_u + 1,
                 .imm32 = @intCast(@intFromEnum(mop)),
             });
         },
@@ -3368,9 +3393,9 @@ pub fn execFastCallBuiltin(
     if (!vec_math.isWideVecOp(base_op, kind)) {
         return execVec2fOpFast(vals, tags, .{
             .op = @intFromEnum(Op.vec_op),
-            .dst = ins.dst,
-            .a = ins.a,
-            .b = ins.b,
+            .dst = dst_u,
+            .a = a_u,
+            .b = argc,
             .imm32 = @bitCast(op_code),
             .extra = 0,
         });
@@ -3378,34 +3403,49 @@ pub fn execFastCallBuiltin(
     if (dispatch_scratch_vec.evalWideVecOpDirect(
         &self.reg_file,
         &self.rt.vec_store,
-        fs.cur_vreg_base,
-        fs.cur_func.predecoded.vreg_map,
+        vreg_base,
+        vreg_map,
         vals,
         tags,
         op_code,
-        ins.dst,
-        ins.a,
-        ins.b,
+        dst_u,
+        a_u,
+        argc,
     )) return true;
 
     // Escape fallback when destination register has no predecoded `vreg_map` slot.
     var arg_buf: [8]rt_mod.TsfgVal = undefined;
-    const argc: usize = @min(ins.b, 8);
+    const n_args: usize = @min(argc, 8);
     const rf = reg_file_mod.RegFrame{
         .scalars = vals,
         .tags = tags,
-        .len = fs.cur_reg_count,
-        .may_hold_ref = fs.cur_mask,
-        .is_pure_scalar = fs.cur_pure,
+        .len = reg_count,
+        .may_hold_ref = mask,
+        .is_pure_scalar = is_pure,
         .vreg_file = &self.reg_file,
-        .vreg_base = fs.cur_vreg_base,
-        .vreg_map = fs.cur_func.predecoded.vreg_map,
+        .vreg_base = vreg_base,
+        .vreg_map = vreg_map,
         .vec_store = &self.rt.vec_store,
     };
-    for (0..argc) |k| arg_buf[k] = rf.toTsfgVal(ins.a + @as(u16, @intCast(k)));
-    const res = vec_math.evalVecOp(&self.rt.vec_store, op_code, arg_buf[0..argc]) catch return false;
-    rf.fromTsfgVal(ins.dst, res);
+    for (0..n_args) |k| arg_buf[k] = rf.toTsfgVal(a_u + @as(u16, @intCast(k)));
+    const res = vec_math.evalVecOp(&self.rt.vec_store, op_code, arg_buf[0..n_args]) catch return false;
+    rf.fromTsfgVal(dst_u, res);
     return true;
+}
+
+/// Zero-frame `OP_FASTCALL_BUILTIN` executor operating directly on caller `vals[]`/`tags[]`/`vregs[]`.
+pub fn execFastCallBuiltin(
+    self: *VmInstance,
+    fs: *dispatch_fast.LoopFrameState,
+    vals: [*]u64,
+    tags: [*]ValTag,
+    ins: Inst8,
+) bool {
+    @setFloatMode(.strict);
+    @setRuntimeSafety(false);
+    if (self.host_fn_hook != null) return false;
+    const fc: regtypes.FastCallId = std.enums.fromInt(regtypes.FastCallId, @as(u8, @truncate(@as(u32, @bitCast(ins.imm32))))) orelse return false;
+    return execFastCallBuiltinById(self, fs.cur_vreg_base, fs.cur_func.predecoded.vreg_map, fs.cur_reg_count, fs.cur_mask, fs.cur_pure, vals, tags, fc, ins.dst, ins.a, ins.b);
 }
 
 pub fn execEnvGetFast(vals: [*]u64, tags: [*]ValTag, cur_pure: bool, cur_mask: *const RefBitSet, ins: PredecodedInst) bool {
@@ -3432,6 +3472,7 @@ pub fn execEnvGetFast(vals: [*]u64, tags: [*]ValTag, cur_pure: bool, cur_mask: *
         if (cur_pure or !cur_mask.isSet(ins.dst)) return false;
         writeRefKeepTag(vals, tags, ins.dst, tag, cur.edges[1 + slot]);
     } else {
+        if (reg_file_mod.isWideVecTag(tag)) return false;
         writeDyn(vals, tags, ins.dst, tag, cur.scalars[2 * slot + 1]);
     }
     return true;
@@ -3955,6 +3996,10 @@ pub noinline fn execCallHostInLoopCold(
             .len = fstate.cur_reg_count,
             .may_hold_ref = fstate.cur_mask,
             .is_pure_scalar = fstate.cur_pure,
+            .vreg_file = &self.reg_file,
+            .vreg_base = fstate.cur_vreg_base,
+            .vreg_map = fstate.cur_func.predecoded.vreg_map,
+            .vec_store = &self.rt.vec_store,
         },
         .frame_idx = fstate.cur_frame_idx,
         .eff_mask = &dummy_mask,

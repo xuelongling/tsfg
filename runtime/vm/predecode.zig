@@ -627,7 +627,7 @@ pub fn buildPredecodedFunctionFull(
     param_count: u16,
     type_table: []const bc.TypeEntry,
 ) bc.VerifyError!PredecodedFunction {
-    return buildPredecodedFunctionWithCompact(allocator, unfused_decoded, cold_spans, handlers, is_target, ref_reg_mask, param_count, type_table, &.{}, &.{}, &.{});
+    return buildPredecodedFunctionWithCompact(allocator, unfused_decoded, cold_spans, handlers, is_target, ref_reg_mask, param_count, type_table, &.{}, &.{}, &.{}, &.{});
 }
 
 fn inferLocalArrayKinds(unfused: []const bc.DecodedOp, param_count: u16) [bc.MAX_REGS]u8 {
@@ -685,6 +685,7 @@ pub fn buildPredecodedFunctionWithCompact(
     compact_descs: []const VmCompactClassDesc,
     compact_idx_by_tid: []const u32,
     fn_site_tids: []const u16,
+    const_pool_str: []const []const u16,
 ) bc.VerifyError!PredecodedFunction {
     const n = unfused_decoded.len;
     const unfused_buf = allocator.alignedAlloc(PredecodedInst, .@"16", n) catch return error.OutOfMemory;
@@ -733,7 +734,7 @@ pub fn buildPredecodedFunctionWithCompact(
     var reg_types = try regtypes.analyzeStaticRegTypesWithParams(allocator, unfused_decoded, handlers, &ref_info.mask, param_count);
     errdefer if (reg_types.entry_tags.len > 0) allocator.free(reg_types.entry_tags);
 
-    const vreg_info = try analyzeVregSlots(allocator, unfused_decoded, param_count, reg_types.entry_tags.len);
+    const vreg_info = try analyzeVregSlots(allocator, unfused_decoded, param_count, reg_types.entry_tags.len, const_pool_str);
     errdefer if (vreg_info.vreg_map.len > 0) allocator.free(vreg_info.vreg_map);
 
     try regtypes.specializeFusedStream(
@@ -1189,7 +1190,8 @@ pub fn buildPredecodedFunctionWithCompact(
                 },
                 @intFromEnum(bc.Op.vec_field_get) => {
                     const kind_u: u32 = @bitCast(ins.imm32);
-                    if (kind_u >= vec_math.VEC_KIND_VEC3F and kind_u <= vec_math.VEC_KIND_QUATF and ins.b <= 3 and
+                    const max_lane: u16 = if (kind_u == vec_math.VEC_KIND_VEC3F) 2 else 3;
+                    if (kind_u >= vec_math.VEC_KIND_VEC3F and kind_u <= vec_math.VEC_KIND_QUATF and ins.b <= max_lane and
                         ins.a < vreg_info.vreg_map.len and vreg_info.vreg_map[ins.a] < 255)
                     {
                         const av8: u32 = vreg_info.vreg_map[ins.a];
@@ -3442,6 +3444,7 @@ pub fn analyzeVregSlots(
     unfused: []const bc.DecodedOp,
     param_count: u16,
     reg_count: usize,
+    const_pool_str: []const []const u16,
 ) bc.VerifyError!VregAllocInfo {
     if (reg_count == 0) return .{};
     var has_any_wide = false;
@@ -3459,6 +3462,16 @@ pub fn analyzeVregSlots(
             if (@as(u32, @bitCast(ins.imm32)) >= vec_math.VEC_KIND_VEC3F) {
                 has_any_wide = true;
                 break;
+            }
+        } else if (op_e == .call_host and ins.imm32 >= 0) {
+            const sidx: usize = @intCast(ins.imm32);
+            if (sidx < const_pool_str.len) {
+                if (matchFastCallBuiltin(const_pool_str[sidx], ins.b)) |fc_id| {
+                    if (isWideVecFastCall(fc_id)) {
+                        has_any_wide = true;
+                        break;
+                    }
+                }
             }
         }
     }
@@ -3492,6 +3505,13 @@ pub fn analyzeVregSlots(
                 const km = kindMaskFromVecKind(@truncate(kind_u));
                 if (km != 0 and ins.a < reg_count) read_hint[ins.a] |= km;
                 if (kind_u == vec_math.VEC_KIND_MAT4F and ins.dst < reg_count) kmask[ins.dst] |= VK_VEC4;
+            }
+        } else if (op_e == .call_host and ins.imm32 >= 0) {
+            const sidx: usize = @intCast(ins.imm32);
+            if (sidx < const_pool_str.len) {
+                if (matchFastCallBuiltin(const_pool_str[sidx], ins.b)) |fc_id| {
+                    markFastCallVregHints(fc_id, ins, kmask, read_hint);
+                }
             }
         }
     }
@@ -3552,7 +3572,90 @@ pub fn analyzeVregSlots(
     };
 }
 
-fn matchFastCallBuiltin(name_u16: []const u16, argc: u16) ?regtypes.FastCallId {
+fn isWideVecFastCall(fc: regtypes.FastCallId) bool {
+    return switch (fc) {
+        .vec3f, .vec4f, .quatf_identity, .quatf_from_axis_angle, .mat4f_identity, .mat4f_trs,
+        .vec_add, .vec_sub, .vec_mul, .vec_scale, .vec_dot, .vec_length_sq, .vec_length,
+        .vec_normalize, .vec_lerp, .vec_clamp, .quat_mul, .quat_rotate_vec3,
+        .mat4_mul, .mat4_transform_vec4 => true,
+        else => false,
+    };
+}
+
+fn markFastCallVregHints(fc: regtypes.FastCallId, ins: bc.DecodedOp, kmask: []u8, read_hint: []u8) void {
+    const dst = ins.dst;
+    const all_vec: u8 = VK_VEC3 | VK_VEC4;
+    switch (fc) {
+        .vec3f => if (dst < kmask.len) { kmask[dst] |= VK_VEC3; },
+        .vec4f => if (dst < kmask.len) { kmask[dst] |= VK_VEC4; },
+        .quatf_identity => if (dst < kmask.len) { kmask[dst] |= VK_QUAT; },
+        .quatf_from_axis_angle => {
+            if (dst < kmask.len) kmask[dst] |= VK_QUAT;
+            if (ins.b >= 1 and ins.a < read_hint.len) read_hint[ins.a] |= VK_VEC3;
+        },
+        .mat4f_identity => if (dst < kmask.len) { kmask[dst] |= VK_MAT4; },
+        .mat4f_trs => {
+            if (dst < kmask.len) kmask[dst] |= VK_MAT4;
+            if (ins.b >= 3 and ins.a + 2 < read_hint.len) {
+                read_hint[ins.a] |= VK_VEC3;
+                read_hint[ins.a + 1] |= VK_QUAT;
+                read_hint[ins.a + 2] |= VK_VEC3;
+            }
+        },
+        .vec_add, .vec_sub, .vec_mul, .vec_lerp, .vec_clamp => {
+            if (dst < kmask.len) kmask[dst] |= all_vec;
+            if (ins.b >= 2 and ins.a + 1 < read_hint.len) {
+                read_hint[ins.a] |= all_vec;
+                read_hint[ins.a + 1] |= all_vec;
+            }
+            if (fc == .vec_clamp and ins.b >= 3 and ins.a + 2 < read_hint.len) read_hint[ins.a + 2] |= all_vec;
+        },
+        .vec_scale, .vec_normalize => {
+            if (dst < kmask.len) kmask[dst] |= all_vec;
+            if (ins.b >= 1 and ins.a < read_hint.len) read_hint[ins.a] |= all_vec;
+        },
+        .vec_dot => {
+            if (ins.b >= 2 and ins.a + 1 < read_hint.len) {
+                read_hint[ins.a] |= all_vec;
+                read_hint[ins.a + 1] |= all_vec;
+            }
+        },
+        .vec_length_sq, .vec_length => {
+            if (ins.b >= 1 and ins.a < read_hint.len) read_hint[ins.a] |= all_vec;
+        },
+        .quat_mul => {
+            if (dst < kmask.len) kmask[dst] |= VK_QUAT;
+            if (ins.b >= 2 and ins.a + 1 < read_hint.len) {
+                read_hint[ins.a] |= VK_QUAT;
+                read_hint[ins.a + 1] |= VK_QUAT;
+            }
+        },
+        .quat_rotate_vec3 => {
+            if (dst < kmask.len) kmask[dst] |= VK_VEC3;
+            if (ins.b >= 2 and ins.a + 1 < read_hint.len) {
+                read_hint[ins.a] |= VK_QUAT;
+                read_hint[ins.a + 1] |= VK_VEC3;
+            }
+        },
+        .mat4_mul => {
+            if (dst < kmask.len) kmask[dst] |= VK_MAT4;
+            if (ins.b >= 2 and ins.a + 1 < read_hint.len) {
+                read_hint[ins.a] |= VK_MAT4;
+                read_hint[ins.a + 1] |= VK_MAT4;
+            }
+        },
+        .mat4_transform_vec4 => {
+            if (dst < kmask.len) kmask[dst] |= VK_VEC4;
+            if (ins.b >= 2 and ins.a + 1 < read_hint.len) {
+                read_hint[ins.a] |= VK_MAT4;
+                read_hint[ins.a + 1] |= VK_VEC4;
+            }
+        },
+        else => {},
+    }
+}
+
+pub fn matchFastCallBuiltin(name_u16: []const u16, argc: u16) ?regtypes.FastCallId {
     const Match = struct { ascii: []const u8, id: regtypes.FastCallId, min_args: u16, max_args: u16 };
     const table = [_]Match{
         .{ .ascii = "Math.sin", .id = .math_sin, .min_args = 1, .max_args = 1 },

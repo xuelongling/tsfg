@@ -753,20 +753,20 @@ pub const VmRegFile = struct {
             .vec3f => blk: {
                 if (abs >= self.vregs.len) return error.InvalidHandle;
                 const s = self.vregs[abs];
-                break :blk store.storeVec3(.{ .x = s[0], .y = s[1], .z = s[2], ._pad = 0.0 });
+                break :blk store.storeVec4Pinned(.{ .x = s[0], .y = s[1], .z = s[2], .w = 0.0 });
             },
             .vec4f => blk: {
                 if (abs >= self.vregs.len) return error.InvalidHandle;
-                break :blk store.storeVec4(vregToVec4(self.vregs[abs]));
+                break :blk store.storeVec4Pinned(vregToVec4(self.vregs[abs]));
             },
             .quatf => blk: {
                 if (abs >= self.vregs.len) return error.InvalidHandle;
                 const s = self.vregs[abs];
-                break :blk store.storeQuat(.{ .x = s[0], .y = s[1], .z = s[2], .w = s[3] });
+                break :blk store.storeVec4Pinned(.{ .x = s[0], .y = s[1], .z = s[2], .w = s[3] });
             },
             .mat4f => blk: {
                 if (abs + 4 > self.vregs.len) return error.InvalidHandle;
-                break :blk store.storeMat4(.{
+                break :blk store.storeMat4Pinned(.{
                     .c0 = vregToVec4(self.vregs[abs + 0]),
                     .c1 = vregToVec4(self.vregs[abs + 1]),
                     .c2 = vregToVec4(self.vregs[abs + 2]),

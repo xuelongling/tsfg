@@ -1021,6 +1021,7 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
             compact_tbl.descs,
             compact_tbl.idx_by_tid,
             site_tids,
+            str_pool,
         );
         errdefer predecoded_fn.deinit(allocator);
         mod_predecode_stats.addFunctionStats(predecoded_fn.stats);

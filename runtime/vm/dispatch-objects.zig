@@ -242,7 +242,7 @@ pub fn execObjectOp(
                     frame.writeNull(ins.dst);
                 }
             } else {
-                frame.writeScalar(ins.dst, tag, payload);
+                frame.fromTypedVal(ins.dst, .{ .tag = tag, .payload = payload, .obj_ptr = null });
             }
         },
         .field_set => {
