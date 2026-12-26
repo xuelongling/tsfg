@@ -40,7 +40,7 @@ pub const NetFieldKind = enum(u8) {
     float64 = 4,
 };
 
-/// Network serialization field descriptor matching `compiler/core-ir` Wave 0 `FieldMetaRec`
+/// Network serialization field descriptor matching Core IR Wave 0 `FieldMetaRec`
 /// (`netSync`, `hasNetBits`, `netBits`, `hasNetQuantize`, `quantMin`, `quantMax`, `quantStep`).
 pub const NetFieldSpec = struct {
     name: []const u8 = "",

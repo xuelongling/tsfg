@@ -418,14 +418,34 @@ struct ValueTypesRewriter {
   }
 
   std::unique_ptr<HirExpr> coerceToUnionIfNeeded(std::unique_ptr<HirExpr> expr,
+                                                 llvm::StringRef origExprType,
                                                  llvm::StringRef targetOrigType,
                                                  const HirSpan &sp) {
     if (!expr) return expr;
     const auto *u = findUnionByTypeStr(targetOrigType, info);
     if (!u) return expr;
-    auto vit = u->variantByTypeId.find(stripNullish(expr->type));
-    if (vit == u->variantByTypeId.end()) return expr;
-    const auto &vm = u->variants[vit->second];
+    if (expr->kind == "object_lit" && !expr->props.empty() && expr->props[0].key == "__tag") {
+      return expr;
+    }
+    const TaggedUnionVariantMeta *vmPtr = nullptr;
+    auto vit = u->variantByTypeId.find(stripNullish(origExprType));
+    if (vit != u->variantByTypeId.end()) {
+      vmPtr = &u->variants[vit->second];
+    } else if (expr->kind == "object_lit") {
+      for (const auto &p : expr->props) {
+        if (p.key != u->discriminantField || !p.value) continue;
+        if (p.value->kind == "str_lit") {
+          auto nit = u->variantByName.find(p.value->strVal);
+          if (nit != u->variantByName.end()) vmPtr = &u->variants[nit->second];
+        } else if (p.value->kind == "int_lit") {
+          auto tit = u->variantByTag.find(static_cast<int32_t>(parseInt64Val(p.value->intVal)));
+          if (tit != u->variantByTag.end()) vmPtr = &u->variants[tit->second];
+        }
+        break;
+      }
+    }
+    if (!vmPtr) return expr;
+    const auto &vm = *vmPtr;
     if (expr->kind == "object_lit") {
       auto tu = std::make_unique<HirExpr>();
       tu->kind = "object_lit"; tu->type = u->synthTypeId; tu->span = sp;
@@ -710,8 +730,10 @@ struct ValueTypesRewriter {
       if (const HirFunction *callee = prog.findFunction(e->target)) {
         for (size_t i = 0; i < e->args.size() && i < callee->params.size(); ++i) {
           std::string pt = callee->params[i].type;
+          std::string origArgTy = e->args[i] ? e->args[i]->type : "";
           rewriteExpr(e->args[i], pt);
-          e->args[i] = coerceToUnionIfNeeded(std::move(e->args[i]), pt, e->args[i] ? e->args[i]->span : sp);
+          e->args[i] = coerceToUnionIfNeeded(std::move(e->args[i]), origArgTy, pt,
+                                               e->args[i] ? e->args[i]->span : sp);
         }
         e->type = rewriteTypeStrForLower(e->type, info);
         return;
@@ -739,16 +761,25 @@ struct ValueTypesRewriter {
 
     if (e->kind == "assign" && e->left && e->right) {
       std::string lt = e->left->type;
+      std::string origRt = e->right->type;
       rewriteExpr(e->left);
       rewriteExpr(e->right, lt);
-      e->right = coerceToUnionIfNeeded(std::move(e->right), lt, sp);
+      e->right = coerceToUnionIfNeeded(std::move(e->right), origRt, lt, sp);
     } else {
       rewriteExpr(e->left);
       rewriteExpr(e->right);
     }
     rewriteExpr(e->cond);
-    rewriteExpr(e->thenExpr, expectedOrigType);
-    rewriteExpr(e->elseExpr, expectedOrigType);
+    {
+      std::string origThenTy = e->thenExpr ? e->thenExpr->type : "";
+      std::string origElseTy = e->elseExpr ? e->elseExpr->type : "";
+      rewriteExpr(e->thenExpr, expectedOrigType);
+      rewriteExpr(e->elseExpr, expectedOrigType);
+      if (!expectedOrigType.empty()) {
+        e->thenExpr = coerceToUnionIfNeeded(std::move(e->thenExpr), origThenTy, expectedOrigType, sp);
+        e->elseExpr = coerceToUnionIfNeeded(std::move(e->elseExpr), origElseTy, expectedOrigType, sp);
+      }
+    }
     rewriteExpr(e->receiver);
     for (auto &a : e->args) rewriteExpr(a);
     for (auto &p : e->props) rewriteExpr(p.value);
@@ -767,8 +798,9 @@ struct ValueTypesRewriter {
         std::string origTy = s.type;
         if (!s.name.empty() && !origTy.empty()) varOrigTypes[s.name] = origTy;
         if (s.expr) {
+          std::string origInitTy = s.expr->type;
           rewriteExpr(s.expr, origTy);
-          s.expr = coerceToUnionIfNeeded(std::move(s.expr), origTy, s.span);
+          s.expr = coerceToUnionIfNeeded(std::move(s.expr), origInitTy, origTy, s.span);
         } else {
           std::string elem; uint32_t n = 0;
           if (parseFixedArrayType(stripNullish(origTy), elem, n)) {
@@ -780,8 +812,9 @@ struct ValueTypesRewriter {
       }
       if (s.kind == "return") {
         if (s.expr) {
+          std::string origRetExprTy = s.expr->type;
           rewriteExpr(s.expr, fnOrigRetType);
-          s.expr = coerceToUnionIfNeeded(std::move(s.expr), fnOrigRetType, s.span);
+          s.expr = coerceToUnionIfNeeded(std::move(s.expr), origRetExprTy, fnOrigRetType, s.span);
         }
         continue;
       }
@@ -963,8 +996,9 @@ bool lowerValueTypesInProgram(HirProgram &prog,
   }
   for (auto &g : prog.globals) {
     std::string origGt = g.type;
+    std::string origInitTy = g.initExpr ? g.initExpr->type : "";
     rw.rewriteExpr(g.initExpr, origGt);
-    g.initExpr = rw.coerceToUnionIfNeeded(std::move(g.initExpr), origGt, g.span);
+    g.initExpr = rw.coerceToUnionIfNeeded(std::move(g.initExpr), origInitTy, origGt, g.span);
     g.type = rewriteTypeStrForLower(g.type, info);
   }
   for (auto &fn : prog.functions) {

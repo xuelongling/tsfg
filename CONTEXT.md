@@ -118,6 +118,20 @@ _Avoid_: Repository exists, binary package installed, all candidate upstreams ad
 按文件关联外部来源、上游基线身份、许可证、本地修改及对应验证依据的来源审计记录。
 _Avoid_: Repository license alone, detached patch queue, generated artifact inventory alone
 
+## P0–P1 Coroutines, ECS v3, Rollback & Compartments
+
+**Stackless Coroutine (`function*` / `Coroutine<Y, R, N>`)**:
+帧驱动无栈协程（Form A 托管帧与 Form B `@coroutine @component` 零 GC 值平面协程），由 Core IR 统一降级为零新操作码的扁平状态机，无后台事件循环或隐式线程。
+_Avoid_: OS thread coroutine, JS async/await event loop, implicit heap generator
+
+**Paged CoW Snapshot (`SnapshotRing`)**:
+按 4,096 实体/页目录与列块纪元写时复制的 64 帧确定性回滚环；`super_slabs` 写前分离为独立 16B 对齐缓冲，`world.stateHash()` 提供规范化 64 位状态摘要。
+_Avoid_: Full-world memcpy snapshot, mutable global rollback assumption
+
+**UGC Compartment (`TsfgCompartment`)**:
+绑定独立 `R06Runtime`/`GenGc`、燃料与调用深度配额、`allowed_host_fns` 及加载期/运行期 ECS 读写白名单（`r05-verify-cap-denied`）的多租户隔离单元，熔断时遵循 ADR-0017 跳过用户 `catch`/`finally` 并支持 O(1) 销毁与快照回滚。
+_Avoid_: Shared nursery mod heap, catchable sandbox abort
+
 **Development Ready**:
 Windows 本机工程基础已通过 R00 验收、可以开展语言和运行时功能开发的状态；不表示最低平台认证或发布完成。
 _Avoid_: Stable, all-platform certified

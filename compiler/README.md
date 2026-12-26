@@ -38,7 +38,8 @@ TSFGHIR2 紧凑二进制 HIR（含 Function.Markers 混合层级标记，与 tsf
 | `ecs-query-compiler.mjs` / `gpu-kernel-compiler.mjs` | ECS Query v2（含 `With`/`Without`/`Changed` 过滤器、冲突图与 `CommandBuffer` 元数据）及 GPU Compute v2 内核编译支持 |
 | `stdlib/tsfg-prelude.d.ts` / `stdlib/tsfg-prelude.mjs` | 用户侧 tsfg 标准前奏声明（涵盖定宽标量、`Span`、`withScratch`/`ScratchSpan`、`Vec2f..Mat4f` 25 算子、`ByteReader`/`ByteWriter`、ECS v2 过滤器/`CommandBuffer`、GPU Compute v2 与 `@interpreted({ reason?, allowInHotLoop? })`；与 `tsfg-frontend --tsfg-prelude-v1` 由 AST 双向一致性测试锁定同步） |
 | `core-ir/main.cpp` / `unified-pipeline.{h,cpp}` / `unified-hir.{h,cpp}` / `unified-verify.{h,cpp}` | `tsfg-core-ir` 薄调试 CLI、统一管线、JSON/二进制 HIR 入口与总校验 |
-| `core-ir/unified/binhir/` | `TSFGHIR2` 二进制 HIR 编解码格式头与零崩溃防篡改解码器：`binhir-format.h`、`binhir-decode.{h,cpp}`（64B SHA-256 校验头、4 字节对齐无重叠节区、UTF-8 与深度 512 防护） |
+| `core-ir/unified/` (P0–P1 协程、ECS v3、值平面与回滚校验) | `coro-{verify,liveness,lower,lower-cfg,lower-calls}.{h,cpp}`（帧驱动无栈协程 7 项静态诊断、跨 `yield` 活跃性分析/`CompactObj8` 自动回退、Form A/B 统一扁平状态机与零新操作码 `.tbc`/`.tmeta 1.4.0` + AOT `SwitchInst` 降级）、`ecs-v3-lower.{h,cpp}`（`Lookup`/`Pair`/`EventWriter`/`EventReader`/`Res`/`ResMut`/`@stage` + `r10-system-cycle`）、`value-types-{lower,layout}.{h,cpp}`（`FixedArray<T, N>` 构造预分配与 `fixed_blob` 布局、无填充 `@value` 标记联合）、`schema-codec-{lower,json}.{h,cpp}`（零分配 `JsonCodec.decode<T>` FSM、`BinaryCodec` 与 `*ArrayView`）、`rollback-verify.{h,cpp}`（`@rollback_safe` 传递性 `r10-rollback-global-mutation` 校验、`@net_*` 元数据与 `det-math`/`fx32`/`fx64`/`Pcg32`/`Xoroshiro128Plus` 降级） |
+| `core-ir/unified/binhir/` | `TSFGHIR2` 二进制 HIR 编解码格式头与零崩溃防篡改解码器：`binhir-format.h`、`binhir-decode.{h,cpp}`（64B SHA-256 校验头、节区 `1..27` 与可选稀疏节区 `28..32`、UTF-8 与深度 512 防护） |
 | `core-ir/c-abi/` | `libtsfg_core_ir` C-ABI 实现（公开头 `include/tsfg_core_ir.h`）：`core-ir-context.{h,cpp}`（复用 `MLIRContext` 与 LLVM 目标，支持 `TsfgAotProfile` 三档标志）、`core-ir-c-abi.cpp`（内存直出 `.tbc`/`.tmeta`/`.obj`/`.spv`）、`aot-entry-emit.{h,cpp}` 与 `aot-shim-emit.cpp`（原生 LLVM IR → MC ObjectFile AOT `main`/DLL/热补丁入口桩发射、`TsfgHostApi` 102 槽转发桩含槽 `101` `tsfg_rt_alloc_packed_array`、`tsfg_hot_bind_global_base` 偏移跳板与伴生 VM `.tbc` 段导出） |
 | `core-ir/unified/verify-scratch-vec.{h,cpp}` | E1/E2 共享操作码表、值平面 `Vec2f..Mat4f` LLVM DataLayout 布局映射，以及 `ScratchSpan` 定宽标量约束与非逃逸 HIR 校验 |
 | `core-ir/unified/ecs-v2-verify.{h,cpp}` | E5 ECS v2 HIR 校验：`@value`/`@component` 构造零分配放行、`With`/`Without`/`Changed` 组件校验（`r10-component-nonvalue`）与 `CommandBuffer` 防逃逸检查（`r10-cmdbuf-escape`） |
@@ -50,5 +51,5 @@ TSFGHIR2 紧凑二进制 HIR（含 Function.Markers 混合层级标记，与 tsf
 ## 模块边界与禁令
 
 - **单一语义中枢**：字节码与 AOT 均从 `core-ir/unified-*` 降级，禁止在驱动或下游旁路实现第二套语言语义或 JS 回退。
-- **跨层隔离**：编译器与运行时、工具链之间通过 `contracts/` 注册的版本化格式（`TSFGHIR2`、`TSFGR05B` v3、`.tmeta` 1.1.0、`.tsfgabi` 1.1.0、`.tpkg` 1.1.0、`.tpak` 1.0.0、`tsfg_core_ir.h`、`tsfg_rt_*` C-ABI）通信；`libtsfg_core_ir` 仅由开发工具链 `tooling/tsfgc/` 消费，严禁链接入 `runtime/` 产出的游戏发布运行时。
+- **跨层隔离**：编译器与运行时、工具链之间通过 `contracts/` 注册的版本化格式（`TSFGHIR2` v2.0、`TSFGR05B` v3、`.tmeta` 1.4.0、`.tsfgabi` 1.4.0、`.tpkg` 1.1.0、`.tpak` 1.0.0、`tsfg_core_ir.h`、`tsfg_rt_*` C-ABI）通信；`libtsfg_core_ir` 仅由开发工具链 `tooling/tsfgc/` 消费，严禁链接入 `runtime/` 产出的游戏发布运行时。
 - **前端分层地图**：同级 Go 前端包结构见 `../typescript/tsc/internal/tsfg/README.md`；已归档治理记录见 [`../docs/plans/archive/2026-12-codebase-governance/plan.md`](../docs/plans/archive/2026-12-codebase-governance/plan.md)。
