@@ -521,6 +521,7 @@ pub const Compartment = struct {
             self.setLastError(host_res.message());
             return error.CapabilityDenied;
         }
+        try self.verifyBytecodeEcsPolicy(mod_ptr);
 
         const inst = try vm.VmInstance.create(comp_rt, mod_ptr, &comp_rt.capabilities, .{
             .semantic_fuel = self.fuel_remaining,
@@ -536,6 +537,136 @@ pub const Compartment = struct {
         try self.modules.append(self.allocator, cm);
         self.heap_peak_bytes = @max(self.heap_peak_bytes, comp_rt.gc.stats.live_bytes);
         return cm;
+    }
+
+    pub fn loadModuleWithTmeta(self: *Compartment, bc_bytes: []const u8, tmeta_json: []const u8) !*CompartmentModule {
+        if (self.state == .unloaded) return error.CompartmentUnloaded;
+        if (self.state == .faulted or self.tripped) return error.CompartmentFaulted;
+        if (tmeta_json.len > 0) try self.verifyTmetaEcsPolicy(tmeta_json);
+        return self.loadModule(bc_bytes);
+    }
+
+    fn denyCap(self: *Compartment, comptime fmt: []const u8, args: anytype) CompartmentError {
+        self.denied_cap_count += 1;
+        var msg_buf: [256]u8 = undefined;
+        const msg = std.fmt.bufPrint(&msg_buf, CAP_DENIED_CODE ++ ": " ++ fmt, args) catch CAP_DENIED_CODE;
+        self.setLastError(msg);
+        return error.CapabilityDenied;
+    }
+
+    /// Static load-time guard checking every ECS instruction in a verified `.tbc` module against
+    /// the compartment's `ecs_read` / `ecs_write` allow-lists.
+    pub fn verifyBytecodeEcsPolicy(self: *Compartment, mod: *const bytecode.VerifiedModule) CompartmentError!void {
+        const allow_any_write = self.ecs_write.unique_len > 0;
+        const allow_any_ecs = self.ecs_read.unique_len > 0 or allow_any_write;
+        for (mod.functions) |f| {
+            for (f.unfused_ops) |ins| {
+                const op_e: bytecode.Op = @enumFromInt(ins.op);
+                if (op_e == .ecs_col_set) {
+                    if (!allow_any_write) return self.denyCap("bytecode op 'ecs_col_set' denied without ECS write permission", .{});
+                } else if (bytecode.isVcolOp(op_e)) {
+                    if (!allow_any_write) return self.denyCap("bytecode op '{s}' denied without ECS write permission", .{@tagName(op_e)});
+                } else if (op_e == .macro_soa_ecs) {
+                    const sub: bytecode.MacroSoaEcs = @enumFromInt(bytecode.unpackMacroSub(ins.imm32));
+                    switch (sub) {
+                        .soa_load2_add_i32, .soa_load2_madd_f32 => {
+                            if (!allow_any_ecs) return self.denyCap("bytecode op 'macro_soa_ecs.{s}' denied without ECS access permission", .{@tagName(sub)});
+                        },
+                        else => {
+                            if (!allow_any_write) return self.denyCap("bytecode op 'macro_soa_ecs.{s}' denied without ECS write permission", .{@tagName(sub)});
+                        },
+                    }
+                } else if (op_e == .ecs_col_get or op_e == .ecs_chunk_len) {
+                    if (!allow_any_ecs) return self.denyCap("bytecode op '{s}' denied without ECS access permission", .{@tagName(op_e)});
+                }
+            }
+        }
+    }
+
+    fn resolveEcsComponentId(self: *const Compartment, comp_name: []const u8, comp_id_val: ?std.json.Value) ?u32 {
+        if (comp_id_val) |val| {
+            switch (val) {
+                .integer => |n| {
+                    if (n >= 0 and n <= std.math.maxInt(u32)) return @intCast(n);
+                },
+                .string => |s| {
+                    if (std.fmt.parseInt(u32, s, 10)) |parsed| {
+                        return parsed;
+                    } else |_| {}
+                },
+                else => {},
+            }
+        }
+        if (comp_name.len > 0) {
+            for (self.parent_engine.dynamic_world.schemas.items) |schema| {
+                if (std.mem.eql(u8, schema.name, comp_name)) return schema.id;
+            }
+        }
+        return null;
+    }
+
+    /// Static load-time `.tmeta` guard validating every `ecsSystems[]` access entry
+    /// (`read`/`lookup_read` -> `ecs_read`, `write`/`lookup_write` -> `ecs_write`) and
+    /// `commandParam` (`CommandBuffer` mutations) against the compartment policy.
+    pub fn verifyTmetaEcsPolicy(self: *Compartment, tmeta_json: []const u8) CompartmentError!void {
+        if (self.state == .unloaded) return error.CompartmentUnloaded;
+        if (self.state == .faulted or self.tripped) return error.CompartmentFaulted;
+        if (tmeta_json.len == 0) return;
+
+        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, tmeta_json, .{}) catch {
+            return self.denyCap("invalid .tmeta JSON during ECS policy verification", .{});
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            return self.denyCap(".tmeta root must be a JSON object", .{});
+        }
+        const systems_val = parsed.value.object.get("ecsSystems") orelse return;
+        if (systems_val != .array) {
+            return self.denyCap(".tmeta 'ecsSystems' must be an array", .{});
+        }
+
+        for (systems_val.array.items) |sys_val| {
+            if (sys_val != .object) continue;
+            const sys_obj = sys_val.object;
+            const sys_name: []const u8 = if (sys_obj.get("name")) |nv| (if (nv == .string) nv.string else "<unnamed>") else "<unnamed>";
+
+            if (sys_obj.get("commandParam")) |cpv| {
+                if (cpv == .string and cpv.string.len > 0 and self.ecs_write.unique_len == 0) {
+                    return self.denyCap("system '{s}' uses CommandBuffer '{s}' without ECS write permission", .{ sys_name, cpv.string });
+                }
+            }
+
+            if (sys_obj.get("accesses")) |acc_arr_val| {
+                if (acc_arr_val != .array) {
+                    return self.denyCap("system '{s}' accesses must be an array", .{sys_name});
+                }
+                for (acc_arr_val.array.items) |acc_val| {
+                    if (acc_val != .object) continue;
+                    const acc_obj = acc_val.object;
+                    const acc_str: []const u8 = if (acc_obj.get("access")) |av| (if (av == .string) av.string else "") else "";
+                    const is_write: bool = if (std.mem.eql(u8, acc_str, "write") or std.mem.eql(u8, acc_str, "lookup_write"))
+                        true
+                    else if (std.mem.eql(u8, acc_str, "read") or std.mem.eql(u8, acc_str, "lookup_read"))
+                        false
+                    else
+                        continue;
+
+                    const comp_name: []const u8 = if (acc_obj.get("component")) |cv| (if (cv == .string) cv.string else "") else "";
+                    const cid = self.resolveEcsComponentId(comp_name, acc_obj.get("componentId")) orelse {
+                        return self.denyCap("system '{s}' references unresolved ECS component '{s}'", .{ sys_name, comp_name });
+                    };
+                    const ok = if (is_write) self.ecs_write.contains(cid) else self.ecs_read.contains(cid);
+                    if (!ok) {
+                        return self.denyCap("system '{s}' denied ECS {s} for component '{s}' (id={d})", .{
+                            sys_name,
+                            if (is_write) "write" else "read",
+                            comp_name,
+                            cid,
+                        });
+                    }
+                }
+            }
+        }
     }
 
     fn ownsModule(self: *const Compartment, cm: *const CompartmentModule) bool {

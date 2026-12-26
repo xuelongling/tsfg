@@ -166,6 +166,37 @@ pub export fn tsfg_compartment_load_module(
     return cm;
 }
 
+pub export fn tsfg_compartment_verify_tmeta(
+    comp_handle: ?*anyopaque,
+    tmeta_ptr: ?[*]const u8,
+    tmeta_len: usize,
+) callconv(.c) i32 {
+    const comp = unwrapComp(comp_handle) orelse return -1;
+    if (tmeta_len > 0 and tmeta_ptr == null) return -1;
+    const slice: []const u8 = if (tmeta_len > 0) tmeta_ptr.?[0..tmeta_len] else &.{};
+    comp.verifyTmetaEcsPolicy(slice) catch |err| return switch (err) {
+        error.CapabilityDenied => c_eng.TRAP_CAPABILITY_DENIED,
+        else => -1,
+    };
+    return 0;
+}
+
+pub export fn tsfg_compartment_load_module_with_tmeta(
+    comp_handle: ?*anyopaque,
+    bc_ptr: ?[*]const u8,
+    bc_len: usize,
+    tmeta_ptr: ?[*]const u8,
+    tmeta_len: usize,
+) callconv(.c) ?*anyopaque {
+    const comp = unwrapComp(comp_handle) orelse return null;
+    const ptr = bc_ptr orelse return null;
+    if (bc_len == 0) return null;
+    if (tmeta_len > 0 and tmeta_ptr == null) return null;
+    const tmeta_slice: []const u8 = if (tmeta_len > 0) tmeta_ptr.?[0..tmeta_len] else &.{};
+    const cm = comp.loadModuleWithTmeta(ptr[0..bc_len], tmeta_slice) catch return null;
+    return cm;
+}
+
 pub export fn tsfg_compartment_reset_frame(comp_handle: ?*anyopaque) callconv(.c) i32 {
     const comp = unwrapComp(comp_handle) orelse return -1;
     return if (comp.resetFrame()) 0 else -2;
