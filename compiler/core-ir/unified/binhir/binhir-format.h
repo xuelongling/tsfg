@@ -56,8 +56,13 @@ enum SectionId : uint32_t {
   SECT_OBJ_PROPS = 24,    // ObjPropRec[N] (12 B each)
   SECT_STMT_REFS = 25,    // uint32_t[N] (4 B each; StmtId lists)
   SECT_EXPR_REFS = 26,    // uint32_t[N] (4 B each; ExprId lists)
-  SECT_CODE_UNITS = 27,   // uint16_t[N] (2 B each; UTF-16 code units for str_lit)
-  SECT_MAX_ID = 27,
+  SECT_CODE_UNITS = 27,     // uint16_t[N] (2 B each; UTF-16 code units for str_lit)
+  SECT_ECS_SYSTEM_V3 = 28,  // EcsSystemV3Rec[N] (52 B each; sparse ECS v3 metadata)
+  SECT_FIELD_META = 29,     // FieldMetaRec[N] (40 B each; sparse @net_* field metadata)
+  SECT_FN_META = 30,        // FnMetaRec[N] (32 B each; sparse @test/@rollback/@coroutine metadata)
+  SECT_UNION_VARIANTS = 31, // UnionVariantRec[N] (24 B each; unboxed @value tagged union variants)
+  SECT_EXPR_TYPE_ARGS = 32, // ExprTypeArgsRec[N] (12 B each; sparse call typeArgs slices)
+  SECT_MAX_ID = 32,
 };
 
 // Diagnostic enum hints (lossless string IDs take precedence when non-empty).
@@ -100,6 +105,22 @@ inline constexpr uint32_t kCaptureFlagMutable = 1u << 0;
 inline constexpr uint32_t kFnFlagExported = 1u << 0;
 inline constexpr uint32_t kFnFlagIsAbi = 1u << 1;
 inline constexpr uint32_t kFnFlagNeedsEnv = 1u << 2;
+inline constexpr uint32_t kFnFlagGenerator = 1u << 3;
+
+inline constexpr uint32_t kEcsV3FlagRollbackSafe = 1u << 0;
+
+inline constexpr uint32_t kFieldMetaNetSync = 1u << 0;
+inline constexpr uint32_t kFieldMetaHasNetBits = 1u << 1;
+inline constexpr uint32_t kFieldMetaHasNetQuantize = 1u << 2;
+
+inline constexpr uint32_t kFnMetaIsTest = 1u << 0;
+inline constexpr uint32_t kFnMetaTestDualTier = 1u << 1;
+inline constexpr uint32_t kFnMetaHasMaxFuel = 1u << 2;
+inline constexpr uint32_t kFnMetaHasMaxAllocBytes = 1u << 3;
+inline constexpr uint32_t kFnMetaIsPropertyTest = 1u << 4;
+inline constexpr uint32_t kFnMetaRollbackSafe = 1u << 5;
+inline constexpr uint32_t kFnMetaIsCoroutine = 1u << 6;
+inline constexpr uint32_t kFnMetaIsValueCoroutine = 1u << 7;
 
 inline constexpr uint32_t kStmtFlagMutable = 1u << 0;
 inline constexpr uint32_t kStmtFlagCaptured = 1u << 1;
@@ -111,6 +132,7 @@ inline constexpr uint32_t kObjPropFlagSpread = 1u << 0;
 inline constexpr uint32_t kExprFlagBoolVal = 1u << 0;
 inline constexpr uint32_t kExprFlagPrefix = 1u << 1;
 inline constexpr uint32_t kExprFlagOptional = 1u << 2;
+inline constexpr uint32_t kExprFlagDelegate = 1u << 3;
 
 // All wire structs are little-endian with explicit fixed field widths and zero implicit padding.
 #pragma pack(push, 1)
@@ -422,6 +444,57 @@ struct ProgramRec {
   uint32_t reserved;
 };
 
+struct EcsSystemV3Rec {
+  uint32_t ecs_system_id;
+  uint32_t stage_str;
+  uint32_t before_first;
+  uint32_t before_count;
+  uint32_t after_first;
+  uint32_t after_count;
+  uint32_t on_add_str;
+  uint32_t on_remove_str;
+  uint32_t hierarchy_rel_str;
+  uint32_t pairs_first;
+  uint32_t pairs_count;
+  uint32_t flags;
+  uint32_t reserved;
+};
+
+struct FieldMetaRec {
+  uint32_t field_id;
+  uint32_t flags;
+  uint32_t net_bits;
+  uint32_t reserved;
+  double quant_min;
+  double quant_max;
+  double quant_step;
+};
+
+struct FnMetaRec {
+  uint32_t fn_id;
+  uint32_t flags;
+  uint64_t max_fuel;
+  uint64_t max_alloc_bytes;
+  uint32_t property_runs;
+  uint32_t reserved;
+};
+
+struct UnionVariantRec {
+  uint32_t type_id;
+  uint32_t discriminant_str;
+  uint16_t discriminant_bits;
+  uint16_t variant_index;
+  uint32_t variant_name_str;
+  int32_t tag_value;
+  uint32_t variant_type_str;
+};
+
+struct ExprTypeArgsRec {
+  uint32_t expr_id;
+  uint32_t type_args_first;
+  uint32_t type_args_count;
+};
+
 #pragma pack(pop)
 
 static_assert(sizeof(FileHeader) == 64, "FileHeader must be 64 bytes");
@@ -448,5 +521,10 @@ static_assert(sizeof(StmtRec) == 116, "StmtRec must be 116 bytes");
 static_assert(sizeof(ObjPropRec) == 12, "ObjPropRec must be 12 bytes");
 static_assert(sizeof(ExprRec) == 116, "ExprRec must be 116 bytes");
 static_assert(sizeof(ProgramRec) == 44, "ProgramRec must be 44 bytes");
+static_assert(sizeof(EcsSystemV3Rec) == 52, "EcsSystemV3Rec must be 52 bytes");
+static_assert(sizeof(FieldMetaRec) == 40, "FieldMetaRec must be 40 bytes");
+static_assert(sizeof(FnMetaRec) == 32, "FnMetaRec must be 32 bytes");
+static_assert(sizeof(UnionVariantRec) == 24, "UnionVariantRec must be 24 bytes");
+static_assert(sizeof(ExprTypeArgsRec) == 12, "ExprTypeArgsRec must be 12 bytes");
 
 } // namespace tsfg::unified::binhir

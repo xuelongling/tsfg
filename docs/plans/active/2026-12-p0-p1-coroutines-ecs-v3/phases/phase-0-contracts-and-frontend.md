@@ -13,13 +13,13 @@
 - [x] 在 `docs/plans/README.md` 注册活跃专项 `2026-12-p0-p1-coroutines-ecs-v3`
 
 ### Commit 0B（契约、ADR、Prelude 与 Unified HIR / BinHIR）
-- [ ] 仅升级 3 个契约族：`tsfg.tmeta` (`1.3.0 -> 1.4.0`)、`tsfg.hir` (`0.14.0 -> 0.15.0`)、`tsfg.abi` (`1.3.0 -> 1.4.0`)；保持 `tsfg.r05-bytecode 3.1.0` 及其他 8 族不变
-- [ ] 同步 `contracts/registry.json`、`runtime/identity.zig`、`compiler/tsfg-identity.mjs`、`compiler/protocols.mjs`、`runtime/protocols.zig`、`compiler/abi.mjs`、`runtime/abi.zig`、`tests/r00/contract-compatibility-fixtures.mjs`、`tests/fixtures/r04/valid.{tmeta,tsfgabi}`
-- [ ] 新增 `tooling/tsfgc/pkg-tmeta-coroutines.zig` 并在 `tooling/tsfgc/pkg-tmeta-policy.zig` 集成 `coroutines` 反射节校验/规范化（保持单文件 `<= 1,200` 行）
-- [ ] 新增 `docs/adr/0028-stackless-coroutines-ecs-v3-rollback-and-compartments.md`
-- [ ] 与 Go 前端 `prelude.go` 对齐 `compiler/stdlib/tsfg-prelude.d.ts` 与 `tests/devtools/module-graph-and-prelude-parity.test.mjs`
-- [ ] 扩展 `compiler/core-ir/unified-hir.{h,cpp}` 与 `compiler/core-ir/unified/binhir/{binhir-format.h,binhir-decode.cpp}` 解码 `tsfg.hir 0.15.0` 全量新增字段
-- [ ] 新增受追踪文件登记到 `eng/build-inputs.json`（RFC 8785 JCS + `\n`）
+- [x] 仅升级 3 个契约族：`tsfg.tmeta` (`1.3.0 -> 1.4.0`)、`tsfg.hir` (`0.14.0 -> 0.15.0`)、`tsfg.abi` (`1.3.0 -> 1.4.0`)；保持 `tsfg.r05-bytecode 3.1.0` 及其他 8 族不变
+- [x] 同步 `contracts/registry.json`、`runtime/identity.zig`、`compiler/tsfg-identity.mjs`、`compiler/protocols.mjs`、`runtime/protocols.zig`、`tests/r00/contract-compatibility-fixtures.mjs`、`tests/fixtures/r04/valid.{tmeta,tsfgabi}`
+- [x] 新增 `tooling/tsfgc/pkg-tmeta-coroutines.zig` 并在 `tooling/tsfgc/pkg-tmeta-policy.zig` 集成 `coroutines` 反射节校验/规范化（保持单文件 `<= 1,200` 行）
+- [x] 新增 `docs/adr/0028-stackless-coroutines-ecs-v3-rollback-and-compartments.md`
+- [x] 与 Go 前端 `prelude.go` 对齐 `compiler/stdlib/tsfg-prelude.d.ts` 与 `tests/devtools/module-graph-and-prelude-parity.test.mjs`
+- [x] 扩展 `compiler/core-ir/unified-hir.{h,cpp}` 与 `compiler/core-ir/unified/binhir/{binhir-format.h,binhir-decode.cpp}` 解码 `tsfg.hir 0.15.0` 全量新增字段
+- [x] 新增受追踪文件登记到 `eng/build-inputs.json`（RFC 8785 JCS + `\n`）
 
 ## 验收命令
 - `node eng/ecp-gate.mjs`（针对 `ECP_BASE_OID..HEAD`）

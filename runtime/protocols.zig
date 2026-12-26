@@ -72,10 +72,31 @@ pub const TmetaFunction = struct {
     staticSchemaHash: []const u8,
 };
 
+pub const TmetaCoroLiveSlot = struct {
+    name: []const u8,
+    slotOffset: u64,
+    type: []const u8,
+};
+
+pub const TmetaSuspendPoint = struct {
+    anchorKey: []const u8,
+    liveSlots: []const TmetaCoroLiveSlot,
+    stateId: u16,
+};
+
+pub const TmetaCoroutine = struct {
+    coroLayoutHash: []const u8,
+    isValueCoroutine: bool,
+    stateCount: u32,
+    stepFnId: []const u8,
+    suspendPoints: []const TmetaSuspendPoint,
+};
+
 pub const TmetaPayload = struct {
     abiHash: []const u8,
     components: []const []const u8,
     contractSetId: []const u8,
+    coroutines: ?[]const TmetaCoroutine = null,
     functions: []const TmetaFunction,
     inputIdentity: []const u8,
     reflectionDigest: []const u8,
@@ -109,6 +130,28 @@ pub fn validateTmetaEnvelope(allocator: std.mem.Allocator, bytes: []const u8, ex
             !id.isValidDigest(f.staticSchemaHash))
         {
             return error.InvalidDigest;
+        }
+    }
+    if (p.coroutines) |coros| {
+        for (coros, 0..) |c, ci| {
+            if (c.stepFnId.len == 0 or c.coroLayoutHash.len == 0 or c.stateCount > 65531 or c.stateCount < c.suspendPoints.len) {
+                return error.MalformedJson;
+            }
+            for (coros[0..ci]) |prev| {
+                if (std.mem.eql(u8, prev.stepFnId, c.stepFnId)) return error.MalformedJson;
+            }
+            for (c.suspendPoints, 0..) |sp, si| {
+                if (sp.stateId < 1 or sp.stateId > 65531 or sp.anchorKey.len == 0) return error.MalformedJson;
+                for (c.suspendPoints[0..si]) |prev| {
+                    if (prev.stateId == sp.stateId or std.mem.eql(u8, prev.anchorKey, sp.anchorKey)) return error.MalformedJson;
+                }
+                for (sp.liveSlots, 0..) |ls, li| {
+                    if (ls.name.len == 0 or ls.type.len == 0) return error.MalformedJson;
+                    for (sp.liveSlots[0..li]) |prev| {
+                        if (std.mem.eql(u8, prev.name, ls.name)) return error.MalformedJson;
+                    }
+                }
+            }
         }
     }
 }

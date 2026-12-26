@@ -191,8 +191,8 @@ test('compiler/stdlib/tsfg-prelude.d.ts stays in sync with tsfg-frontend --tsfg-
     assert.ok(sdk.functions.has(fn), `Frontend prelude function '${fn}' missing from compiler/stdlib/tsfg-prelude.d.ts`);
   }
 
-  // 3. Exact Math, Number, console surface parity
-  for (const globalObj of ['Math', 'Number', 'console']) {
+  // 3. Exact Math, Number, console, JsonCodec, BinaryCodec, Stage surface parity
+  for (const globalObj of ['Math', 'Number', 'console', 'JsonCodec', 'BinaryCodec', 'Stage']) {
     const feMembers = [...fe.resolveObjectMembers(globalObj)].sort();
     const sdkMembers = [...sdk.resolveObjectMembers(globalObj)].sort();
     assert.ok(feMembers.length > 0, `Frontend prelude missing members for '${globalObj}'`);
@@ -231,6 +231,29 @@ test('compiler/stdlib/tsfg-prelude.d.ts stays in sync with tsfg-frontend --tsfg-
     'StorageBuffer',
     'UniformBuffer',
     'WorkgroupShared',
+    'YieldWait',
+    'CoroStep',
+    'Coroutine',
+    'Lookup',
+    'Pair',
+    'ChildOf',
+    'PrefabOf',
+    'EventWriter',
+    'EventReader',
+    'Res',
+    'ResMut',
+    'FixedArray',
+    'DecodeResult',
+    'JsonCodec',
+    'BinaryCodec',
+    'Uint8ArrayView',
+    'Int32ArrayView',
+    'Float32ArrayView',
+    'Vec2fx',
+    'Vec3fx',
+    'Pcg32',
+    'Xoroshiro128Plus',
+    'StageEnum',
   ];
   for (const iface of sharedInterfaces) {
     assert.ok(fe.interfaces.has(iface), `Frontend prelude missing interface '${iface}'`);

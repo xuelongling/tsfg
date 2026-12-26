@@ -2,11 +2,16 @@
 
 # Progress — `2026-12-p0-p1-coroutines-ecs-v3`
 
-- **当前状态**：Wave 0 启动中（Commit 0A 治理提案与活跃专项立项）。
+- **当前状态**：Wave 0 Commit 0A + Commit 0B 完成（等待验证与 `w0-fe` 合流）。
 - **基线身份**：
   - `tcfg` (`dev` baseline): `7c4c3604a4fd74e5536399de1021462ec66498cf`
   - `typescript` (`dev` baseline): `d1019ecd3955e07a7079476cf9bb83328fbf2286`
-  - `ECP_BASE_OID` (Commit 0A): 待 Commit 0A 完成后在 Commit 0B 记录
+  - `ECP_BASE_OID` (Commit 0A): `99655c0b30d8ae6929c00dc503207bd9f26b28f7`
+- **契约集合身份（`tsfg.tmeta 1.4.0` / `tsfg.hir 0.15.0` / `tsfg.abi 1.4.0`）**：
+  - `Contract Set ID`: `sha256:da923c12324945369de37e7956c7992546635092a2426adb098c9b5f2e4e21c3`
+  - `tsfg.tmeta` (`1.4.0`): `sha256:3c11359a9a7fe8fe428fa943161217fd7030d13884d26bfd7068ac79c0ceff92`
+  - `tsfg.hir` (`0.15.0`): `sha256:e9bb96850052241521904f7c64184e078a73ef808ef2527c60e8bde92a0e7cb5`
+  - `tsfg.abi` (`1.4.0`): `sha256:83f9245411a14fbc8a6924c677ae51b23f76fe96e36b8600d6bba839ee78cb41`
 
 ## 阶段看板
 

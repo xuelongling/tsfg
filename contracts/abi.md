@@ -1,6 +1,6 @@
 <!-- SPDX-License-Identifier: MIT -->
 
-# tsfg.abi 1.3.0 (`.tsfgabi`)
+# tsfg.abi 1.4.0 (`.tsfgabi`)
 
 `tsfg.abi` is the canonical single source of truth for DataLayout-driven native
 layouts, target C ABI parameter/return classification, calling conventions,
@@ -118,3 +118,17 @@ zero static Vulkan loader or compiler dependencies):
   `TsfgStaticHotModuleBind` (`struct_size`-versioned 80B/align 8 descriptor)
   and `tsfg_engine_load_static_hot_module_ex` for symbol-isolated static AOT
   modules across all desktop, Web, and mobile targets.
+
+## Multi-Tenant UGC Compartment ABI (`1.4.0`, ECP 2026-0017)
+
+`include/tsfg_runtime.h` keeps `TSFG_RUNTIME_ABI_VERSION == 1` and
+`TSFG_HOST_API_ABI_VERSION == 1` backward-compatible by adding opaque
+`TsfgCompartmentHandle` and `struct_size`-versioned `TsfgCompartmentPolicy`
+(`allowed_host_fns`, `allowed_ecs_read`, `allowed_ecs_write`,
+`max_heap_bytes`, `frame_fuel_limit`, `max_call_depth`) alongside additive
+entrypoints `tsfg_compartment_create`, `tsfg_compartment_load_module`,
+`tsfg_compartment_get_status`, `tsfg_compartment_unload`, and
+`tsfg_compartment_destroy`. Each compartment owns an isolated `GenGc` heap,
+enforces load-time capability allow-lists (`r05-verify-cap-denied`), contains
+traps without running user `catch`/`finally` (ADR-0017), transitions through
+`active` / `faulted` / `unloaded`, and reclaims heap memory in `O(1)`.

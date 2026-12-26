@@ -75,6 +75,11 @@ uint32_t expectedRecordSize(uint32_t sectionId) {
   case SECT_STMT_REFS: return sizeof(uint32_t);
   case SECT_EXPR_REFS: return sizeof(uint32_t);
   case SECT_CODE_UNITS: return sizeof(uint16_t);
+  case SECT_ECS_SYSTEM_V3: return sizeof(EcsSystemV3Rec);
+  case SECT_FIELD_META: return sizeof(FieldMetaRec);
+  case SECT_FN_META: return sizeof(FnMetaRec);
+  case SECT_UNION_VARIANTS: return sizeof(UnionVariantRec);
+  case SECT_EXPR_TYPE_ARGS: return sizeof(ExprTypeArgsRec);
   default: return 0;
   }
 }
@@ -118,6 +123,11 @@ struct BinHirDecoder {
   std::vector<llvm::StringRef> strings;
   std::vector<uint8_t> usedExpr;
   std::vector<uint8_t> usedStmt;
+  std::map<uint32_t, EcsSystemV3Rec> ecsV3BySysId;
+  std::map<uint32_t, FieldMetaRec> fieldMetaByFieldId;
+  std::map<uint32_t, FnMetaRec> fnMetaByFnId;
+  std::map<uint32_t, std::vector<UnionVariantRec>> unionVarsByTypeId;
+  std::map<uint32_t, ExprTypeArgsRec> exprTypeArgsByExprId;
   uint64_t decodedItemsBudget = 0;
   uint64_t decodedBytesBudget = 0;
 
@@ -294,6 +304,10 @@ struct BinHirDecoder {
     e->boolVal = (rec.flags & kExprFlagBoolVal) != 0;
     e->prefix = (rec.flags & kExprFlagPrefix) != 0;
     e->optional = (rec.flags & kExprFlagOptional) != 0;
+    e->delegate = (rec.flags & kExprFlagDelegate) != 0;
+    if (auto it = exprTypeArgsByExprId.find(exprId); it != exprTypeArgsByExprId.end()) {
+      if (!readStrVec(it->second.type_args_first, it->second.type_args_count, e->typeArgs)) return false;
+    }
 
     if (rec.code_units_count > 0) {
       if (!checkSlice(SECT_CODE_UNITS, rec.code_units_first, rec.code_units_count)) return false;
@@ -446,6 +460,16 @@ struct BinHirDecoder {
       f.readonly = (rec.flags & kFieldFlagReadonly) != 0;
       f.optional = (rec.flags & kFieldFlagOptional) != 0;
       f.isStatic = (rec.flags & kFieldFlagStatic) != 0;
+      if (auto it = fieldMetaByFieldId.find(first + i); it != fieldMetaByFieldId.end()) {
+        const auto &fm = it->second;
+        f.netSync = (fm.flags & kFieldMetaNetSync) != 0;
+        f.hasNetBits = (fm.flags & kFieldMetaHasNetBits) != 0;
+        f.netBits = fm.net_bits;
+        f.hasNetQuantize = (fm.flags & kFieldMetaHasNetQuantize) != 0;
+        f.quantMin = fm.quant_min;
+        f.quantMax = fm.quant_max;
+        f.quantStep = fm.quant_step;
+      }
       if (!decodeExpr(rec.default_expr_id, 0, f.defaultVal) || !readSpan(rec.span_id, f.span)) {
         return false;
       }
@@ -611,6 +635,96 @@ struct BinHirDecoder {
     usedExpr.assign(sections[SECT_EXPRS].itemCount, 0);
     usedStmt.assign(sections[SECT_STMTS].itemCount, 0);
 
+    // Pre-index sparse v3/P0-P1 extension tables with strict bounds and duplicate checks.
+    if (const auto &sv = sections[SECT_ECS_SYSTEM_V3]; sv.present && sv.itemCount > 0) {
+      for (uint32_t i = 0; i < sv.itemCount; ++i) {
+        EcsSystemV3Rec r{};
+        if (!readRec(SECT_ECS_SYSTEM_V3, i, r)) return false;
+        if (r.ecs_system_id >= sections[SECT_ECS_SYSTEMS].itemCount) {
+          return fail("SECT_ECS_SYSTEM_V3 ecs_system_id out of bounds");
+        }
+        if ((r.flags & ~kEcsV3FlagRollbackSafe) != 0u || r.reserved != 0u) {
+          return fail("SECT_ECS_SYSTEM_V3 invalid flags or non-zero reserved field");
+        }
+        if (!ecsV3BySysId.emplace(r.ecs_system_id, r).second) {
+          return fail("SECT_ECS_SYSTEM_V3 duplicate ecs_system_id");
+        }
+      }
+    }
+    if (const auto &sv = sections[SECT_FIELD_META]; sv.present && sv.itemCount > 0) {
+      constexpr uint32_t kAllFieldMetaFlags = kFieldMetaNetSync | kFieldMetaHasNetBits | kFieldMetaHasNetQuantize;
+      for (uint32_t i = 0; i < sv.itemCount; ++i) {
+        FieldMetaRec r{};
+        if (!readRec(SECT_FIELD_META, i, r)) return false;
+        if (r.field_id >= sections[SECT_FIELDS].itemCount) {
+          return fail("SECT_FIELD_META field_id out of bounds");
+        }
+        if ((r.flags & ~kAllFieldMetaFlags) != 0u || r.reserved != 0u) {
+          return fail("SECT_FIELD_META invalid flags or non-zero reserved field");
+        }
+        if (!fieldMetaByFieldId.emplace(r.field_id, r).second) {
+          return fail("SECT_FIELD_META duplicate field_id");
+        }
+      }
+    }
+    if (const auto &sv = sections[SECT_FN_META]; sv.present && sv.itemCount > 0) {
+      constexpr uint32_t kAllFnMetaFlags =
+          kFnMetaIsTest | kFnMetaTestDualTier | kFnMetaHasMaxFuel | kFnMetaHasMaxAllocBytes |
+          kFnMetaIsPropertyTest | kFnMetaRollbackSafe | kFnMetaIsCoroutine | kFnMetaIsValueCoroutine;
+      for (uint32_t i = 0; i < sv.itemCount; ++i) {
+        FnMetaRec r{};
+        if (!readRec(SECT_FN_META, i, r)) return false;
+        if (r.fn_id >= sections[SECT_FUNCTIONS].itemCount) {
+          return fail("SECT_FN_META fn_id out of bounds");
+        }
+        if ((r.flags & ~kAllFnMetaFlags) != 0u || r.reserved != 0u) {
+          return fail("SECT_FN_META invalid flags or non-zero reserved field");
+        }
+        if (!fnMetaByFnId.emplace(r.fn_id, r).second) {
+          return fail("SECT_FN_META duplicate fn_id");
+        }
+      }
+    }
+    if (const auto &sv = sections[SECT_UNION_VARIANTS]; sv.present && sv.itemCount > 0) {
+      for (uint32_t i = 0; i < sv.itemCount; ++i) {
+        UnionVariantRec r{};
+        if (!readRec(SECT_UNION_VARIANTS, i, r)) return false;
+        if (r.type_id >= sections[SECT_TYPES].itemCount) {
+          return fail("SECT_UNION_VARIANTS type_id out of bounds");
+        }
+        if (r.discriminant_bits != 8u && r.discriminant_bits != 16u) {
+          return fail("SECT_UNION_VARIANTS discriminant_bits must be 8 or 16");
+        }
+        unionVarsByTypeId[r.type_id].push_back(r);
+      }
+      for (auto &[tid, vec] : unionVarsByTypeId) {
+        std::sort(vec.begin(), vec.end(), [](const UnionVariantRec &a, const UnionVariantRec &b) {
+          return a.variant_index < b.variant_index;
+        });
+        for (size_t vi = 1; vi < vec.size(); ++vi) {
+          if (vec[vi].variant_index == vec[vi - 1].variant_index) {
+            return fail("SECT_UNION_VARIANTS duplicate variant_index");
+          }
+          if (vec[vi].discriminant_str != vec[0].discriminant_str ||
+              vec[vi].discriminant_bits != vec[0].discriminant_bits) {
+            return fail("SECT_UNION_VARIANTS mismatched discriminant metadata for type");
+          }
+        }
+      }
+    }
+    if (const auto &sv = sections[SECT_EXPR_TYPE_ARGS]; sv.present && sv.itemCount > 0) {
+      for (uint32_t i = 0; i < sv.itemCount; ++i) {
+        ExprTypeArgsRec r{};
+        if (!readRec(SECT_EXPR_TYPE_ARGS, i, r)) return false;
+        if (r.expr_id >= sections[SECT_EXPRS].itemCount) {
+          return fail("SECT_EXPR_TYPE_ARGS expr_id out of bounds");
+        }
+        if (!exprTypeArgsByExprId.emplace(r.expr_id, r).second) {
+          return fail("SECT_EXPR_TYPE_ARGS duplicate expr_id");
+        }
+      }
+    }
+
     ProgramRec progRec{};
     if (!readRec(SECT_PROGRAM, 0, progRec)) return false;
     if (!readStr(progRec.schema_version_str, out.schemaVersion) ||
@@ -690,6 +804,21 @@ struct BinHirDecoder {
             td.methods.push_back(std::move(ms));
           }
         }
+        if (auto it = unionVarsByTypeId.find(i); it != unionVarsByTypeId.end() && !it->second.empty()) {
+          const auto &vec = it->second;
+          if (!readStr(vec[0].discriminant_str, td.discriminantField)) return false;
+          td.discriminantBits = vec[0].discriminant_bits;
+          td.variants.reserve(vec.size());
+          for (const auto &uvr : vec) {
+            HirUnionVariant uv;
+            if (!readStr(uvr.variant_name_str, uv.name) ||
+                !readStr(uvr.variant_type_str, uv.type)) {
+              return false;
+            }
+            uv.tagValue = uvr.tag_value;
+            td.variants.push_back(std::move(uv));
+          }
+        }
         out.types.push_back(std::move(td));
       }
     }
@@ -741,6 +870,23 @@ struct BinHirDecoder {
         hf.exported = (rec.flags & kFnFlagExported) != 0;
         hf.isAbi = (rec.flags & kFnFlagIsAbi) != 0;
         hf.needsEnv = (rec.flags & kFnFlagNeedsEnv) != 0;
+        hf.isGenerator = (rec.flags & kFnFlagGenerator) != 0;
+        if (auto it = fnMetaByFnId.find(i); it != fnMetaByFnId.end()) {
+          const auto &mr = it->second;
+          HirFnMeta meta;
+          meta.isTest = (mr.flags & kFnMetaIsTest) != 0;
+          meta.testDualTier = (mr.flags & kFnMetaTestDualTier) != 0;
+          meta.hasMaxFuel = (mr.flags & kFnMetaHasMaxFuel) != 0;
+          meta.hasMaxAllocBytes = (mr.flags & kFnMetaHasMaxAllocBytes) != 0;
+          meta.isPropertyTest = (mr.flags & kFnMetaIsPropertyTest) != 0;
+          meta.rollbackSafe = (mr.flags & kFnMetaRollbackSafe) != 0;
+          meta.isCoroutine = (mr.flags & kFnMetaIsCoroutine) != 0;
+          meta.isValueCoroutine = (mr.flags & kFnMetaIsValueCoroutine) != 0;
+          meta.maxFuel = mr.max_fuel;
+          meta.maxAllocBytes = mr.max_alloc_bytes;
+          meta.propertyRuns = mr.property_runs;
+          hf.fnMeta = meta;
+        }
 
         if (rec.ecs_system_id != kInvalidId) {
           EcsSystemRec er{};
@@ -769,6 +915,19 @@ struct BinHirDecoder {
               }
               es.accesses.push_back(std::move(qp));
             }
+          }
+          if (auto it = ecsV3BySysId.find(rec.ecs_system_id); it != ecsV3BySysId.end()) {
+            const auto &v3 = it->second;
+            if (!readStr(v3.stage_str, es.stage) ||
+                !readStrVec(v3.before_first, v3.before_count, es.before) ||
+                !readStrVec(v3.after_first, v3.after_count, es.after) ||
+                !readStr(v3.on_add_str, es.onAdd) ||
+                !readStr(v3.on_remove_str, es.onRemove) ||
+                !readStr(v3.hierarchy_rel_str, es.hierarchyRelation) ||
+                !decodeEcsFilters(v3.pairs_first, v3.pairs_count, es.pairs)) {
+              return false;
+            }
+            es.rollbackSafe = (v3.flags & kEcsV3FlagRollbackSafe) != 0;
           }
           hf.ecsSystem = std::move(es);
         }

@@ -1,6 +1,6 @@
 <!-- SPDX-License-Identifier: MIT -->
 
-# tsfg.tmeta 1.3.0 (`.tmeta`)
+# tsfg.tmeta 1.4.0 (`.tmeta`)
 
 `tsfg.tmeta` is the unified canonical metadata envelope consumed by the Zig
 Runtime, ECS/Query scheduler, hot-reload controller, ECS schema migrator, and
@@ -47,3 +47,19 @@ developer tooling.
      `arm64_neon` 128-bit NEON kernel model (`_neon` suffix, `cpuidDispatch:
      false`, `fmaAllowed: false`), mirroring `wasm_simd128` rather than x86-64
      `_v2`/`_avx2` runtime multi-versioning.
+6. **Coroutines Reflection & `fixed_blob` Field Kind (`1.4.0`, ECP 2026-0017)**:
+   - Optional `coroutines[]` reflection section records each lowered stackless
+     coroutine (`coroLayoutHash`, `isValueCoroutine`, `stateCount`, `stepFnId`,
+     and `suspendPoints[]` with `stateId` in `1..65531`, `anchorKey`, and
+     `liveSlots[]` containing `{ name, slotOffset, type }`). When present,
+     `coroutines` is included canonically inside `payload` and in the RF-01
+     `reflectionDigest` projection.
+   - Reserved coroutine state constants: `0` (Created), `1..65531` (Suspended),
+     `65532` (Running / re-entrancy guard), `65533` (Cancelled), `65534`
+     (Completed), `65535` (Faulted).
+   - `tooling/tsfgc/pkg-tmeta-coroutines.zig` validates uniqueness/bounds and
+     classifies quiescent hot-reload transitions as `tier1_inplace`,
+     `tier2_migrate`, or `tier3_incompatible`.
+   - `fixed_blob` classifies ECS SoA byte-slab columns backing
+     `FixedArray<T, N>` fields exceeding `32` scalar leaves and unboxed
+     `@value` tagged-union payloads (`1 <= N <= 65536`).

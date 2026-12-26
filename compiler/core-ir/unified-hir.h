@@ -70,6 +70,8 @@ struct HirExpr {
   std::vector<HirObjProp> props;
   bool prefix = false;
   bool optional = false;
+  bool delegate = false;
+  std::vector<std::string> typeArgs;
   std::string convKind;
   HirSpan span;
 };
@@ -115,6 +117,13 @@ struct HirField {
   bool optional = false;
   bool isStatic = false;
   std::unique_ptr<HirExpr> defaultVal;
+  bool netSync = false;
+  bool hasNetBits = false;
+  uint32_t netBits = 0;
+  bool hasNetQuantize = false;
+  double quantMin = 0.0;
+  double quantMax = 0.0;
+  double quantStep = 0.0;
   HirSpan span;
 };
 
@@ -129,10 +138,16 @@ struct HirMethodSlot {
   std::string returnType;
 };
 
+struct HirUnionVariant {
+  std::string name;
+  int32_t tagValue = 0;
+  std::string type;
+};
+
 struct HirTypeDecl {
   std::string id;
   std::string name;
-  std::string kind; // class | value | component | interface | struct_lit | tuple
+  std::string kind; // class | value | component | interface | struct_lit | tuple | tagged_union
   std::string modulePath;
   int32_t numericTypeId = 0;
   std::string baseClass;
@@ -143,6 +158,9 @@ struct HirTypeDecl {
   std::vector<HirMethodSlot> methods;
   std::string constructorId;
   std::vector<std::string> implementingClasses;
+  std::string discriminantField;
+  uint16_t discriminantBits = 0;
+  std::vector<HirUnionVariant> variants;
   std::string layoutHash;
   HirSpan span;
 };
@@ -166,6 +184,13 @@ struct HirParam {
   bool captured = false;
   int32_t envSlot = -1;
   std::unique_ptr<HirExpr> defaultVal;
+  bool netSync = false;
+  bool hasNetBits = false;
+  uint32_t netBits = 0;
+  bool hasNetQuantize = false;
+  double quantMin = 0.0;
+  double quantMax = 0.0;
+  double quantStep = 0.0;
   HirSpan span;
 };
 
@@ -181,7 +206,7 @@ struct HirEcsQueryParam {
   int32_t paramIndex = 0;
   std::string component;
   std::string componentId;
-  std::string access; // read | write
+  std::string access; // read | write | lookup_read | lookup_write | event_reader | event_writer | res | res_mut
 };
 
 struct HirEcsFilterComponent {
@@ -198,6 +223,14 @@ struct HirEcsSystem {
   std::vector<HirEcsFilterComponent> withoutComponents;
   std::vector<HirEcsFilterComponent> changedComponents;
   std::vector<HirParam> scalarParams;
+  std::string stage;
+  std::vector<std::string> before;
+  std::vector<std::string> after;
+  std::string onAdd;
+  std::string onRemove;
+  std::string hierarchyRelation;
+  std::vector<HirEcsFilterComponent> pairs;
+  bool rollbackSafe = false;
 };
 
 struct HirGpuBinding {
@@ -225,6 +258,20 @@ struct HirGpuKernel {
   int32_t totalSharedBytes = 0;
 };
 
+struct HirFnMeta {
+  bool isTest = false;
+  bool testDualTier = false;
+  bool hasMaxFuel = false;
+  bool hasMaxAllocBytes = false;
+  bool isPropertyTest = false;
+  bool rollbackSafe = false;
+  bool isCoroutine = false;
+  bool isValueCoroutine = false;
+  uint64_t maxFuel = 0;
+  uint64_t maxAllocBytes = 0;
+  uint32_t propertyRuns = 0;
+};
+
 struct HirFunction {
   std::string id;
   std::string name;
@@ -234,6 +281,7 @@ struct HirFunction {
   std::string parentFnId;
   bool exported = false;
   bool isAbi = false;
+  bool isGenerator = false;
   std::vector<HirParam> params;
   std::string returnType;
   std::vector<HirCapture> captures;
@@ -248,8 +296,18 @@ struct HirFunction {
   std::string captureLayoutHash;
   std::optional<HirEcsSystem> ecsSystem;
   std::optional<HirGpuKernel> gpuKernel;
+  std::optional<HirFnMeta> fnMeta;
   std::vector<HirStmt> body;
   HirSpan span;
+
+  bool isCoroutine() const {
+    if (isGenerator) return true;
+    if (fnMeta && (fnMeta->isCoroutine || fnMeta->isValueCoroutine)) return true;
+    for (const auto &m : markers) {
+      if (m == "coroutine") return true;
+    }
+    return false;
+  }
 
   bool isInterpreted() const {
     for (const auto &m : markers) {
@@ -352,6 +410,8 @@ int intScalarBits(llvm::StringRef t);
 bool isFloatScalarType(llvm::StringRef t);
 bool isNumericType(llvm::StringRef t);
 bool isArrayType(llvm::StringRef t);
+bool isFixedArrayType(llvm::StringRef t);
+bool parseFixedArrayType(llvm::StringRef t, std::string &elemOut, uint32_t &lenOut);
 std::string unwrapGenericArg(llvm::StringRef t, llvm::StringRef prefix);
 bool isReadSpanType(llvm::StringRef t);
 bool isMutSpanType(llvm::StringRef t);

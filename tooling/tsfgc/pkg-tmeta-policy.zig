@@ -5,6 +5,7 @@ const std = @import("std");
 const rt = @import("tsfg_runtime");
 const ju = @import("json-util.zig");
 const pkg_mod = @import("pkg-manager.zig");
+pub const coroutines = @import("pkg-tmeta-coroutines.zig");
 
 pub const EffectPolicy = struct {
     entry: []u8,
@@ -411,6 +412,7 @@ pub fn defaultTypeSizeAlign(raw_type: []const u8) struct { size: u64, alignment:
     if (std.mem.eql(u8, t, "Vec4f")) return .{ .size = 16, .alignment = 4 };
     if (std.mem.eql(u8, t, "Mat4f")) return .{ .size = 64, .alignment = 4 };
     if (std.mem.startsWith(u8, t, "Span<") or std.mem.startsWith(u8, t, "ReadSpan<") or std.mem.eql(u8, t, "StringView")) return .{ .size = 16, .alignment = 8 };
+    if (std.mem.eql(u8, t, "fixed_blob")) return .{ .size = 0, .alignment = 1 };
     return .{ .size = 8, .alignment = 8 };
 }
 
@@ -929,12 +931,14 @@ pub fn buildCanonicalTmetaEnvelopeFromCoreWithReflectionAlloc(
     var comp_raw: std.ArrayListUnmanaged([]const u8) = .empty;
     var queries_list: std.ArrayListUnmanaged(QueryEntry) = .empty;
     var extracted_types: []TmetaTypeDesc = &.{};
+    var extracted_coros: []coroutines.CoroReflectionDesc = &.{};
 
     if (core_tmeta_bytes.len > 0) {
         if (std.json.parseFromSlice(std.json.Value, a, core_tmeta_bytes, .{})) |parsed| {
             if (parsed.value == .object) {
                 const root = parsed.value.object;
                 extracted_types = try extractTypesFromRootObjectAlloc(a, root);
+                extracted_coros = coroutines.extractCoroutinesAlloc(a, root) catch &.{};
                 for (extracted_types) |t| if (t.is_component and t.name.len > 0) try comp_raw.append(a, t.name);
                 if (root.get("components")) |cv| if (cv == .array) {
                     for (cv.array.items) |ci| {
@@ -1021,10 +1025,18 @@ pub fn buildCanonicalTmetaEnvelopeFromCoreWithReflectionAlloc(
     var types_json: std.ArrayListUnmanaged(u8) = .empty;
     try appendCanonicalTypesJson(&types_json, a, extracted_types, is_stripped);
 
+    var coros_field: []const u8 = "";
+    if (extracted_coros.len > 0) {
+        var coros_buf: std.ArrayListUnmanaged(u8) = .empty;
+        try coros_buf.appendSlice(a, ",\"coroutines\":");
+        try coroutines.appendCanonicalCoroutinesJson(&coros_buf, a, extracted_coros);
+        coros_field = coros_buf.items;
+    }
+
     const core_json = try std.fmt.allocPrint(
         a,
-        "{{\"abiHash\":\"{s}\",\"components\":{s},\"functions\":[],\"queries\":{s},\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":{d},\"target\":\"{s}\",\"triple\":\"{s}\"}},\"types\":{s}}}",
-        .{ abi_hash, comp_json.items, queries_json.items, abi_spec.llvm_data_layout, abi_spec.pointer_bits, abi_spec.target, abi_spec.triple, types_json.items },
+        "{{\"abiHash\":\"{s}\",\"components\":{s}{s},\"functions\":[],\"queries\":{s},\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":{d},\"target\":\"{s}\",\"triple\":\"{s}\"}},\"types\":{s}}}",
+        .{ abi_hash, comp_json.items, coros_field, queries_json.items, abi_spec.llvm_data_layout, abi_spec.pointer_bits, abi_spec.target, abi_spec.triple, types_json.items },
     );
     const refl = rt.r04_identity.reflectionDigestFromCanonical(core_json);
     const input_id = rt.r04_identity.sha256Parts(&.{ "input:", project_name });
@@ -1032,8 +1044,8 @@ pub fn buildCanonicalTmetaEnvelopeFromCoreWithReflectionAlloc(
     var pay: std.ArrayListUnmanaged(u8) = .empty;
     try pay.print(
         a,
-        "{{\"abiHash\":\"{s}\",\"components\":{s},\"contractSetId\":\"{s}\",\"functions\":[],\"inputIdentity\":\"{s}\",\"queries\":{s},\"reflectionDigest\":\"{s}\",\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":{d},\"target\":\"{s}\",\"triple\":\"{s}\"}},\"types\":{s}}}",
-        .{ abi_hash, comp_json.items, rt.r04_identity.CURRENT_CONTRACT_SET_ID, input_id, queries_json.items, refl, abi_spec.llvm_data_layout, abi_spec.pointer_bits, abi_spec.target, abi_spec.triple, types_json.items },
+        "{{\"abiHash\":\"{s}\",\"components\":{s},\"contractSetId\":\"{s}\"{s},\"functions\":[],\"inputIdentity\":\"{s}\",\"queries\":{s},\"reflectionDigest\":\"{s}\",\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":{d},\"target\":\"{s}\",\"triple\":\"{s}\"}},\"types\":{s}}}",
+        .{ abi_hash, comp_json.items, rt.r04_identity.CURRENT_CONTRACT_SET_ID, coros_field, input_id, queries_json.items, refl, abi_spec.llvm_data_layout, abi_spec.pointer_bits, abi_spec.target, abi_spec.triple, types_json.items },
     );
 
     const p_hash = rt.r04_identity.payloadHash("tsfg.tmeta", "1", pay.items);

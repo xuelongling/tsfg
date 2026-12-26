@@ -32,6 +32,24 @@ int32_t getI32(const llvm::json::Object *obj, llvm::StringRef key, int32_t def =
   return def;
 }
 
+uint64_t getU64(const llvm::json::Object *obj, llvm::StringRef key, uint64_t def = 0) {
+  if (!obj) return def;
+  if (auto n = obj->getInteger(key)) {
+    return *n >= 0 ? static_cast<uint64_t>(*n) : def;
+  }
+  if (auto s = obj->getString(key)) {
+    uint64_t v = 0;
+    if (!s->getAsInteger(10, v)) return v;
+  }
+  return def;
+}
+
+double getF64(const llvm::json::Object *obj, llvm::StringRef key, double def = 0.0) {
+  if (!obj) return def;
+  if (auto n = obj->getNumber(key)) return *n;
+  return def;
+}
+
 std::vector<std::string> getStrVec(const llvm::json::Object *obj, llvm::StringRef key) {
   std::vector<std::string> out;
   if (!obj) return out;
@@ -132,6 +150,8 @@ std::unique_ptr<HirExpr> parseExpr(const llvm::json::Object *obj) {
   }
   e->prefix = getBool(obj, "prefix");
   e->optional = getBool(obj, "optional");
+  e->delegate = getBool(obj, "delegate");
+  e->typeArgs = getStrVec(obj, "typeArgs");
   e->convKind = getStr(obj, "convKind");
   e->span = parseSpan(obj->getObject("span"));
   return e;
@@ -191,6 +211,13 @@ HirField parseField(const llvm::json::Object *obj) {
   f.optional = getBool(obj, "optional");
   f.isStatic = getBool(obj, "static");
   f.defaultVal = parseExpr(obj->getObject("defaultVal"));
+  f.netSync = getBool(obj, "netSync");
+  f.hasNetBits = getBool(obj, "hasNetBits");
+  f.netBits = static_cast<uint32_t>(getU64(obj, "netBits"));
+  f.hasNetQuantize = getBool(obj, "hasNetQuantize");
+  f.quantMin = getF64(obj, "quantMin");
+  f.quantMax = getF64(obj, "quantMax");
+  f.quantStep = getF64(obj, "quantStep");
   f.span = parseSpan(obj->getObject("span"));
   return f;
 }
@@ -340,7 +367,8 @@ bool parseHirProgramJson(llvm::StringRef jsonText, HirProgram &out, std::string 
 
   out = HirProgram{};
   out.schemaVersion = getStr(progObj, "schemaVersion");
-  if (!out.schemaVersion.empty() && out.schemaVersion != "tsfg.hir.v1") {
+  if (!out.schemaVersion.empty() && out.schemaVersion != "tsfg.hir.v1" &&
+      out.schemaVersion != "tsfg.hir.v2") {
     errorOut = "[tsfg-unified-schema] unsupported HIR schemaVersion: " + out.schemaVersion;
     return false;
   }
@@ -412,6 +440,19 @@ bool parseHirProgramJson(llvm::StringRef jsonText, HirProgram &out, std::string 
         }
         td.constructorId = getStr(to, "constructorId");
         td.implementingClasses = getStrVec(to, "implementingClasses");
+        td.discriminantField = getStr(to, "discriminantField");
+        td.discriminantBits = static_cast<uint16_t>(getI32(to, "discriminantBits"));
+        if (const auto *vl = to->getArray("variants")) {
+          for (const auto &vv : *vl) {
+            if (const auto *vo = vv.getAsObject()) {
+              HirUnionVariant uv;
+              uv.name = getStr(vo, "name");
+              uv.tagValue = getI32(vo, "tagValue");
+              uv.type = getStr(vo, "type");
+              td.variants.push_back(std::move(uv));
+            }
+          }
+        }
         td.layoutHash = getStr(to, "layoutHash");
         td.span = parseSpan(to->getObject("span"));
         out.types.push_back(std::move(td));
@@ -449,6 +490,7 @@ bool parseHirProgramJson(llvm::StringRef jsonText, HirProgram &out, std::string 
         hf.parentFnId = getStr(fo, "parentFnId");
         hf.exported = getBool(fo, "exported");
         hf.isAbi = getBool(fo, "isAbi");
+        hf.isGenerator = getBool(fo, "isGenerator");
         if (const auto *pl = fo->getArray("params")) {
           for (const auto &pv : *pl) hf.params.push_back(parseParam(pv.getAsObject()));
         }
@@ -504,7 +546,30 @@ bool parseHirProgramJson(llvm::StringRef jsonText, HirProgram &out, std::string 
           if (const auto *sp = ecs->getArray("scalarParams")) {
             for (const auto &pv : *sp) es.scalarParams.push_back(parseParam(pv.getAsObject()));
           }
+          es.stage = getStr(ecs, "stage");
+          es.before = getStrVec(ecs, "before");
+          es.after = getStrVec(ecs, "after");
+          es.onAdd = getStr(ecs, "onAdd");
+          es.onRemove = getStr(ecs, "onRemove");
+          es.hierarchyRelation = getStr(ecs, "hierarchyRelation");
+          parseFilterVec("pairs", es.pairs);
+          es.rollbackSafe = getBool(ecs, "rollbackSafe");
           hf.ecsSystem = std::move(es);
+        }
+        if (const auto *fm = fo->getObject("fnMeta")) {
+          HirFnMeta meta;
+          meta.isTest = getBool(fm, "isTest");
+          meta.testDualTier = getBool(fm, "testDualTier");
+          meta.hasMaxFuel = getBool(fm, "hasMaxFuel");
+          meta.hasMaxAllocBytes = getBool(fm, "hasMaxAllocBytes");
+          meta.isPropertyTest = getBool(fm, "isPropertyTest");
+          meta.rollbackSafe = getBool(fm, "rollbackSafe");
+          meta.isCoroutine = getBool(fm, "isCoroutine");
+          meta.isValueCoroutine = getBool(fm, "isValueCoroutine");
+          meta.maxFuel = getU64(fm, "maxFuel");
+          meta.maxAllocBytes = getU64(fm, "maxAllocBytes");
+          meta.propertyRuns = static_cast<uint32_t>(getU64(fm, "propertyRuns"));
+          hf.fnMeta = meta;
         }
         if (const auto *gpu = fo->getObject("gpuKernel")) {
           HirGpuKernel gk;
@@ -655,6 +720,37 @@ bool isArrayType(llvm::StringRef t) {
   return (t.starts_with("Array<") && t.ends_with(">")) ||
          (t.starts_with("ReadonlyArray<") && t.ends_with(">")) ||
          t.ends_with("[]");
+}
+
+bool isFixedArrayType(llvm::StringRef t) {
+  std::string elem;
+  uint32_t len = 0;
+  return parseFixedArrayType(t, elem, len);
+}
+
+bool parseFixedArrayType(llvm::StringRef t, std::string &elemOut, uint32_t &lenOut) {
+  if (!t.starts_with("FixedArray<") || !t.ends_with(">")) return false;
+  llvm::StringRef inner = t.slice(11, t.size() - 1);
+  int depth = 0;
+  size_t comma = llvm::StringRef::npos;
+  for (size_t i = 0; i < inner.size(); ++i) {
+    char c = inner[i];
+    if (c == '<' || c == '(' || c == '[') depth++;
+    else if (c == '>' || c == ')' || c == ']') depth--;
+    else if (c == ',' && depth == 0) {
+      comma = i;
+      break;
+    }
+  }
+  if (comma == llvm::StringRef::npos) return false;
+  llvm::StringRef elem = inner.slice(0, comma).trim();
+  llvm::StringRef lenStr = inner.slice(comma + 1, inner.size()).trim();
+  uint32_t n = 0;
+  if (elem.empty() || lenStr.empty() || lenStr.getAsInteger(10, n)) return false;
+  if (n < 1u || n > 65536u) return false;
+  elemOut = elem.str();
+  lenOut = n;
+  return true;
 }
 
 bool isReadSpanType(llvm::StringRef t) {

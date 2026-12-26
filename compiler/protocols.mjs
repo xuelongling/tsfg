@@ -148,9 +148,34 @@ export function emitTmetaArtifact(spec, opts = {}) {
       };
     });
 
+  const coroutines = Array.isArray(spec.coroutines) && spec.coroutines.length > 0
+    ? [...spec.coroutines]
+      .map((c) => ({
+        coroLayoutHash: c.coroLayoutHash,
+        isValueCoroutine: Boolean(c.isValueCoroutine),
+        stateCount: c.stateCount,
+        stepFnId: c.stepFnId,
+        suspendPoints: [...(c.suspendPoints ?? [])]
+          .map((sp) => ({
+            anchorKey: sp.anchorKey,
+            liveSlots: [...(sp.liveSlots ?? [])]
+              .map((ls) => ({
+                name: ls.name,
+                slotOffset: ls.slotOffset,
+                type: ls.type,
+              }))
+              .sort((a, b) => a.slotOffset - b.slotOffset || a.name.localeCompare(b.name)),
+            stateId: sp.stateId,
+          }))
+          .sort((a, b) => a.stateId - b.stateId),
+      }))
+      .sort((a, b) => a.stepFnId.localeCompare(b.stepFnId))
+    : null;
+
   const core = {
     abiHash: spec.abiHash,
     components,
+    ...(coroutines ? { coroutines } : {}),
     functions,
     queries,
     target,
@@ -160,6 +185,7 @@ export function emitTmetaArtifact(spec, opts = {}) {
     abiHash: spec.abiHash,
     components,
     contractSetId: spec.contractSetId ?? contractSetId(),
+    ...(coroutines ? { coroutines } : {}),
     functions,
     inputIdentity: spec.inputIdentity,
     queries,
@@ -175,9 +201,49 @@ export function validateTmetaArtifact(bytes, expected = {}) {
   if (!DIGEST_RE.test(payload.abiHash) || !DIGEST_RE.test(payload.inputIdentity) || !DIGEST_RE.test(payload.contractSetId)) {
     throw new TypeError('r04-tmeta-digest: invalid identity digest in .tmeta');
   }
+  if (payload.coroutines !== undefined) {
+    if (!Array.isArray(payload.coroutines)) {
+      throw new TypeError('r04-tmeta-coro-invalid: coroutines must be an array');
+    }
+    const seenFns = new Set();
+    for (const c of payload.coroutines) {
+      if (!c || typeof c.stepFnId !== 'string' || c.stepFnId.length === 0 ||
+          typeof c.coroLayoutHash !== 'string' || c.coroLayoutHash.length === 0 ||
+          !Number.isInteger(c.stateCount) || c.stateCount < 0 || c.stateCount > 65531 ||
+          !Array.isArray(c.suspendPoints) || c.stateCount < c.suspendPoints.length) {
+        throw new TypeError('r04-tmeta-coro-invalid: malformed coroutine reflection entry');
+      }
+      if (seenFns.has(c.stepFnId)) throw new TypeError(`r04-tmeta-coro-dup-fn: ${c.stepFnId}`);
+      seenFns.add(c.stepFnId);
+      const seenStates = new Set();
+      const seenAnchors = new Set();
+      for (const sp of c.suspendPoints) {
+        if (!sp || !Number.isInteger(sp.stateId) || sp.stateId < 1 || sp.stateId > 65531 ||
+            typeof sp.anchorKey !== 'string' || sp.anchorKey.length === 0 ||
+            !Array.isArray(sp.liveSlots)) {
+          throw new TypeError('r04-tmeta-coro-invalid: malformed suspendPoint entry');
+        }
+        if (seenStates.has(sp.stateId)) throw new TypeError(`r04-tmeta-coro-dup-state: ${sp.stateId}`);
+        if (seenAnchors.has(sp.anchorKey)) throw new TypeError(`r04-tmeta-coro-dup-anchor: ${sp.anchorKey}`);
+        seenStates.add(sp.stateId);
+        seenAnchors.add(sp.anchorKey);
+        const seenSlots = new Set();
+        for (const ls of sp.liveSlots) {
+          if (!ls || typeof ls.name !== 'string' || ls.name.length === 0 ||
+              typeof ls.type !== 'string' || ls.type.length === 0 ||
+              !Number.isInteger(ls.slotOffset) || ls.slotOffset < 0) {
+            throw new TypeError('r04-tmeta-coro-bad-slot: malformed liveSlot entry');
+          }
+          if (seenSlots.has(ls.name)) throw new TypeError(`r04-tmeta-coro-dup-slot: ${ls.name}`);
+          seenSlots.add(ls.name);
+        }
+      }
+    }
+  }
   const recomputed = reflectionDigest({
     abiHash: payload.abiHash,
     components: payload.components,
+    ...(payload.coroutines !== undefined ? { coroutines: payload.coroutines } : {}),
     functions: payload.functions,
     queries: payload.queries,
     target: payload.target,

@@ -1,6 +1,6 @@
 <!-- SPDX-License-Identifier: MIT -->
 
-# tsfg.hir 0.14.0
+# tsfg.hir 0.15.0
 
 M10 includes ordinary scalar assignment, compound/update results and bool/nullish
 short circuit assignment; see docs/r03-ordinary-expressions.md. Bare locals own
@@ -246,3 +246,38 @@ Under accepted [ECP 2026-0012](../docs/proposals/2026-0012-zig-master-cli-and-na
 - **Section directory & tables**: immediately followed at offset `64` by `SectionEntry[section_count]` (16 bytes each) pointing to 4-byte aligned, non-overlapping sections `1..27` (`STRINGS`, `SPANS`, `DIAGS`, `TYPES`, `GLOBALS`, `MODULES`, `FUNCTIONS`, `STMTS`, `EXPRS`, `PROGRAM`, string/stmt/expr reference slices, key-value pairs, fields, methods, params, captures, ECS systems/accesses/filters, GPU kernels/bindings/shared, switch cases, object properties, and UTF-16LE `CODE_UNITS`).
 - **Bounds & integrity**: string pool entries are deduplicated, sorted UTF-8 with `id 0 == ""`; statement and expression records use single-ownership pre-order tree encoding (`kInvalidId = 0xFFFFFFFFu`, max nesting depth `512`); decoders reject non-canonical offsets, overlaps, cardinality overflows, invalid UTF-8, cycles, and digest mismatches before Core IR construction.
 - **Transport & in-process consumer**: produced by `typescript/tsc/internal/tsfg/binhir` (`tsfg-frontend --serve-native` over `TSFGIPC1` or `--tsfg-hir-bin-v2`) and consumed in-process through `include/tsfg_core_ir.h` (`tsfg_core_ir_compile_hir_bin` in `libtsfg_core_ir`). For identical source inputs, `TSFGHIR2` and `tsfg.hir.v1` JSON must yield bit-for-bit identical `.tbc`, `.tmeta`, AOT `.obj`, and SPIR-V outputs.
+
+## P0–P1 Language Extensions & Sparse `TSFGHIR2` Sections `28..32` (`0.15.0`, ECP 2026-0017)
+
+`tsfg.hir` `0.15.0` keeps all existing `TSFGHIR2` sections `1..27` and record
+byte sizes intact while adding optional sparse extension tables `28..32`
+(`SECT_MAX_ID = 32`, header `version_major = 2`, `version_minor = 0`) and two
+reserved flag bits (`kExprFlagDelegate = 1u << 3`, `kFnFlagGenerator = 1u << 3`):
+
+- **Coroutines (`function*` / `yield` / `yield*` / `@coroutine`)**:
+  `Function.isGenerator` (`kFnFlagGenerator`), `"coroutine"` marker (plus
+  `"component"` for `@coroutine @component`), `Expr.kind = "yield"` with
+  optional `left` operand and `Expr.delegate` (`kExprFlagDelegate`), and
+  `fnMeta` flags (`isCoroutine`, `isValueCoroutine`).
+- **`FixedArray<T, N>` & unboxed `@value` tagged unions**:
+  `FixedArray<T,N>` preserved canonically (`1 <= N <= 65536`); tagged unions
+  use `TypeDecl.kind = "tagged_union"` with `discriminantField`,
+  `discriminantBits` (`8` or `16`), and `variants[]` (`{ name, tagValue, type }`)
+  encoded in sparse `SECT_UNION_VARIANTS = 31` (`UnionVariantRec`, 24 B).
+- **Static codecs & generic call type arguments**:
+  `JsonCodec.decode<T>`, `BinaryCodec.encode<T>`, `BinaryCodec.decode<T>`, and
+  TypedArray views (`Uint8ArrayView`, `Int32ArrayView`, `Float32ArrayView`)
+  preserve `Expr.typeArgs[]` in sparse `SECT_EXPR_TYPE_ARGS = 32`
+  (`ExprTypeArgsRec`, 12 B).
+- **ECS v3 (`SECT_ECS_SYSTEM_V3 = 28`, `EcsSystemV3Rec`, 52 B)**:
+  `EcsQueryParam.access` extends to `"read" | "write" | "lookup_read" |
+  "lookup_write" | "event_reader" | "event_writer" | "res" | "res_mut"`; sparse
+  rows carry `stage`, `before[]`, `after[]`, `onAdd`, `onRemove`,
+  `hierarchyRelation`, `pairs[]`, and `rollbackSafe` (`kEcsV3FlagRollbackSafe`).
+- **Netcode field metadata (`SECT_FIELD_META = 29`, `FieldMetaRec`, 40 B)**:
+  sparse rows carry `netSync`, `hasNetBits`/`netBits`, and
+  `hasNetQuantize`/`quantMin`/`quantMax`/`quantStep`.
+- **Test & rollback function metadata (`SECT_FN_META = 30`, `FnMetaRec`, 32 B)**:
+  sparse rows carry `isTest`, `testDualTier`, `hasMaxFuel`/`maxFuel`,
+  `hasMaxAllocBytes`/`maxAllocBytes`, `isPropertyTest`/`propertyRuns`,
+  `rollbackSafe`, `isCoroutine`, and `isValueCoroutine`.

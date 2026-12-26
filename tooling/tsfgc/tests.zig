@@ -1895,6 +1895,7 @@ test {
     _ = @import("cmd-optimize-tbc.zig");
     _ = @import("aot-profile.zig");
     _ = @import("cmd-tpak.zig");
+    _ = @import("pkg-tmeta-coroutines.zig");
     _ = @import("watch/hir-contract-diff.zig");
     _ = @import("watch/ecs-schema-diff.zig");
     _ = @import("watch/module-tx.zig");

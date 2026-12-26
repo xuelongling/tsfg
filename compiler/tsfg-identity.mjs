@@ -305,14 +305,18 @@ export function abiHash(abiCore) {
 }
 
 export function reflectionDigest(tmetaCore) {
-  return digestHex('tsfg.reflection.v1', canonical({
+  const proj = {
     abiHash: tmetaCore.abiHash,
     components: tmetaCore.components,
+    ...(Array.isArray(tmetaCore.coroutines) && tmetaCore.coroutines.length > 0
+      ? { coroutines: tmetaCore.coroutines }
+      : {}),
     functions: tmetaCore.functions,
     queries: tmetaCore.queries,
     target: tmetaCore.target,
     types: tmetaCore.types,
-  }));
+  };
+  return digestHex('tsfg.reflection.v1', canonical(proj));
 }
 
 export function payloadHash(family, version, canonicalPayloadText) {
