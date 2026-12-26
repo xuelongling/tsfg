@@ -28,6 +28,7 @@ docs/plans/
 | 专项 | 周期 | 当前阶段 | 入口 |
 | :--- | :--- | :--- | :--- |
 | tsfg `v1.0.0` 生产化收口与零拷贝 FFI（P2 + P3） | 2026-12 | Linux x64 全量验收与 Review & Fix 已同步 `origin/dev`（待异构补验归档） | [plan.md](active/2026-12-v1-p2-p3-roadmap/plan.md) / [progress.md](active/2026-12-v1-p2-p3-roadmap/progress.md) |
+| Zig `0.16.0 -> 0.17.1` 运行时与 CLI 工具链升级（Phase 0，`ECP 2026-0018`） | 2026-12 | Stage 1A 治理前置提交就绪（待 Commit 2 执行工具链升级与全仓迁移） | [plan.md](active/2026-12-zig-0-17-1-upgrade/plan.md) / [progress.md](active/2026-12-zig-0-17-1-upgrade/progress.md) |
 
 ## 已归档专项（Archive）
 
