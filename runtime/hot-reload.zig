@@ -47,6 +47,13 @@ pub const HotReloadRuntime = manager.HotReloadRuntime;
 pub const tpak_loader = @import("hot-reload/tpak-loader.zig");
 pub const TpakManager = tpak_loader.TpakManager;
 pub const TpakError = tpak_loader.TpakError;
+pub const coroutine_migrate = @import("hot-reload/coroutine-migrate.zig");
+pub const CoroReloadFallback = coroutine_migrate.CoroReloadFallback;
+pub const CoroReloadMode = coroutine_migrate.CoroReloadMode;
+pub const CoroReloadTier = coroutine_migrate.CoroReloadTier;
+pub const CoroMigrationPlan = coroutine_migrate.CoroMigrationPlan;
+pub const CoroFrameSlot = coroutine_migrate.CoroFrameSlot;
+pub const CoroMigrationStats = coroutine_migrate.CoroMigrationStats;
 
 test {
     _ = @import("hot-reload/types.zig");
@@ -56,6 +63,7 @@ test {
     _ = @import("hot-reload/dll-lifecycle.zig");
     _ = @import("hot-reload/reclaim.zig");
     _ = @import("hot-reload/schema-migrate.zig");
+    _ = @import("hot-reload/coroutine-migrate.zig");
     _ = @import("hot-reload/tpak-loader.zig");
     _ = @import("hot-reload/manager.zig");
     _ = @import("hot-reload/tests-core.zig");

@@ -107,6 +107,11 @@ pub const TpakEngineHooks = struct {
     is_cold_mount_fn: *const fn (ctx: ?*anyopaque) bool,
 };
 
+pub const CoroValidateHook = struct {
+    ctx: ?*anyopaque = null,
+    validate_fn: *const fn (ctx: ?*anyopaque, old_tmeta_json: ?[]const u8, new_tmeta_json: []const u8) TpakError!void,
+};
+
 const GlobalRedirectTableEntry = struct {
     table_ptr: [*]?*anyopaque,
     descriptors: [*]const host_types.TsfgPatchRedirectEntry,
@@ -472,6 +477,7 @@ pub const TpakManager = struct {
     last_known_good_tpak: std.atomic.Value(?*TpakSlot) = std.atomic.Value(?*TpakSlot).init(null),
     base_cell_descs: std.AutoHashMapUnmanaged(u32, *SlotDescriptor) = .empty,
     engine_hooks: ?TpakEngineHooks = null,
+    coro_validate_hook: ?CoroValidateHook = null,
     mount_count: u32 = 0,
     rollback_count: u32 = 0,
     reject_count: u32 = 0,
@@ -499,6 +505,10 @@ pub const TpakManager = struct {
 
     pub fn setEngineHooks(self: *TpakManager, hooks: ?TpakEngineHooks) void {
         self.engine_hooks = hooks;
+    }
+
+    pub fn setCoroValidateHook(self: *TpakManager, hook: ?CoroValidateHook) void {
+        self.coro_validate_hook = hook;
     }
 
     pub fn lookupOriginalFnByVSlotLocked(self: *const TpakManager, vslot: u32) ?*anyopaque {
@@ -908,6 +918,29 @@ pub const TpakManager = struct {
         };
         defer parsed.deinit(hr.allocator);
 
+        var coro_checked_epoch: u64 = 0;
+        var coro_hook_checked = false;
+        hr.publish_lock.lock();
+        const chook_snap = self.coro_validate_hook;
+        var coro_act_pin: ?*TpakSlot = null;
+        if (chook_snap != null) {
+            coro_act_pin = self.active_tpak.load(.acquire);
+            if (coro_act_pin) |ap| {
+                ap.retain();
+                coro_checked_epoch = ap.patch_epoch;
+            }
+            coro_hook_checked = true;
+        }
+        hr.publish_lock.unlock();
+        if (chook_snap) |chook| {
+            defer if (coro_act_pin) |ap| ap.release(hr.allocator);
+            const old_tmeta: ?[]const u8 = if (coro_act_pin) |ap| ap.tmeta_json else null;
+            chook.validate_fn(chook.ctx, old_tmeta, parsed.metadata_section) catch |err| {
+                self.recordReject(hr);
+                return err;
+            };
+        }
+
         validateRedirectContractsMulti(&tables_snapshot, parsed.entries) catch |err| {
             self.recordReject(hr);
             return err;
@@ -970,7 +1003,12 @@ pub const TpakManager = struct {
                     return error.BaseBuildHashMismatch;
                 }
             }
-            const cur_epoch: u64 = if (self.active_tpak.load(.acquire)) |act| act.patch_epoch else 0;
+            const cur_act = self.active_tpak.load(.acquire);
+            const cur_epoch: u64 = if (cur_act) |act| act.patch_epoch else 0;
+            if (coro_hook_checked and cur_epoch != coro_checked_epoch) {
+                self.reject_count += 1;
+                return error.ExecutionBusy;
+            }
             if (new_slot.patch_epoch <= cur_epoch) {
                 self.reject_count += 1;
                 return error.DowngradeRejected;
