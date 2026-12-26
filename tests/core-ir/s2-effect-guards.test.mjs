@@ -205,7 +205,7 @@ pub fn main(init: std.process.Init) !void {
     const stdout_file = std.Io.File.stdout();
     var wbuf: [1024]u8 = undefined;
     var writer = stdout_file.writer(io, &wbuf);
-    var out_s: std.ArrayListUnmanaged(u8) = .empty;
+    var out_s: std.ArrayList(u8) = .empty;
     defer out_s.deinit(allocator);
     try out_s.print(allocator, "{{\\"vmAllocDelta\\":{d},\\"vmLiveDelta\\":{d},\\"vmMinor\\":{d},\\"vmBits\\":\\"{x:0>16}\\",\\"vmW3\\":{d},\\"aotAllocDelta\\":{d},\\"aotBits\\":\\"{x:0>16}\\",\\"aotW3\\":{d}}}\\n", .{
         vm_alloc_delta, vm_live_delta, vm_minor, vm_last_bits, vm_w3,

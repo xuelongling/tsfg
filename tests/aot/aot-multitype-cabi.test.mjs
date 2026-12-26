@@ -109,7 +109,7 @@ pub fn main(init: std.process.Init) !void {
     valAdd(e, &ot, &op, 2, &tags, &pays);
     const v_res: f64 = @bitCast(op);
 
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     try out.print(
         allocator,

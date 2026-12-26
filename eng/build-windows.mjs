@@ -66,6 +66,7 @@ export async function buildWindows(options, runtime, workspaceState, networkCana
   environment.LIB = tools.lib.join(";");
   environment.LIBPATH = tools.lib.join(";");
   environment.SOURCE_DATE_EPOCH = identity.buildIdentity.source_date_epoch;
+  environment.ZIG_GLOBAL_CACHE_DIR = path.join(workRoot, "zig-global-cache");
   const msvcPathMapFlags = [sourceRoot, runtime.closurePath, workRoot]
     .map((source, index) => `/pathmap:${source}=${[".", ".toolchain", ".build"][index]}`);
   const clangPathMapFlags = [sourceRoot, runtime.closurePath, workRoot]
@@ -111,10 +112,9 @@ export async function buildWindows(options, runtime, workspaceState, networkCana
   const zigArguments = [
     "build",
     "--build-file", "tests/r00/smoke/zig/build.zig",
-    "--zig-lib-dir", path.join(path.dirname(tools.zig), "lib"),
+    `--zig-lib=${path.join(path.dirname(tools.zig), "lib")}`,
     "--prefix", zigPrefix,
     "--cache-dir", path.join(workRoot, "zig-cache"),
-    "--global-cache-dir", path.join(workRoot, "zig-global-cache"),
     "-Dtarget=x86_64-windows-msvc",
     `-Doptimize=${buildPolicy.zig.optimization}`,
     "-Dcpu=x86_64_v2",
