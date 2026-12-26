@@ -139,7 +139,7 @@ export async function ensureR05VmBinary(vmExePath = undefined, opts = {}) {
         'tsfg-vm-cli.zig',
         '-target', 'x86_64-windows-msvc',
         '-mcpu', 'x86_64_v2',
-        '-O', 'ReleaseSafe',
+        '-O', 'safe',
         '-fno-lto',
         `-femit-bin=${targetExe}`,
       ];

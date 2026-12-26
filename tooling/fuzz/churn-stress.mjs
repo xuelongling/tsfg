@@ -14,7 +14,7 @@
 //            - E5 `CommandBuffer` concurrent `spawn`/`despawn`/`addComponent`/`removeComponent` under
 //              mid-wave `CancelToken` cancellation (verifying clean abort/discard), `Changed<T>` steady
 //              skips + S3 `.tmeta` live tweak wake-ups & rollback non-dirtying, 1T vs 4T SHA-256
-//              determinism, and `DebugAllocator` zero-leak verification.
+//              determinism, and `SafeAllocator` zero-leak verification.
 import { existsSync } from 'node:fs';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
@@ -63,9 +63,9 @@ fn makeAllocLoopBytecode(allocator: std.mem.Allocator, fid: [32]u8, iter_count: 
         .{ .op = .ret, .a = 4, .start = 37, .end = 38 },
     };
     return bc.encodeModule(allocator, .{
-        .module_id = [_]u8{0xE9} ** 32,
-        .abi_hash = [_]u8{0xAA} ** 32,
-        .static_schema_hash = [_]u8{0xBB} ** 32,
+        .module_id = @splat(0xE9),
+        .abi_hash = @splat(0xAA),
+        .static_schema_hash = @splat(0xBB),
         .code_version = 1,
         .global_count = 0,
         .functions = &.{.{
@@ -245,7 +245,7 @@ fn runDeterministicCmdSim(allocator: std.mem.Allocator, workers: usize, det: boo
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
-    var gpa = std.heap.DebugAllocator(.{}){};
+    var gpa = std.heap.SafeAllocator.init(std.heap.page_allocator, .{});
     const allocator = gpa.allocator();
 
     var gc_minor: u64 = 0;
@@ -286,7 +286,7 @@ pub fn main(init: std.process.Init) !void {
         const reused_h = try rt.allocManagedHandle(502, .class_instance, 1, 0);
         if (reused_h.index != dead_h.index or reused_h.generation == dead_h.generation) return error.HandleReuseBug;
 
-        const fid = [_]u8{0x42} ** 32;
+        const fid: [32]u8 = @splat(0x42);
         const bc_bytes = try makeAllocLoopBytecode(allocator, fid, 160);
         defer allocator.free(bc_bytes);
         var verified = try bc.verifyAndPredecode(allocator, bc_bytes, null);
@@ -597,8 +597,7 @@ pub fn main(init: std.process.Init) !void {
         e5_cmd_det_match = std.mem.eql(u8, &d1, &d4);
     }
 
-    const leak_status = gpa.deinit();
-    const zero_leaks = (leak_status == .ok);
+    const zero_leaks = (gpa.deinit() == 0);
     const all_ok =
         zero_leaks and
         bad_reader_results == 0 and
@@ -612,7 +611,7 @@ pub fn main(init: std.process.Init) !void {
         e5_changed_rollback_clean and
         e5_cmd_det_match;
 
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(std.heap.page_allocator);
     try out.print(
         std.heap.page_allocator,
@@ -667,13 +666,13 @@ async function runNativeConcurrencyProbe(bins, seed, rounds, workDir) {
     'build-exe',
     '-target', 'x86_64-windows-msvc',
     '-mcpu', 'x86_64_v2',
-    '-O', 'ReleaseSafe',
+    '-O', 'safe',
     '-fno-lto',
     '--dep', 'tsfg_rt',
     `-Mroot=${zigSrcPath}`,
     '-target', 'x86_64-windows-msvc',
     '-mcpu', 'x86_64_v2',
-    '-O', 'ReleaseSafe',
+    '-O', 'safe',
     `-Mtsfg_rt=${rtEntry}`,
     `-femit-bin=${exePath}`,
   ];

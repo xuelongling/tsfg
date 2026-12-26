@@ -182,7 +182,7 @@ const ProbeFunctionEntry = u32;
 const ProbeComponentStruct = extern struct {
     x: f32,
     id: i64,
-    simd_vec: @Vector(4, f32),
+    simd_vec: [4]f32 align(16),
     flag: u8,
 };
 

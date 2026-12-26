@@ -10,16 +10,18 @@ import path from 'node:path';
 import { emitAbiArtifact, parseLlvmDataLayout, validateAbiArtifact } from '../../compiler/abi.mjs';
 import { generateCHeader, generateTsDeclarations, generateZigBindings } from '../../compiler/bindgen.mjs';
 import { WINDOWS_X64_TARGET } from '../../compiler/tsfg-identity.mjs';
+import { resolveLockedClosureDir } from '../../compiler/tsfg-paths.mjs';
 import { BUILD_DIR, buildFullR04AbiSpec, CLANG_CL, ensureR04ValidatorExe, LLD_LINK, ZIG_EXE } from './test-helpers.mjs';
 
-const MSVC_LIB = 'E:\\tsfg-cache\\win-cache\\closures\\sha256\\a39365994497d56ea791866f5d30580f4793a15f4ba2eb2c7fd861aa3fc1dc85\\windows-x86_64-msvc\\msvc\\lib\\x64';
-const UCRT_LIB = 'E:\\tsfg-cache\\win-cache\\closures\\sha256\\a39365994497d56ea791866f5d30580f4793a15f4ba2eb2c7fd861aa3fc1dc85\\windows-x86_64-msvc\\winsdk\\Lib\\10.0.26100.9169\\ucrt\\x64';
-const UM_LIB = 'E:\\tsfg-cache\\win-cache\\closures\\sha256\\a39365994497d56ea791866f5d30580f4793a15f4ba2eb2c7fd861aa3fc1dc85\\windows-x86_64-msvc\\winsdk\\Lib\\10.0.26100.9169\\um\\x64';
-const MSVC_INC = 'E:\\tsfg-cache\\win-cache\\closures\\sha256\\a39365994497d56ea791866f5d30580f4793a15f4ba2eb2c7fd861aa3fc1dc85\\windows-x86_64-msvc\\msvc\\include';
-const UCRT_INC = 'E:\\tsfg-cache\\win-cache\\closures\\sha256\\a39365994497d56ea791866f5d30580f4793a15f4ba2eb2c7fd861aa3fc1dc85\\windows-x86_64-msvc\\winsdk\\Include\\10.0.26100.9169\\ucrt';
-const UM_INC = 'E:\\tsfg-cache\\win-cache\\closures\\sha256\\a39365994497d56ea791866f5d30580f4793a15f4ba2eb2c7fd861aa3fc1dc85\\windows-x86_64-msvc\\winsdk\\Include\\10.0.26100.9169\\um';
-const SHARED_INC = 'E:\\tsfg-cache\\win-cache\\closures\\sha256\\a39365994497d56ea791866f5d30580f4793a15f4ba2eb2c7fd861aa3fc1dc85\\windows-x86_64-msvc\\winsdk\\Include\\10.0.26100.9169\\shared';
-const BUILTINS_LIB = 'E:\\tsfg-cache\\win-cache\\closures\\sha256\\a39365994497d56ea791866f5d30580f4793a15f4ba2eb2c7fd861aa3fc1dc85\\windows-x86_64-msvc\\llvm\\lib\\clang\\22\\lib\\windows\\clang_rt.builtins-x86_64.lib';
+const WIN_CLOSURE = resolveLockedClosureDir() ?? 'E:\\tsfg-cache\\win-cache\\closures\\sha256\\12ca761a82cbf5f35525e9720df6a352473c94527ca6d2e44af2255f51d85bc4\\windows-x86_64-msvc';
+const MSVC_LIB = path.join(WIN_CLOSURE, 'msvc', 'lib', 'x64');
+const UCRT_LIB = path.join(WIN_CLOSURE, 'winsdk', 'Lib', '10.0.26100.9169', 'ucrt', 'x64');
+const UM_LIB = path.join(WIN_CLOSURE, 'winsdk', 'Lib', '10.0.26100.9169', 'um', 'x64');
+const MSVC_INC = path.join(WIN_CLOSURE, 'msvc', 'include');
+const UCRT_INC = path.join(WIN_CLOSURE, 'winsdk', 'Include', '10.0.26100.9169', 'ucrt');
+const UM_INC = path.join(WIN_CLOSURE, 'winsdk', 'Include', '10.0.26100.9169', 'um');
+const SHARED_INC = path.join(WIN_CLOSURE, 'winsdk', 'Include', '10.0.26100.9169', 'shared');
+const BUILTINS_LIB = path.join(WIN_CLOSURE, 'llvm', 'lib', 'clang', '22', 'lib', 'windows', 'clang_rt.builtins-x86_64.lib');
 
 test('R04 DataLayout engine computes exact Win64 layouts, classifications, and rejects non-ABI types', () => {
   const dl = parseLlvmDataLayout(WINDOWS_X64_TARGET.llvmDataLayout);

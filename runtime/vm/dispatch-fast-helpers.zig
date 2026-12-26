@@ -986,7 +986,7 @@ inline fn execSwissFirstBucket(comptime is_map: bool, vals: [*]u64, tags: [*]Val
         key_cmp = tid;
     } else return false;
 
-    const buck = std.mem.readInt(u32, (obj.bytes.ptr + (full_hash & (bcount - 1)) * 4)[0..4], .little);
+    const buck = std.mem.readInt(u32, (obj.bytes.ptr + @as(usize, @intCast(full_hash & (bcount - 1))) * 4)[0..4], .little);
     if (buck == 0) {
         if (is_map) writeDyn(vals, tags, ins.dst, .@"undefined", 0) else writeDyn(vals, tags, ins.dst, .bool, 0);
         return true;

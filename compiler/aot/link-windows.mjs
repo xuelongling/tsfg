@@ -61,7 +61,7 @@ export async function ensureTsfgRuntimeLib(overridePath = undefined, opts = {}) 
         'tsfg-runtime.zig',
         '-target', 'x86_64-windows-msvc',
         '-mcpu', 'x86_64_v2',
-        '-O', 'ReleaseSafe',
+        '-O', 'safe',
         '-fno-lto',
         `-femit-bin=${targetLib}`,
       ];

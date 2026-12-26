@@ -19,9 +19,10 @@ import {
   brotliDecompressSync,
   constants as zlibConstants,
 } from "node:zlib";
+import { resolveLockedClosureDir } from "../../compiler/tsfg-paths.mjs";
 
 export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
-export const DEFAULT_TOOLS_DIR = path.join(homedir(), ".cache", "tsfg-tools");
+export const DEFAULT_TOOLS_DIR = resolveLockedClosureDir() ?? path.join(homedir(), ".cache", "tsfg-tools");
 
 export const EXPECTED_WASM32_DATALAYOUT =
   "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20";
@@ -50,15 +51,17 @@ export const CLANG_COMMON_FLAGS = Object.freeze([
  */
 export function resolveLockedTools(toolsDir = process.env.TSFG_TOOLS_DIR || DEFAULT_TOOLS_DIR) {
   const root = path.resolve(toolsDir);
+  const isWin = process.platform === "win32";
+  const exe = isWin ? ".exe" : "";
   const tools = {
     root,
-    node: path.join(root, "node", "bin", "node"),
-    zig: path.join(root, "zig", "zig"),
+    node: isWin ? path.join(root, "node", "node.exe") : path.join(root, "node", "bin", "node"),
+    zig: path.join(root, "zig", `zig${exe}`),
     zigLibDir: path.join(root, "zig", "lib"),
-    clang: path.join(root, "llvm", "bin", "clang"),
-    wasmLd: path.join(root, "llvm", "bin", "wasm-ld"),
-    objcopy: path.join(root, "llvm", "bin", "llvm-objcopy"),
-    readobj: path.join(root, "llvm", "bin", "llvm-readobj"),
+    clang: path.join(root, "llvm", "bin", `clang${exe}`),
+    wasmLd: path.join(root, "llvm", "bin", `wasm-ld${exe}`),
+    objcopy: path.join(root, "llvm", "bin", `llvm-objcopy${exe}`),
+    readobj: path.join(root, "llvm", "bin", `llvm-readobj${exe}`),
   };
   for (const [name, binPath] of Object.entries(tools)) {
     if (name === "root" || name === "zigLibDir" || name === "readobj") continue;

@@ -6,7 +6,7 @@ script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 repository=$(CDPATH= cd -- "$script_dir/.." && pwd)
 cache=${TSFG_CACHE_DIR:-"$repository/.tsfg-cache"}
 platform=linux-x86_64-gnu
-lock_id=99df577d8c78ae99ffe8ee04dc2034521b023e9e19b177f696d1f0fa2412e9d5
+lock_id=9af7532a8a6b2f3a80e6cf7ef08a7cc24e85e2328ce5930413ff6b4a3814d5f5
 node_id=89af8424dd53e560b1933f87ba650d8bf57c83ca5a04600eefb31f416aabbae7
 command=${1:-}
 report=

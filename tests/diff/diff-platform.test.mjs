@@ -30,8 +30,9 @@ import {
   runFiveWayDiff,
   runTsFiveWayDiff,
 } from '../../tooling/diff-platform/diff-runner.mjs';
+import { resolveLockedClosureDir } from '../../compiler/tsfg-paths.mjs';
 
-const ZIG_EXE = process.env.TSFG_LOCKED_ZIG ?? 'E:\\tsfg-cache\\win-cache\\closures\\sha256\\a39365994497d56ea791866f5d30580f4793a15f4ba2eb2c7fd861aa3fc1dc85\\windows-x86_64-msvc\\zig\\zig.exe';
+const ZIG_EXE = process.env.TSFG_LOCKED_ZIG ?? path.join(resolveLockedClosureDir() ?? 'E:\\tsfg-cache\\win-cache\\closures\\sha256\\12ca761a82cbf5f35525e9720df6a352473c94527ca6d2e44af2255f51d85bc4\\windows-x86_64-msvc', 'zig', 'zig.exe');
 const R05_VM_EXE = process.env.TSFG_VM_EXE ?? process.env.TSFG_R05_VM_EXE ?? 'E:\\tsfg-build\\runtime\\tsfg-vm.exe';
 const R07_LOADER_EXE = process.env.TSFG_R07_LOADER_EXE ?? 'E:\\tsfg-build\\r07\\tsfg-r07-loader.exe';
 

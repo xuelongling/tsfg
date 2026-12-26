@@ -54,6 +54,7 @@ const writeDyn = helpers.writeDyn;
 const writeRefKeepTag = helpers.writeRefKeepTag;
 const toTypedInline = helpers.toTypedInline;
 
+const TAIL_DISPATCH_SUPPORTED = !@import("builtin").target.cpu.arch.isWasm();
 const TAIL_MOD: std.lang.CallModifier = .always_tail;
 pub const TAIL_CC: std.lang.CallingConvention = if (@import("builtin").target.cpu.arch == .x86_64) .{ .x86_64_sysv = .{} } else .auto;
 
@@ -4422,6 +4423,9 @@ pub fn execFusedThreaded(
     const fuel_enabled: bool = self.limits.enable_fuel_metering;
 
     if (self.failed or start_pc >= entry_func.predecoded.fused_stream.len) return TypedVal.undef();
+    if (comptime !TAIL_DISPATCH_SUPPORTED) {
+        return execUnfusedFrom(self, entry_mod, entry_func, entry_fctx, entry_func.predecoded.cold.origPcAt(start_pc));
+    }
     if (!entry_func.predecoded.has_inst8) {
         return execUnfusedFrom(self, entry_mod, entry_func, entry_fctx, entry_func.predecoded.cold.origPcAt(start_pc));
     }
@@ -4605,7 +4609,7 @@ pub const StencilSlab = struct {
     size: usize,
 
     fn allocRw(size: usize) ?StencilSlab {
-        if (!STENCIL_ENABLED_PLATFORM) return null;
+        if (comptime !STENCIL_ENABLED_PLATFORM) return null;
         const page_size: usize = 4096;
         const aligned = (size + page_size - 1) & ~(page_size - 1);
         if (@import("builtin").target.os.tag == .windows) {
@@ -4628,7 +4632,7 @@ pub const StencilSlab = struct {
     }
 
     fn makeRx(self: *StencilSlab) bool {
-        if (!STENCIL_ENABLED_PLATFORM) return false;
+        if (comptime !STENCIL_ENABLED_PLATFORM) return false;
         if (@import("builtin").target.os.tag == .windows) {
             const Win = struct {
                 extern "kernel32" fn VirtualProtect(lpAddress: *anyopaque, dwSize: usize, flNewProtect: u32, lpflOldProtect: *u32) callconv(.winapi) i32;
@@ -4652,7 +4656,7 @@ pub const StencilSlab = struct {
     }
 
     fn free(self: StencilSlab) void {
-        if (!STENCIL_ENABLED_PLATFORM) return;
+        if (comptime !STENCIL_ENABLED_PLATFORM) return;
         if (@import("builtin").target.os.tag == .windows) {
             const Win = struct {
                 extern "kernel32" fn VirtualFree(lpAddress: *anyopaque, dwSize: usize, dwFreeType: u32) callconv(.winapi) i32;
@@ -4735,7 +4739,7 @@ pub const StencilCache = struct {
     }
 
     pub inline fn getPcEntry(self: *const StencilCache, fn_idx: u32, pc: usize) ?StencilResumeEntry {
-        if (!STENCIL_ENABLED_PLATFORM) return null;
+        if (comptime !STENCIL_ENABLED_PLATFORM) return null;
         if (fn_idx >= self.entries.len) return null;
         const e = &self.entries[fn_idx];
         const base = e.slab_base orelse return null;
@@ -4763,7 +4767,7 @@ pub const StencilCache = struct {
         pc: usize,
         can_free_now: bool,
     ) ?StencilFn {
-        if (!STENCIL_ENABLED_PLATFORM) return null;
+        if (comptime !STENCIL_ENABLED_PLATFORM) return null;
         if (self.compiled_mod == mod and self.compiled_epoch == epoch and self.attempted) {
             return self.getPcFn(fn_idx, pc);
         }
@@ -4978,23 +4982,25 @@ const OFF_FN_BLK_PTR: i32 = OFF_FN_PRE + @offsetOf(predecode.PredecodedFunction,
 const OFF_FN_MAY_HOLD_REF: i32 = OFF_FN_PRE + @offsetOf(predecode.PredecodedFunction, "may_hold_ref");
 
 comptime {
-    const assertSliceLayout = struct {
-        fn check(comptime SliceT: type) void {
-            if (@typeInfo(SliceT).pointer.size != .slice or @sizeOf(SliceT) != 2 * @sizeOf(usize) or @sizeOf(usize) != 8) {
-                @compileError("Slice layout assumption violated (expected 16B { ptr, len } slice)");
+    if (STENCIL_ENABLED_PLATFORM) {
+        const assertSliceLayout = struct {
+            fn check(comptime SliceT: type) void {
+                if (@typeInfo(SliceT).pointer.size != .slice or @sizeOf(SliceT) != 2 * @sizeOf(usize) or @sizeOf(usize) != 8) {
+                    @compileError("Slice layout assumption violated (expected 16B { ptr, len } slice)");
+                }
             }
+        }.check;
+        assertSliceLayout([]align(16) u64);
+        assertSliceLayout([]call_frames_mod.VmCallFrame);
+        assertSliceLayout([]call_frames_mod.VtableCallSiteIc);
+        assertSliceLayout(std.ArrayList(?*gc_mod.GcObject).Slice);
+        assertSliceLayout(std.ArrayList(rt_mod.TsfgVal).Slice);
+        if (@sizeOf(@TypeOf((@as(gc_mod.GcObject, undefined)).id)) != 8 or @import("builtin").target.cpu.arch.endian() != .little) {
+            @compileError("OFF_OBJ_ID + 4 requires little-endian u64 GcObject.id");
         }
-    }.check;
-    assertSliceLayout([]align(16) u64);
-    assertSliceLayout([]call_frames_mod.VmCallFrame);
-    assertSliceLayout([]call_frames_mod.VtableCallSiteIc);
-    assertSliceLayout(std.ArrayList(?*gc_mod.GcObject).Slice);
-    assertSliceLayout(std.ArrayList(rt_mod.TsfgVal).Slice);
-    if (@sizeOf(@TypeOf((@as(gc_mod.GcObject, undefined)).id)) != 8 or @import("builtin").target.cpu.arch.endian() != .little) {
-        @compileError("OFF_OBJ_ID + 4 requires little-endian u64 GcObject.id");
-    }
-    if (@sizeOf(predecode.PredecodedInst) != 16) {
-        @compileError("side16 stride assumption violated");
+        if (@sizeOf(predecode.PredecodedInst) != 16) {
+            @compileError("side16 stride assumption violated");
+        }
     }
 }
 

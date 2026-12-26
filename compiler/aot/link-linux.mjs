@@ -51,7 +51,7 @@ export async function ensureLinuxTsfgRuntimeLib(overridePath = undefined, opts =
         'tsfg-runtime.zig',
         '-target', 'x86_64-linux-gnu',
         '-mcpu', 'x86_64_v2',
-        '-O', 'ReleaseSafe',
+        '-O', 'safe',
         '-fPIC',
         '-lc',
         '-fno-lto',

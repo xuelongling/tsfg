@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const launcher = path.join(repositoryRoot, "eng", "tsfg-build");
-const lockId = "99df577d8c78ae99ffe8ee04dc2034521b023e9e19b177f696d1f0fa2412e9d5";
+const lockId = "9af7532a8a6b2f3a80e6cf7ef08a7cc24e85e2328ce5930413ff6b4a3814d5f5";
 const nodeId = "89af8424dd53e560b1933f87ba650d8bf57c83ca5a04600eefb31f416aabbae7";
 
 test("Linux offline commands reject PATH Git without an authenticated Bootstrap Trust Root", {

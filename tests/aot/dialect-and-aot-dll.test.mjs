@@ -11,8 +11,9 @@ import path from 'node:path';
 import { functionId, sha256, signatureHash, WINDOWS_X64_TARGET } from '../../compiler/tsfg-identity.mjs';
 import { printTsfgDialect, runR07OptimizationPipeline, verifyTsfgDialect } from '../../compiler/tsfg-dialect.mjs';
 import { compileTsfgPatchDll } from '../../compiler/aot-backend.mjs';
+import { resolveLockedClosureDir } from '../../compiler/tsfg-paths.mjs';
 
-const ZIG_EXE = process.env.TSFG_LOCKED_ZIG ?? 'E:\\tsfg-cache\\win-cache\\closures\\sha256\\a39365994497d56ea791866f5d30580f4793a15f4ba2eb2c7fd861aa3fc1dc85\\windows-x86_64-msvc\\zig\\zig.exe';
+const ZIG_EXE = process.env.TSFG_LOCKED_ZIG ?? path.join(resolveLockedClosureDir() ?? 'E:\\tsfg-cache\\win-cache\\closures\\sha256\\12ca761a82cbf5f35525e9720df6a352473c94527ca6d2e44af2255f51d85bc4\\windows-x86_64-msvc', 'zig', 'zig.exe');
 const BUILD_DIR = process.env.TSFG_R07_BUILD_DIR ?? 'E:\\tsfg-build\\r07';
 
 let cachedLoaderExe = null;

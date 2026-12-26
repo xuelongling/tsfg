@@ -154,7 +154,7 @@ function findClosureSubpath(subpath) {
   }
   // Scan known cache directory if active pointer format differs
   const cacheDir = process.env.TSFG_CACHE_DIR ?? process.env.TSFG_RUNTIME_CACHE ?? 'E:\\tsfg-cache\\win-cache';
-  const known = path.join(cacheDir, 'closures', 'sha256', 'a39365994497d56ea791866f5d30580f4793a15f4ba2eb2c7fd861aa3fc1dc85', 'windows-x86_64-msvc', subpath);
+  const known = path.join(cacheDir, 'closures', 'sha256', '12ca761a82cbf5f35525e9720df6a352473c94527ca6d2e44af2255f51d85bc4', 'windows-x86_64-msvc', subpath);
   if (existsSync(known)) return known;
   return null;
 }
