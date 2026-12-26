@@ -2,11 +2,18 @@
 
 # Progress — `2026-12-p0-p1-coroutines-ecs-v3`
 
-- **当前状态**：Wave 0 Commit 0A + Commit 0B 完成（等待验证与 `w0-fe` 合流）。
-- **基线身份**：
+- **当前状态**：Wave 0 + Wave 1 已签收合流；Wave 2（`w2-ecs-v3` + `w2-cli-test` + `w2-val-compiler`）已在 `swarm/w2-verify` 合流并进入独立端到端验证。
+- **基线与各波次提交身份**：
   - `tcfg` (`dev` baseline): `7c4c3604a4fd74e5536399de1021462ec66498cf`
   - `typescript` (`dev` baseline): `d1019ecd3955e07a7079476cf9bb83328fbf2286`
-  - `ECP_BASE_OID` (Commit 0A): `99655c0b30d8ae6929c00dc503207bd9f26b28f7`
+  - `ECP_BASE_OID` (Wave 0 Commit 0A): `99655c0b30d8ae6929c00dc503207bd9f26b28f7`
+  - Wave 0 (`tcfg` Commit 0B): `b02ae3f34dad7553b8da4415002ca1c961970434`
+  - Wave 0 (`typescript` Frontend): `4c21ba1586d3ee40a09ce94b628582d6d2d0abb8`, `507d08709d208ffd840d5962a1198b43f37c442f`
+  - Wave 1 (`tcfg` `swarm/w1-verify` signed off): `2db1e1b2d871639b0a7f7f8b1937b5f107a7064b` (merging `w1-coro-rt` `26562a3d7b2fb81486b222f330bdba9965a16f4e` + `w1-coro-ir` `b972c211ace7e3db8472beffed88085161da2ac1`)
+  - Wave 2 (`tcfg` branches merged into `swarm/w2-verify`):
+    - `w2-ecs-v3`: `3b5049574d8a2f6c9fc7ab6cdb1f4b77d0d714aa`
+    - `w2-cli-test`: `6cafbcba90fac4303ddc48387eb29bb1226c4703`
+    - `w2-val-compiler`: `6473d3d2d5100ae6f18890aee90fb57a651d4a5c`
 - **契约集合身份（`tsfg.tmeta 1.4.0` / `tsfg.hir 0.15.0` / `tsfg.abi 1.4.0`）**：
   - `Contract Set ID`: `sha256:da923c12324945369de37e7956c7992546635092a2426adb098c9b5f2e4e21c3`
   - `tsfg.tmeta` (`1.4.0`): `sha256:3c11359a9a7fe8fe428fa943161217fd7030d13884d26bfd7068ac79c0ceff92`
@@ -17,12 +24,12 @@
 
 | 阶段 | 工作面 | 状态 | 备注 |
 |---|---|---|---|
-| **Phase 0** | 治理提案、契约 `1.4.0`/`0.15.0`、Prelude 一致性、Unified HIR/BinHIR 解码 | In Progress (`w0-gov`) | Commit 0A 落盘 `ECP 2026-0017`；Commit 0B 推进 3 契约族、`ADR-0028`、Prelude、BinHIR 与 `pkg-tmeta-coroutines.zig` |
-| **Phase 1** | 帧驱动无栈协程（Core IR 扁平状态机、零新操作码、热重载三档恢复） | Planned | 依赖 Phase 0 契约与 HIR/BinHIR 就绪 |
-| **Phase 2** | ECS v3、值平面类型闭环（`FixedArray`/`@value` 联合/Codec）与 `tsfgc test` | Planned | 依赖 Phase 0 契约与 HIR/BinHIR 就绪 |
-| **Phase 3** | 分页 CoW 回滚网码、跨平台确定性数学与 `TsfgCompartment` 隔离舱 | Planned | 依赖 Phase 0–2 基础设施 |
+| **Phase 0** | 治理提案、契约 `1.4.0`/`0.15.0`、Prelude 一致性、Unified HIR/BinHIR 解码 | Completed | `tcfg` `99655c0b` + `b02ae3f3`；`typescript` `4c21ba1586` + `507d08709d`；ECP/R00/ABI/Prelude `3/3` 全绿 |
+| **Phase 1** | 帧驱动无栈协程（Core IR 扁平状态机、零新操作码、热重载三档恢复） | Completed | `tcfg` `2db1e1b2`；10/10 `VM === VM(--gc-stress) === AOT`、7/7 负向诊断、`.tmeta 1.4.0` 三档迁移、`maxOp=180 <= 195` |
+| **Phase 2** | ECS v3、值平面类型闭环（`FixedArray`/`@value` 联合/Codec）与 `tsfgc test` | Completed (`swarm/w2-verify`) | 合流 `3b504957` + `6cafbcba` + `6473d3d2` 并登记 19 个新文件至 `eng/build-inputs.json`（444 项）；`runtime` `1487/1487`、`tsfgc` `59/59`、Core IR `20/20` |
+| **Phase 3** | 分页 CoW 回滚网码、跨平台确定性数学与 `TsfgCompartment` 隔离舱 | Planned | 依赖 Phase 0–2 基础设施，下一波次启动 |
 
 ## 下一会话接力点
 
-1. 完成 Commit 0A 并记录 `ECP_BASE_OID`。
-2. 完成 Commit 0B（`tsfg.tmeta 1.4.0`、`tsfg.hir 0.15.0`、`tsfg.abi 1.4.0`、`ADR-0028`、Prelude、Core IR HIR/BinHIR、`pkg-tmeta-coroutines.zig`、`tests/fixtures/r04/valid.*`）并跑通全套 Wave 0 门禁验证。
+1. 基于 Wave 2 签收基线启动 Phase 3（分页 CoW 回滚快照、确定性数学库与 `TsfgCompartment` 隔离舱）。
+2. 完成 Phase 3 全量回归后合流至 `dev` 并按规程归档本专项。
