@@ -4,6 +4,8 @@
 const std = @import("std");
 pub const types = @import("vm/types.zig");
 pub const predecode = @import("vm/predecode.zig");
+pub const reg_file = @import("vm/reg-file.zig");
+pub const ActiveRegFrame = reg_file.ActiveRegFrame;
 pub const superinstructions = @import("vm/superinstructions.zig");
 pub const dispatch_super = @import("vm/dispatch-super.zig");
 pub const interpreter = @import("vm/interpreter.zig");

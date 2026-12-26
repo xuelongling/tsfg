@@ -108,6 +108,10 @@ pub const VmInstance = struct {
     global_init: []bool,
     /// Optional shared per-module global block owned by `CrossTierRegistry.globals` (zero-copy VM<->AOT globals).
     shared_globals: ?*ModuleGlobalBlock = null,
+    /// Side-channel target for zero-alloc wide-vector returns on recursive/unfused calls.
+    inline_vec_ret_depth: u32 = 0,
+    inline_vec_ret_abs: usize = 0,
+    inline_vec_ret_consumed: bool = false,
     /// Monotonic engine-wide function cell base allocated by `CrossTierRegistry` for this VM module.
     cell_base: u32 = 0,
     has_engine_cell_base: bool = false,
@@ -658,6 +662,34 @@ pub const VmInstance = struct {
             }
         }
 
+        const frame_vreg_base = self.reg_file.vreg_sp;
+        const frame_vreg_stride = func.predecoded.vreg_stride;
+        if (frame_vreg_stride > 0) {
+            const needed_v = frame_vreg_base + frame_vreg_stride;
+            if (needed_v > self.reg_file.vregs.len) {
+                self.reg_file.ensureVregCapacity(self.rt.allocator, needed_v) catch {
+                    if (using_overflow) {
+                        overflow_node.free(self.rt.allocator);
+                    } else {
+                        for (0..copy_res.copied) |k| frame_tags[k] = .@"undefined";
+                        self.reg_file.sp = base_sp;
+                    }
+                    self.setAbort("r05-execution-abort-oom", entry_span);
+                    return TypedVal.undef();
+                };
+            }
+            self.reg_file.vreg_sp = needed_v;
+            self.reg_file.copyOrUnboxVectorArgs(
+                &self.rt.vec_store,
+                frame_scalars,
+                frame_tags,
+                copy_res.copied,
+                frame_vreg_base,
+                func.predecoded.vreg_map,
+                func.predecoded.vreg_param_mask,
+            );
+        }
+
         const frame_idx = self.reg_file.frames.items.len;
         self.reg_file.frames.append(self.rt.allocator, .{
             .base = if (using_overflow) 0 else base_sp,
@@ -667,8 +699,11 @@ pub const VmInstance = struct {
             .inline_mask_idx = inline_mask_idx,
             .is_pure_scalar_frame = is_pure_scalar,
             .is_overflow = using_overflow,
+            .vreg_base = frame_vreg_base,
+            .vreg_stride = frame_vreg_stride,
         }) catch {
             self.reg_file.popInlineMask(inline_mask_idx);
+            if (frame_vreg_stride > 0) self.reg_file.vreg_sp = frame_vreg_base;
             if (using_overflow) {
                 overflow_node.free(self.rt.allocator);
             } else {
@@ -687,6 +722,10 @@ pub const VmInstance = struct {
                 .len = reg_count,
                 .may_hold_ref = mask_ptr,
                 .is_pure_scalar = is_pure_scalar,
+                .vreg_file = &self.reg_file,
+                .vreg_base = frame_vreg_base,
+                .vreg_map = func.predecoded.vreg_map,
+                .vec_store = &self.rt.vec_store,
             },
             .frame_idx = frame_idx,
             .eff_mask = &eff_mask,
@@ -702,6 +741,7 @@ pub const VmInstance = struct {
                 .is_pure_scalar = top_af.is_pure_scalar_frame,
             });
             self.reg_file.popInlineMask(top_af.inline_mask_idx);
+            if (frame_vreg_stride > 0) self.reg_file.vreg_sp = frame_vreg_base;
             if (using_overflow) {
                 overflow_node.free(self.rt.allocator);
             } else {
@@ -781,7 +821,23 @@ pub const VmInstance = struct {
             .cond_br => return .{ .jump = if (frame.readRaw(ins.a) != 0) @intCast(ins.imm32) else cur_pc + 1 },
             .ret => {
                 self.phys_ops = tctx.blk_base_phys + blk_cost;
-                return .{ .ret = if (ins.a == 0xFFFF) TypedVal.undef() else frame.toTypedVal(ins.a) };
+                if (ins.a == 0xFFFF) return .{ .ret = TypedVal.undef() };
+                const rtag = frame.readTag(ins.a);
+                const rraw = frame.readRaw(ins.a);
+                if (self.inline_vec_ret_depth == self.depth and self.depth != 0 and
+                    reg_file_mod.isWideVecTag(rtag) and reg_file_mod.isInlineVregRaw(rraw))
+                {
+                    const src_abs = reg_file_mod.inlineVregAbsIdx(rraw);
+                    const dst_abs = self.inline_vec_ret_abs;
+                    const n = reg_file_mod.vregSlotCountForTag(rtag);
+                    if (src_abs + n <= self.reg_file.vregs.len and dst_abs + n <= self.reg_file.vregs.len) {
+                        var k: usize = 0;
+                        while (k < n) : (k += 1) self.reg_file.vregs[dst_abs + k] = self.reg_file.vregs[src_abs + k];
+                        self.inline_vec_ret_consumed = true;
+                        return .{ .ret = .{ .tag = rtag, .payload = reg_file_mod.packInlineVregRaw(dst_abs), .obj_ptr = null } };
+                    }
+                }
+                return .{ .ret = frame.toTypedVal(ins.a) };
             },
             .call_direct, .call_method => {
                 return call_frames_mod.execCallDirectOrMethodSlow(self, active_mod, func, use_fused, active_handlers, fctx, ins, tctx, blk_cost);

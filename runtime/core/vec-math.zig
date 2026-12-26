@@ -42,6 +42,39 @@ pub const VEC_OP_MAT4_MUL: u8 = 22;
 pub const VEC_OP_MAT4_TRANSPOSE: u8 = 23;
 pub const VEC_OP_MAT4_TRANSFORM_VEC4: u8 = 24;
 
+pub inline fn isWideVecOp(base_op: u8, kind: u8) bool {
+    return switch (base_op) {
+        VEC_OP_VEC2F => false,
+        VEC_OP_VEC3F,
+        VEC_OP_VEC4F,
+        VEC_OP_QUATF_IDENTITY,
+        VEC_OP_QUATF_FROM_AXIS_ANGLE,
+        VEC_OP_MAT4F_IDENTITY,
+        VEC_OP_MAT4F_PERSPECTIVE,
+        VEC_OP_MAT4F_TRS,
+        VEC_OP_CROSS,
+        VEC_OP_QUAT_MUL,
+        VEC_OP_QUAT_SLERP,
+        VEC_OP_QUAT_ROTATE_VEC3,
+        VEC_OP_MAT4_MUL,
+        VEC_OP_MAT4_TRANSPOSE,
+        VEC_OP_MAT4_TRANSFORM_VEC4,
+        => true,
+        VEC_OP_ADD,
+        VEC_OP_SUB,
+        VEC_OP_MUL,
+        VEC_OP_SCALE,
+        VEC_OP_DOT,
+        VEC_OP_LENGTH,
+        VEC_OP_LENGTH_SQ,
+        VEC_OP_NORMALIZE,
+        VEC_OP_LERP,
+        VEC_OP_CLAMP,
+        => kind >= VEC_KIND_VEC3F and kind <= VEC_KIND_MAT4F,
+        else => false,
+    };
+}
+
 pub const Vec2f = extern struct {
     x: f32,
     y: f32,
@@ -549,6 +582,11 @@ const MAT4_SLAB_LEN: usize = 256;
 const Vec4Slab = [VEC4_SLAB_LEN]Vec4f;
 const Mat4Slab = [MAT4_SLAB_LEN]Mat4f;
 
+pub const VecStoreWatermark = struct {
+    vec4_len: usize = 0,
+    mat4_len: usize = 0,
+};
+
 pub const VecStore = struct {
     allocator: std.mem.Allocator,
     mu: SpinMutex = .{},
@@ -556,6 +594,7 @@ pub const VecStore = struct {
     vec4_len: usize = 0,
     mat4_slabs: std.ArrayList(*Mat4Slab) = .empty,
     mat4_len: usize = 0,
+    alloc_count: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator) VecStore {
         return .{ .allocator = allocator };
@@ -566,6 +605,31 @@ pub const VecStore = struct {
         self.vec4_slabs.deinit(self.allocator);
         for (self.mat4_slabs.items) |slab| self.allocator.destroy(slab);
         self.mat4_slabs.deinit(self.allocator);
+    }
+
+    pub fn mark(self: *VecStore) VecStoreWatermark {
+        self.mu.lock();
+        defer self.mu.unlock();
+        return .{ .vec4_len = self.vec4_len, .mat4_len = self.mat4_len };
+    }
+
+    pub fn rewind(self: *VecStore, wm: VecStoreWatermark) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (wm.vec4_len <= self.vec4_len) self.vec4_len = wm.vec4_len;
+        if (wm.mat4_len <= self.mat4_len) self.mat4_len = wm.mat4_len;
+    }
+
+    pub fn resetAllocCount(self: *VecStore) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.alloc_count = 0;
+    }
+
+    pub fn getAllocCount(self: *VecStore) u64 {
+        self.mu.lock();
+        defer self.mu.unlock();
+        return self.alloc_count;
     }
 
     pub fn storeVec4(self: *VecStore, v: Vec4f) RuntimeError!u64 {
@@ -581,6 +645,7 @@ pub const VecStore = struct {
         }
         self.vec4_slabs.items[slab_idx][slot_idx] = v;
         self.vec4_len = id + 1;
+        self.alloc_count +%= 1;
         return @intCast(id);
     }
 
@@ -623,6 +688,7 @@ pub const VecStore = struct {
         }
         self.mat4_slabs.items[slab_idx][slot_idx] = m;
         self.mat4_len = id + 1;
+        self.alloc_count +%= 1;
         return @intCast(id);
     }
 
@@ -978,4 +1044,216 @@ pub fn evalVecFieldGet(store: *VecStore, vec_kind: u32, field_idx: u32, val: Tsf
         },
         else => error.InvalidHandle,
     };
+}
+
+// ============================================================================
+// Direct 16B `@Vector(4, f32)` Primitives for VM `vregs[]` Plane (Zero FMA)
+// ============================================================================
+pub const V4f = @Vector(4, f32);
+const CANON_NAN_V4: V4f = @splat(@as(f32, @bitCast(values.CANON_NAN_F32_BITS)));
+
+pub inline fn canonF32V4(v: V4f) V4f {
+    @setFloatMode(.strict);
+    return @select(f32, v != v, CANON_NAN_V4, v);
+}
+
+pub inline fn zeroLane3(v: [4]f32) [4]f32 {
+    return .{ v[0], v[1], v[2], 0.0 };
+}
+
+pub inline fn v4AddArr(a: [4]f32, b: [4]f32) [4]f32 {
+    @setFloatMode(.strict);
+    const va: V4f = a;
+    const vb: V4f = b;
+    return canonF32V4(va + vb);
+}
+
+pub inline fn v4SubArr(a: [4]f32, b: [4]f32) [4]f32 {
+    @setFloatMode(.strict);
+    const va: V4f = a;
+    const vb: V4f = b;
+    return canonF32V4(va - vb);
+}
+
+pub inline fn v4MulArr(a: [4]f32, b: [4]f32) [4]f32 {
+    @setFloatMode(.strict);
+    const va: V4f = a;
+    const vb: V4f = b;
+    return canonF32V4(va * vb);
+}
+
+pub inline fn v4ScaleArr(a: [4]f32, s: f32) [4]f32 {
+    @setFloatMode(.strict);
+    const va: V4f = a;
+    const vs: V4f = @splat(s);
+    return canonF32V4(va * vs);
+}
+
+pub inline fn v4NegArr(a: [4]f32) [4]f32 {
+    @setFloatMode(.strict);
+    const va: V4f = a;
+    return canonF32V4(-va);
+}
+
+pub inline fn v3AddArr(a: [4]f32, b: [4]f32) [4]f32 {
+    return zeroLane3(v4AddArr(a, b));
+}
+
+pub inline fn v3SubArr(a: [4]f32, b: [4]f32) [4]f32 {
+    return zeroLane3(v4SubArr(a, b));
+}
+
+pub inline fn v3MulArr(a: [4]f32, b: [4]f32) [4]f32 {
+    return zeroLane3(v4MulArr(a, b));
+}
+
+pub inline fn v3ScaleArr(a: [4]f32, s: f32) [4]f32 {
+    return zeroLane3(v4ScaleArr(a, s));
+}
+
+pub inline fn v3DotArr(a: [4]f32, b: [4]f32) f32 {
+    @setFloatMode(.strict);
+    const p = canonF32V4(@as(V4f, a) * @as(V4f, b));
+    return f32Add(f32Add(p[0], p[1]), p[2]);
+}
+
+pub inline fn v4DotArr(a: [4]f32, b: [4]f32) f32 {
+    @setFloatMode(.strict);
+    const p = canonF32V4(@as(V4f, a) * @as(V4f, b));
+    return f32Add(f32Add(p[0], p[1]), f32Add(p[2], p[3]));
+}
+
+pub inline fn v3CrossArr(a: [4]f32, b: [4]f32) [4]f32 {
+    @setFloatMode(.strict);
+    const a_yzx: V4f = .{ a[1], a[2], a[0], 0.0 };
+    const b_zxy: V4f = .{ b[2], b[0], b[1], 0.0 };
+    const a_zxy: V4f = .{ a[2], a[0], a[1], 0.0 };
+    const b_yzx: V4f = .{ b[1], b[2], b[0], 0.0 };
+    const p0 = canonF32V4(a_yzx * b_zxy);
+    const p1 = canonF32V4(a_zxy * b_yzx);
+    return zeroLane3(canonF32V4(p0 - p1));
+}
+
+pub inline fn v4LerpArr(a: [4]f32, b: [4]f32, t: f32) [4]f32 {
+    @setFloatMode(.strict);
+    const va: V4f = a;
+    const vb: V4f = b;
+    const vt: V4f = @splat(t);
+    return canonF32V4(va + canonF32V4(canonF32V4(vb - va) * vt));
+}
+
+pub inline fn v3LerpArr(a: [4]f32, b: [4]f32, t: f32) [4]f32 {
+    return zeroLane3(v4LerpArr(a, b, t));
+}
+
+pub inline fn v4ClampArr(v: [4]f32, lo: [4]f32, hi: [4]f32) [4]f32 {
+    @setFloatMode(.strict);
+    const vv: V4f = v;
+    const vlo: V4f = lo;
+    const vhi: V4f = hi;
+    const any_nan = (vv != vv) | (vlo != vlo) | (vhi != vhi);
+    var r = @select(f32, vv < vlo, vlo, vv);
+    r = @select(f32, r > vhi, vhi, r);
+    return @select(f32, any_nan, CANON_NAN_V4, r);
+}
+
+pub inline fn v3ClampArr(v: [4]f32, lo: [4]f32, hi: [4]f32) [4]f32 {
+    return zeroLane3(v4ClampArr(v, lo, hi));
+}
+
+pub inline fn v4NormalizeArr(v: [4]f32) [4]f32 {
+    @setFloatMode(.strict);
+    const lsq = v4DotArr(v, v);
+    if (lsq != lsq) return CANON_NAN_V4;
+    if (lsq == 0.0) return .{ 0.0, 0.0, 0.0, 0.0 };
+    const len_v: V4f = @splat(f32Sqrt(lsq));
+    return canonF32V4(@as(V4f, v) / len_v);
+}
+
+pub inline fn v3NormalizeArr(v: [4]f32) [4]f32 {
+    @setFloatMode(.strict);
+    const lsq = v3DotArr(v, v);
+    if (lsq != lsq) return .{ @bitCast(values.CANON_NAN_F32_BITS), @bitCast(values.CANON_NAN_F32_BITS), @bitCast(values.CANON_NAN_F32_BITS), 0.0 };
+    if (lsq == 0.0) return .{ 0.0, 0.0, 0.0, 0.0 };
+    const len_v: V4f = @splat(f32Sqrt(lsq));
+    return zeroLane3(canonF32V4(@as(V4f, v) / len_v));
+}
+
+pub inline fn quatMulArr(a: [4]f32, b: [4]f32) [4]f32 {
+    @setFloatMode(.strict);
+    const q = quatMul(
+        .{ .x = a[0], .y = a[1], .z = a[2], .w = a[3] },
+        .{ .x = b[0], .y = b[1], .z = b[2], .w = b[3] },
+    );
+    return .{ q.x, q.y, q.z, q.w };
+}
+
+pub inline fn quatRotateVec3Arr(q: [4]f32, v: [4]f32) [4]f32 {
+    @setFloatMode(.strict);
+    const qv = [4]f32{ q[0], q[1], q[2], 0.0 };
+    const t = v3ScaleArr(v3CrossArr(qv, v), 2.0);
+    return v3AddArr(v3AddArr(v, v3ScaleArr(t, q[3])), v3CrossArr(qv, t));
+}
+
+pub inline fn quatSlerpArr(a: [4]f32, b: [4]f32, t: f32) [4]f32 {
+    @setFloatMode(.strict);
+    const q = quatSlerp(
+        .{ .x = a[0], .y = a[1], .z = a[2], .w = a[3] },
+        .{ .x = b[0], .y = b[1], .z = b[2], .w = b[3] },
+        t,
+    );
+    return .{ q.x, q.y, q.z, q.w };
+}
+
+pub inline fn mat4IdentityArr(dst: *[4][4]f32) void {
+    dst[0] = .{ 1.0, 0.0, 0.0, 0.0 };
+    dst[1] = .{ 0.0, 1.0, 0.0, 0.0 };
+    dst[2] = .{ 0.0, 0.0, 1.0, 0.0 };
+    dst[3] = .{ 0.0, 0.0, 0.0, 1.0 };
+}
+
+pub inline fn mat4TrsArr(t: [4]f32, q: [4]f32, s: [4]f32, dst: *[4][4]f32) void {
+    @setFloatMode(.strict);
+    const m = mat4fTRS(
+        .{ .x = t[0], .y = t[1], .z = t[2], ._pad = 0.0 },
+        .{ .x = q[0], .y = q[1], .z = q[2], .w = q[3] },
+        .{ .x = s[0], .y = s[1], .z = s[2], ._pad = 0.0 },
+    );
+    dst[0] = .{ m.c0.x, m.c0.y, m.c0.z, m.c0.w };
+    dst[1] = .{ m.c1.x, m.c1.y, m.c1.z, m.c1.w };
+    dst[2] = .{ m.c2.x, m.c2.y, m.c2.z, m.c2.w };
+    dst[3] = .{ m.c3.x, m.c3.y, m.c3.z, m.c3.w };
+}
+
+pub inline fn mat4TransformVec4Arr(m: *const [4][4]f32, v: [4]f32) [4]f32 {
+    @setFloatMode(.strict);
+    const c0: V4f = m[0];
+    const c1: V4f = m[1];
+    const c2: V4f = m[2];
+    const c3: V4f = m[3];
+    const p0 = canonF32V4(c0 * @as(V4f, @splat(v[0])));
+    const p1 = canonF32V4(c1 * @as(V4f, @splat(v[1])));
+    const p2 = canonF32V4(c2 * @as(V4f, @splat(v[2])));
+    const p3 = canonF32V4(c3 * @as(V4f, @splat(v[3])));
+    return canonF32V4(canonF32V4(p0 + p1) + canonF32V4(p2 + p3));
+}
+
+pub inline fn mat4MulArr(a: *const [4][4]f32, b: *const [4][4]f32, dst: *[4][4]f32) void {
+    @setFloatMode(.strict);
+    var out: [4][4]f32 = undefined;
+    out[0] = mat4TransformVec4Arr(a, b[0]);
+    out[1] = mat4TransformVec4Arr(a, b[1]);
+    out[2] = mat4TransformVec4Arr(a, b[2]);
+    out[3] = mat4TransformVec4Arr(a, b[3]);
+    dst.* = out;
+}
+
+pub inline fn mat4TransposeArr(m: *const [4][4]f32, dst: *[4][4]f32) void {
+    const out = [4][4]f32{
+        .{ m[0][0], m[1][0], m[2][0], m[3][0] },
+        .{ m[0][1], m[1][1], m[2][1], m[3][1] },
+        .{ m[0][2], m[1][2], m[2][2], m[3][2] },
+        .{ m[0][3], m[1][3], m[2][3], m[3][3] },
+    };
+    dst.* = out;
 }

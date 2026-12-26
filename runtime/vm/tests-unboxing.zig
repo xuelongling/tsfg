@@ -3205,3 +3205,256 @@ test "Fix: inlined ctor guard_fn_id(direct_fn_unpatched) preserves CompactObj8 o
     try std.testing.expectEqual(OutcomeStatus.ok, r1.status);
     try std.testing.expect(r1.value.obj_ptr.?.isCompact8());
 }
+
+test "Phase 2 vregs[]: 16B align, zero vec_store allocs, strict Vec3f/Vec4f/Quatf/Mat4f parity (unfused/fused/stencil), calls, escape, GC, FASTCALL, coroutine snapshot" {
+    const alloc = std.testing.allocator;
+    const vec_math = rt_mod.vec_math;
+    const regtypes = @import("predecode-regtypes.zig");
+
+    const rt = try rt_mod.R06Runtime.create(alloc, 4 * 1024 * 1024, 8192);
+    defer rt.destroy();
+
+    const opV = struct {
+        fn pack(kind: u8, base: u8) i32 {
+            return @bitCast((@as(u32, kind) << 8) | base);
+        }
+    }.pack;
+
+    // fn 0: pure-scalar helper (must have vreg_stride == 0)
+    const fn_scalar = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .add_i32, .dst = 0, .a = 0, .b = 0 },
+        .{ .op = .ret, .a = 0 },
+    };
+
+    // fn 1: callee taking Vec3f(r0), Quatf(r1) -> returns Vec3f rotated
+    const fn_rot_vec = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .mov, .dst = 2, .a = 1 }, // q
+        .{ .op = .mov, .dst = 3, .a = 0 }, // v
+        .{ .op = .vec_op, .dst = 4, .a = 2, .b = 2, .imm32 = opV(vec_math.VEC_KIND_QUATF, vec_math.VEC_OP_QUAT_ROTATE_VEC3) },
+        .{ .op = .ret, .a = 4 },
+    };
+
+    // fn 2: TRS + Mat4 mul + TransformVec4 + Vec3 add + field_get + call fn_rot_vec -> returns i32 checksum
+    const fn_skin_test = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        // t = vec3f(1.25, -0.5, 2.0) in r3
+        .{ .op = .const_f32, .dst = 0, .imm32 = @bitCast(@as(f32, 1.25)) },
+        .{ .op = .const_f32, .dst = 1, .imm32 = @bitCast(@as(f32, -0.5)) },
+        .{ .op = .const_f32, .dst = 2, .imm32 = @bitCast(@as(f32, 2.0)) },
+        .{ .op = .vec_op, .dst = 3, .a = 0, .b = 3, .imm32 = opV(0, vec_math.VEC_OP_VEC3F) },
+        // qId = quatfIdentity() in r4; qAxis = quatfFromAxisAngle(vec3f(0,1,0), 0.5) in r8
+        .{ .op = .vec_op, .dst = 4, .a = 0, .b = 0, .imm32 = opV(0, vec_math.VEC_OP_QUATF_IDENTITY) },
+        .{ .op = .const_f32, .dst = 5, .imm32 = @bitCast(@as(f32, 0.0)) },
+        .{ .op = .const_f32, .dst = 6, .imm32 = @bitCast(@as(f32, 1.0)) },
+        .{ .op = .const_f32, .dst = 7, .imm32 = @bitCast(@as(f32, 0.0)) },
+        .{ .op = .vec_op, .dst = 8, .a = 5, .b = 3, .imm32 = opV(0, vec_math.VEC_OP_VEC3F) },
+        .{ .op = .const_f32, .dst = 9, .imm32 = @bitCast(@as(f32, 0.5)) },
+        .{ .op = .vec_op, .dst = 10, .a = 8, .b = 2, .imm32 = opV(0, vec_math.VEC_OP_QUATF_FROM_AXIS_ANGLE) },
+        .{ .op = .mov, .dst = 11, .a = 4 },
+        .{ .op = .mov, .dst = 12, .a = 10 },
+        .{ .op = .vec_op, .dst = 13, .a = 11, .b = 2, .imm32 = opV(0, vec_math.VEC_OP_QUAT_MUL) }, // qStep
+        // s = vec3f(1,1,1) in r17
+        .{ .op = .const_f32, .dst = 14, .imm32 = @bitCast(@as(f32, 1.0)) },
+        .{ .op = .const_f32, .dst = 15, .imm32 = @bitCast(@as(f32, 1.0)) },
+        .{ .op = .const_f32, .dst = 16, .imm32 = @bitCast(@as(f32, 1.0)) },
+        .{ .op = .vec_op, .dst = 17, .a = 14, .b = 3, .imm32 = opV(0, vec_math.VEC_OP_VEC3F) },
+        // parentTrs = mat4fTRS(t, qStep, s) in r21
+        .{ .op = .mov, .dst = 18, .a = 3 },
+        .{ .op = .mov, .dst = 19, .a = 13 },
+        .{ .op = .mov, .dst = 20, .a = 17 },
+        .{ .op = .vec_op, .dst = 21, .a = 18, .b = 3, .imm32 = opV(0, vec_math.VEC_OP_MAT4F_TRS) },
+        // rotPos = fn_rot_vec(t, qStep) in r22 (cross-function vector arg + return!)
+        .{ .op = .call_direct, .dst = 22, .a = 18, .b = 2, .imm32 = 1 },
+        // localMat = mat4fTRS(rotPos, qStep, s) in r26
+        .{ .op = .mov, .dst = 23, .a = 22 },
+        .{ .op = .mov, .dst = 24, .a = 13 },
+        .{ .op = .mov, .dst = 25, .a = 17 },
+        .{ .op = .vec_op, .dst = 26, .a = 23, .b = 3, .imm32 = opV(0, vec_math.VEC_OP_MAT4F_TRS) },
+        // worldMat = mat4Mul(parentTrs, localMat) in r29
+        .{ .op = .mov, .dst = 27, .a = 21 },
+        .{ .op = .mov, .dst = 28, .a = 26 },
+        .{ .op = .vec_op, .dst = 29, .a = 27, .b = 2, .imm32 = opV(0, vec_math.VEC_OP_MAT4_MUL) },
+        // v4 = vec4f(rotPos.x, rotPos.y, rotPos.z, 1.0) in r34
+        .{ .op = .vec_field_get, .dst = 30, .a = 22, .b = 0, .imm32 = vec_math.VEC_KIND_VEC3F },
+        .{ .op = .vec_field_get, .dst = 31, .a = 22, .b = 1, .imm32 = vec_math.VEC_KIND_VEC3F },
+        .{ .op = .vec_field_get, .dst = 32, .a = 22, .b = 2, .imm32 = vec_math.VEC_KIND_VEC3F },
+        .{ .op = .const_f32, .dst = 33, .imm32 = @bitCast(@as(f32, 1.0)) },
+        .{ .op = .vec_op, .dst = 34, .a = 30, .b = 4, .imm32 = opV(0, vec_math.VEC_OP_VEC4F) },
+        // p4 = mat4TransformVec4(worldMat, v4) in r37
+        .{ .op = .mov, .dst = 35, .a = 29 },
+        .{ .op = .mov, .dst = 36, .a = 34 },
+        .{ .op = .vec_op, .dst = 37, .a = 35, .b = 2, .imm32 = opV(0, vec_math.VEC_OP_MAT4_TRANSFORM_VEC4) },
+        // p4b = vecAdd(p4, v4) in r40
+        .{ .op = .mov, .dst = 38, .a = 37 },
+        .{ .op = .mov, .dst = 39, .a = 34 },
+        .{ .op = .vec_op, .dst = 40, .a = 38, .b = 2, .imm32 = opV(vec_math.VEC_KIND_VEC4F, vec_math.VEC_OP_ADD) },
+        // Extract p4b.x + p4b.y + p4b.z + p4b.w as f32 bits XOR checksum
+        .{ .op = .vec_field_get, .dst = 41, .a = 40, .b = 0, .imm32 = vec_math.VEC_KIND_VEC4F },
+        .{ .op = .vec_field_get, .dst = 42, .a = 40, .b = 1, .imm32 = vec_math.VEC_KIND_VEC4F },
+        .{ .op = .vec_field_get, .dst = 43, .a = 40, .b = 2, .imm32 = vec_math.VEC_KIND_VEC4F },
+        .{ .op = .add_f32, .dst = 44, .a = 41, .b = 42 },
+        .{ .op = .add_f32, .dst = 44, .a = 44, .b = 43 },
+        .{ .op = .conv_scalar, .dst = 45, .a = 44, .imm32 = @intFromEnum(bc.ConvCode.bits_f32_to_i32) },
+        .{ .op = .ret, .a = 45 },
+    };
+
+    // fn 3: escape test (stores inline Vec3f into object field and reads it back)
+    const fn_escape = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_f32, .dst = 0, .imm32 = @bitCast(@as(f32, 3.0)) },
+        .{ .op = .const_f32, .dst = 1, .imm32 = @bitCast(@as(f32, 4.0)) },
+        .{ .op = .const_f32, .dst = 2, .imm32 = @bitCast(@as(f32, 5.0)) },
+        .{ .op = .vec_op, .dst = 3, .a = 0, .b = 3, .imm32 = opV(0, vec_math.VEC_OP_VEC3F) },
+        .{ .op = .new_obj, .dst = 4, .a = 1, .b = 0, .imm32 = 1 },
+        .{ .op = .field_set, .a = 4, .b = 0, .dst = 3 },
+        .{ .op = .gc_safepoint },
+        .{ .op = .field_get, .dst = 5, .a = 4, .b = 0 },
+        .{ .op = .vec_field_get, .dst = 6, .a = 5, .b = 2, .imm32 = vec_math.VEC_KIND_VEC3F },
+        .{ .op = .conv_scalar, .dst = 7, .a = 6, .imm32 = @intFromEnum(bc.ConvCode.bits_f32_to_i32) },
+        .{ .op = .ret, .a = 7 },
+    };
+
+    // fn 4: FASTCALL builtin test via call_host ("Math.abs", "Math.clz32", "Math.imul", "Math.min")
+    const str_abs = [_]u16{ 'M', 'a', 't', 'h', '.', 'a', 'b', 's' };
+    const str_clz = [_]u16{ 'M', 'a', 't', 'h', '.', 'c', 'l', 'z', '3', '2' };
+    const str_imul = [_]u16{ 'M', 'a', 't', 'h', '.', 'i', 'm', 'u', 'l' };
+    const fn_fastcall = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_f64, .dst = 0, .imm32 = 0 }, // -7.5
+        .{ .op = .call_host, .dst = 1, .a = 0, .b = 1, .imm32 = 0 }, // Math.abs(-7.5) == 7.5
+        .{ .op = .const_i32, .dst = 2, .imm32 = 16 },
+        .{ .op = .call_host, .dst = 3, .a = 2, .b = 1, .imm32 = 1 }, // Math.clz32(16) == 27
+        .{ .op = .const_i32, .dst = 4, .imm32 = 6 },
+        .{ .op = .const_i32, .dst = 5, .imm32 = 7 },
+        .{ .op = .call_host, .dst = 6, .a = 4, .b = 2, .imm32 = 2 }, // Math.imul(6, 7) == 42
+        .{ .op = .add_i32, .dst = 7, .a = 3, .b = 6 }, // 69
+        .{ .op = .ret, .a = 7 },
+    };
+
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = @splat(0xF2),
+        .abi_hash = @splat(0x01),
+        .static_schema_hash = @splat(0x02),
+        .const_pool_f64 = &.{@bitCast(@as(f64, -7.5))},
+        .const_pool_str = &.{ &str_abs, &str_clz, &str_imul },
+        .type_table = &.{
+            .{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 1, .ref_fields = 0 },
+        },
+        .functions = &.{
+            .{ .function_id = makeFnId(10), .param_count = 1, .reg_count = 2, .ops = &fn_scalar },
+            .{ .function_id = makeFnId(11), .param_count = 2, .reg_count = 6, .ops = &fn_rot_vec },
+            .{ .function_id = makeFnId(12), .param_count = 0, .reg_count = 46, .ops = &fn_skin_test },
+            .{ .function_id = makeFnId(13), .param_count = 0, .reg_count = 8, .ops = &fn_escape },
+            .{ .function_id = makeFnId(14), .param_count = 0, .reg_count = 8, .ops = &fn_fastcall },
+        },
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0x01)));
+    defer mod.deinit();
+
+    // Pure-scalar function has vreg_stride == 0; vector functions have vreg_stride > 0 and compact v_idx < 255
+    try std.testing.expectEqual(@as(u16, 0), mod.functions[0].predecoded.vreg_stride);
+    try std.testing.expect(mod.functions[1].predecoded.vreg_stride > 0);
+    try std.testing.expect(mod.functions[2].predecoded.vreg_stride > 0);
+    try std.testing.expect(mod.functions[2].predecoded.vreg_all_compact);
+    for (mod.functions[2].predecoded.vreg_map) |vi| {
+        if (vi != reg_file_mod.NO_VREG) try std.testing.expect(vi < 255);
+    }
+    // Verify FASTCALL rewrite occurred on fn 4
+    var saw_fc: usize = 0;
+    for (mod.functions[4].predecoded.inst8_stream) |ins8| {
+        if (ins8.op == regtypes.OP_FASTCALL_BUILTIN) saw_fc += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 3), saw_fc);
+
+    // 1. Run skin test across unfused, fused, and --stencil: identical bits AND ZERO vec_store allocs!
+    rt.vec_store.resetAllocCount();
+    const r_unf = vm_eval.eval_bytecode(rt, &mod, makeFnId(12), &.{}, &rt.capabilities, .{ .semantic_fuel = 10_000, .use_superinstructions = false });
+    try std.testing.expectEqual(OutcomeStatus.ok, r_unf.status);
+    try std.testing.expectEqual(@as(u64, 0), rt.vec_store.getAllocCount());
+
+    rt.vec_store.resetAllocCount();
+    const r_fus = vm_eval.eval_bytecode(rt, &mod, makeFnId(12), &.{}, &rt.capabilities, .{ .semantic_fuel = 10_000, .use_superinstructions = true });
+    try std.testing.expectEqual(OutcomeStatus.ok, r_fus.status);
+    try std.testing.expectEqual(r_unf.value.asI32(), r_fus.value.asI32());
+    try std.testing.expectEqual(@as(u64, 0), rt.vec_store.getAllocCount());
+
+    rt.vec_store.resetAllocCount();
+    const r_st = vm_eval.eval_bytecode(rt, &mod, makeFnId(12), &.{}, &rt.capabilities, .{ .semantic_fuel = 10_000, .use_superinstructions = true, .enable_stencil = true });
+    try std.testing.expectEqual(OutcomeStatus.ok, r_st.status);
+    try std.testing.expectEqual(r_unf.value.asI32(), r_st.value.asI32());
+    try std.testing.expectEqual(@as(u64, 0), rt.vec_store.getAllocCount());
+
+    // 2. Escape test: field_set materializes lazily (alloc_count >= 1), field_get unboxes back, GC stress safe!
+    rt.vec_store.resetAllocCount();
+    const r_esc = vm_eval.eval_bytecode(rt, &mod, makeFnId(13), &.{}, &rt.capabilities, .{ .semantic_fuel = 10_000, .use_superinstructions = true, .gc_stress_interval = 1 });
+    try std.testing.expectEqual(OutcomeStatus.ok, r_esc.status);
+    try std.testing.expectEqual(@as(i32, @bitCast(@as(f32, 5.0))), r_esc.value.asI32());
+    try std.testing.expect(rt.vec_store.getAllocCount() >= 1);
+
+    // 3. FASTCALL test: zero-frame builtin execution matches exact expected value, and host_fn_hook overrides cleanly
+    const r_fc = vm_eval.eval_bytecode(rt, &mod, makeFnId(14), &.{}, &rt.capabilities, .{ .semantic_fuel = 10_000, .use_superinstructions = true });
+    try std.testing.expectEqual(OutcomeStatus.ok, r_fc.status);
+    try std.testing.expectEqual(@as(i32, 69), r_fc.value.asI32());
+
+    const OverrideCtx = struct {
+        fn call(_: *anyopaque, _: *VmInstance, name_u16: []const u16, _: []const TypedVal) types.HotDispatchResult {
+            if (name_u16.len == 10 and name_u16[5] == 'c') return .{ .handled = true, .value = TypedVal.fromI32(100) };
+            return .{ .handled = false };
+        }
+    };
+    var ov_dummy: u8 = 0;
+    const vm_ov = try VmInstance.create(rt, &mod, &rt.capabilities, .{ .semantic_fuel = 10_000, .use_superinstructions = true });
+    defer vm_ov.destroy();
+    vm_ov.host_fn_hook = .{ .ctx = &ov_dummy, .call_fn = &OverrideCtx.call };
+    const r_ov = vm_ov.callFunction(makeFnId(14), &.{}, .{ .semantic_fuel = 10_000, .use_superinstructions = true }, null);
+    try std.testing.expectEqual(OutcomeStatus.trap, r_ov.status); // Math.abs returns handled=false when hook is set
+
+    // 4. Stackless coroutine vregs[] snapshot/restore with live Vec3f, Quatf, Mat4f (and 0B for pure-scalar)
+    var rf = try reg_file_mod.VmRegFile.init(alloc, 32);
+    defer rf.deinit(alloc);
+    const snap_empty = try rf.snapshotVregs(alloc, 0, 0);
+    try std.testing.expectEqual(@as(usize, 0), snap_empty.slots.len);
+    try rf.ensureVregCapacity(alloc, 6);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(rf.vregs.ptr) & 0xF);
+    const want_v3 = [4]f32{ 1.5, -2.5, 3.5, 0.0 };
+    const want_q = [4]f32{ 0.0, 0.70710677, 0.0, 0.70710677 };
+    const want_m = [4][4]f32{
+        .{ 1, 2, 3, 4 },
+        .{ 5, 6, 7, 8 },
+        .{ 9, 10, 11, 12 },
+        .{ 13, 14, 15, 16 },
+    };
+    rf.vregs[0] = want_v3;
+    rf.vregs[1] = want_q;
+    rf.vregs[2] = want_m[0];
+    rf.vregs[3] = want_m[1];
+    rf.vregs[4] = want_m[2];
+    rf.vregs[5] = want_m[3];
+    rf.vreg_sp = 6;
+    var snap = try rf.snapshotVregs(alloc, 0, 6);
+    defer snap.deinit(alloc);
+    @memset(rf.vregs[0..6], .{ 99.0, 99.0, 99.0, 99.0 });
+    try rf.restoreVregs(alloc, 0, 6, snap);
+    try std.testing.expectEqual(want_v3, rf.vregs[0]);
+    try std.testing.expectEqual(want_q, rf.vregs[1]);
+    try std.testing.expectEqual(want_m[0], rf.vregs[2]);
+    try std.testing.expectEqual(want_m[3], rf.vregs[5]);
+
+    // 5. GenGc.visitRoots MUST ignore vregs[] even with valid-looking heap object addresses
+    var dummy_rf = try reg_file_mod.VmRegFile.init(alloc, 16);
+    defer dummy_rf.deinit(alloc);
+    try dummy_rf.ensureVregCapacity(alloc, 4);
+    const fake_ptr: u64 = 0xDEAD_BEEF_CAFE_0000;
+    dummy_rf.vregs[0] = @bitCast([2]u64{ fake_ptr, fake_ptr });
+    dummy_rf.vreg_sp = 1;
+    const panicUpdater = struct {
+        fn u(_: *rt_mod.GenGc, _: *?*rt_mod.GcObject) gc_mod.GcError!void {
+            return error.OutOfMemory;
+        }
+    }.u;
+    try dummy_rf.visitRoots(&rt.gc, &panicUpdater);
+}

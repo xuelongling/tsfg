@@ -388,6 +388,8 @@ pub const DebugLocalSnapshot = struct {
     tag: ValTag,
     i32_val: i32,
     payload: u64,
+    has_vec_data: bool = false,
+    vec_data: [4][4]f32 = @splat(@splat(0.0)),
 };
 
 pub const DebugPauseEvent = struct {

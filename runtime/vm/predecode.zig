@@ -7,7 +7,10 @@ const std = @import("std");
 const bc = @import("../tsfg-bytecode.zig");
 const gc_mod = @import("../gen-gc.zig");
 const super_mod = @import("superinstructions.zig");
+const vec_math = @import("../core/vec-math.zig");
 pub const regtypes = @import("predecode-regtypes.zig");
+
+pub const NO_VREG: u16 = 0xFFFF;
 
 pub const NO_COMPACT_DESC: u32 = 0xFFFF_FFFF;
 
@@ -265,6 +268,14 @@ pub const PredecodedFunction = struct {
     has_sentinel: bool = false,
     /// True iff all registers in this function fit in `0..254` and `inst8_stream` is active.
     has_inst8: bool = false,
+    /// Number of 16B `[4]f32` slots needed per frame on the 3rd vector plane (`0` for pure-scalar/Vec2f-only).
+    vreg_stride: u16 = 0,
+    /// Logical register -> compact `vregs[]` frame slot offset (`0..vreg_stride-1`, or `NO_VREG = 0xFFFF`).
+    vreg_map: []const u16 = &.{},
+    /// Bitmask of parameters (`0..63`) mapped to `vregs[]` slots (enables O(1) call-side skip).
+    vreg_param_mask: u64 = 0,
+    /// True iff every mapped slot in `vreg_map` has `v_idx < 255`.
+    vreg_all_compact: bool = true,
     /// Exact memory & fusion counters for this function.
     stats: PredecodeMemoryStats = .{},
 
@@ -306,6 +317,7 @@ pub const PredecodedFunction = struct {
         if (self.cold.fused_meta.len > 0) allocator.free(self.cold.fused_meta);
         if (self.entry_tags.len > 0) allocator.free(self.entry_tags);
         if (self.entry_tags_u64.len > 0) allocator.free(self.entry_tags_u64);
+        if (self.vreg_map.len > 0) allocator.free(self.vreg_map);
         self.* = .{};
     }
 };
@@ -721,6 +733,9 @@ pub fn buildPredecodedFunctionWithCompact(
     var reg_types = try regtypes.analyzeStaticRegTypesWithParams(allocator, unfused_decoded, handlers, &ref_info.mask, param_count);
     errdefer if (reg_types.entry_tags.len > 0) allocator.free(reg_types.entry_tags);
 
+    const vreg_info = try analyzeVregSlots(allocator, unfused_decoded, param_count, reg_types.entry_tags.len);
+    errdefer if (vreg_info.vreg_map.len > 0) allocator.free(vreg_info.vreg_map);
+
     try regtypes.specializeFusedStream(
         allocator,
         fused_res.fused_stream,
@@ -1132,6 +1147,56 @@ pub fn buildPredecodedFunctionWithCompact(
                         }
                     }
                 },
+                @intFromEnum(bc.Op.mov) => {
+                    if (vreg_info.vreg_stride > 0 and ins.dst < vreg_info.vreg_map.len and ins.a < vreg_info.vreg_map.len) {
+                        const dv = vreg_info.vreg_map[ins.dst];
+                        const av = vreg_info.vreg_map[ins.a];
+                        if (dv != NO_VREG or av != NO_VREG) {
+                            out_op = regtypes.OP_VEC_MOV;
+                            out_imm32 = @bitCast(@as(u32, dv) | (@as(u32, av) << 16));
+                        }
+                    }
+                },
+                @intFromEnum(bc.Op.vec_op) => {
+                    const op_code: u32 = @bitCast(ins.imm32);
+                    const base_op: u8 = @truncate(op_code & 0xFF);
+                    const kind: u8 = @truncate((op_code >> 8) & 0xFF);
+                    if (vec_math.isWideVecOp(base_op, kind) and vreg_info.vreg_stride > 0) {
+                        const dv8: u8 = if (ins.dst < vreg_info.vreg_map.len and vreg_info.vreg_map[ins.dst] < 255)
+                            @truncate(vreg_info.vreg_map[ins.dst])
+                        else
+                            NO_REG8;
+                        const a0v8: u8 = if (ins.b >= 1 and ins.a < vreg_info.vreg_map.len and vreg_info.vreg_map[ins.a] < 255)
+                            @truncate(vreg_info.vreg_map[ins.a])
+                        else
+                            NO_REG8;
+                        const a1v8: u8 = if (ins.b >= 2 and ins.a + 1 < vreg_info.vreg_map.len and vreg_info.vreg_map[ins.a + 1] < 255)
+                            @truncate(vreg_info.vreg_map[ins.a + 1])
+                        else
+                            NO_REG8;
+                        const a2v8: u8 = if (ins.b >= 3 and ins.a + 2 < vreg_info.vreg_map.len and vreg_info.vreg_map[ins.a + 2] < 255)
+                            @truncate(vreg_info.vreg_map[ins.a + 2])
+                        else
+                            NO_REG8;
+                        const is_static_dst = (ins.extra == regtypes.MACRO_EXTRA_STATIC_DST);
+                        const packed_extra: u32 = @as(u32, dv8) |
+                            (@as(u32, a0v8) << 8) |
+                            (@as(u32, a1v8) << 16) |
+                            (@as(u32, a2v8) << 24);
+                        @constCast(fused_res.fused_stream)[i].extra = packed_extra;
+                        out_imm32 = @bitCast((op_code & 0xFFFF) | regtypes.VEC_IMM_VREG_PACKED | (if (is_static_dst) regtypes.VEC_IMM_STATIC_DST else 0));
+                    }
+                },
+                @intFromEnum(bc.Op.vec_field_get) => {
+                    const kind_u: u32 = @bitCast(ins.imm32);
+                    if (kind_u >= vec_math.VEC_KIND_VEC3F and kind_u <= vec_math.VEC_KIND_QUATF and ins.b <= 3 and
+                        ins.a < vreg_info.vreg_map.len and vreg_info.vreg_map[ins.a] < 255)
+                    {
+                        const av8: u32 = vreg_info.vreg_map[ins.a];
+                        const is_static_dst: u32 = if (ins.extra == regtypes.MACRO_EXTRA_STATIC_DST) regtypes.VEC_FIELD_IMM_STATIC_DST else 0;
+                        out_imm32 = @bitCast((kind_u & 0xFF) | (av8 << 8) | is_static_dst | regtypes.VEC_FIELD_IMM_VREG_BIT);
+                    }
+                },
                 @intFromEnum(bc.Op.field_get) => {
                     if (orig_pc < fn_site_tids.len) {
                         const tid16 = fn_site_tids[orig_pc];
@@ -1141,11 +1206,14 @@ pub fn buildPredecodedFunctionWithCompact(
                                 const desc = &compact_descs[didx];
                                 if (desc.eligible and ins.b < desc.fields.len) {
                                     const fm = desc.fields[ins.b];
-                                    const dst_is_ss: u32 = if (fm.is_edge == 0 and ins.dst < reg_types.entry_tags.len and reg_types.is_static_scalar.isSet(ins.dst) and reg_types.entry_tags[ins.dst] == fm.static_tag) (1 << 23) else 0;
-                                    out_op = if (fm.is_edge == 0) regtypes.OP_FIELD_GET_COMPACT_SCALAR else regtypes.OP_FIELD_GET_COMPACT_REF;
-                                    out_b = fm.word_offset;
-                                    const packed_u: u32 = @as(u32, desc.type_id16) | (@as(u32, @intFromEnum(fm.static_tag) & 0x7F) << 16) | dst_is_ss | (@as(u32, desc.shape) << 24);
-                                    out_imm32 = @bitCast(packed_u);
+                                    const is_wide_vec = fm.static_tag == .vec3f or fm.static_tag == .vec4f or fm.static_tag == .quatf or fm.static_tag == .mat4f;
+                                    if (!is_wide_vec) {
+                                        const dst_is_ss: u32 = if (fm.is_edge == 0 and ins.dst < reg_types.entry_tags.len and reg_types.is_static_scalar.isSet(ins.dst) and reg_types.entry_tags[ins.dst] == fm.static_tag) (1 << 23) else 0;
+                                        out_op = if (fm.is_edge == 0) regtypes.OP_FIELD_GET_COMPACT_SCALAR else regtypes.OP_FIELD_GET_COMPACT_REF;
+                                        out_b = fm.word_offset;
+                                        const packed_u: u32 = @as(u32, desc.type_id16) | (@as(u32, @intFromEnum(fm.static_tag) & 0x7F) << 16) | dst_is_ss | (@as(u32, desc.shape) << 24);
+                                        out_imm32 = @bitCast(packed_u);
+                                    }
                                 }
                             }
                         }
@@ -1160,10 +1228,13 @@ pub fn buildPredecodedFunctionWithCompact(
                                 const desc = &compact_descs[didx];
                                 if (desc.eligible and ins.b < desc.fields.len) {
                                     const fm = desc.fields[ins.b];
-                                    out_op = if (fm.is_edge == 0) regtypes.OP_FIELD_SET_COMPACT_SCALAR else regtypes.OP_FIELD_SET_COMPACT_REF;
-                                    out_b = fm.word_offset;
-                                    const packed_u: u32 = @as(u32, desc.type_id16) | (@as(u32, @intFromEnum(fm.static_tag) & 0x7F) << 16) | (@as(u32, desc.shape) << 24);
-                                    out_imm32 = @bitCast(packed_u);
+                                    const is_wide_vec = fm.static_tag == .vec3f or fm.static_tag == .vec4f or fm.static_tag == .quatf or fm.static_tag == .mat4f;
+                                    if (!is_wide_vec) {
+                                        out_op = if (fm.is_edge == 0) regtypes.OP_FIELD_SET_COMPACT_SCALAR else regtypes.OP_FIELD_SET_COMPACT_REF;
+                                        out_b = fm.word_offset;
+                                        const packed_u: u32 = @as(u32, desc.type_id16) | (@as(u32, @intFromEnum(fm.static_tag) & 0x7F) << 16) | (@as(u32, desc.shape) << 24);
+                                        out_imm32 = @bitCast(packed_u);
+                                    }
                                 }
                             }
                         }
@@ -1242,6 +1313,10 @@ pub fn buildPredecodedFunctionWithCompact(
         .array_ic_count = reg_types.array_ic_count,
         .has_sentinel = fused_res.has_sentinel,
         .has_inst8 = use_inst8,
+        .vreg_stride = vreg_info.vreg_stride,
+        .vreg_map = vreg_info.vreg_map,
+        .vreg_param_mask = vreg_info.vreg_param_mask,
+        .vreg_all_compact = vreg_info.vreg_all_compact,
         .stats = stats,
     };
 }
@@ -3259,6 +3334,297 @@ fn fnHasByteViewNew(ops: []const bc.DecodedOp) bool {
     return false;
 }
 
+pub const VregAllocInfo = struct {
+    vreg_stride: u16 = 0,
+    vreg_map: []const u16 = &.{},
+    vreg_param_mask: u64 = 0,
+    vreg_all_compact: bool = true,
+};
+
+const VK_VEC3: u8 = 1 << 0;
+const VK_VEC4: u8 = 1 << 1;
+const VK_QUAT: u8 = 1 << 2;
+const VK_MAT4: u8 = 1 << 3;
+
+inline fn kindMaskFromVecKind(kind: u8) u8 {
+    return switch (kind) {
+        vec_math.VEC_KIND_VEC3F => VK_VEC3,
+        vec_math.VEC_KIND_VEC4F => VK_VEC4,
+        vec_math.VEC_KIND_QUATF => VK_QUAT,
+        vec_math.VEC_KIND_MAT4F => VK_MAT4,
+        else => 0,
+    };
+}
+
+inline fn vecOpOutKindMask(base_op: u8, kind: u8) u8 {
+    return switch (base_op) {
+        vec_math.VEC_OP_VEC3F, vec_math.VEC_OP_CROSS, vec_math.VEC_OP_QUAT_ROTATE_VEC3 => VK_VEC3,
+        vec_math.VEC_OP_VEC4F, vec_math.VEC_OP_MAT4_TRANSFORM_VEC4 => VK_VEC4,
+        vec_math.VEC_OP_QUATF_IDENTITY, vec_math.VEC_OP_QUATF_FROM_AXIS_ANGLE, vec_math.VEC_OP_QUAT_MUL, vec_math.VEC_OP_QUAT_SLERP => VK_QUAT,
+        vec_math.VEC_OP_MAT4F_IDENTITY, vec_math.VEC_OP_MAT4F_PERSPECTIVE, vec_math.VEC_OP_MAT4F_TRS, vec_math.VEC_OP_MAT4_MUL, vec_math.VEC_OP_MAT4_TRANSPOSE => VK_MAT4,
+        vec_math.VEC_OP_ADD, vec_math.VEC_OP_SUB, vec_math.VEC_OP_MUL, vec_math.VEC_OP_SCALE, vec_math.VEC_OP_NORMALIZE, vec_math.VEC_OP_LERP, vec_math.VEC_OP_CLAMP => kindMaskFromVecKind(kind),
+        else => 0,
+    };
+}
+
+fn markVecOpReads(ins: bc.DecodedOp, mask: []u8, read_hint: []u8) void {
+    const op_code: u32 = @bitCast(ins.imm32);
+    const base_op: u8 = @truncate(op_code & 0xFF);
+    const kind: u8 = @truncate((op_code >> 8) & 0xFF);
+    const mark = struct {
+        fn set(m: []u8, h: []u8, r: usize, km: u8) void {
+            if (km != 0 and r < m.len) {
+                h[r] |= km;
+            }
+        }
+    }.set;
+    switch (base_op) {
+        vec_math.VEC_OP_QUATF_FROM_AXIS_ANGLE => if (ins.b >= 1) mark(mask, read_hint, ins.a, VK_VEC3),
+        vec_math.VEC_OP_MAT4F_TRS => if (ins.b >= 3) {
+            mark(mask, read_hint, ins.a, VK_VEC3);
+            mark(mask, read_hint, ins.a + 1, VK_QUAT);
+            mark(mask, read_hint, ins.a + 2, VK_VEC3);
+        },
+        vec_math.VEC_OP_ADD, vec_math.VEC_OP_SUB, vec_math.VEC_OP_MUL, vec_math.VEC_OP_DOT, vec_math.VEC_OP_LERP => {
+            const km = kindMaskFromVecKind(kind);
+            if (ins.b >= 2) {
+                mark(mask, read_hint, ins.a, km);
+                mark(mask, read_hint, ins.a + 1, km);
+            }
+        },
+        vec_math.VEC_OP_SCALE, vec_math.VEC_OP_LENGTH, vec_math.VEC_OP_LENGTH_SQ, vec_math.VEC_OP_NORMALIZE => {
+            if (ins.b >= 1) mark(mask, read_hint, ins.a, kindMaskFromVecKind(kind));
+        },
+        vec_math.VEC_OP_CROSS => if (ins.b >= 2) {
+            mark(mask, read_hint, ins.a, VK_VEC3);
+            mark(mask, read_hint, ins.a + 1, VK_VEC3);
+        },
+        vec_math.VEC_OP_CLAMP => {
+            const km = kindMaskFromVecKind(kind);
+            if (ins.b >= 3) {
+                mark(mask, read_hint, ins.a, km);
+                mark(mask, read_hint, ins.a + 1, km);
+                mark(mask, read_hint, ins.a + 2, km);
+            }
+        },
+        vec_math.VEC_OP_QUAT_MUL, vec_math.VEC_OP_QUAT_SLERP => if (ins.b >= 2) {
+            mark(mask, read_hint, ins.a, VK_QUAT);
+            mark(mask, read_hint, ins.a + 1, VK_QUAT);
+        },
+        vec_math.VEC_OP_QUAT_ROTATE_VEC3 => if (ins.b >= 2) {
+            mark(mask, read_hint, ins.a, VK_QUAT);
+            mark(mask, read_hint, ins.a + 1, VK_VEC3);
+        },
+        vec_math.VEC_OP_MAT4_MUL => if (ins.b >= 2) {
+            mark(mask, read_hint, ins.a, VK_MAT4);
+            mark(mask, read_hint, ins.a + 1, VK_MAT4);
+        },
+        vec_math.VEC_OP_MAT4_TRANSPOSE => if (ins.b >= 1) mark(mask, read_hint, ins.a, VK_MAT4),
+        vec_math.VEC_OP_MAT4_TRANSFORM_VEC4 => if (ins.b >= 2) {
+            mark(mask, read_hint, ins.a, VK_MAT4);
+            mark(mask, read_hint, ins.a + 1, VK_VEC4);
+        },
+        else => {},
+    }
+}
+
+fn canSourceWideVec(op_e: bc.Op) bool {
+    return switch (op_e) {
+        .mov, .assert_non_null, .call_direct, .call_method, .call_hot, .call_vtable, .call_indirect, .call_host, .field_get, .array_get, .array_pop, .global_get, .env_get, .map_get, .catch_take, .vec_op, .vec_field_get => true,
+        else => false,
+    };
+}
+
+/// Static predecode allocation of compact 16B `vregs[]` slots for `Vec3f`/`Vec4f`/`Quatf` (1 slot)
+/// and `Mat4f` (4 contiguous column slots). `Vec2f` stays 64-bit inline in `scalars[]`.
+pub fn analyzeVregSlots(
+    allocator: std.mem.Allocator,
+    unfused: []const bc.DecodedOp,
+    param_count: u16,
+    reg_count: usize,
+) bc.VerifyError!VregAllocInfo {
+    if (reg_count == 0) return .{};
+    var has_any_wide = false;
+    for (unfused) |ins| {
+        const op_e: bc.Op = @enumFromInt(ins.op);
+        if (op_e == .vec_op) {
+            const op_code: u32 = @bitCast(ins.imm32);
+            const base_op: u8 = @truncate(op_code & 0xFF);
+            const kind: u8 = @truncate((op_code >> 8) & 0xFF);
+            if (vec_math.isWideVecOp(base_op, kind)) {
+                has_any_wide = true;
+                break;
+            }
+        } else if (op_e == .vec_field_get) {
+            if (@as(u32, @bitCast(ins.imm32)) >= vec_math.VEC_KIND_VEC3F) {
+                has_any_wide = true;
+                break;
+            }
+        }
+    }
+    if (!has_any_wide) return .{};
+
+    const kmask = allocator.alloc(u8, reg_count) catch return error.OutOfMemory;
+    defer allocator.free(kmask);
+    @memset(kmask, 0);
+
+    const read_hint = allocator.alloc(u8, reg_count) catch return error.OutOfMemory;
+    defer allocator.free(read_hint);
+    @memset(read_hint, 0);
+
+    const may_src = allocator.alloc(bool, reg_count) catch return error.OutOfMemory;
+    defer allocator.free(may_src);
+    @memset(may_src, false);
+    const p_lim = @min(@as(usize, param_count), reg_count);
+    for (0..p_lim) |p| may_src[p] = true;
+
+    for (unfused) |ins| {
+        const op_e: bc.Op = @enumFromInt(ins.op);
+        if (ins.dst < reg_count and canSourceWideVec(op_e)) may_src[ins.dst] = true;
+        if (op_e == .vec_op) {
+            const op_code: u32 = @bitCast(ins.imm32);
+            const out_k = vecOpOutKindMask(@truncate(op_code & 0xFF), @truncate((op_code >> 8) & 0xFF));
+            if (out_k != 0 and ins.dst < reg_count) kmask[ins.dst] |= out_k;
+            markVecOpReads(ins, kmask, read_hint);
+        } else if (op_e == .vec_field_get) {
+            const kind_u: u32 = @bitCast(ins.imm32);
+            if (kind_u <= 255) {
+                const km = kindMaskFromVecKind(@truncate(kind_u));
+                if (km != 0 and ins.a < reg_count) read_hint[ins.a] |= km;
+                if (kind_u == vec_math.VEC_KIND_MAT4F and ins.dst < reg_count) kmask[ins.dst] |= VK_VEC4;
+            }
+        }
+    }
+
+    for (0..reg_count) |r| {
+        if (read_hint[r] != 0 and may_src[r]) kmask[r] |= read_hint[r];
+    }
+
+    // Propagate forward & backward across `mov` / `assert_non_null` until fixed point.
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (unfused) |ins| {
+            const op_e: bc.Op = @enumFromInt(ins.op);
+            if (op_e == .mov or op_e == .assert_non_null) {
+                if (ins.dst < reg_count and ins.a < reg_count) {
+                    const fwd = kmask[ins.dst] | kmask[ins.a];
+                    if (fwd != kmask[ins.dst]) {
+                        kmask[ins.dst] = fwd;
+                        changed = true;
+                    }
+                    if (may_src[ins.a]) {
+                        const bwd = kmask[ins.a] | kmask[ins.dst];
+                        if (bwd != kmask[ins.a]) {
+                            kmask[ins.a] = bwd;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    var total_slots: u32 = 0;
+    for (0..reg_count) |r| {
+        if (kmask[r] == 0) continue;
+        total_slots += if ((kmask[r] & VK_MAT4) != 0) 4 else 1;
+    }
+    if (total_slots == 0 or total_slots > 0xFFFE) return .{};
+
+    const vmap = allocator.alloc(u16, reg_count) catch return error.OutOfMemory;
+    @memset(vmap, NO_VREG);
+    var cur: u16 = 0;
+    var param_mask: u64 = 0;
+    var all_compact = true;
+    for (0..reg_count) |r| {
+        if (kmask[r] == 0) continue;
+        if (cur >= 255) all_compact = false;
+        vmap[r] = cur;
+        if (r < param_count and r < 64) param_mask |= (@as(u64, 1) << @intCast(r));
+        cur += if ((kmask[r] & VK_MAT4) != 0) 4 else 1;
+    }
+    return .{
+        .vreg_stride = cur,
+        .vreg_map = vmap,
+        .vreg_param_mask = param_mask,
+        .vreg_all_compact = all_compact,
+    };
+}
+
+fn matchFastCallBuiltin(name_u16: []const u16, argc: u16) ?regtypes.FastCallId {
+    const Match = struct { ascii: []const u8, id: regtypes.FastCallId, min_args: u16, max_args: u16 };
+    const table = [_]Match{
+        .{ .ascii = "Math.sin", .id = .math_sin, .min_args = 1, .max_args = 1 },
+        .{ .ascii = "Math.cos", .id = .math_cos, .min_args = 1, .max_args = 1 },
+        .{ .ascii = "Math.sqrt", .id = .math_sqrt, .min_args = 1, .max_args = 1 },
+        .{ .ascii = "Math.abs", .id = .math_abs, .min_args = 1, .max_args = 1 },
+        .{ .ascii = "Math.min", .id = .math_min, .min_args = 2, .max_args = 2 },
+        .{ .ascii = "Math.max", .id = .math_max, .min_args = 2, .max_args = 2 },
+        .{ .ascii = "Math.floor", .id = .math_floor, .min_args = 1, .max_args = 1 },
+        .{ .ascii = "Math.ceil", .id = .math_ceil, .min_args = 1, .max_args = 1 },
+        .{ .ascii = "Math.imul", .id = .math_imul, .min_args = 2, .max_args = 2 },
+        .{ .ascii = "Math.clz32", .id = .math_clz32, .min_args = 1, .max_args = 1 },
+        .{ .ascii = "Math.fround", .id = .math_fround, .min_args = 1, .max_args = 1 },
+        .{ .ascii = "vec2f", .id = .vec2f, .min_args = 2, .max_args = 2 },
+        .{ .ascii = "vec3f", .id = .vec3f, .min_args = 3, .max_args = 3 },
+        .{ .ascii = "vec4f", .id = .vec4f, .min_args = 4, .max_args = 4 },
+        .{ .ascii = "quatfIdentity", .id = .quatf_identity, .min_args = 0, .max_args = 0 },
+        .{ .ascii = "quatfFromAxisAngle", .id = .quatf_from_axis_angle, .min_args = 2, .max_args = 2 },
+        .{ .ascii = "mat4fIdentity", .id = .mat4f_identity, .min_args = 0, .max_args = 0 },
+        .{ .ascii = "mat4fTRS", .id = .mat4f_trs, .min_args = 3, .max_args = 3 },
+        .{ .ascii = "vecAdd", .id = .vec_add, .min_args = 2, .max_args = 2 },
+        .{ .ascii = "vecSub", .id = .vec_sub, .min_args = 2, .max_args = 2 },
+        .{ .ascii = "vecMul", .id = .vec_mul, .min_args = 2, .max_args = 2 },
+        .{ .ascii = "vecScale", .id = .vec_scale, .min_args = 2, .max_args = 2 },
+        .{ .ascii = "vecDot", .id = .vec_dot, .min_args = 2, .max_args = 2 },
+        .{ .ascii = "vecLengthSq", .id = .vec_length_sq, .min_args = 1, .max_args = 1 },
+        .{ .ascii = "vecLength", .id = .vec_length, .min_args = 1, .max_args = 1 },
+        .{ .ascii = "vecNormalize", .id = .vec_normalize, .min_args = 1, .max_args = 1 },
+        .{ .ascii = "vecLerp", .id = .vec_lerp, .min_args = 3, .max_args = 3 },
+        .{ .ascii = "vecClamp", .id = .vec_clamp, .min_args = 3, .max_args = 3 },
+        .{ .ascii = "quatMul", .id = .quat_mul, .min_args = 2, .max_args = 2 },
+        .{ .ascii = "quatRotateVec3", .id = .quat_rotate_vec3, .min_args = 2, .max_args = 2 },
+        .{ .ascii = "mat4Mul", .id = .mat4_mul, .min_args = 2, .max_args = 2 },
+        .{ .ascii = "mat4TransformVec4", .id = .mat4_transform_vec4, .min_args = 2, .max_args = 2 },
+    };
+    for (table) |e| {
+        if (name_u16.len != e.ascii.len) continue;
+        if (argc < e.min_args or argc > e.max_args) continue;
+        var eq = true;
+        for (e.ascii, 0..) |ch, i| {
+            if (name_u16[i] != ch) {
+                eq = false;
+                break;
+            }
+        }
+        if (eq) return e.id;
+    }
+    return null;
+}
+
+/// Rewrite non-overridden pure non-GC math/vector `Op.call_host` builtins to `OP_FASTCALL_BUILTIN`.
+/// Runtime checks `vm.host_fn_hook == null` before executing zero-frame inline.
+pub fn finalizeFastCalls(functions: []bc.VerifiedFunction, const_pool_str: []const []const u16) void {
+    if (const_pool_str.len == 0) return;
+    for (functions) |*f| {
+        if (!f.predecoded.has_inst8) continue;
+        const inst8_mut = @constCast(f.predecoded.inst8_stream);
+        const s16_slice = f.predecoded.fused_stream;
+        for (inst8_mut, 0..) |*inst8_p, pc| {
+            const s16 = s16_slice[pc];
+            if (s16.op != @intFromEnum(bc.Op.call_host)) continue;
+            if (s16.imm32 < 0) continue;
+            const sidx: usize = @intCast(s16.imm32);
+            if (sidx >= const_pool_str.len) continue;
+            if (matchFastCallBuiltin(const_pool_str[sidx], s16.b)) |fc_id| {
+                inst8_p.op = regtypes.OP_FASTCALL_BUILTIN;
+                inst8_p.imm32 = @intFromEnum(fc_id);
+            }
+        }
+    }
+}
+
 /// Cross-function `Inst8` finalization (runs once all functions have built `predecoded`):
 ///   1. Pre-biases `call_vtable` `Inst8.imm32` to the global `vtable_ic_idx` (zero `side16` load).
 ///   2. Rewrites eligible intra-module pure-scalar `call_direct`/`call_method`/`call_hot` sites to
@@ -3269,7 +3635,7 @@ pub fn finalizeInst8CrossFnHints(functions: []bc.VerifiedFunction) void {
     //    so a pure-looking wrapper calling a ref-returning function MUST keep an `ActiveRegFrame`
     //    for `promoteSlotToRef` (never `NO_ACTIVE_FRAME`).
     for (functions) |*f| {
-        var ok = f.predecoded.is_pure_scalar_frame;
+        var ok = f.predecoded.is_pure_scalar_frame and f.predecoded.vreg_stride == 0;
         if (ok) {
             for (f.unfused_ops) |uins| {
                 const u_op: bc.Op = @enumFromInt(uins.op);

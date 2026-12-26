@@ -141,6 +141,50 @@ pub const OP_BR_IF_NULL_FAST: u8 = 91;
 pub const OP_BR_IF_NOT_NULL_FAST: u8 = 92;
 pub const OP_SCRATCH_SET_SS: u8 = 93;
 pub const OP_CONV_I32_TO_U32_SS: u8 = 94;
+pub const OP_VEC_MOV: u8 = 95;
+pub const OP_FASTCALL_BUILTIN: u8 = 96;
+
+/// `Inst8.imm32` bit flags for wide-vector `Op.vec_op` and `Op.vec_field_get` fast paths.
+pub const VEC_IMM_VREG_PACKED: u32 = 1 << 16;
+pub const VEC_IMM_STATIC_DST: u32 = 1 << 17;
+pub const VEC_FIELD_IMM_STATIC_DST: u32 = 1 << 16;
+pub const VEC_FIELD_IMM_VREG_BIT: u32 = 1 << 24;
+
+/// Luau-style zero-frame pure non-GC builtin IDs for `OP_FASTCALL_BUILTIN`.
+pub const FastCallId = enum(u8) {
+    math_sin = 0,
+    math_cos = 1,
+    math_sqrt = 2,
+    math_abs = 3,
+    math_min = 4,
+    math_max = 5,
+    math_floor = 6,
+    math_ceil = 7,
+    math_imul = 8,
+    math_clz32 = 9,
+    math_fround = 10,
+    vec2f = 11,
+    vec3f = 12,
+    vec4f = 13,
+    quatf_identity = 14,
+    quatf_from_axis_angle = 15,
+    mat4f_identity = 16,
+    mat4f_trs = 17,
+    vec_add = 18,
+    vec_sub = 19,
+    vec_mul = 20,
+    vec_scale = 21,
+    vec_dot = 22,
+    vec_length_sq = 23,
+    vec_length = 24,
+    vec_normalize = 25,
+    vec_lerp = 26,
+    vec_clamp = 27,
+    quat_mul = 28,
+    quat_rotate_vec3 = 29,
+    mat4_mul = 30,
+    mat4_transform_vec4 = 31,
+};
 
 /// Flags in `PredecodedInst.extra` for fused swap inside `fused_stream` (`op == Op.array_set`).
 pub const ARRAY_SET_EXTRA_SWAP: u32 = super_mod.ARRAY_SET_EXTRA_SWAP;
@@ -153,7 +197,7 @@ pub const SCRATCH_GET_SS_STATIC_U32_IDX: i32 = 2;
 /// `bc.Op` must be redirected to `OP_COLD_SIDECAR` before internal `inst8` rewrites run.
 pub inline fn isInternalInst8Alias(opc: u8) bool {
     return (opc >= 13 and opc <= 19) or
-        (opc >= 88 and opc <= 94) or
+        (opc >= 88 and opc <= 96) or
         (opc >= 126 and opc <= 134) or
         (opc >= 139 and opc <= 144) or
         (opc >= 148 and opc <= 156) or
@@ -269,6 +313,8 @@ pub fn isHotInst8Opcode(comptime opc: u8) bool {
         OP_BR_IF_NOT_NULL_FAST,
         OP_SCRATCH_SET_SS,
         OP_CONV_I32_TO_U32_SS,
+        OP_VEC_MOV,
+        OP_FASTCALL_BUILTIN,
         @intFromEnum(Op.nop),
         @intFromEnum(Op.fuel),
         @intFromEnum(Op.const_i32),

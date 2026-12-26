@@ -361,7 +361,7 @@ pub fn main(init: std.process.Init) !void {
         defer out.deinit(allocator);
         try out.print(
             allocator,
-            "{{\"mode\":\"{s}\",\"iters\":{d},\"status\":\"{s}\",\"tag\":{d},\"value\":{d},\"i32\":{d},\"i64Str\":\"{d}\",\"u32\":{d},\"u64Str\":\"{d}\",\"f32Bits\":\"{x:0>8}\",\"f64Bits\":\"{x:0>16}\",\"bool\":{},\"code\":\"{s}\",\"fuelConsumed\":{d},\"instructions\":{d},\"elapsedNs\":{d},\"fusedOps\":{d},\"expandedBytes\":{d},\"rawTbcBytes\":{d},\"hotUnfusedBytes\":{d},\"hotFusedBytes\":{d},\"coldSideTableBytes\":{d},\"predecodeBytes\":{d},\"fusionSkippedByTarget\":{d},\"gcAllocCount\":{d},\"gcMinorCollections\":{d},\"gcMajorCollections\":{d},\"gcLiveBytes\":{d},\"fusionBreakdown\":",
+            "{{\"mode\":\"{s}\",\"iters\":{d},\"status\":\"{s}\",\"tag\":{d},\"value\":{d},\"i32\":{d},\"i64Str\":\"{d}\",\"u32\":{d},\"u64Str\":\"{d}\",\"f32Bits\":\"{x:0>8}\",\"f64Bits\":\"{x:0>16}\",\"bool\":{},\"code\":\"{s}\",\"fuelConsumed\":{d},\"instructions\":{d},\"elapsedNs\":{d},\"fusedOps\":{d},\"expandedBytes\":{d},\"rawTbcBytes\":{d},\"hotUnfusedBytes\":{d},\"hotFusedBytes\":{d},\"coldSideTableBytes\":{d},\"predecodeBytes\":{d},\"fusionSkippedByTarget\":{d},\"gcAllocCount\":{d},\"gcMinorCollections\":{d},\"gcMajorCollections\":{d},\"gcLiveBytes\":{d},\"vecStoreAllocs\":{d},\"fusionBreakdown\":",
             .{
                 if (unfused) "unfused" else "fused",
                 bench_iters,
@@ -391,6 +391,7 @@ pub fn main(init: std.process.Init) !void {
                 gc_minor,
                 gc_major,
                 rt.gc.stats.live_bytes,
+                rt.vec_store.getAllocCount(),
             },
         );
         try appendFusionBreakdownJson(&out, allocator, ps.fusion_counts);
@@ -457,7 +458,7 @@ pub fn main(init: std.process.Init) !void {
     const ps_run = mod.predecode_stats;
     try out.print(
         allocator,
-        "\",\"code\":\"{s}\",\"fuelConsumed\":{d},\"instructions\":{d},\"sourceStart\":{d},\"sourceEnd\":{d},\"gcAllocCount\":{d},\"gcAllocDelta\":{d},\"gcMinorCollections\":{d},\"gcMajorCollections\":{d},\"gcLiveBytes\":{d},\"arenaUsedBytes\":{d},\"arenaPeakBytes\":{d},\"predecodeBytes\":{d},\"hotUnfusedBytes\":{d},\"hotFusedBytes\":{d},\"coldSideTableBytes\":{d},\"fusedSuperinstructions\":{d}",
+        "\",\"code\":\"{s}\",\"fuelConsumed\":{d},\"instructions\":{d},\"sourceStart\":{d},\"sourceEnd\":{d},\"gcAllocCount\":{d},\"gcAllocDelta\":{d},\"gcMinorCollections\":{d},\"gcMajorCollections\":{d},\"gcLiveBytes\":{d},\"vecStoreAllocs\":{d},\"arenaUsedBytes\":{d},\"arenaPeakBytes\":{d},\"predecodeBytes\":{d},\"hotUnfusedBytes\":{d},\"hotFusedBytes\":{d},\"coldSideTableBytes\":{d},\"fusedSuperinstructions\":{d}",
         .{
             res.code,
             res.fuel_consumed,
@@ -469,6 +470,7 @@ pub fn main(init: std.process.Init) !void {
             rt.gc.stats.minor_collections,
             rt.gc.stats.major_collections,
             rt.gc.stats.live_bytes,
+            rt.vec_store.getAllocCount(),
             rt.activeArena().usedBytes(),
             rt.activeArena().peakBytes(),
             ps_run.total_predecode_bytes,

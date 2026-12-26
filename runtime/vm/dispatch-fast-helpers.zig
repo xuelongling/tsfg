@@ -16,6 +16,7 @@ const call_frames_mod = @import("call-frames.zig");
 const dispatch_simd = @import("dispatch-simd.zig");
 const dispatch_fast = @import("dispatch-fast.zig");
 const dispatch_objects = @import("dispatch-objects.zig");
+const dispatch_scratch_vec = @import("dispatch-scratch-vec.zig");
 const types = @import("types.zig");
 const interp = @import("interpreter.zig");
 
@@ -252,6 +253,8 @@ pub inline fn reconstructSlowInst(s16: PredecodedInst) PredecodedInst {
         regtypes.OP_SUPER_SUB_MUL_I32_IMM_SS => out.op = @intFromEnum(Op.super_sub_mul_i32_imm),
         regtypes.OP_SUPER_LOCAL_ARITH_MOV_SS => out.op = @intFromEnum(Op.super_local_arith_mov),
         regtypes.OP_SUPER_ARITH2_SS => out.op = @intFromEnum(Op.super_arith2),
+        regtypes.OP_VEC_MOV => out.op = @intFromEnum(Op.mov),
+        regtypes.OP_FASTCALL_BUILTIN => out.op = @intFromEnum(Op.call_host),
         else => {},
     }
     return out;
@@ -475,6 +478,7 @@ pub inline fn execFieldSetLeafFast(gc: *gc_mod.GenGc, active_mod: *const bc.Veri
         if (!canWriteEdgeLeaf(gc, obj, fidx, null)) return false;
         obj.edges.ptr[fidx] = null;
     }
+    if (reg_file_mod.isWideVecTag(val_tag) and reg_file_mod.isInlineVregRaw(vals[ins.dst])) return false;
     sp[1 + 2 * fidx] = @intFromEnum(val_tag);
     sp[1 + 2 * fidx + 1] = vals[ins.dst];
     return true;
@@ -1603,6 +1607,7 @@ inline fn writeArrayBackingElem(self: *VmInstance, arr: *gc_mod.GcObject, idx: u
         arr.scalars[2 * idx + 1] = if (val_ref) |c| c.getExistingStableId() else 0;
         if (!self.rt.gc.writeEdgeFast(arr, idx, val_ref)) return false;
     } else {
+        if (reg_file_mod.isWideVecTag(val_tag) and reg_file_mod.isInlineVregRaw(val_raw)) return false;
         arr.scalars[2 * idx] = @intFromEnum(val_tag);
         arr.scalars[2 * idx + 1] = val_raw;
         if (arr.edges[idx] != null and !self.rt.gc.writeEdgeFast(arr, idx, null)) return false;
@@ -3212,7 +3217,7 @@ pub fn execMathUnaryFast(vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) boo
             writeDyn(vals, tags, ins.dst, .i32, @as(u32, @clz(rU32(vals, ins.a))));
             return true;
         },
-        .abs, .floor, .ceil, .trunc, .sqrt => {
+        .abs, .floor, .ceil, .trunc, .sqrt, .sin, .cos => {
             const x = rF64(vals, tags, ins.a);
             const r: f64 = switch (mop) {
                 .abs => @abs(x),
@@ -3220,6 +3225,8 @@ pub fn execMathUnaryFast(vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) boo
                 .ceil => @ceil(x),
                 .trunc => @trunc(x),
                 .sqrt => numeric_ops.detSqrtF64(x),
+                .sin => numeric_ops.detSinF64(x),
+                .cos => numeric_ops.detCosF64(x),
                 else => unreachable,
             };
             writeDyn(vals, tags, ins.dst, .f64, numeric_ops.canonF64(r));
@@ -3227,6 +3234,178 @@ pub fn execMathUnaryFast(vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) boo
         },
         else => return false,
     }
+}
+
+pub fn execMathBinaryFast(vals: [*]u64, tags: [*]ValTag, ins: PredecodedInst) bool {
+    @setFloatMode(.strict);
+    const mop: bc.MathBinaryOp = @enumFromInt(@as(u32, @intCast(ins.imm32)));
+    switch (mop) {
+        .imul => {
+            writeDyn(vals, tags, ins.dst, .i32, @as(u32, @bitCast(rI32(vals, ins.a) *% rI32(vals, ins.b))));
+            return true;
+        },
+        .min, .max => {
+            const x = rF64(vals, tags, ins.a);
+            const y = rF64(vals, tags, ins.b);
+            var r: f64 = undefined;
+            if (std.math.isNan(x) or std.math.isNan(y)) {
+                r = @bitCast(types.CANON_NAN_F64);
+            } else if (x == 0.0 and y == 0.0) {
+                const xb: u64 = @bitCast(x);
+                const yb: u64 = @bitCast(y);
+                const sign_bit = @as(u64, 1) << 63;
+                r = if (mop == .min)
+                    (if ((xb | yb) == sign_bit) -0.0 else 0.0)
+                else
+                    (if ((xb & yb) == sign_bit) -0.0 else 0.0);
+            } else {
+                r = if (mop == .min) @min(x, y) else @max(x, y);
+            }
+            writeDyn(vals, tags, ins.dst, .f64, numeric_ops.canonF64(r));
+            return true;
+        },
+        else => return false,
+    }
+}
+
+/// Zero-frame `OP_FASTCALL_BUILTIN` executor operating directly on caller `vals[]`/`tags[]`/`vregs[]`.
+pub fn execFastCallBuiltin(
+    self: *VmInstance,
+    fs: *dispatch_fast.LoopFrameState,
+    vals: [*]u64,
+    tags: [*]ValTag,
+    ins: Inst8,
+) bool {
+    @setFloatMode(.strict);
+    @setRuntimeSafety(false);
+    if (self.host_fn_hook != null) return false;
+    const fc: regtypes.FastCallId = std.enums.fromInt(regtypes.FastCallId, @as(u8, @truncate(@as(u32, @bitCast(ins.imm32))))) orelse return false;
+    const a: usize = ins.a;
+    const dst: usize = ins.dst;
+    switch (fc) {
+        .math_sin, .math_cos, .math_sqrt, .math_abs, .math_floor, .math_ceil => {
+            const x = rF64(vals, tags, a);
+            const r: f64 = switch (fc) {
+                .math_sin => numeric_ops.detSinF64(x),
+                .math_cos => numeric_ops.detCosF64(x),
+                .math_sqrt => numeric_ops.detSqrtF64(x),
+                .math_abs => @abs(x),
+                .math_floor => @floor(x),
+                .math_ceil => @ceil(x),
+                else => unreachable,
+            };
+            writeDyn(vals, tags, dst, .f64, numeric_ops.canonF64(r));
+            return true;
+        },
+        .math_fround => {
+            const f: f32 = @floatCast(rF64(vals, tags, a));
+            writeDyn(vals, tags, dst, .f32, numeric_ops.canonF32(f));
+            return true;
+        },
+        .math_clz32 => {
+            writeDyn(vals, tags, dst, .i32, @as(u32, @clz(rU32(vals, a))));
+            return true;
+        },
+        .math_imul => {
+            writeDyn(vals, tags, dst, .i32, @as(u32, @bitCast(rI32(vals, a) *% rI32(vals, a + 1))));
+            return true;
+        },
+        .math_min, .math_max => {
+            const mop: bc.MathBinaryOp = if (fc == .math_min) .min else .max;
+            return execMathBinaryFast(vals, tags, .{
+                .op = @intFromEnum(Op.math_binary),
+                .dst = ins.dst,
+                .a = ins.a,
+                .b = ins.a + 1,
+                .imm32 = @intCast(@intFromEnum(mop)),
+            });
+        },
+        else => {},
+    }
+
+    const vec_math = rt_mod.vec_math;
+    const base_op: u8 = switch (fc) {
+        .vec2f => vec_math.VEC_OP_VEC2F,
+        .vec3f => vec_math.VEC_OP_VEC3F,
+        .vec4f => vec_math.VEC_OP_VEC4F,
+        .quatf_identity => vec_math.VEC_OP_QUATF_IDENTITY,
+        .quatf_from_axis_angle => vec_math.VEC_OP_QUATF_FROM_AXIS_ANGLE,
+        .mat4f_identity => vec_math.VEC_OP_MAT4F_IDENTITY,
+        .mat4f_trs => vec_math.VEC_OP_MAT4F_TRS,
+        .vec_add => vec_math.VEC_OP_ADD,
+        .vec_sub => vec_math.VEC_OP_SUB,
+        .vec_mul => vec_math.VEC_OP_MUL,
+        .vec_scale => vec_math.VEC_OP_SCALE,
+        .vec_dot => vec_math.VEC_OP_DOT,
+        .vec_length_sq => vec_math.VEC_OP_LENGTH_SQ,
+        .vec_length => vec_math.VEC_OP_LENGTH,
+        .vec_normalize => vec_math.VEC_OP_NORMALIZE,
+        .vec_lerp => vec_math.VEC_OP_LERP,
+        .vec_clamp => vec_math.VEC_OP_CLAMP,
+        .quat_mul => vec_math.VEC_OP_QUAT_MUL,
+        .quat_rotate_vec3 => vec_math.VEC_OP_QUAT_ROTATE_VEC3,
+        .mat4_mul => vec_math.VEC_OP_MAT4_MUL,
+        .mat4_transform_vec4 => vec_math.VEC_OP_MAT4_TRANSFORM_VEC4,
+        else => return false,
+    };
+    const kind: u8 = switch (base_op) {
+        vec_math.VEC_OP_VEC2F => vec_math.VEC_KIND_VEC2F,
+        vec_math.VEC_OP_VEC3F => vec_math.VEC_KIND_VEC3F,
+        vec_math.VEC_OP_VEC4F => vec_math.VEC_KIND_VEC4F,
+        vec_math.VEC_OP_QUATF_IDENTITY, vec_math.VEC_OP_QUATF_FROM_AXIS_ANGLE, vec_math.VEC_OP_QUAT_MUL, vec_math.VEC_OP_QUAT_ROTATE_VEC3 => vec_math.VEC_KIND_QUATF,
+        vec_math.VEC_OP_MAT4F_IDENTITY, vec_math.VEC_OP_MAT4F_TRS, vec_math.VEC_OP_MAT4_MUL, vec_math.VEC_OP_MAT4_TRANSFORM_VEC4 => vec_math.VEC_KIND_MAT4F,
+        else => switch (tags[a]) {
+            .vec2f => vec_math.VEC_KIND_VEC2F,
+            .vec3f => vec_math.VEC_KIND_VEC3F,
+            .vec4f => vec_math.VEC_KIND_VEC4F,
+            .quatf => vec_math.VEC_KIND_QUATF,
+            .mat4f => vec_math.VEC_KIND_MAT4F,
+            else => vec_math.VEC_KIND_VEC2F,
+        },
+    };
+
+    const op_code: u32 = (@as(u32, kind) << 8) | base_op;
+    if (!vec_math.isWideVecOp(base_op, kind)) {
+        return execVec2fOpFast(vals, tags, .{
+            .op = @intFromEnum(Op.vec_op),
+            .dst = ins.dst,
+            .a = ins.a,
+            .b = ins.b,
+            .imm32 = @bitCast(op_code),
+            .extra = 0,
+        });
+    }
+    if (dispatch_scratch_vec.evalWideVecOpDirect(
+        &self.reg_file,
+        &self.rt.vec_store,
+        fs.cur_vreg_base,
+        fs.cur_func.predecoded.vreg_map,
+        vals,
+        tags,
+        op_code,
+        ins.dst,
+        ins.a,
+        ins.b,
+    )) return true;
+
+    // Escape fallback when destination register has no predecoded `vreg_map` slot.
+    var arg_buf: [8]rt_mod.TsfgVal = undefined;
+    const argc: usize = @min(ins.b, 8);
+    const rf = reg_file_mod.RegFrame{
+        .scalars = vals,
+        .tags = tags,
+        .len = fs.cur_reg_count,
+        .may_hold_ref = fs.cur_mask,
+        .is_pure_scalar = fs.cur_pure,
+        .vreg_file = &self.reg_file,
+        .vreg_base = fs.cur_vreg_base,
+        .vreg_map = fs.cur_func.predecoded.vreg_map,
+        .vec_store = &self.rt.vec_store,
+    };
+    for (0..argc) |k| arg_buf[k] = rf.toTsfgVal(ins.a + @as(u16, @intCast(k)));
+    const res = vec_math.evalVecOp(&self.rt.vec_store, op_code, arg_buf[0..argc]) catch return false;
+    rf.fromTsfgVal(ins.dst, res);
+    return true;
 }
 
 pub fn execEnvGetFast(vals: [*]u64, tags: [*]ValTag, cur_pure: bool, cur_mask: *const RefBitSet, ins: PredecodedInst) bool {
@@ -3276,6 +3455,7 @@ pub fn execEnvSetFast(self: *VmInstance, vals: [*]u64, tags: [*]ValTag, ins: Pre
         cur.scalars[2 * slot + 1] = if (child) |c| c.getExistingStableId() else 0;
         self.rt.gc.writeEdge(cur, 1 + slot, child) catch return false;
     } else {
+        if (reg_file_mod.isWideVecTag(vt) and reg_file_mod.isInlineVregRaw(vals[ins.dst])) return false;
         cur.scalars[2 * slot] = @intFromEnum(vt);
         cur.scalars[2 * slot + 1] = vals[ins.dst];
         if (cur.edges[1 + slot] != null) self.rt.gc.writeEdge(cur, 1 + slot, null) catch return false;
@@ -3305,6 +3485,8 @@ pub inline fn popCalleeFrame(
         }
     }
     self.reg_file.sp = cf.callee_sp_restore;
+    if (cf.callee_vreg_stride > 0) self.reg_file.vreg_sp = cf.callee_vreg_base;
+    if (!cf.vec_escaped) self.rt.vec_store.rewind(cf.vec_store_wm);
     if (self.active_byte_views.items.len > cf.callee_byte_view_mark) self.releaseFrameByteViews(cf.callee_byte_view_mark);
     if (self.active_borrows.items.len > cf.callee_borrow_mark) self.releaseFrameBorrows(cf.callee_borrow_mark);
     self.depth -= 1;
@@ -3413,6 +3595,7 @@ pub noinline fn execSlowStepCold(
     cur_reg_count: u16,
     cur_mask: *const RefBitSet,
     cur_pure: bool,
+    cur_vreg_base: usize,
     raw_ins: PredecodedInst,
 ) StepOutcome {
     const ins = reconstructSlowInst(raw_ins);
@@ -3426,7 +3609,17 @@ pub noinline fn execSlowStepCold(
     const tctx = TrapCtx{ .func = cur_func, .use_fused = true, .blk_start = blk_start, .blk_base_phys = phys_ops, .cur_pc = cur_pc };
     var dummy_mask: RefBitSet = undefined;
     var tmp_fctx = FrameExecCtx{
-        .frame = .{ .scalars = vals, .tags = tags, .len = cur_reg_count, .may_hold_ref = cur_mask, .is_pure_scalar = cur_pure },
+        .frame = .{
+            .scalars = vals,
+            .tags = tags,
+            .len = cur_reg_count,
+            .may_hold_ref = cur_mask,
+            .is_pure_scalar = cur_pure,
+            .vreg_file = &self.reg_file,
+            .vreg_base = cur_vreg_base,
+            .vreg_map = cur_func.predecoded.vreg_map,
+            .vec_store = &self.rt.vec_store,
+        },
         .frame_idx = cur_frame_idx,
         .eff_mask = &dummy_mask,
         .base_sp = cur_base_sp,
@@ -3456,12 +3649,23 @@ pub noinline fn execDeoptCold(
     cur_reg_count: u16,
     cur_mask: *const RefBitSet,
     cur_pure: bool,
+    cur_vreg_base: usize,
     deopt_orig_pc: usize,
 ) TypedVal {
     call_frames_mod.syncVmCallStackForCold(self, entry_cf_sp, entry_cs_len, cur_mod, cur_func, cur_fn_idx, cur_pc);
     var dummy_mask: RefBitSet = undefined;
     var tmp_fctx = FrameExecCtx{
-        .frame = .{ .scalars = vals, .tags = tags, .len = cur_reg_count, .may_hold_ref = cur_mask, .is_pure_scalar = cur_pure },
+        .frame = .{
+            .scalars = vals,
+            .tags = tags,
+            .len = cur_reg_count,
+            .may_hold_ref = cur_mask,
+            .is_pure_scalar = cur_pure,
+            .vreg_file = &self.reg_file,
+            .vreg_base = cur_vreg_base,
+            .vreg_map = cur_func.predecoded.vreg_map,
+            .vec_store = &self.rt.vec_store,
+        },
         .frame_idx = cur_frame_idx,
         .eff_mask = &dummy_mask,
         .base_sp = cur_base_sp,
@@ -3619,6 +3823,11 @@ pub inline fn syncCalleeFramePointers(self: *VmInstance, fstate: *dispatch_fast.
     fstate.cur_frame_idx = cf.caller_frame_idx;
     fstate.scalars = cf.caller_scalars;
     fstate.tags = cf.caller_tags;
+    fstate.cur_vreg_base = cf.caller_vreg_base;
+    fstate.cur_vreg_stride = cf.caller_vreg_stride;
+    if (self.reg_file.vregs.len > 0) {
+        fstate.vregs = self.reg_file.vregs.ptr + cf.caller_vreg_base;
+    }
     if (cf.caller_frame_idx == call_frames_mod.NO_ACTIVE_FRAME) {
         fstate.cur_mask = &cf.caller_func.predecoded.may_hold_ref;
         fstate.cur_pure = true;
@@ -3684,6 +3893,7 @@ pub noinline fn handleStateDeoptCold(
         fstate.cur_reg_count,
         fstate.cur_mask,
         fstate.cur_pure,
+        fstate.cur_vreg_base,
         fstate.deopt_orig_pc,
     );
     phys_ops_ptr.* = self.phys_ops;
@@ -3837,6 +4047,7 @@ pub noinline fn handleStateSlowOpCold(
         fstate.cur_reg_count,
         fstate.cur_mask,
         fstate.cur_pure,
+        fstate.cur_vreg_base,
         raw_ins,
     );
     fuel_rem_ptr.* = self.fuel;

@@ -555,9 +555,61 @@ fn formatLocalSnapshotAlloc(allocator: std.mem.Allocator, loc: rt.vm.DebugLocalS
         .u64 => allocator.print("{d}", .{loc.payload}),
         .f32 => allocator.print("{d}", .{@as(f32, @bitCast(@as(u32, @truncate(loc.payload))))}),
         .f64 => allocator.print("{d}", .{@as(f64, @bitCast(loc.payload))}),
+        .vec3f => if (loc.has_vec_data)
+            allocator.print("Vec3f({d}, {d}, {d})", .{ loc.vec_data[0][0], loc.vec_data[0][1], loc.vec_data[0][2] })
+        else
+            allocator.print("vec3f(0x{x})", .{loc.payload}),
+        .vec4f => if (loc.has_vec_data)
+            allocator.print("Vec4f({d}, {d}, {d}, {d})", .{ loc.vec_data[0][0], loc.vec_data[0][1], loc.vec_data[0][2], loc.vec_data[0][3] })
+        else
+            allocator.print("vec4f(0x{x})", .{loc.payload}),
+        .quatf => if (loc.has_vec_data)
+            allocator.print("Quatf({d}, {d}, {d}, {d})", .{ loc.vec_data[0][0], loc.vec_data[0][1], loc.vec_data[0][2], loc.vec_data[0][3] })
+        else
+            allocator.print("quatf(0x{x})", .{loc.payload}),
+        .mat4f => if (loc.has_vec_data)
+            allocator.print("Mat4f([{d}, {d}, {d}, {d}], [{d}, {d}, {d}, {d}], [{d}, {d}, {d}, {d}], [{d}, {d}, {d}, {d}])", .{
+                loc.vec_data[0][0], loc.vec_data[0][1], loc.vec_data[0][2], loc.vec_data[0][3],
+                loc.vec_data[1][0], loc.vec_data[1][1], loc.vec_data[1][2], loc.vec_data[1][3],
+                loc.vec_data[2][0], loc.vec_data[2][1], loc.vec_data[2][2], loc.vec_data[2][3],
+                loc.vec_data[3][0], loc.vec_data[3][1], loc.vec_data[3][2], loc.vec_data[3][3],
+            })
+        else
+            allocator.print("mat4f(0x{x})", .{loc.payload}),
         .ref, .closure, .array, .span, .string, .map, .set => allocator.print("Handle<{s}>#{d}", .{ valTagName(loc.tag), loc.payload }),
         else => allocator.print("{s}(0x{x})", .{ valTagName(loc.tag), loc.payload }),
     };
+}
+
+/// Read a live wide-vector local directly from `vm.reg_file.vregs[frame.vreg_base + v_idx]`
+/// using `func.predecoded.vreg_map`, bypassing `rt.vec_store`.
+pub fn inspectLiveVregLocalAlloc(
+    allocator: std.mem.Allocator,
+    vm_inst: *const rt.vm.VmInstance,
+    func: *const rt.bytecode.VerifiedFunction,
+    frame: *const rt.vm.ActiveRegFrame,
+    logical_reg: u16,
+) !?[]u8 {
+    if (logical_reg >= func.predecoded.vreg_map.len) return null;
+    const v_idx = func.predecoded.vreg_map[logical_reg];
+    if (v_idx == rt.vm.reg_file.NO_VREG) return null;
+    const base_sc = if (frame.is_overflow) frame.overflow.?.scalars.ptr else vm_inst.reg_file.scalars.ptr + frame.base;
+    const base_tg = if (frame.is_overflow) frame.overflow.?.tags.ptr else vm_inst.reg_file.tags.ptr + frame.base;
+    const tag = base_tg[logical_reg];
+    if (!rt.vm.reg_file.isWideVecTag(tag) or !rt.vm.reg_file.isInlineVregRaw(base_sc[logical_reg])) return null;
+    const abs_idx = frame.vreg_base + v_idx;
+    const n = rt.vm.reg_file.vregSlotCountForTag(tag);
+    if (abs_idx + n > vm_inst.reg_file.vregs.len) return null;
+    var snap = rt.vm.DebugLocalSnapshot{
+        .reg = logical_reg,
+        .tag = tag,
+        .i32_val = 0,
+        .payload = base_sc[logical_reg],
+        .has_vec_data = true,
+    };
+    var k: usize = 0;
+    while (k < n) : (k += 1) snap.vec_data[k] = vm_inst.reg_file.vregs[abs_idx + k];
+    return try formatLocalSnapshotAlloc(allocator, snap);
 }
 
 pub fn parseVmArgToken(runtime: *rt.core_rt.R06Runtime, tok: []const u8) !rt.vm.TypedVal {

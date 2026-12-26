@@ -1029,6 +1029,7 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
     }
     compact_tbl.deinitSiteTids(allocator);
     predecode.finalizeInst8CrossFnHints(functions);
+    predecode.finalizeFastCalls(functions, str_pool);
 
     const raw_copy = allocator.dupe(u8, bytes) catch return error.OutOfMemory;
     return .{

@@ -25,6 +25,62 @@ pub const TypedVal = types.TypedVal;
 pub const RefBitSet = predecode.RefBitSet;
 pub const DEFAULT_REG_STACK_SLOTS = types.DEFAULT_REG_STACK_SLOTS;
 
+pub const VREG_INLINE_BIT: u64 = 1 << 63;
+pub const VREG_INDEX_MASK: u64 = VREG_INLINE_BIT - 1;
+pub const NO_VREG: u16 = 0xFFFF;
+pub const DEFAULT_VREG_STACK_SLOTS: usize = 2048;
+
+pub inline fn isWideVecTag(tag: ValTag) bool {
+    return switch (tag) {
+        .vec3f, .vec4f, .quatf, .mat4f => true,
+        else => false,
+    };
+}
+
+pub inline fn vregSlotCountForTag(tag: ValTag) u16 {
+    return switch (tag) {
+        .vec3f, .vec4f, .quatf => 1,
+        .mat4f => 4,
+        else => 0,
+    };
+}
+
+pub inline fn isInlineVregRaw(raw: u64) bool {
+    return (raw & VREG_INLINE_BIT) != 0;
+}
+
+pub inline fn inlineVregAbsIdx(raw: u64) usize {
+    return @intCast(raw & VREG_INDEX_MASK);
+}
+
+pub inline fn packInlineVregRaw(abs_idx: usize) u64 {
+    return VREG_INLINE_BIT | @as(u64, @intCast(abs_idx));
+}
+
+pub inline fn assertVregsAligned(vregs: []align(16) [4]f32) void {
+    if (vregs.len > 0) {
+        std.debug.assert((@intFromPtr(vregs.ptr) & 0xF) == 0);
+    }
+}
+
+pub inline fn vregToVec4(slot: [4]f32) rt_mod.vec_math.Vec4f {
+    return .{ .x = slot[0], .y = slot[1], .z = slot[2], .w = slot[3] };
+}
+
+pub inline fn vec4ToVreg(v: rt_mod.vec_math.Vec4f) [4]f32 {
+    return .{ v.x, v.y, v.z, v.w };
+}
+
+/// Snapshot of a frame's live `vregs[0..vreg_stride]` slice for stackless coroutine suspend/resume.
+pub const CoroVregSnapshot = struct {
+    slots: []align(16) [4]f32 = &.{},
+
+    pub fn deinit(self: *CoroVregSnapshot, allocator: std.mem.Allocator) void {
+        if (self.slots.len > 0) allocator.free(self.slots);
+        self.* = .{};
+    }
+};
+
 pub inline fn ptrFromRaw(raw: u64) ?*gc_mod.GcObject {
     return if (raw == 0) null else @ptrFromInt(@as(usize, @intCast(raw)));
 }
@@ -171,6 +227,8 @@ pub const ActiveRegFrame = struct {
     inline_mask_idx: u16 = 0xFFFF,
     is_pure_scalar_frame: bool,
     is_overflow: bool = false,
+    vreg_base: usize = 0,
+    vreg_stride: u16 = 0,
 };
 
 /// Instrumentation counters for GC VM root scanning (O(1) frame skip & slot-scan reduction).
@@ -219,13 +277,18 @@ pub const MaterializedArgs = struct {
     }
 };
 
-/// Lightweight 2-plane register view bound to the active VM frame (9 B/slot).
+/// Lightweight 2-plane register view bound to the active VM frame (9 B/slot),
+/// plus optional handle to the lazy 3rd 16B `vregs[]` plane for escape/unbox boundaries.
 pub const RegFrame = struct {
     scalars: [*]u64,
     tags: [*]ValTag,
     len: usize,
     may_hold_ref: *const RefBitSet,
     is_pure_scalar: bool,
+    vreg_file: ?*VmRegFile = null,
+    vreg_base: usize = 0,
+    vreg_map: []const u16 = &.{},
+    vec_store: ?*rt_mod.vec_math.VecStore = null,
 
     pub inline fn readRaw(self: RegFrame, slot: u16) u64 {
         return self.scalars[slot];
@@ -357,13 +420,30 @@ pub const RegFrame = struct {
         self.scalars[slot] = rawFromPtr(obj);
     }
 
-    /// Copy register `src` into `dst` across both planes in 2 branchless loads/stores.
+    /// Copy register `src` into `dst` across both planes (and 16B `vregs[]` when wide vector).
     pub inline fn mov(self: RegFrame, dst: u16, src: u16) void {
+        const tag = self.tags[src];
+        if (isWideVecTag(tag) and isInlineVregRaw(self.scalars[src])) {
+            if (self.vreg_file) |vf| {
+                if (dst < self.vreg_map.len and self.vreg_map[dst] != NO_VREG) {
+                    const src_abs = inlineVregAbsIdx(self.scalars[src]);
+                    const dst_abs = self.vreg_base + self.vreg_map[dst];
+                    const n = vregSlotCountForTag(tag);
+                    if (src_abs + n <= vf.vregs.len and dst_abs + n <= vf.vregs.len) {
+                        var k: usize = 0;
+                        while (k < n) : (k += 1) vf.vregs[dst_abs + k] = vf.vregs[src_abs + k];
+                        self.scalars[dst] = packInlineVregRaw(dst_abs);
+                        self.tags[dst] = tag;
+                        return;
+                    }
+                }
+            }
+        }
         self.scalars[dst] = self.scalars[src];
-        self.tags[dst] = self.tags[src];
+        self.tags[dst] = tag;
     }
 
-    /// Materialize a boundary `TypedVal` from register `slot`.
+    /// Materialize a boundary `TypedVal` from register `slot` (lazily flushing inline `vregs[]` into `vec_store`).
     pub inline fn toTypedVal(self: RegFrame, slot: u16) TypedVal {
         const tag = self.tags[slot];
         if (tag.isManagedRef()) {
@@ -374,14 +454,23 @@ pub const RegFrame = struct {
                 .obj_ptr = p,
             };
         }
+        const raw = self.scalars[slot];
+        if (isWideVecTag(tag) and isInlineVregRaw(raw)) {
+            if (self.vreg_file) |vf| {
+                if (self.vec_store) |vs| {
+                    const handle = vf.materializeInlineVecToStore(vs, tag, raw) catch 0;
+                    return .{ .tag = tag, .payload = handle, .obj_ptr = null };
+                }
+            }
+        }
         return .{
             .tag = tag,
-            .payload = self.scalars[slot],
+            .payload = raw,
             .obj_ptr = null,
         };
     }
 
-    /// Store a `TypedVal` into `dst` (caller ensures `may_hold_ref` covers `dst` if `val.tag.isManagedRef()`).
+    /// Store a `TypedVal` into `dst` (unboxing wide vectors directly into `vregs[]` when mapped).
     pub inline fn fromTypedVal(self: RegFrame, dst: u16, val: TypedVal) void {
         if (val.tag.isManagedRef()) {
             if (val.obj_ptr) |obj| {
@@ -392,6 +481,28 @@ pub const RegFrame = struct {
             }
             return;
         }
+        if (isWideVecTag(val.tag)) {
+            if (self.vreg_file) |vf| {
+                if (dst < self.vreg_map.len and self.vreg_map[dst] != NO_VREG) {
+                    const dst_abs = self.vreg_base + self.vreg_map[dst];
+                    if (isInlineVregRaw(val.payload)) {
+                        const src_abs = inlineVregAbsIdx(val.payload);
+                        const n = vregSlotCountForTag(val.tag);
+                        if (src_abs + n <= vf.vregs.len and dst_abs + n <= vf.vregs.len) {
+                            var k: usize = 0;
+                            while (k < n) : (k += 1) vf.vregs[dst_abs + k] = vf.vregs[src_abs + k];
+                            self.writeScalar(dst, val.tag, packInlineVregRaw(dst_abs));
+                            return;
+                        }
+                    } else if (self.vec_store) |vs| {
+                        if (vf.unboxStoreVecInto(vs, val.tag, val.payload, dst_abs)) {
+                            self.writeScalar(dst, val.tag, packInlineVregRaw(dst_abs));
+                            return;
+                        }
+                    }
+                }
+            }
+        }
         const bits: u64 = switch (val.tag) {
             .i32, .u32, .f32 => @as(u32, @truncate(val.payload)),
             else => val.payload,
@@ -399,7 +510,7 @@ pub const RegFrame = struct {
         self.writeScalar(dst, val.tag, bits);
     }
 
-    /// Convert register `slot` directly to `rt_mod.TsfgVal` without intermediate `TypedVal`.
+    /// Convert register `slot` directly to `rt_mod.TsfgVal` (lazily flushing inline `vregs[]` on escape).
     pub inline fn toTsfgVal(self: RegFrame, slot: u16) rt_mod.TsfgVal {
         const tag = self.tags[slot];
         if (tag.isManagedRef()) {
@@ -412,15 +523,29 @@ pub const RegFrame = struct {
                 .payload = raw_ptr,
             };
         }
+        const raw = self.scalars[slot];
+        if (isWideVecTag(tag) and isInlineVregRaw(raw)) {
+            if (self.vreg_file) |vf| {
+                if (self.vec_store) |vs| {
+                    const handle = vf.materializeInlineVecToStore(vs, tag, raw) catch 0;
+                    return .{
+                        .tag = @intFromEnum(tag),
+                        .flags = 0,
+                        .aux = 0,
+                        .payload = handle,
+                    };
+                }
+            }
+        }
         return .{
             .tag = @intFromEnum(tag),
             .flags = 0,
             .aux = 0,
-            .payload = self.scalars[slot],
+            .payload = raw,
         };
     }
 
-    /// Store a `rt_mod.TsfgVal` directly into `dst`.
+    /// Store a `rt_mod.TsfgVal` directly into `dst` (unboxing wide vectors into `vregs[]` when mapped).
     pub inline fn fromTsfgVal(self: RegFrame, dst: u16, val: rt_mod.TsfgVal) void {
         const tag = std.enums.fromInt(ValTag, val.tag) orelse .@"undefined";
         if (tag.isManagedRef()) {
@@ -431,6 +556,28 @@ pub const RegFrame = struct {
                 self.tags[dst] = tag;
             }
             return;
+        }
+        if (isWideVecTag(tag)) {
+            if (self.vreg_file) |vf| {
+                if (dst < self.vreg_map.len and self.vreg_map[dst] != NO_VREG) {
+                    const dst_abs = self.vreg_base + self.vreg_map[dst];
+                    if (isInlineVregRaw(val.payload)) {
+                        const src_abs = inlineVregAbsIdx(val.payload);
+                        const n = vregSlotCountForTag(tag);
+                        if (src_abs + n <= vf.vregs.len and dst_abs + n <= vf.vregs.len) {
+                            var k: usize = 0;
+                            while (k < n) : (k += 1) vf.vregs[dst_abs + k] = vf.vregs[src_abs + k];
+                            self.writeScalar(dst, tag, packInlineVregRaw(dst_abs));
+                            return;
+                        }
+                    } else if (self.vec_store) |vs| {
+                        if (vf.unboxStoreVecInto(vs, tag, val.payload, dst_abs)) {
+                            self.writeScalar(dst, tag, packInlineVregRaw(dst_abs));
+                            return;
+                        }
+                    }
+                }
+            }
         }
         const bits: u64 = switch (tag) {
             .i32, .u32, .f32 => @as(u32, @truncate(val.payload)),
@@ -492,11 +639,17 @@ pub const RegFrame = struct {
     }
 };
 
-/// Persistent 2-plane SoA register file owned by `VmInstance` (`9 B/slot`, -47% memory vs 3-plane).
+/// Persistent 3-plane SoA register file owned by `VmInstance`:
+///   - `scalars` + `tags` (`9 B/slot`, always allocated; `Vec2f` stays 64-bit inline here)
+///   - `vregs` (`16 B/slot`, lazily allocated ONLY when a function has `vreg_stride > 0`;
+///     holds `Vec3f`/`Vec4f`/`Quatf` in 1 slot and `Mat4f` in 4 contiguous column slots;
+///     NEVER scanned by `GenGc.visitRoots`!).
 pub const VmRegFile = struct {
     scalars: []align(16) u64,
     tags: []ValTag,
     sp: usize = 0,
+    vregs: []align(16) [4]f32 = &.{},
+    vreg_sp: usize = 0,
     frames: std.ArrayList(ActiveRegFrame) = .empty,
     inline_masks: std.ArrayList(RefBitSet) = .empty,
     gc_stats: GcScanStats = .{},
@@ -519,6 +672,8 @@ pub const VmRegFile = struct {
             .scalars = sc,
             .tags = tg,
             .sp = 0,
+            .vregs = &.{},
+            .vreg_sp = 0,
             .frames = frames,
             .inline_masks = .empty,
             .gc_stats = .{},
@@ -528,8 +683,176 @@ pub const VmRegFile = struct {
     pub fn deinit(self: *VmRegFile, allocator: std.mem.Allocator) void {
         self.frames.deinit(allocator);
         self.inline_masks.deinit(allocator);
+        if (self.vregs.len > 0) allocator.free(self.vregs);
         allocator.free(self.scalars);
         allocator.free(self.tags);
+    }
+
+    /// Lazily allocate or grow the 16B-aligned vector plane (never breaks existing indices).
+    pub noinline fn ensureVregCapacity(self: *VmRegFile, allocator: std.mem.Allocator, needed: usize) !void {
+        if (needed <= self.vregs.len) {
+            assertVregsAligned(self.vregs);
+            return;
+        }
+        const grown = if (self.vregs.len == 0) DEFAULT_VREG_STACK_SLOTS else self.vregs.len * 2;
+        const new_cap = @max(needed, grown);
+        const new_buf = try allocator.alignedAlloc([4]f32, .@"16", new_cap);
+        std.debug.assert((@intFromPtr(new_buf.ptr) & 0xF) == 0);
+        const live = @min(self.vreg_sp, self.vregs.len);
+        if (live > 0) @memcpy(new_buf[0..live], self.vregs[0..live]);
+        @memset(new_buf[live..], .{ 0.0, 0.0, 0.0, 0.0 });
+        if (self.vregs.len > 0) allocator.free(self.vregs);
+        self.vregs = new_buf;
+    }
+
+    /// Snapshot `vregs[vreg_base .. vreg_base + vreg_stride]` on stackless coroutine suspend.
+    pub fn snapshotVregs(
+        self: *const VmRegFile,
+        allocator: std.mem.Allocator,
+        vreg_base: usize,
+        vreg_stride: u16,
+    ) !CoroVregSnapshot {
+        if (vreg_stride == 0) return .{};
+        assertVregsAligned(self.vregs);
+        const end = vreg_base + vreg_stride;
+        if (end > self.vregs.len) return error.OutOfMemory;
+        const copy = try allocator.alignedAlloc([4]f32, .@"16", vreg_stride);
+        std.debug.assert((@intFromPtr(copy.ptr) & 0xF) == 0);
+        @memcpy(copy, self.vregs[vreg_base..end]);
+        return .{ .slots = copy };
+    }
+
+    /// Restore a saved `CoroVregSnapshot` into `vregs[vreg_base .. vreg_base + vreg_stride]` on resume.
+    pub fn restoreVregs(
+        self: *VmRegFile,
+        allocator: std.mem.Allocator,
+        vreg_base: usize,
+        vreg_stride: u16,
+        snap: CoroVregSnapshot,
+    ) !void {
+        if (vreg_stride == 0) return;
+        const end = vreg_base + vreg_stride;
+        if (end > self.vregs.len) try self.ensureVregCapacity(allocator, end);
+        assertVregsAligned(self.vregs);
+        std.debug.assert(snap.slots.len == vreg_stride);
+        @memcpy(self.vregs[vreg_base..end], snap.slots);
+        if (end > self.vreg_sp) self.vreg_sp = end;
+    }
+
+    /// Materialize an inline `vregs[]` wide vector into `VecStore` ONLY at escape boundaries.
+    pub fn materializeInlineVecToStore(
+        self: *const VmRegFile,
+        store: *rt_mod.vec_math.VecStore,
+        tag: ValTag,
+        raw: u64,
+    ) rt_mod.vec_math.RuntimeError!u64 {
+        if (!isInlineVregRaw(raw)) return raw;
+        assertVregsAligned(self.vregs);
+        const abs = inlineVregAbsIdx(raw);
+        return switch (tag) {
+            .vec3f => blk: {
+                if (abs >= self.vregs.len) return error.InvalidHandle;
+                const s = self.vregs[abs];
+                break :blk store.storeVec3(.{ .x = s[0], .y = s[1], .z = s[2], ._pad = 0.0 });
+            },
+            .vec4f => blk: {
+                if (abs >= self.vregs.len) return error.InvalidHandle;
+                break :blk store.storeVec4(vregToVec4(self.vregs[abs]));
+            },
+            .quatf => blk: {
+                if (abs >= self.vregs.len) return error.InvalidHandle;
+                const s = self.vregs[abs];
+                break :blk store.storeQuat(.{ .x = s[0], .y = s[1], .z = s[2], .w = s[3] });
+            },
+            .mat4f => blk: {
+                if (abs + 4 > self.vregs.len) return error.InvalidHandle;
+                break :blk store.storeMat4(.{
+                    .c0 = vregToVec4(self.vregs[abs + 0]),
+                    .c1 = vregToVec4(self.vregs[abs + 1]),
+                    .c2 = vregToVec4(self.vregs[abs + 2]),
+                    .c3 = vregToVec4(self.vregs[abs + 3]),
+                });
+            },
+            else => error.InvalidHandle,
+        };
+    }
+
+    /// Unbox a `VecStore` handle into `vregs[dst_abs ..]` (zero allocations).
+    pub fn unboxStoreVecInto(
+        self: *VmRegFile,
+        store: *rt_mod.vec_math.VecStore,
+        tag: ValTag,
+        handle: u64,
+        dst_abs: usize,
+    ) bool {
+        if (isInlineVregRaw(handle)) {
+            const src_abs = inlineVregAbsIdx(handle);
+            const n = vregSlotCountForTag(tag);
+            if (n == 0 or src_abs + n > self.vregs.len or dst_abs + n > self.vregs.len) return false;
+            var k: usize = 0;
+            while (k < n) : (k += 1) self.vregs[dst_abs + k] = self.vregs[src_abs + k];
+            return true;
+        }
+        assertVregsAligned(self.vregs);
+        return switch (tag) {
+            .vec3f => blk: {
+                if (dst_abs >= self.vregs.len) break :blk false;
+                const v = store.loadVec3(handle) catch break :blk false;
+                self.vregs[dst_abs] = .{ v.x, v.y, v.z, 0.0 };
+                break :blk true;
+            },
+            .vec4f => blk: {
+                if (dst_abs >= self.vregs.len) break :blk false;
+                const v = store.loadVec4(handle) catch break :blk false;
+                self.vregs[dst_abs] = .{ v.x, v.y, v.z, v.w };
+                break :blk true;
+            },
+            .quatf => blk: {
+                if (dst_abs >= self.vregs.len) break :blk false;
+                const q = store.loadQuat(handle) catch break :blk false;
+                self.vregs[dst_abs] = .{ q.x, q.y, q.z, q.w };
+                break :blk true;
+            },
+            .mat4f => blk: {
+                if (dst_abs + 4 > self.vregs.len) break :blk false;
+                const m = store.loadMat4(handle) catch break :blk false;
+                self.vregs[dst_abs + 0] = vec4ToVreg(m.c0);
+                self.vregs[dst_abs + 1] = vec4ToVreg(m.c1);
+                self.vregs[dst_abs + 2] = vec4ToVreg(m.c2);
+                self.vregs[dst_abs + 3] = vec4ToVreg(m.c3);
+                break :blk true;
+            },
+            else => false,
+        };
+    }
+
+    /// Copy wide-vector arguments into callee `vregs[callee_vreg_base ..]` using `vreg_map`.
+    /// Pure scalar / Vec2f-only callees (`vreg_stride == 0`) return immediately with zero work.
+    pub fn copyOrUnboxVectorArgs(
+        self: *VmRegFile,
+        store: *rt_mod.vec_math.VecStore,
+        c_vals: [*]u64,
+        c_tags: [*]const ValTag,
+        copied: usize,
+        callee_vreg_base: usize,
+        callee_vreg_map: []const u16,
+        callee_vreg_param_mask: u64,
+    ) void {
+        if (copied == 0 or callee_vreg_map.len == 0) return;
+        const lim = @min(copied, callee_vreg_map.len);
+        if (lim <= 64 and callee_vreg_param_mask == 0) return;
+        var k: usize = 0;
+        while (k < lim) : (k += 1) {
+            if (k < 64 and ((callee_vreg_param_mask >> @intCast(k)) & 1) == 0) continue;
+            const dst_v = callee_vreg_map[k];
+            if (dst_v == NO_VREG) continue;
+            const tg = c_tags[k];
+            if (!isWideVecTag(tg)) continue;
+            const dst_abs = callee_vreg_base + dst_v;
+            if (self.unboxStoreVecInto(store, tg, c_vals[k], dst_abs)) {
+                c_vals[k] = packInlineVregRaw(dst_abs);
+            }
+        }
     }
 
     pub inline fn resetGcStats(self: *VmRegFile) void {
@@ -794,7 +1117,7 @@ pub const VmRegFile = struct {
         frame.is_pure_scalar = false;
     }
 
-    /// Visit ONLY live managed-ref slots across active frames:
+    /// Visit ONLY live managed-ref slots across active frames (`vregs[]` is NEVER scanned!):
     ///   - Pure-scalar frames (`is_pure_scalar_frame == true`): O(1) skipped (`0` slots scanned!).
     ///   - Mixed/ref frames: iterate ONLY set bits of `may_hold_ref` via `@ctz`, reading `*GcObject`
     ///     directly from `scalars[base + r]` when `tags[base + r].isManagedRef()` and updating

@@ -54,6 +54,12 @@ pub const VmCallFrame = struct {
     pushed_active_frame: bool = true,
     caller_stencil_ret: ?[*]const u8 = null,
     caller_stencil_epoch: u64 = 0,
+    caller_vreg_base: usize = 0,
+    caller_vreg_stride: u16 = 0,
+    callee_vreg_base: usize = 0,
+    callee_vreg_stride: u16 = 0,
+    vec_store_wm: rt_mod.vec_math.VecStoreWatermark = .{},
+    vec_escaped: bool = false,
 };
 
 /// 8-way Polymorphic per-call-site vtable dispatch cache (fast monomorphic slot 0 + 7 polymorphic slots).
@@ -325,6 +331,8 @@ pub noinline fn unwindAllInLoopFrames(
         }
 
         self.reg_file.sp = cf.callee_sp_restore;
+        if (cf.callee_vreg_stride > 0) self.reg_file.vreg_sp = cf.callee_vreg_base;
+        if (!cf.vec_escaped) self.rt.vec_store.rewind(cf.vec_store_wm);
         self.releaseFrameByteViews(cf.callee_byte_view_mark);
         self.releaseFrameBorrows(cf.callee_borrow_mark);
         self.depth -= 1;
@@ -392,7 +400,24 @@ pub fn execCallDirectOrMethodSlow(
             }
         }
     }
+    var used_inline_vec_ret = false;
     if (!hook_handled) {
+        const prev_vrd = self.inline_vec_ret_depth;
+        const prev_vra = self.inline_vec_ret_abs;
+        const prev_vrc = self.inline_vec_ret_consumed;
+        defer {
+            self.inline_vec_ret_depth = prev_vrd;
+            self.inline_vec_ret_abs = prev_vra;
+            self.inline_vec_ret_consumed = prev_vrc;
+        }
+        if (frame.vreg_file != null and ins.dst < frame.vreg_map.len and frame.vreg_map[ins.dst] != reg_file_mod.NO_VREG) {
+            self.inline_vec_ret_depth = self.depth + 1;
+            self.inline_vec_ret_abs = frame.vreg_base + frame.vreg_map[ins.dst];
+            self.inline_vec_ret_consumed = false;
+        } else {
+            self.inline_vec_ret_depth = 0;
+            self.inline_vec_ret_consumed = false;
+        }
         const cargs = frame.asCallArgs(ins.a, ins.b);
         rv = if (active_mod == self.mod)
             self.execFunctionArgs(callee_idx, cargs)
@@ -402,13 +427,19 @@ pub fn execCallDirectOrMethodSlow(
             }
             break :blk self.execFunctionInModuleArgs(active_mod, callee_idx, cargs);
         } else self.execFunctionInModuleArgs(active_mod, callee_idx, cargs);
+        used_inline_vec_ret = self.inline_vec_ret_consumed;
     }
     if (self.failed) return .{ .ret = TypedVal.undef() };
     if (self.exc_active) {
         if (VmInstance.findHandlerInSlice(active_handlers, cur_pc)) |hpc| return .{ .call_continue = hpc };
         return .{ .ret = TypedVal.undef() };
     }
-    self.storeCallResult(func, fctx, ins.dst, rv);
+    if (used_inline_vec_ret) {
+        fctx.frame.scalars[ins.dst] = rv.payload;
+        fctx.frame.tags[ins.dst] = rv.tag;
+    } else {
+        self.storeCallResult(func, fctx, ins.dst, rv);
+    }
     return .{ .call_continue = cur_pc + 1 };
 }
 

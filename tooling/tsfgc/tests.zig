@@ -1937,3 +1937,83 @@ test {
     _ = @import("watch/module-tx.zig");
     _ = @import("watch/workspace-watcher.zig");
 }
+
+test "Phase 2 DAP vm-inspector reads Vec3f/Quatf/Mat4f directly from vregs[] with zero vec_store allocs" {
+    const alloc = std.testing.allocator;
+    const vec_math = rt.core_rt.vec_math;
+    const opV = struct {
+        fn pack(kind: u8, base: u8) i32 {
+            return @bitCast((@as(u32, kind) << 8) | base);
+        }
+    }.pack;
+    const ops = [_]rt.bytecode.RawOpSpec{
+        .{ .op = .fuel, .a = 1, .start = 0, .end = 4 },
+        .{ .op = .const_f32, .dst = 0, .imm32 = @bitCast(@as(f32, 1.0)), .start = 4, .end = 8 },
+        .{ .op = .const_f32, .dst = 1, .imm32 = @bitCast(@as(f32, 2.0)), .start = 8, .end = 12 },
+        .{ .op = .const_f32, .dst = 2, .imm32 = @bitCast(@as(f32, 3.0)), .start = 12, .end = 16 },
+        .{ .op = .vec_op, .dst = 3, .a = 0, .b = 3, .imm32 = opV(0, vec_math.VEC_OP_VEC3F), .start = 16, .end = 20 },
+        .{ .op = .vec_op, .dst = 4, .a = 0, .b = 0, .imm32 = opV(0, vec_math.VEC_OP_QUATF_IDENTITY), .start = 20, .end = 24 },
+        .{ .op = .vec_op, .dst = 5, .a = 0, .b = 0, .imm32 = opV(0, vec_math.VEC_OP_MAT4F_IDENTITY), .start = 24, .end = 28 },
+        .{ .op = .const_i32, .dst = 6, .imm32 = 7, .start = 28, .end = 32 },
+        .{ .op = .ret, .a = 6, .start = 32, .end = 36 },
+    };
+    var fid: [32]u8 = @splat(0);
+    fid[0] = 0x77;
+    const bytes = try rt.bytecode.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = @splat(0x71),
+        .abi_hash = @splat(0x72),
+        .static_schema_hash = @splat(0x73),
+        .functions = &.{.{ .function_id = fid, .param_count = 0, .reg_count = 7, .ops = &ops }},
+    });
+    defer alloc.free(bytes);
+
+    var sess = try inspector.VmDebugSession.initFromBytecode(alloc, "vec.ts", "vec", "main", bytes, &.{}, 0, &.{}, 1000);
+    defer sess.deinit();
+    try std.testing.expectEqual(@as(u64, 0), sess.runtime.vec_store.getAllocCount());
+    // Step to last pause before ret where r3 (Vec3f), r4 (Quatf), r5 (Mat4f) are live
+    try std.testing.expect(sess.start(true).stopped);
+    while (sess.cursor + 1 < sess.events.items.len) {
+        _ = sess.stepIn();
+    }
+    const vars = try sess.getVariablesAlloc(alloc, 11);
+    defer {
+        for (vars) |*v| v.deinit(alloc);
+        alloc.free(vars);
+    }
+    var saw_v3 = false;
+    var saw_q = false;
+    var saw_m4 = false;
+    for (vars) |v| {
+        if (std.mem.eql(u8, v.name, "r3")) {
+            try std.testing.expectEqualStrings("Vec3f(1, 2, 3)", v.value);
+            saw_v3 = true;
+        } else if (std.mem.eql(u8, v.name, "r4")) {
+            try std.testing.expectEqualStrings("Quatf(0, 0, 0, 1)", v.value);
+            saw_q = true;
+        } else if (std.mem.eql(u8, v.name, "r5")) {
+            try std.testing.expect(std.mem.startsWith(u8, v.value, "Mat4f([1, 0, 0, 0]"));
+            saw_m4 = true;
+        }
+    }
+    try std.testing.expect(saw_v3 and saw_q and saw_m4);
+
+    // Also test direct live frame read via inspectLiveVregLocalAlloc
+    const vm_inst = try rt.vm.VmInstance.create(sess.runtime, &sess.mod, &sess.runtime.capabilities, .{});
+    defer vm_inst.destroy();
+    try vm_inst.reg_file.ensureVregCapacity(alloc, 6);
+    vm_inst.reg_file.vregs[0] = .{ 4.0, 5.0, 6.0, 0.0 };
+    vm_inst.reg_file.scalars[3] = rt.vm.reg_file.packInlineVregRaw(0);
+    vm_inst.reg_file.tags[3] = .vec3f;
+    const af = rt.vm.ActiveRegFrame{
+        .base = 0,
+        .may_hold_ref = &sess.mod.functions[0].predecoded.may_hold_ref,
+        .reg_count = 7,
+        .is_pure_scalar_frame = true,
+        .vreg_base = 0,
+        .vreg_stride = sess.mod.functions[0].predecoded.vreg_stride,
+    };
+    const live_str = (try inspector.inspectLiveVregLocalAlloc(alloc, vm_inst, &sess.mod.functions[0], &af, 3)) orelse return error.TestUnexpectedResult;
+    defer alloc.free(live_str);
+    try std.testing.expectEqualStrings("Vec3f(4, 5, 6)", live_str);
+}

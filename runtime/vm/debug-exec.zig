@@ -12,6 +12,7 @@ const Op = types.Op;
 const TypedVal = types.TypedVal;
 const DebugHook = types.DebugHook;
 const DebugPauseEvent = types.DebugPauseEvent;
+const DebugLocalSnapshot = types.DebugLocalSnapshot;
 const RequestLimits = types.RequestLimits;
 const ExecutionOutcome = types.ExecutionOutcome;
 
@@ -273,17 +274,35 @@ pub fn recordDebugPause(
         ev.call_stack[ci] = self.call_stack[ci];
     }
     var lcnt: u8 = 0;
+    const reg_file_mod = @import("reg-file.zig");
     for (0..frame.len) |ri| {
         if (lcnt >= 16) break;
         const tag = frame.tags[ri];
         if (tag != .@"undefined") {
-            const pay = frame.toTypedVal(@intCast(ri)).payload;
-            ev.locals[lcnt] = .{
+            const raw = frame.scalars[ri];
+            var snap = DebugLocalSnapshot{
                 .reg = @intCast(ri),
                 .tag = tag,
-                .i32_val = @bitCast(@as(u32, @truncate(pay))),
-                .payload = pay,
+                .i32_val = 0,
+                .payload = 0,
             };
+            if (reg_file_mod.isWideVecTag(tag) and reg_file_mod.isInlineVregRaw(raw)) {
+                snap.payload = raw;
+                if (frame.vreg_file) |vf| {
+                    const abs = reg_file_mod.inlineVregAbsIdx(raw);
+                    const n = reg_file_mod.vregSlotCountForTag(tag);
+                    if (abs + n <= vf.vregs.len) {
+                        var k: usize = 0;
+                        while (k < n) : (k += 1) snap.vec_data[k] = vf.vregs[abs + k];
+                        snap.has_vec_data = true;
+                    }
+                }
+            } else {
+                const pay = frame.toTypedVal(@intCast(ri)).payload;
+                snap.i32_val = @bitCast(@as(u32, @truncate(pay)));
+                snap.payload = pay;
+            }
+            ev.locals[lcnt] = snap;
             lcnt += 1;
         }
     }

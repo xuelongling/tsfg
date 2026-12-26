@@ -252,8 +252,15 @@ pub fn execObjectOp(
             };
             const fidx: usize = ins.b;
             const val_tag = frame.readTag(ins.dst);
+            var val_raw = frame.readRaw(ins.dst);
+            if (reg_file_mod.isWideVecTag(val_tag) and reg_file_mod.isInlineVregRaw(val_raw)) {
+                val_raw = self.reg_file.materializeInlineVecToStore(&self.rt.vec_store, val_tag, val_raw) catch {
+                    self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
+                    return .{ .ret = TypedVal.undef() };
+                };
+            }
             if (obj.isCompact8()) {
-                const ok = writeCompact8Field(&self.rt.gc, active_mod, self.mod, obj, fidx, val_tag, frame.readRaw(ins.dst)) catch {
+                const ok = writeCompact8Field(&self.rt.gc, active_mod, self.mod, obj, fidx, val_tag, val_raw) catch {
                     self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
                     return .{ .ret = TypedVal.undef() };
                 };
@@ -273,7 +280,7 @@ pub fn execObjectOp(
             }
             const child = if (val_tag.isManagedRef()) frame.getManagedObj(ins.dst) else null;
             obj.scalars[1 + 2 * fidx] = @intFromEnum(val_tag);
-            obj.scalars[1 + 2 * fidx + 1] = if (val_tag.isManagedRef()) (if (child) |c| c.getExistingStableId() else 0) else frame.readRaw(ins.dst);
+            obj.scalars[1 + 2 * fidx + 1] = if (val_tag.isManagedRef()) (if (child) |c| c.getExistingStableId() else 0) else val_raw;
             if (val_tag.isManagedRef()) {
                 self.rt.gc.writeEdge(obj, fidx, child) catch {
                     self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
