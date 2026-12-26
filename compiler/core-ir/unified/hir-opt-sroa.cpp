@@ -54,6 +54,8 @@ std::unique_ptr<HirExpr> cloneExpr(const HirExpr *e) {
   }
   out->prefix = e->prefix;
   out->optional = e->optional;
+  out->delegate = e->delegate;
+  out->typeArgs = e->typeArgs;
   out->convKind = e->convKind;
   out->span = e->span;
   return out;
@@ -113,6 +115,13 @@ HirField cloneField(const HirField &f) {
   out.optional = f.optional;
   out.isStatic = f.isStatic;
   out.defaultVal = cloneExpr(f.defaultVal.get());
+  out.netSync = f.netSync;
+  out.hasNetBits = f.hasNetBits;
+  out.netBits = f.netBits;
+  out.hasNetQuantize = f.hasNetQuantize;
+  out.quantMin = f.quantMin;
+  out.quantMax = f.quantMax;
+  out.quantStep = f.quantStep;
   out.span = f.span;
   return out;
 }
@@ -125,6 +134,13 @@ HirParam cloneParam(const HirParam &p) {
   out.captured = p.captured;
   out.envSlot = p.envSlot;
   out.defaultVal = cloneExpr(p.defaultVal.get());
+  out.netSync = p.netSync;
+  out.hasNetBits = p.hasNetBits;
+  out.netBits = p.netBits;
+  out.hasNetQuantize = p.hasNetQuantize;
+  out.quantMin = p.quantMin;
+  out.quantMax = p.quantMax;
+  out.quantStep = p.quantStep;
   out.span = p.span;
   return out;
 }
@@ -5642,6 +5658,9 @@ HirProgram cloneHirProgram(const HirProgram &src) {
     ntd.methods = td.methods;
     ntd.constructorId = td.constructorId;
     ntd.implementingClasses = td.implementingClasses;
+    ntd.discriminantField = td.discriminantField;
+    ntd.discriminantBits = td.discriminantBits;
+    ntd.variants = td.variants;
     ntd.layoutHash = td.layoutHash;
     ntd.span = td.span;
     out.types.push_back(std::move(ntd));
@@ -5673,6 +5692,7 @@ HirProgram cloneHirProgram(const HirProgram &src) {
     nfn.parentFnId = fn.parentFnId;
     nfn.exported = fn.exported;
     nfn.isAbi = fn.isAbi;
+    nfn.isGenerator = fn.isGenerator;
     nfn.params.reserve(fn.params.size());
     for (const auto &p : fn.params) nfn.params.push_back(cloneParam(p));
     nfn.returnType = fn.returnType;
@@ -5696,9 +5716,18 @@ HirProgram cloneHirProgram(const HirProgram &src) {
       es.withoutComponents = fn.ecsSystem->withoutComponents;
       es.changedComponents = fn.ecsSystem->changedComponents;
       for (const auto &sp : fn.ecsSystem->scalarParams) es.scalarParams.push_back(cloneParam(sp));
+      es.stage = fn.ecsSystem->stage;
+      es.before = fn.ecsSystem->before;
+      es.after = fn.ecsSystem->after;
+      es.onAdd = fn.ecsSystem->onAdd;
+      es.onRemove = fn.ecsSystem->onRemove;
+      es.hierarchyRelation = fn.ecsSystem->hierarchyRelation;
+      es.pairs = fn.ecsSystem->pairs;
+      es.rollbackSafe = fn.ecsSystem->rollbackSafe;
       nfn.ecsSystem = std::move(es);
     }
     nfn.gpuKernel = fn.gpuKernel;
+    nfn.fnMeta = fn.fnMeta;
     nfn.body = cloneStmts(fn.body);
     nfn.span = fn.span;
     out.functions.push_back(std::move(nfn));

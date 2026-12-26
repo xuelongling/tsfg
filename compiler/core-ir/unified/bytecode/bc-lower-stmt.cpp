@@ -590,7 +590,7 @@ void FnCompiler::compileStmt(const HirStmt &s) {
     return;
   }
   if (s.kind == "fuel_tick") {
-    emit(OP_FUEL, 0, 1, 0, 0, sp);
+    emit(OP_FUEL, 0, 2, 0, 0, sp);
     return;
   }
   if (s.kind == "expr") {

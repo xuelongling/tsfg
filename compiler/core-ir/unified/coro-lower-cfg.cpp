@@ -751,10 +751,23 @@ struct CoroCfgBuilder {
     std::string label;
     uint32_t contBlk = 0;
     uint32_t brkBlk = 0;
+    size_t finallyDepth = 0;
+    uint32_t outerTryId = 0;
   };
   std::vector<LoopTargets> loopStack;
   std::vector<CoroExcEntry> excStack;
   std::vector<CoroFinallyEntry> finallyStack;
+  std::vector<uint32_t> tryIdStack;
+
+  uint32_t currentTryId() const { return tryIdStack.empty() ? 0u : tryIdStack.back(); }
+
+  void emitSetExcState(uint32_t id, const HirSpan &sp) {
+    HirStmt s;
+    s.kind = "coro_set_exc_state";
+    s.envSlot = static_cast<int32_t>(id);
+    s.span = sp;
+    cfg.blocks[curBlk].stmts.push_back(std::move(s));
+  }
 
   CoroCfgBuilder(const HirProgram &p) : prog(p) {
     curBlk = newBlock(false);
@@ -788,7 +801,7 @@ struct CoroCfgBuilder {
     std::vector<CoroFinallyEntry> out;
     out.reserve(finallyStack.size());
     for (const auto &fe : finallyStack) {
-      out.push_back({cloneSL(fe.stmts), fe.depth});
+      out.push_back({cloneSL(fe.stmts), fe.depth, fe.outerTryId});
     }
     return out;
   }
@@ -912,7 +925,7 @@ struct CoroCfgBuilder {
         gotoBlock(bodyB, sp);
       }
 
-      loopStack.push_back({s.label, stepB, exitB});
+      loopStack.push_back({s.label, stepB, exitB, finallyStack.size(), currentTryId()});
       curBlk = bodyB;
       if ((s.kind == "while" || s.kind == "do_while") && s.freshEnv) {
         HirStmt fe;
@@ -964,7 +977,7 @@ struct CoroCfgBuilder {
           sb.switchCases.push_back({std::move(s.cases[i].test), caseBlocks[i], s.cases[i].span});
         }
       }
-      loopStack.push_back({s.label, UINT32_MAX, endB});
+      loopStack.push_back({s.label, UINT32_MAX, endB, finallyStack.size(), currentTryId()});
       for (size_t i = 0; i < s.cases.size(); ++i) {
         curBlk = caseBlocks[i];
         blockPath = savedPath + "/case" + std::to_string(tag) + "_" + std::to_string(i);
@@ -981,7 +994,26 @@ struct CoroCfgBuilder {
       for (size_t i = loopStack.size(); i-- > 0;) {
         if (isCont && loopStack[i].contBlk == UINT32_MAX) continue;
         if (!s.label.empty() && loopStack[i].label != s.label) continue;
-        gotoBlock(isCont ? loopStack[i].contBlk : loopStack[i].brkBlk, sp);
+        const size_t targetFinDepth = loopStack[i].finallyDepth;
+        const uint32_t targetTryId = loopStack[i].outerTryId;
+        const uint32_t destBlk = isCont ? loopStack[i].contBlk : loopStack[i].brkBlk;
+        if (finallyStack.size() > targetFinDepth) {
+          auto savedFin = cloneFinallyStack();
+          auto savedTryIds = tryIdStack;
+          for (size_t fi = savedFin.size(); fi-- > targetFinDepth;) {
+            if (terminated()) break;
+            finallyStack.resize(fi);
+            emitSetExcState(savedFin[fi].outerTryId, sp);
+            auto finCopy = cloneSL(savedFin[fi].stmts);
+            lowerStmts(finCopy);
+          }
+          finallyStack = std::move(savedFin);
+          tryIdStack = std::move(savedTryIds);
+        }
+        if (!terminated() && currentTryId() != targetTryId) {
+          emitSetExcState(targetTryId, sp);
+        }
+        gotoBlock(destBlk, sp);
         return;
       }
       return;
@@ -991,33 +1023,73 @@ struct CoroCfgBuilder {
       bool hasFin = !s.finallyBody.empty();
       if (hasFin) cfg.hasFinallyAcrossYield = true;
 
+      uint32_t outerId = currentTryId();
+      uint32_t finTryId = hasFin ? ++cfg.tryCount : outerId;
+      if (hasFin) {
+        CoroTryHandler fh;
+        fh.tryId = finTryId;
+        fh.outerTryId = outerId;
+        fh.hasCatch = false;
+        fh.finallyStmts = cloneSL(s.finallyBody);
+        cfg.tryHandlers.push_back(std::move(fh));
+      }
       uint32_t catchB = s.hasCatch ? newBlock(false) : 0;
       uint32_t mergeB = newBlock(false);
+      uint32_t tryBodyId = s.hasCatch ? ++cfg.tryCount : finTryId;
+      if (s.hasCatch) {
+        std::string cTy = s.catchType.empty() ? "unknown" : s.catchType;
+        if (!s.catchVar.empty()) cfg.varTypes[s.catchVar] = cTy;
+        CoroTryHandler ch;
+        ch.tryId = tryBodyId;
+        ch.outerTryId = finTryId;
+        ch.hasCatch = true;
+        ch.catchBlock = catchB;
+        ch.catchVar = s.catchVar;
+        ch.catchType = cTy;
+        cfg.tryHandlers.push_back(std::move(ch));
+      }
 
-      if (hasFin) finallyStack.push_back({cloneSL(s.finallyBody), static_cast<uint32_t>(finallyStack.size())});
+      if (hasFin) {
+        finallyStack.push_back({cloneSL(s.finallyBody), static_cast<uint32_t>(finallyStack.size()), outerId});
+      }
       if (s.hasCatch) excStack.push_back({catchB, s.catchVar, s.catchType});
+      tryIdStack.push_back(tryBodyId);
+      emitSetExcState(tryBodyId, sp);
 
       std::string savedPath = blockPath;
       uint32_t tag = pathSeq++;
       blockPath = savedPath + "/try" + std::to_string(tag);
       lowerStmts(s.body);
+      tryIdStack.pop_back();
       if (s.hasCatch) excStack.pop_back();
       if (hasFin) {
         auto finCopy = cloneSL(s.finallyBody);
         finallyStack.pop_back();
-        if (!terminated()) lowerStmts(finCopy);
+        if (!terminated()) {
+          emitSetExcState(outerId, sp);
+          lowerStmts(finCopy);
+        }
+      } else if (!terminated()) {
+        emitSetExcState(outerId, sp);
       }
       gotoBlock(mergeB, sp);
 
       if (s.hasCatch) {
         curBlk = catchB;
         blockPath = savedPath + "/catch" + std::to_string(tag);
-        if (hasFin) finallyStack.push_back({cloneSL(s.finallyBody), static_cast<uint32_t>(finallyStack.size())});
+        if (hasFin) {
+          tryIdStack.push_back(finTryId);
+          finallyStack.push_back({cloneSL(s.finallyBody), static_cast<uint32_t>(finallyStack.size()), outerId});
+        }
         lowerStmts(s.catchBody);
         if (hasFin) {
+          tryIdStack.pop_back();
           auto finCopy = cloneSL(s.finallyBody);
           finallyStack.pop_back();
-          if (!terminated()) lowerStmts(finCopy);
+          if (!terminated()) {
+            emitSetExcState(outerId, sp);
+            lowerStmts(finCopy);
+          }
         }
         gotoBlock(mergeB, sp);
       }
