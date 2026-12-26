@@ -5,8 +5,8 @@
 - **状态**：Completed (`swarm/w2-verify`)
 - **交付提交**：
   - `w2-ecs-v3` (`runtime/ecs/**`): `3b5049574d8a2f6c9fc7ab6cdb1f4b77d0d714aa`
-  - `w2-cli-test` (`tooling/tsfgc/{bindgen*,cmd-test*}`): `6cafbcba90fac4303ddc48387eb29bb1226c4703`
-  - `w2-val-compiler` (`compiler/core-ir/**`): `6473d3d2d5100ae6f18890aee90fb57a651d4a5c`
+  - `w2-cli-test` (`tooling/tsfgc/{bindgen*,cmd-test*,pkg-tmeta-policy}`): `6cafbcba90fac4303ddc48387eb29bb1226c4703`, `3aecd4b43af20a4034bce59501f841cd466e1196`
+  - `w2-val-compiler` (`compiler/core-ir/**`): `6473d3d2d5100ae6f18890aee90fb57a651d4a5c`, `f051bf25b3d3f730309b1d6f19c2965d2251d8c3`
 
 ## 已完成交付清单
 
@@ -28,6 +28,6 @@
 
 ## 验收结果
 - `runtime`: `zig build test --summary all` `17/17` steps, `1,487/1,487` passed (`0` leaks)
-- `tooling/tsfgc`: `zig build test --summary all` `59/59` passed (`0` leaks) + `tsfgc.exe test` / `tsfgc.exe bindgen` 端到端通过
-- `compiler/core-ir`: `run-w2-audit.mjs` `20/20` passed (`globalMaxOp = 176 <= 195`, `IPO_HITS = 0`, `FMA_HITS = 0`), Wave 1 协程回归零退化
+- `tooling/tsfgc`: `zig build test --summary all` `60/60` passed (`0` leaks) + `tsfgc.exe test` / `tsfgc.exe bindgen` 端到端通过
+- `compiler/core-ir`: `run-w2-audit.mjs` `23/23` passed (`globalMaxOp = 176 <= 195`, `IPO_HITS = 0`, `FMA_HITS = 0`), BinHIR v2.0 `FixedArray` `Bag` (`VM === AOT === 101`, OOB `r01-t-bounds`, `.tmeta` `stride=272/align=16` `schema-migrate.zig` 实测迁移通过) 及 Wave 1 协程回归零退化
 - 19 个新增追踪文件全部登记至 `eng/build-inputs.json`（Schema `"3"`, RFC 8785 JCS + `\n`, 444 entries）并通过治理与卫生门禁

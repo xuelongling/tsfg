@@ -12,8 +12,8 @@
   - Wave 1 (`tcfg` `swarm/w1-verify` signed off): `2db1e1b2d871639b0a7f7f8b1937b5f107a7064b` (merging `w1-coro-rt` `26562a3d7b2fb81486b222f330bdba9965a16f4e` + `w1-coro-ir` `b972c211ace7e3db8472beffed88085161da2ac1`)
   - Wave 2 (`tcfg` branches merged into `swarm/w2-verify`):
     - `w2-ecs-v3`: `3b5049574d8a2f6c9fc7ab6cdb1f4b77d0d714aa`
-    - `w2-cli-test`: `6cafbcba90fac4303ddc48387eb29bb1226c4703`
-    - `w2-val-compiler`: `6473d3d2d5100ae6f18890aee90fb57a651d4a5c`
+    - `w2-cli-test`: `6cafbcba90fac4303ddc48387eb29bb1226c4703`, `3aecd4b43af20a4034bce59501f841cd466e1196`
+    - `w2-val-compiler`: `6473d3d2d5100ae6f18890aee90fb57a651d4a5c`, `f051bf25b3d3f730309b1d6f19c2965d2251d8c3`
 - **契约集合身份（`tsfg.tmeta 1.4.0` / `tsfg.hir 0.15.0` / `tsfg.abi 1.4.0`）**：
   - `Contract Set ID`: `sha256:da923c12324945369de37e7956c7992546635092a2426adb098c9b5f2e4e21c3`
   - `tsfg.tmeta` (`1.4.0`): `sha256:3c11359a9a7fe8fe428fa943161217fd7030d13884d26bfd7068ac79c0ceff92`
@@ -26,7 +26,7 @@
 |---|---|---|---|
 | **Phase 0** | 治理提案、契约 `1.4.0`/`0.15.0`、Prelude 一致性、Unified HIR/BinHIR 解码 | Completed | `tcfg` `99655c0b` + `b02ae3f3`；`typescript` `4c21ba1586` + `507d08709d`；ECP/R00/ABI/Prelude `3/3` 全绿 |
 | **Phase 1** | 帧驱动无栈协程（Core IR 扁平状态机、零新操作码、热重载三档恢复） | Completed | `tcfg` `2db1e1b2`；10/10 `VM === VM(--gc-stress) === AOT`、7/7 负向诊断、`.tmeta 1.4.0` 三档迁移、`maxOp=180 <= 195` |
-| **Phase 2** | ECS v3、值平面类型闭环（`FixedArray`/`@value` 联合/Codec）与 `tsfgc test` | Completed (`swarm/w2-verify`) | 合流 `3b504957` + `6cafbcba` + `6473d3d2` 并登记 19 个新文件至 `eng/build-inputs.json`（444 项）；`runtime` `1487/1487`、`tsfgc` `59/59`、Core IR `20/20` |
+| **Phase 2** | ECS v3、值平面类型闭环（`FixedArray`/`@value` 联合/Codec）与 `tsfgc test` | Completed (`swarm/w2-verify`) | 合流 `3b504957` + `3aecd4b4` + `f051bf25` 并登记 19 个新文件至 `eng/build-inputs.json`（444 项）；`runtime` `1487/1487`、`tsfgc` `60/60`、Core IR `23/23` |
 | **Phase 3** | 分页 CoW 回滚网码、跨平台确定性数学与 `TsfgCompartment` 隔离舱 | Planned | 依赖 Phase 0–2 基础设施，下一波次启动 |
 
 ## 下一会话接力点
