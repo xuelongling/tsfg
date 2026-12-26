@@ -2,7 +2,7 @@
 
 # Progress — `2026-12-p0-p1-coroutines-ecs-v3`
 
-- **当前状态**：Wave 0 + Wave 1 + Wave 2 已签收合流；Wave 3（`w3-rollback-net` + `w3-compartment` + `w3-det-math`）已在 `swarm/w3-verify` 合流完成构建清单登记与端到端交叉验证，待 `w3-compartment` 补齐 Spec §5.2 加载期 ECS 读写白名单静态拦截（`r05-verify-cap-denied`）。
+- **当前状态**：Wave 0 + Wave 1 + Wave 2 + Wave 3 全部签收完成（`swarm/w3-verify`）。
 - **基线与各波次提交身份**：
   - `tcfg` (`dev` baseline): `7c4c3604a4fd74e5536399de1021462ec66498cf`
   - `typescript` (`dev` baseline): `d1019ecd3955e07a7079476cf9bb83328fbf2286`
@@ -13,7 +13,7 @@
   - Wave 2 (`tcfg` `swarm/w2-verify` signed off): `610d2e367d85c028de5876635ddcc39c892e59ec` (merging `w2-ecs-v3` `3b5049574d8a2f6c9fc7ab6cdb1f4b77d0d714aa`, `w2-cli-test` `6cafbcba90fac4303ddc48387eb29bb1226c4703` + `3aecd4b43af20a4034bce59501f841cd466e1196`, `w2-val-compiler` `6473d3d2d5100ae6f18890aee90fb57a651d4a5c` + `f051bf25b3d3f730309b1d6f19c2965d2251d8c3`)
   - Wave 3 (`tcfg` branches merged into `swarm/w3-verify`):
     - `w3-rollback-net`: `126ce846b6fa88fb5e1855c5aa10f32c49a9d0da`
-    - `w3-compartment`: `c8283108a212984ed8f175a2051cfad0ca045210`
+    - `w3-compartment`: `c8283108a212984ed8f175a2051cfad0ca045210`, `8f1548495a90e4d8095cec9bfa209c395efb6453`
     - `w3-det-math`: `0603264311604b67138e063afdc19b4eb03db663`
 - **契约集合身份（`tsfg.tmeta 1.4.0` / `tsfg.hir 0.15.0` / `tsfg.abi 1.4.0`）**：
   - `Contract Set ID`: `sha256:da923c12324945369de37e7956c7992546635092a2426adb098c9b5f2e4e21c3`
@@ -28,9 +28,9 @@
 | **Phase 0** | 治理提案、契约 `1.4.0`/`0.15.0`、Prelude 一致性、Unified HIR/BinHIR 解码 | Completed | `tcfg` `99655c0b` + `b02ae3f3`；`typescript` `4c21ba1586` + `507d08709d`；ECP/R00/ABI/Prelude `3/3` 全绿 |
 | **Phase 1** | 帧驱动无栈协程（Core IR 扁平状态机、零新操作码、热重载三档恢复） | Completed | `tcfg` `2db1e1b2`；10/10 `VM === VM(--gc-stress) === AOT`、7/7 负向诊断、`.tmeta 1.4.0` 三档迁移、`maxOp=180 <= 195` |
 | **Phase 2** | ECS v3、值平面类型闭环（`FixedArray`/`@value` 联合/Codec）与 `tsfgc test` | Completed (`swarm/w2-verify`) | `610d2e36`；登记 19 个新文件至 `eng/build-inputs.json`（444 项）；`runtime` `1487/1487`、`tsfgc` `60/60`、Core IR `23/23` |
-| **Phase 3** | 分页 CoW 回滚网码、跨平台确定性数学与 `TsfgCompartment` 隔离舱 | In Review (`swarm/w3-verify`) | 合流 `126ce846` + `c8283108` + `06032643` 并登记 9 个新文件至 `eng/build-inputs.json`（453 项）；`runtime` `1609/1609`、`tsfgc` `60/60`；待补齐 Spec §5.2 加载期 ECS 白名单拦截 |
+| **Phase 3** | 分页 CoW 回滚网码、跨平台确定性数学与 `TsfgCompartment` 隔离舱 | Completed (`swarm/w3-verify`) | 合流 `126ce846` + `c8283108` + `8f154849` + `06032643` 并登记 9 个新文件至 `eng/build-inputs.json`（453 项）；`runtime` `1615/1615`、`tsfgc` `60/60`、`18/18` PE 导出、3 项跨模块集成与 Spec §5.2 加载期 ECS 白名单拦截全绿 |
 
 ## 下一会话接力点
 
-1. `w3-compartment` 补齐 `Compartment.loadModule` / `verifier.zig` 的 Spec §5.2 加载期 ECS 读写白名单与字节码 ECS 写指令静态拦截（`r05-verify-cap-denied`），在 `swarm/w3-verify` 复验签收。
-2. 完成 Phase 3 全量回归后合流至 `dev` 并按规程归档本专项。
+1. 将已签收的 `swarm/w3-verify` 合流至 `dev` 并完成远端同步核验。
+2. 刷新架构文档与子系统 `README.md` 后按规程将专项目录迁入 `docs/plans/archive/2026-12-p0-p1-coroutines-ecs-v3/`。
