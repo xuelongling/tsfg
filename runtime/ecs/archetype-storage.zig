@@ -176,6 +176,7 @@ pub const DynamicColumn = struct {
     owns_data: bool = true,
     owns_field_buffers: bool = true,
     last_changed_tick: u64 = 0,
+    cow_epoch: u64 = 0,
     readers: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     writer: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
@@ -366,9 +367,17 @@ pub const DynamicChunk = struct {
     entities: [CHUNK_CAP]EntityHandle = undefined,
     columns: []DynamicColumn,
     slab_backing: ?[]align(64) u8 = null,
+    cow_epoch: u64 = 0,
 
     pub fn markAllColumnsChanged(self: *DynamicChunk, tick: u64) void {
         for (self.columns) |*col| col.markChanged(tick);
+    }
+
+    pub fn findColumnIndex(self: *const DynamicChunk, comp_id: u32) ?usize {
+        for (self.columns, 0..) |col, i| {
+            if (col.comp_id == comp_id) return i;
+        }
+        return null;
     }
 
     pub fn findColumn(self: *DynamicChunk, comp_id: u32) ?*DynamicColumn {
@@ -416,7 +425,11 @@ pub const DynamicArchetype = struct {
         self.chunks.deinit(allocator);
         for (self.pooled_chunks.items) |c| {
             for (c.columns) |col| {
+                if (col.owns_field_buffers) {
+                    for (col.field_buffers) |fb| allocator.free(fb);
+                }
                 if (col.field_buffers.len > 0) allocator.free(col.field_buffers);
+                if (col.owns_data) allocator.free(col.data);
             }
             allocator.free(c.columns);
             allocator.destroy(c);
@@ -454,6 +467,14 @@ const SnapCursor = struct {
     }
 };
 
+pub const CowDetachHook = struct {
+    ctx: *anyopaque,
+    on_col_write: *const fn (ctx: *anyopaque, world: *DynamicEcsWorld, chunk: *DynamicChunk, col_idx: usize) EcsError!void,
+    on_chunk_write: *const fn (ctx: *anyopaque, world: *DynamicEcsWorld, chunk: *DynamicChunk) EcsError!void,
+    on_dir_write: *const fn (ctx: *anyopaque, world: *DynamicEcsWorld, entity_idx: u32) EcsError!void,
+    on_structure_write: *const fn (ctx: *anyopaque, world: *DynamicEcsWorld, arch_idx: usize, touch_free_list: bool) EcsError!void,
+};
+
 pub const DynamicEcsWorld = struct {
     allocator: std.mem.Allocator,
     schemas: std.ArrayListUnmanaged(ComponentSchema) = .empty,
@@ -463,6 +484,29 @@ pub const DynamicEcsWorld = struct {
     live_count: usize = 0,
     change_tick: u64 = 0,
     next_chunk_id: u64 = 1,
+    structure_epoch: u64 = 0,
+    cow_epoch: u64 = 0,
+    cow_hook: ?CowDetachHook = null,
+
+    pub inline fn notifyColWrite(self: *DynamicEcsWorld, chunk: *DynamicChunk, col_idx: usize) EcsError!void {
+        if (self.cow_epoch == 0 or chunk.columns[col_idx].cow_epoch == self.cow_epoch) return;
+        if (self.cow_hook) |hook| try hook.on_col_write(hook.ctx, self, chunk, col_idx);
+    }
+
+    pub inline fn notifyChunkWrite(self: *DynamicEcsWorld, chunk: *DynamicChunk) EcsError!void {
+        if (self.cow_epoch == 0 or chunk.cow_epoch == self.cow_epoch) return;
+        if (self.cow_hook) |hook| try hook.on_chunk_write(hook.ctx, self, chunk);
+    }
+
+    pub inline fn notifyDirWrite(self: *DynamicEcsWorld, entity_idx: u32) EcsError!void {
+        if (self.cow_epoch == 0) return;
+        if (self.cow_hook) |hook| try hook.on_dir_write(hook.ctx, self, entity_idx);
+    }
+
+    pub inline fn notifyStructureWrite(self: *DynamicEcsWorld, arch_idx: usize, touch_free_list: bool) EcsError!void {
+        if (self.cow_epoch == 0) return;
+        if (self.cow_hook) |hook| try hook.on_structure_write(hook.ctx, self, arch_idx, touch_free_list);
+    }
 
     pub fn init(allocator: std.mem.Allocator) DynamicEcsWorld {
         return .{ .allocator = allocator };
@@ -470,6 +514,10 @@ pub const DynamicEcsWorld = struct {
 
     pub fn currentTick(self: *const DynamicEcsWorld) u64 {
         return self.change_tick;
+    }
+
+    pub fn stateHash(self: *const DynamicEcsWorld) u64 {
+        return @import("world-snapshot-cow.zig").worldStateHash(self);
     }
 
     pub fn nextTick(self: *DynamicEcsWorld) u64 {
@@ -677,6 +725,8 @@ pub const DynamicEcsWorld = struct {
         for (arch.chunks.items, 0..) |c, ci| {
             if (c.len < CHUNK_CAP) {
                 if (c.hasActiveBorrows()) return error.BorrowConflict;
+                try self.notifyChunkWrite(c);
+                for (0..c.columns.len) |col_idx| try self.notifyColWrite(c, col_idx);
                 const row = c.len;
                 c.len += 1;
                 for (c.columns) |*col| col.zeroRow(row);
@@ -684,10 +734,13 @@ pub const DynamicEcsWorld = struct {
             }
         }
         if (arch.pooled_chunks.items.len > 0) {
+            try self.notifyStructureWrite(arch_idx, false);
             try arch.chunks.ensureUnusedCapacity(self.allocator, 1);
             const chunk = arch.pooled_chunks.pop().?;
             chunk.chunk_id = self.next_chunk_id;
             chunk.len = 1;
+            chunk.cow_epoch = 0;
+            for (chunk.columns) |*col| col.cow_epoch = 0;
             arch.chunks.appendAssumeCapacity(chunk);
             self.next_chunk_id += 1;
             return .{ .chunk_idx = arch.chunks.items.len - 1, .row = 0 };
@@ -793,6 +846,7 @@ pub const DynamicEcsWorld = struct {
         }
 
         // Commit point: zero error paths remain!
+        try self.notifyStructureWrite(arch_idx, false);
         slab_handed_off = true;
         if (slab) |sb| arch.super_slabs.appendAssumeCapacity(sb);
         if (arch.next_batch_chunks < 64) {
@@ -813,10 +867,13 @@ pub const DynamicEcsWorld = struct {
         return .{ .chunk_idx = arch.chunks.items.len - 1, .row = 0 };
     }
 
-    fn swapRemoveRow(self: *DynamicEcsWorld, arch_idx: usize, chunk_idx: usize, row: usize) void {
+    fn swapRemoveRow(self: *DynamicEcsWorld, arch_idx: usize, chunk_idx: usize, row: usize) EcsError!void {
         const chunk = self.archetypes.items[arch_idx].chunks.items[chunk_idx];
         const last = chunk.len - 1;
+        try self.notifyChunkWrite(chunk);
         if (row != last) {
+            for (0..chunk.columns.len) |ci| try self.notifyColWrite(chunk, ci);
+            try self.notifyDirWrite(chunk.entities[last].index);
             chunk.entities[row] = chunk.entities[last];
             for (chunk.columns) |*col| {
                 DynamicColumn.copyRowFrom(col, row, col, last);
@@ -829,15 +886,19 @@ pub const DynamicEcsWorld = struct {
     pub fn spawn(self: *DynamicEcsWorld, mask: u64) EcsError!EntityHandle {
         try self.validateMask(mask);
         const arch_idx = try self.getOrCreateArchetype(mask);
+        try self.notifyStructureWrite(arch_idx, true);
+        const reusing_free = self.free_indices.items.len > 0;
+        const idx: u32 = if (reusing_free) self.free_indices.items[self.free_indices.items.len - 1] else @intCast(self.records.items.len);
+        if (reusing_free) try self.notifyDirWrite(idx);
         const loc = try self.allocRow(arch_idx);
-        const idx: u32 = if (self.free_indices.items.len > 0) self.free_indices.pop().? else blk: {
-            const next: u32 = @intCast(self.records.items.len);
+        if (reusing_free) {
+            _ = self.free_indices.pop();
+        } else {
             self.records.append(self.allocator, .{}) catch {
                 self.archetypes.items[arch_idx].chunks.items[loc.chunk_idx].len -= 1;
                 return error.OutOfMemory;
             };
-            break :blk next;
-        };
+        }
         const gen = self.records.items[idx].generation;
         const handle = EntityHandle{ .index = idx, .generation = gen };
         self.records.items[idx] = .{
@@ -852,6 +913,7 @@ pub const DynamicEcsWorld = struct {
         const tick = self.nextTick();
         spawned_chunk.markAllColumnsChanged(tick);
         self.live_count += 1;
+        self.structure_epoch +%= 1;
         return handle;
     }
 
@@ -895,12 +957,14 @@ pub const DynamicEcsWorld = struct {
             }
         }
 
-        self.swapRemoveRow(old_arch, old_chunk_idx, old_row);
+        try self.notifyDirWrite(e.index);
+        try self.swapRemoveRow(old_arch, old_chunk_idx, old_row);
         self.records.items[e.index].arch_idx = new_arch;
         self.records.items[e.index].chunk_idx = new_loc.chunk_idx;
         self.records.items[e.index].row = new_loc.row;
         const tick = self.nextTick();
         new_chunk.markAllColumnsChanged(tick);
+        self.structure_epoch +%= 1;
     }
 
     /// Structural migration: remove arbitrary component `comp_id` from entity `e`, preserving all remaining SoA columns!
@@ -930,12 +994,14 @@ pub const DynamicEcsWorld = struct {
             }
         }
 
-        self.swapRemoveRow(old_arch, old_chunk_idx, old_row);
+        try self.notifyDirWrite(e.index);
+        try self.swapRemoveRow(old_arch, old_chunk_idx, old_row);
         self.records.items[e.index].arch_idx = new_arch;
         self.records.items[e.index].chunk_idx = new_loc.chunk_idx;
         self.records.items[e.index].row = new_loc.row;
         const tick = self.nextTick();
         new_chunk.markAllColumnsChanged(tick);
+        self.structure_epoch +%= 1;
     }
 
     pub fn hasComponent(self: *const DynamicEcsWorld, e: EntityHandle, comp_id: u32) EcsError!bool {
@@ -947,8 +1013,10 @@ pub const DynamicEcsWorld = struct {
     pub fn setComponentBytes(self: *DynamicEcsWorld, e: EntityHandle, comp_id: u32, bytes: []const u8) EcsError!void {
         const rec = try self.validateEntity(e);
         const chunk = self.archetypes.items[rec.arch_idx].chunks.items[rec.chunk_idx];
-        const col = chunk.findColumn(comp_id) orelse return error.ComponentMissing;
+        const col_idx = chunk.findColumnIndex(comp_id) orelse return error.ComponentMissing;
+        const col = &chunk.columns[col_idx];
         if (bytes.len != col.stride) return error.InvalidChunkState;
+        try self.notifyColWrite(chunk, col_idx);
         const off = rec.row * col.stride;
         @memcpy(col.data[off .. off + col.stride], bytes);
         col.scatterRowFromPacked(rec.row);
@@ -967,15 +1035,17 @@ pub const DynamicEcsWorld = struct {
     pub fn setFieldValue(self: *DynamicEcsWorld, e: EntityHandle, comp_id: u32, field_idx: usize, val: FieldValue) EcsError!void {
         const rec = try self.validateEntity(e);
         const chunk = self.archetypes.items[rec.arch_idx].chunks.items[rec.chunk_idx];
-        const col = chunk.findColumn(comp_id) orelse return error.ComponentMissing;
+        const col_idx = chunk.findColumnIndex(comp_id) orelse return error.ComponentMissing;
+        const col = &chunk.columns[col_idx];
         if (field_idx >= col.field_specs.len) return error.FieldOutOfBounds;
         const spec = col.field_specs[field_idx];
         if (std.meta.activeTag(val) != spec.kind) return error.FieldTypeMismatch;
+        if (spec.kind == .fixed_blob and val.fixed_blob.len != spec.byte_size) return error.FieldTypeMismatch;
+        try self.notifyColWrite(chunk, col_idx);
 
         const fb = col.field_buffers[field_idx];
         if (spec.kind == .fixed_blob) {
             const payload = val.fixed_blob;
-            if (payload.len != spec.byte_size) return error.FieldTypeMismatch;
             const foff = rec.row * spec.fieldColStride();
             const poff = rec.row * col.stride + spec.offset;
             @memcpy(fb[foff .. foff + payload.len], payload);
@@ -1092,12 +1162,15 @@ pub const DynamicEcsWorld = struct {
         const rec = rec_ro.*;
         const chunk = self.archetypes.items[rec.arch_idx].chunks.items[rec.chunk_idx];
         if (chunk.hasActiveBorrows()) return error.BorrowConflict;
-        self.swapRemoveRow(rec.arch_idx, rec.chunk_idx, rec.row);
+        try self.notifyStructureWrite(rec.arch_idx, true);
+        try self.notifyDirWrite(e.index);
+        try self.swapRemoveRow(rec.arch_idx, rec.chunk_idx, rec.row);
         self.records.items[e.index].alive = false;
         self.records.items[e.index].generation +%= 1;
         if (self.records.items[e.index].generation == 0) self.records.items[e.index].generation = 1;
         self.free_indices.append(self.allocator, e.index) catch return error.OutOfMemory;
         self.live_count -= 1;
+        self.structure_epoch +%= 1;
     }
 
     pub fn queryChunks(self: *DynamicEcsWorld, required_mask: u64, out: *std.ArrayListUnmanaged(*DynamicChunk)) EcsError!void {

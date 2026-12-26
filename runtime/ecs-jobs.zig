@@ -19,6 +19,8 @@ pub const relations_hierarchy = @import("ecs/relations-hierarchy.zig");
 pub const event_bus = @import("ecs/event-bus.zig");
 pub const stage_scheduler = @import("ecs/stage-scheduler.zig");
 pub const prefab_loader = @import("ecs/prefab-loader.zig");
+pub const world_snapshot_cow = @import("ecs/world-snapshot-cow.zig");
+pub const net_delta_codec = @import("ecs/net-delta-codec.zig");
 
 // Core types & legacy fixed-schema ECS world
 pub const EcsError = legacy_world.EcsError;
@@ -179,6 +181,36 @@ pub const PrefabLoadResult = prefab_loader.PrefabLoadResult;
 pub const writePrefab = prefab_loader.writePrefab;
 pub const loadPrefab = prefab_loader.loadPrefab;
 
+// Wave 3 P1-A: Paged CoW Rollback Snapshots & `@net_*` Bit-Delta Codec
+pub const DIR_PAGE_SIZE = world_snapshot_cow.DIR_PAGE_SIZE;
+pub const DEFAULT_SNAPSHOT_RING_CAP = world_snapshot_cow.DEFAULT_SNAPSHOT_RING_CAP;
+pub const RollbackError = world_snapshot_cow.RollbackError;
+pub const CompactEntityRecord = world_snapshot_cow.CompactEntityRecord;
+pub const DirPage = world_snapshot_cow.DirPage;
+pub const PagedEntityDirectory = world_snapshot_cow.PagedEntityDirectory;
+pub const RollbackToken = world_snapshot_cow.RollbackToken;
+pub const SnapshotStats = world_snapshot_cow.SnapshotStats;
+pub const SnapshotRing = world_snapshot_cow.SnapshotRing;
+pub const worldStateHash = world_snapshot_cow.worldStateHash;
+pub const NetCodecError = net_delta_codec.NetCodecError;
+pub const NetFieldKind = net_delta_codec.NetFieldKind;
+pub const NetFieldSpec = net_delta_codec.NetFieldSpec;
+pub const NetValue = net_delta_codec.NetValue;
+pub const BitWriter = net_delta_codec.BitWriter;
+pub const BitReader = net_delta_codec.BitReader;
+pub const zigzagEncode = net_delta_codec.zigzagEncode;
+pub const zigzagDecode = net_delta_codec.zigzagDecode;
+pub const quantizeF64 = net_delta_codec.quantizeF64;
+pub const dequantizeF64 = net_delta_codec.dequantizeF64;
+pub const encodeField = net_delta_codec.encodeField;
+pub const decodeField = net_delta_codec.decodeField;
+pub const encodeRowDelta = net_delta_codec.encodeRowDelta;
+pub const decodeRowDelta = net_delta_codec.decodeRowDelta;
+pub const encodeChunkDelta = net_delta_codec.encodeChunkDelta;
+pub const decodeChunkDelta = net_delta_codec.decodeChunkDelta;
+pub const encodeDynamicColumnDelta = net_delta_codec.encodeDynamicColumnDelta;
+pub const decodeDynamicColumnDelta = net_delta_codec.decodeDynamicColumnDelta;
+
 test {
     _ = @import("ecs/isa-dispatch.zig");
     _ = @import("ecs/coro-scheduler.zig");
@@ -188,6 +220,8 @@ test {
     _ = @import("ecs/event-bus.zig");
     _ = @import("ecs/stage-scheduler.zig");
     _ = @import("ecs/prefab-loader.zig");
+    _ = @import("ecs/world-snapshot-cow.zig");
+    _ = @import("ecs/net-delta-codec.zig");
     _ = @import("ecs/tests.zig");
     _ = @import("ecs/tests-e5.zig");
 }
