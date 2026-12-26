@@ -312,6 +312,8 @@ pub const TsfgEngine = struct {
     retired_bc_modules: std.ArrayListUnmanaged(RetiredBytecodePair) = .empty,
     host_native_fns: std.StringHashMapUnmanaged(TsfgHotNativeFn) = .empty,
     owned_c_buffers: std.AutoHashMapUnmanaged(usize, usize) = .empty,
+    compartments: std.ArrayListUnmanaged(*anyopaque) = .empty,
+    compartment_destroy_fn: ?*const fn (*anyopaque) void = null,
 
     pub fn create(
         allocator: std.mem.Allocator,
@@ -436,6 +438,13 @@ pub const TsfgEngine = struct {
 
     pub fn deinitSubsystems(self: *TsfgEngine) void {
         const alloc = self.allocator;
+        while (self.compartments.items.len > 0) {
+            const comp_ptr = self.compartments.pop().?;
+            if (self.compartment_destroy_fn) |destroy_fn| destroy_fn(comp_ptr);
+        }
+        self.compartments.deinit(alloc);
+        self.compartments = .empty;
+        self.compartment_destroy_fn = null;
         if (self.aot.hook_attached) {
             self.rt.gc.unregisterHandleHook(&self.aot);
             self.aot.hook_attached = false;
@@ -621,7 +630,9 @@ pub fn mapTrapNameToCode(code: []const u8, fallback: i32) i32 {
     if (std.mem.eql(u8, code, "r01-t-remainder-zero")) return TRAP_REMAINDER_ZERO;
     if (std.mem.eql(u8, code, "r01-t-shift-count")) return TRAP_SHIFT_COUNT;
     if (std.mem.eql(u8, code, "r01-t-invalid-utf8")) return TRAP_INVALID_UTF8;
-    if (std.mem.eql(u8, code, "r01-t-capability-denied")) return TRAP_CAPABILITY_DENIED;
+    if (std.mem.eql(u8, code, "r01-t-capability-denied") or
+        std.mem.eql(u8, code, "r05-verify-cap-denied") or
+        std.mem.eql(u8, code, "r05-capability-denied")) return TRAP_CAPABILITY_DENIED;
     return if (fallback != 0) fallback else TRAP_INVALID_HANDLE;
 }
 

@@ -997,6 +997,86 @@ TSFG_RT_API int32_t  tsfg_rt_vec4_unpack(TsfgEngineHandle eng, uint32_t expected
 TSFG_RT_API uint64_t tsfg_rt_mat4_pack(TsfgEngineHandle eng, const float* cols_f32x16);
 TSFG_RT_API int32_t  tsfg_rt_mat4_unpack(TsfgEngineHandle eng, uint32_t actual_tag, uint64_t payload, float* out_f32x16);
 
+/* ========================================================================= */
+/* Multi-Tenant UGC / Mod Capability Isolation Compartment ABI (`1.4.0`)     */
+/* ========================================================================= */
+typedef struct TsfgCompartmentOpaque* TsfgCompartmentHandle;
+
+typedef enum TsfgCompartmentState {
+    TSFG_COMPARTMENT_ACTIVE   = 0,
+    TSFG_COMPARTMENT_FAULTED  = 1,
+    TSFG_COMPARTMENT_UNLOADED = 2
+} TsfgCompartmentState;
+
+typedef void (*TsfgCompartmentDiscardFn)(void* user_data);
+typedef void (*TsfgCompartmentRollbackFn)(void* user_data, uint64_t rollback_token);
+typedef void (*TsfgCompartmentFaultFn)(
+    void* user_data,
+    int32_t trap_code,
+    const uint8_t* reason_utf8,
+    size_t reason_len,
+    uint32_t line,
+    uint32_t column
+);
+
+typedef struct TsfgCompartmentPolicy {
+    uint32_t                  struct_size;
+    uint32_t                  max_call_depth;
+    size_t                    max_heap_bytes;
+    uint64_t                  frame_fuel_limit;
+    size_t                    arena_bytes;
+    const char* const*        allowed_host_fns;
+    uint32_t                  allowed_host_fn_count;
+    uint32_t                  allowed_ecs_read_count;
+    const uint32_t*           allowed_ecs_read;
+    const uint32_t*           allowed_ecs_write;
+    uint32_t                  allowed_ecs_write_count;
+    uint32_t                  max_consecutive_faults;
+    void*                     callback_user_data;
+    TsfgCompartmentDiscardFn  discard_pending_fn;
+    TsfgCompartmentRollbackFn rollback_fn;
+    TsfgCompartmentFaultFn    fault_callback_fn;
+    const char*               mod_name;
+    const char*               mod_pubkey_fingerprint;
+} TsfgCompartmentPolicy;
+
+typedef struct TsfgCompartmentStats {
+    uint32_t struct_size;
+    uint32_t state;
+    uint32_t is_tripped;
+    uint32_t fault_count;
+    int32_t  last_trap_code;
+    uint32_t last_trap_line;
+    uint32_t last_trap_column;
+    uint32_t loaded_modules;
+    uint64_t fuel_remaining;
+    uint64_t total_fuel_used;
+    size_t   heap_live_bytes;
+    size_t   heap_peak_bytes;
+    size_t   max_heap_bytes;
+    uint64_t rollback_count;
+    uint64_t discard_count;
+    uint64_t denied_cap_count;
+    char     last_reason[128];
+} TsfgCompartmentStats;
+
+TSFG_RT_API TsfgCompartmentHandle tsfg_compartment_create(TsfgEngineHandle eng, const TsfgCompartmentPolicy* policy);
+TSFG_RT_API void                  tsfg_compartment_destroy(TsfgCompartmentHandle comp);
+TSFG_RT_API int32_t               tsfg_compartment_unload(TsfgCompartmentHandle comp);
+TSFG_RT_API int32_t               tsfg_compartment_get_status(TsfgCompartmentHandle comp, uint32_t* out_state);
+TSFG_RT_API TsfgModuleHandle      tsfg_compartment_load_module(TsfgCompartmentHandle comp, const uint8_t* bytecode_ptr, size_t bytecode_len);
+TSFG_RT_API int32_t               tsfg_compartment_reset_frame(TsfgCompartmentHandle comp);
+TSFG_RT_API int32_t               tsfg_compartment_set_rollback_token(TsfgCompartmentHandle comp, uint64_t rollback_token);
+TSFG_RT_API int32_t               tsfg_compartment_check_capability(TsfgCompartmentHandle comp, const char* host_fn_name);
+TSFG_RT_API int32_t               tsfg_compartment_check_ecs_access(TsfgCompartmentHandle comp, uint32_t comp_id, uint32_t is_write);
+TSFG_RT_API int32_t               tsfg_compartment_trip(TsfgCompartmentHandle comp, int32_t trap_code, const char* reason_utf8);
+TSFG_RT_API int32_t               tsfg_compartment_is_tripped(TsfgCompartmentHandle comp);
+TSFG_RT_API int32_t               tsfg_compartment_stats(TsfgCompartmentHandle comp, TsfgCompartmentStats* out_stats);
+TSFG_RT_API int32_t               tsfg_compartment_register_host_fn(TsfgCompartmentHandle comp, const char* name, TsfgHotNativeFn fn_ptr);
+TSFG_RT_API int32_t               tsfg_compartment_call_i32(TsfgCompartmentHandle comp, TsfgModuleHandle mod, uint32_t fn_idx, int32_t arg0, int32_t arg1, int32_t* out_val);
+TSFG_RT_API int32_t               tsfg_compartment_call(TsfgCompartmentHandle comp, TsfgModuleHandle mod, const char* export_name, const TsfgVal* args, uint32_t argc, TsfgVal* out_val);
+TSFG_RT_API size_t                tsfg_compartment_get_last_error(TsfgCompartmentHandle comp, char* out_buf, size_t out_cap);
+
 #ifdef __cplusplus
 }
 #endif
