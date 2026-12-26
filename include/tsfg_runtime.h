@@ -1065,6 +1065,8 @@ TSFG_RT_API void                  tsfg_compartment_destroy(TsfgCompartmentHandle
 TSFG_RT_API int32_t               tsfg_compartment_unload(TsfgCompartmentHandle comp);
 TSFG_RT_API int32_t               tsfg_compartment_get_status(TsfgCompartmentHandle comp, uint32_t* out_state);
 TSFG_RT_API TsfgModuleHandle      tsfg_compartment_load_module(TsfgCompartmentHandle comp, const uint8_t* bytecode_ptr, size_t bytecode_len);
+TSFG_RT_API int32_t               tsfg_compartment_verify_tmeta(TsfgCompartmentHandle comp, const uint8_t* tmeta_ptr, size_t tmeta_len);
+TSFG_RT_API TsfgModuleHandle      tsfg_compartment_load_module_with_tmeta(TsfgCompartmentHandle comp, const uint8_t* bytecode_ptr, size_t bytecode_len, const uint8_t* tmeta_ptr, size_t tmeta_len);
 TSFG_RT_API int32_t               tsfg_compartment_reset_frame(TsfgCompartmentHandle comp);
 TSFG_RT_API int32_t               tsfg_compartment_set_rollback_token(TsfgCompartmentHandle comp, uint64_t rollback_token);
 TSFG_RT_API int32_t               tsfg_compartment_check_capability(TsfgCompartmentHandle comp, const char* host_fn_name);

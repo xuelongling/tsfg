@@ -4003,3 +4003,212 @@ test "Wave 3 P1-B: ADR-0017 tripwire skips catch/finally, discards pending hooks
     try std.testing.expectEqual(@as(u32, 1), hs.rollback_calls);
     try std.testing.expectEqual(@as(u32, 1), hs.fault_calls);
 }
+
+test "Wave 3 P1-B: load-time bytecode ECS op guard & .tmeta ecsSystems/CommandBuffer policy (r05-verify-cap-denied)" {
+    const alloc = std.testing.allocator;
+    const c_comp = rt.c_compartment;
+    const c_ecs = rt.c_ecs;
+
+    const schema = "sha256:abababababababababababababababababababababababababababababababab";
+    const eng = try TsfgEngine.create(alloc, 2 * 1024 * 1024, 65536, 1, schema);
+    defer eng.destroy();
+    const eng_h: ?*anyopaque = eng;
+
+    // Register real engine components: CombatLog (0 -> unused or skip), CombatLog=1, Health=2
+    _ = c_ecs.tsfg_ecs_register_component(eng_h, "Placeholder", 4, 4);
+    try std.testing.expectEqual(@as(i32, 1), c_ecs.tsfg_ecs_register_component(eng_h, "CombatLog", 8, 4));
+    try std.testing.expectEqual(@as(i32, 2), c_ecs.tsfg_ecs_register_component(eng_h, "Health", 4, 4));
+
+    // Read-only Damage Meter: allowed_ecs_read=[1, 2], allowed_ecs_write=[]
+    const ro_reads = [_]u32{ 1, 2 };
+    const dm_pol = c_comp.TsfgCompartmentPolicy{
+        .struct_size = @sizeOf(c_comp.TsfgCompartmentPolicy),
+        .max_heap_bytes = 256 * 1024,
+        .frame_fuel_limit = 5000,
+        .max_call_depth = 16,
+        .allowed_ecs_read = &ro_reads,
+        .allowed_ecs_read_count = ro_reads.len,
+        .allowed_ecs_write = null,
+        .allowed_ecs_write_count = 0,
+    };
+    const comp_dm = c_comp.tsfg_compartment_create(eng_h, &dm_pol).?;
+    defer c_comp.tsfg_compartment_destroy(comp_dm);
+
+    // Zero-ECS compartment: allowed_ecs_read=[], allowed_ecs_write=[]
+    const zero_pol = c_comp.TsfgCompartmentPolicy{
+        .struct_size = @sizeOf(c_comp.TsfgCompartmentPolicy),
+        .max_heap_bytes = 256 * 1024,
+        .frame_fuel_limit = 5000,
+        .max_call_depth = 16,
+    };
+    const comp_zero = c_comp.tsfg_compartment_create(eng_h, &zero_pol).?;
+    defer c_comp.tsfg_compartment_destroy(comp_zero);
+
+    var fid: [32]u8 = [_]u8{0} ** 32;
+    fid[0] = 0x51;
+    var err_buf: [256]u8 = undefined;
+
+    // 1. Bytecode write ops rejected on read-only Damage Meter: ecs_col_set, macro_soa_ecs (store), vcol_add_f32
+    const bc_set = try bytecode.encodeModule(alloc, .{
+        .module_id = [_]u8{0x51} ** 32,
+        .abi_hash = [_]u8{0x52} ** 32,
+        .static_schema_hash = [_]u8{0x53} ** 32,
+        .force_v3 = true,
+        .functions = &.{.{
+            .function_id = fid,
+            .param_count = 2,
+            .reg_count = 4,
+            .ops = &.{
+                .{ .op = .fuel, .a = 1 },
+                .{ .op = .ecs_col_set, .dst = 0, .a = 0, .b = 1, .imm32 = 0 },
+                .{ .op = .ret, .a = 0 },
+            },
+        }},
+    });
+    defer alloc.free(bc_set);
+    try std.testing.expect(c_comp.tsfg_compartment_load_module(comp_dm, bc_set.ptr, bc_set.len) == null);
+    var elen = c_comp.tsfg_compartment_get_last_error(comp_dm, &err_buf, err_buf.len);
+    try std.testing.expect(std.mem.indexOf(u8, err_buf[0..elen], "r05-verify-cap-denied") != null);
+
+    const bc_macro_w = try bytecode.encodeModule(alloc, .{
+        .module_id = [_]u8{0x54} ** 32,
+        .abi_hash = [_]u8{0x52} ** 32,
+        .static_schema_hash = [_]u8{0x53} ** 32,
+        .force_v3 = true,
+        .functions = &.{.{
+            .function_id = fid,
+            .param_count = 2,
+            .reg_count = 4,
+            .ops = &.{
+                .{ .op = .fuel, .a = 1 },
+                .{ .op = .macro_soa_ecs, .dst = 2, .a = 0, .b = 1, .imm32 = bytecode.packSoaMacro(@intFromEnum(bytecode.MacroSoaEcs.soa_load_add_store_f32), 0, 0, 0, 0) },
+                .{ .op = .ret, .a = 2 },
+            },
+        }},
+    });
+    defer alloc.free(bc_macro_w);
+    try std.testing.expect(c_comp.tsfg_compartment_load_module(comp_dm, bc_macro_w.ptr, bc_macro_w.len) == null);
+    elen = c_comp.tsfg_compartment_get_last_error(comp_dm, &err_buf, err_buf.len);
+    try std.testing.expect(std.mem.indexOf(u8, err_buf[0..elen], "r05-verify-cap-denied") != null);
+
+    const bc_vcol = try bytecode.encodeModule(alloc, .{
+        .module_id = [_]u8{0x55} ** 32,
+        .abi_hash = [_]u8{0x52} ** 32,
+        .static_schema_hash = [_]u8{0x53} ** 32,
+        .force_v3 = true,
+        .functions = &.{.{
+            .function_id = fid,
+            .param_count = 1,
+            .reg_count = 4,
+            .ops = &.{
+                .{ .op = .fuel, .a = 1 },
+                .{ .op = .vcol_add_f32, .dst = bytecode.packVcolDst(0, 0, false), .a = 0, .b = 0xFFFF, .imm32 = bytecode.packVcolSrc(0, 0, 1, 0) },
+                .{ .op = .ret, .a = 0 },
+            },
+        }},
+    });
+    defer alloc.free(bc_vcol);
+    try std.testing.expect(c_comp.tsfg_compartment_load_module(comp_dm, bc_vcol.ptr, bc_vcol.len) == null);
+    elen = c_comp.tsfg_compartment_get_last_error(comp_dm, &err_buf, err_buf.len);
+    try std.testing.expect(std.mem.indexOf(u8, err_buf[0..elen], "r05-verify-cap-denied") != null);
+
+    // 2. Read-only bytecode ECS ops pass Damage Meter but are rejected on Zero-ECS compartment
+    const bc_get = try bytecode.encodeModule(alloc, .{
+        .module_id = [_]u8{0x56} ** 32,
+        .abi_hash = [_]u8{0x52} ** 32,
+        .static_schema_hash = [_]u8{0x53} ** 32,
+        .force_v3 = true,
+        .functions = &.{.{
+            .function_id = fid,
+            .param_count = 2,
+            .reg_count = 4,
+            .ops = &.{
+                .{ .op = .fuel, .a = 1 },
+                .{ .op = .ecs_col_get, .dst = 2, .a = 0, .b = 1, .imm32 = 0 },
+                .{ .op = .ret, .a = 2 },
+            },
+        }},
+    });
+    defer alloc.free(bc_get);
+    try std.testing.expect(c_comp.tsfg_compartment_load_module(comp_dm, bc_get.ptr, bc_get.len) != null);
+    try std.testing.expect(c_comp.tsfg_compartment_load_module(comp_zero, bc_get.ptr, bc_get.len) == null);
+    elen = c_comp.tsfg_compartment_get_last_error(comp_zero, &err_buf, err_buf.len);
+    try std.testing.expect(std.mem.indexOf(u8, err_buf[0..elen], "r05-verify-cap-denied") != null);
+
+    const bc_len = try bytecode.encodeModule(alloc, .{
+        .module_id = [_]u8{0x57} ** 32,
+        .abi_hash = [_]u8{0x52} ** 32,
+        .static_schema_hash = [_]u8{0x53} ** 32,
+        .force_v3 = true,
+        .functions = &.{.{
+            .function_id = fid,
+            .param_count = 1,
+            .reg_count = 4,
+            .ops = &.{
+                .{ .op = .fuel, .a = 1 },
+                .{ .op = .ecs_chunk_len, .dst = 1, .a = 0, .b = 0, .imm32 = 0 },
+                .{ .op = .ret, .a = 1 },
+            },
+        }},
+    });
+    defer alloc.free(bc_len);
+    try std.testing.expect(c_comp.tsfg_compartment_load_module(comp_zero, bc_len.ptr, bc_len.len) == null);
+    elen = c_comp.tsfg_compartment_get_last_error(comp_zero, &err_buf, err_buf.len);
+    try std.testing.expect(std.mem.indexOf(u8, err_buf[0..elen], "r05-verify-cap-denied") != null);
+
+    // 3. `.tmeta` per-component & CommandBuffer policy checks on read-only Damage Meter
+    const tmeta_ok =
+        \\{"ecsSystems":[{"name":"meter","accesses":[{"component":"CombatLog","componentId":"1","access":"read"},{"component":"Health","componentId":"sha256:health","access":"lookup_read"}]}]}
+    ;
+    try std.testing.expectEqual(@as(i32, 0), c_comp.tsfg_compartment_verify_tmeta(comp_dm, tmeta_ok.ptr, tmeta_ok.len));
+    try std.testing.expect(c_comp.tsfg_compartment_load_module_with_tmeta(comp_dm, bc_get.ptr, bc_get.len, tmeta_ok.ptr, tmeta_ok.len) != null);
+
+    const tmeta_write_health =
+        \\{"ecsSystems":[{"name":"cheat","accesses":[{"component":"Health","componentId":"2","access":"write"}]}]}
+    ;
+    try std.testing.expectEqual(rt.TRAP_CAPABILITY_DENIED, c_comp.tsfg_compartment_verify_tmeta(comp_dm, tmeta_write_health.ptr, tmeta_write_health.len));
+    elen = c_comp.tsfg_compartment_get_last_error(comp_dm, &err_buf, err_buf.len);
+    try std.testing.expect(std.mem.indexOf(u8, err_buf[0..elen], "r05-verify-cap-denied") != null);
+    try std.testing.expect(c_comp.tsfg_compartment_load_module_with_tmeta(comp_dm, bc_get.ptr, bc_get.len, tmeta_write_health.ptr, tmeta_write_health.len) == null);
+
+    const tmeta_lookup_write =
+        \\{"ecsSystems":[{"name":"lookupCheat","accesses":[{"component":"Health","componentId":"2","access":"lookup_write"}]}]}
+    ;
+    try std.testing.expectEqual(rt.TRAP_CAPABILITY_DENIED, c_comp.tsfg_compartment_verify_tmeta(comp_dm, tmeta_lookup_write.ptr, tmeta_lookup_write.len));
+
+    const tmeta_cmd =
+        \\{"ecsSystems":[{"name":"despawner","commandParam":"cmds","accesses":[{"component":"Health","componentId":"2","access":"read"}]}]}
+    ;
+    try std.testing.expectEqual(rt.TRAP_CAPABILITY_DENIED, c_comp.tsfg_compartment_verify_tmeta(comp_dm, tmeta_cmd.ptr, tmeta_cmd.len));
+    elen = c_comp.tsfg_compartment_get_last_error(comp_dm, &err_buf, err_buf.len);
+    try std.testing.expect(std.mem.indexOf(u8, err_buf[0..elen], "r05-verify-cap-denied") != null);
+
+    const tmeta_bad_json = "{not valid json";
+    try std.testing.expectEqual(rt.TRAP_CAPABILITY_DENIED, c_comp.tsfg_compartment_verify_tmeta(comp_dm, tmeta_bad_json.ptr, tmeta_bad_json.len));
+
+    const tmeta_unknown_comp =
+        \\{"ecsSystems":[{"name":"mystery","accesses":[{"component":"SecretVault","componentId":"sha256:secret","access":"read"}]}]}
+    ;
+    try std.testing.expectEqual(rt.TRAP_CAPABILITY_DENIED, c_comp.tsfg_compartment_verify_tmeta(comp_dm, tmeta_unknown_comp.ptr, tmeta_unknown_comp.len));
+
+    // Read-only macro_soa_ecs passes Damage Meter, fails Zero-ECS
+    const bc_macro_r = try bytecode.encodeModule(alloc, .{
+        .module_id = [_]u8{0x58} ** 32,
+        .abi_hash = [_]u8{0x52} ** 32,
+        .static_schema_hash = [_]u8{0x53} ** 32,
+        .force_v3 = true,
+        .functions = &.{.{
+            .function_id = fid,
+            .param_count = 2,
+            .reg_count = 4,
+            .ops = &.{
+                .{ .op = .fuel, .a = 1 },
+                .{ .op = .macro_soa_ecs, .dst = 2, .a = 0, .b = 1, .imm32 = bytecode.packSoaMacro(@intFromEnum(bytecode.MacroSoaEcs.soa_load2_add_i32), 0, 0, 1, 0) },
+                .{ .op = .ret, .a = 2 },
+            },
+        }},
+    });
+    defer alloc.free(bc_macro_r);
+    try std.testing.expect(c_comp.tsfg_compartment_load_module(comp_dm, bc_macro_r.ptr, bc_macro_r.len) != null);
+    try std.testing.expect(c_comp.tsfg_compartment_load_module(comp_zero, bc_macro_r.ptr, bc_macro_r.len) == null);
+}
