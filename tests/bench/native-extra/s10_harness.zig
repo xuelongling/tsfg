@@ -191,8 +191,8 @@ pub fn main(init: std.process.Init) !void {
         } else {
             den[tc.lane] = 0;
         }
-        var out_vm: [19]i32 align(16) = [_]i32{SENTINEL} ** 19;
-        var out_aot: [19]i32 align(16) = [_]i32{SENTINEL} ** 19;
+        var out_vm: [19]i32 align(16) = @splat(SENTINEL);
+        var out_aot: [19]i32 align(16) = @splat(SENTINEL);
         const rc = aot_div_v2(&out_aot, &num, &den, 19);
         const aot_trap_row: usize = if (rc < 0) @intCast(-rc - 1) else 999;
 
@@ -221,9 +221,9 @@ pub fn main(init: std.process.Init) !void {
     // 4. Verify branchingClamp (scalar fallback using OP_ECS_CHUNK_LEN 184) executes accurately
     var branching_ok = true;
     var bx: [12]f32 align(16) = .{ 90, 99, 100, 50, -20, 98, 101, 0, 80, 95, 110, 40 };
-    var by: [12]f32 align(16) = [_]f32{0.0} ** 12;
+    var by: [12]f32 align(16) = @splat(0.0);
     var bvx: [12]f32 align(16) = .{ 20, 4, 2, 10, 5, 10, 5, 200, 60, 20, -40, 120 };
-    var bvy: [12]f32 align(16) = [_]f32{0.0} ** 12;
+    var bvy: [12]f32 align(16) = @splat(0.0);
     var bx_exp = bx;
     for (0..12) |i| {
         const nx: f32 = bx_exp[i] + bvx[i] * 0.5;
@@ -247,7 +247,7 @@ pub fn main(init: std.process.Init) !void {
     const aot_v2_ms = ticksToMs(t2 - t1, freq);
     const aot_avx2_ms = if (host_has_avx2) ticksToMs(t3 - t2, freq) else aot_v2_ms;
 
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(alloc);
     try out.print(
         alloc,

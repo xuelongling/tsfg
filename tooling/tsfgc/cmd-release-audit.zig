@@ -109,7 +109,7 @@ pub fn inspectPeImportedDllsAlloc(allocator: std.mem.Allocator, buf: []const u8)
 
     const Sec = struct { vsize: u32, vaddr: u32, rsize: u32, rptr: u32 };
     const sec_base = opt_off +| opt_size;
-    var secs: std.ArrayListUnmanaged(Sec) = .empty;
+    var secs: std.ArrayList(Sec) = .empty;
     defer secs.deinit(allocator);
     for (0..num_sections) |i| {
         const s_off = sec_base +| i * 40;
@@ -134,7 +134,7 @@ pub fn inspectPeImportedDllsAlloc(allocator: std.mem.Allocator, buf: []const u8)
         }
     }.map;
 
-    var dlls: std.ArrayListUnmanaged([]u8) = .empty;
+    var dlls: std.ArrayList([]u8) = .empty;
     errdefer {
         for (dlls.items) |d| allocator.free(d);
         dlls.deinit(allocator);
@@ -330,8 +330,8 @@ pub fn inspectMachO64BytesAlloc(allocator: std.mem.Allocator, buf: []const u8) !
     const ncmds = std.mem.readInt(u32, buf[16..20], .little);
     const sizeofcmds = std.mem.readInt(u32, buf[20..24], .little);
 
-    var dylibs: std.ArrayListUnmanaged([]u8) = .empty;
-    var forbidden: std.ArrayListUnmanaged([]u8) = .empty;
+    var dylibs: std.ArrayList([]u8) = .empty;
+    var forbidden: std.ArrayList([]u8) = .empty;
     errdefer {
         for (dylibs.items) |s| allocator.free(s);
         dylibs.deinit(allocator);
@@ -427,7 +427,7 @@ pub fn compareGlibcVersions(a: []const u8, b: []const u8) i32 {
     }
 }
 
-fn appendUniqueStr(allocator: std.mem.Allocator, list: *std.ArrayListUnmanaged([]u8), val: []const u8) !void {
+fn appendUniqueStr(allocator: std.mem.Allocator, list: *std.ArrayList([]u8), val: []const u8) !void {
     for (list.items) |existing| {
         if (std.mem.eql(u8, existing, val)) return;
     }
@@ -471,8 +471,8 @@ fn parseVerneedTable(
     str_off: usize,
     str_end: usize,
     max_glibc: []const u8,
-    forbidden: *std.ArrayListUnmanaged([]u8),
-    gv_list: *std.ArrayListUnmanaged([]u8),
+    forbidden: *std.ArrayList([]u8),
+    gv_list: *std.ArrayList([]u8),
 ) !void {
     const str_size = if (str_end > str_off) str_end - str_off else 0;
     var cur = vn_start;
@@ -536,7 +536,7 @@ pub fn inspectElf64BytesAlloc(allocator: std.mem.Allocator, buf: []const u8, max
     const e_shentsize = std.mem.readInt(u16, buf[58..60], .little);
     const e_shnum = std.mem.readInt(u16, buf[60..62], .little);
 
-    var pt_loads: std.ArrayListUnmanaged(ElfPtLoad) = .empty;
+    var pt_loads: std.ArrayList(ElfPtLoad) = .empty;
     defer pt_loads.deinit(allocator);
     var pt_dyn_off: u64 = 0;
     var pt_dyn_filesz: u64 = 0;
@@ -603,7 +603,7 @@ pub fn inspectElf64BytesAlloc(allocator: std.mem.Allocator, buf: []const u8, max
     }
 
     const Sec = struct { sh_type: u32, off: usize, size: usize, link: u32, sh_info: u32 };
-    var secs: std.ArrayListUnmanaged(Sec) = .empty;
+    var secs: std.ArrayList(Sec) = .empty;
     defer secs.deinit(allocator);
     if (e_shnum > 0) {
         if (e_shoff == 0 or e_shentsize < 64 or e_shnum > 4096) {
@@ -631,9 +631,9 @@ pub fn inspectElf64BytesAlloc(allocator: std.mem.Allocator, buf: []const u8, max
         }
     }
 
-    var needed: std.ArrayListUnmanaged([]u8) = .empty;
-    var forbidden: std.ArrayListUnmanaged([]u8) = .empty;
-    var gv_list: std.ArrayListUnmanaged([]u8) = .empty;
+    var needed: std.ArrayList([]u8) = .empty;
+    var forbidden: std.ArrayList([]u8) = .empty;
+    var gv_list: std.ArrayList([]u8) = .empty;
     errdefer {
         for (needed.items) |s| allocator.free(s);
         needed.deinit(allocator);
@@ -645,7 +645,7 @@ pub fn inspectElf64BytesAlloc(allocator: std.mem.Allocator, buf: []const u8, max
 
     // 1. Parse PT_DYNAMIC directly (immune to stripped section headers where e_shoff=0, e_shnum=0).
     if (info.has_pt_dynamic and !info.dynamic_table_malformed) {
-        var dyn_needed_offs: std.ArrayListUnmanaged(u64) = .empty;
+        var dyn_needed_offs: std.ArrayList(u64) = .empty;
         defer dyn_needed_offs.deinit(allocator);
         var strtab_vaddr: ?u64 = null;
         var strsz: ?u64 = null;
@@ -918,7 +918,7 @@ fn auditBinaryIsaStreaming(
     io: std.Io,
     objdump_exe: []const u8,
     bin_path: []const u8,
-    violations: *std.ArrayListUnmanaged([]u8),
+    violations: *std.ArrayList([]u8),
 ) !bool {
     var child = std.process.spawn(io, .{
         .argv = &.{ objdump_exe, "-d", bin_path },
@@ -927,8 +927,7 @@ fn auditBinaryIsaStreaming(
         .stderr = .ignore,
         .create_no_window = true,
     }) catch |err| {
-        try violations.append(allocator, try std.fmt.allocPrint(
-            allocator,
+        try violations.append(allocator, try allocator.print(
             "isa audit failed ({s}): failed to invoke '{s}' ({s})",
             .{ bin_path, objdump_exe, @errorName(err) },
         ));
@@ -937,7 +936,7 @@ fn auditBinaryIsaStreaming(
     errdefer child.kill(io);
 
     var stats = DisasmIsaStats{};
-    var line_buf: std.ArrayListUnmanaged(u8) = .empty;
+    var line_buf: std.ArrayList(u8) = .empty;
     defer line_buf.deinit(allocator);
     var chunk: [65536]u8 = undefined;
 
@@ -947,8 +946,7 @@ fn auditBinaryIsaStreaming(
             error.EndOfStream => 0,
             else => {
                 child.kill(io);
-                try violations.append(allocator, try std.fmt.allocPrint(
-                    allocator,
+                try violations.append(allocator, try allocator.print(
                     "isa audit failed ({s}): stdout read error ({s})",
                     .{ bin_path, @errorName(err) },
                 ));
@@ -977,8 +975,7 @@ fn auditBinaryIsaStreaming(
     }
 
     const term = child.wait(io) catch |err| {
-        try violations.append(allocator, try std.fmt.allocPrint(
-            allocator,
+        try violations.append(allocator, try allocator.print(
             "isa audit failed ({s}): wait error ({s})",
             .{ bin_path, @errorName(err) },
         ));
@@ -989,24 +986,21 @@ fn auditBinaryIsaStreaming(
         else => 1,
     };
     if (exit_code != 0) {
-        try violations.append(allocator, try std.fmt.allocPrint(
-            allocator,
+        try violations.append(allocator, try allocator.print(
             "isa audit failed ({s}): llvm-objdump exited with code {d}",
             .{ bin_path, exit_code },
         ));
         return false;
     }
     if (stats.instruction_count == 0) {
-        try violations.append(allocator, try std.fmt.allocPrint(
-            allocator,
+        try violations.append(allocator, try allocator.print(
             "isa audit failed ({s}): llvm-objdump decoded 0 instructions",
             .{bin_path},
         ));
         return false;
     }
     if (!stats.isBaselineV2Ok()) {
-        try violations.append(allocator, try std.fmt.allocPrint(
-            allocator,
+        try violations.append(allocator, try allocator.print(
             "isa violation ({s}): vex={d} evex={d} avx={d} fma={d} (instructions={d})",
             .{ bin_path, stats.vex_count, stats.evex_count, stats.avx_count, stats.fma_count, stats.instruction_count },
         ));
@@ -1095,46 +1089,45 @@ fn auditBinaryIsolation(
     max_glibc: []const u8,
     require_16kb_align: bool,
     expect_macho_platform: ?[]const u8,
-    violations: *std.ArrayListUnmanaged([]u8),
+    violations: *std.ArrayList([]u8),
 ) !bool {
     const raw = try ju.readFileAlloc(allocator, io, bin_path, 128 * 1024 * 1024);
     defer allocator.free(raw);
     if (raw.len >= 4 and raw[0] == 0x7f and raw[1] == 'E' and raw[2] == 'L' and raw[3] == 'F') {
         var elf = inspectElf64BytesAlloc(allocator, raw, max_glibc) catch |err| {
-            try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: malformed/truncated ELF64 ({s})", .{ bin_path, @errorName(err) }));
+            try violations.append(allocator, try allocator.print("{s}: malformed/truncated ELF64 ({s})", .{ bin_path, @errorName(err) }));
             return false;
         };
         defer elf.deinit();
         if (!elf.is_elf64 or (!elf.is_x86_64 and !elf.is_aarch64)) {
-            try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: invalid ELF64 (expected x86-64 or aarch64)", .{bin_path}));
+            try violations.append(allocator, try allocator.print("{s}: invalid ELF64 (expected x86-64 or aarch64)", .{bin_path}));
         }
         if (elf.phdr_table_truncated) {
-            try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: truncated/malformed ELF64 program header table", .{bin_path}));
+            try violations.append(allocator, try allocator.print("{s}: truncated/malformed ELF64 program header table", .{bin_path}));
         }
         if (elf.shdr_table_truncated) {
-            try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: truncated/malformed ELF64 section header table", .{bin_path}));
+            try violations.append(allocator, try allocator.print("{s}: truncated/malformed ELF64 section header table", .{bin_path}));
         }
         if (elf.dynamic_table_malformed) {
-            try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: malformed/unmappable ELF64 PT_DYNAMIC metadata", .{bin_path}));
+            try violations.append(allocator, try allocator.print("{s}: malformed/unmappable ELF64 PT_DYNAMIC metadata", .{bin_path}));
         }
         if (!elf.pt_load_bounds_ok) {
-            try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: ELF64 PT_LOAD segment extends beyond file bounds", .{bin_path}));
+            try violations.append(allocator, try allocator.print("{s}: ELF64 PT_LOAD segment extends beyond file bounds", .{bin_path}));
         }
         if (expect_macho_platform) |exp_str| {
-            try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: --expect-macho-platform '{s}' requires Mach-O 64 binary but got ELF64", .{ bin_path, exp_str }));
+            try violations.append(allocator, try allocator.print("{s}: --expect-macho-platform '{s}' requires Mach-O 64 binary but got ELF64", .{ bin_path, exp_str }));
         }
         for (elf.forbidden) |f| {
-            try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: forbidden ELF dependency '{s}'", .{ bin_path, f }));
+            try violations.append(allocator, try allocator.print("{s}: forbidden ELF dependency '{s}'", .{ bin_path, f }));
         }
         for (elf.glibc_violations) |g| {
-            try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: GLIBC baseline violation '{s}'", .{ bin_path, g }));
+            try violations.append(allocator, try allocator.print("{s}: GLIBC baseline violation '{s}'", .{ bin_path, g }));
         }
         if (require_16kb_align) {
             if (elf.pt_load_count == 0) {
-                try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: Android 16 KB PT_LOAD alignment violation (no PT_LOAD segments present)", .{bin_path}));
+                try violations.append(allocator, try allocator.print("{s}: Android 16 KB PT_LOAD alignment violation (no PT_LOAD segments present)", .{bin_path}));
             } else if (!elf.all_pt_load_16kb_aligned) {
-                try violations.append(allocator, try std.fmt.allocPrint(
-                    allocator,
+                try violations.append(allocator, try allocator.print(
                     "{s}: Android 16 KB PT_LOAD alignment violation (min p_align=0x{x}, pow2={s}, congruence={s}, bounds={s})",
                     .{
                         bin_path,
@@ -1146,8 +1139,7 @@ fn auditBinaryIsolation(
                 ));
             }
         } else if (elf.is_android and elf.pt_load_count > 0 and !elf.all_pt_load_16kb_aligned) {
-            try violations.append(allocator, try std.fmt.allocPrint(
-                allocator,
+            try violations.append(allocator, try allocator.print(
                 "{s}: Android 16 KB PT_LOAD alignment violation (min p_align=0x{x}, pow2={s}, congruence={s}, bounds={s})",
                 .{
                     bin_path,
@@ -1161,28 +1153,27 @@ fn auditBinaryIsolation(
         return elf.is_x86_64;
     } else if (raw.len >= 4 and std.mem.readInt(u32, raw[0..4], .little) == MH_MAGIC_64) {
         var macho = inspectMachO64BytesAlloc(allocator, raw) catch |err| {
-            try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: malformed/truncated Mach-O 64 ({s})", .{ bin_path, @errorName(err) }));
+            try violations.append(allocator, try allocator.print("{s}: malformed/truncated Mach-O 64 ({s})", .{ bin_path, @errorName(err) }));
             return false;
         };
         defer macho.deinit();
         if (require_16kb_align) {
-            try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: --require-16kb-align requires ELF64 binary but got Mach-O 64", .{bin_path}));
+            try violations.append(allocator, try allocator.print("{s}: --require-16kb-align requires ELF64 binary but got Mach-O 64", .{bin_path}));
         }
         if (!macho.is_macho64 or (!macho.is_arm64 and !macho.is_x86_64)) {
-            try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: invalid Mach-O 64 (expected arm64 or x86_64)", .{bin_path}));
+            try violations.append(allocator, try allocator.print("{s}: invalid Mach-O 64 (expected arm64 or x86_64)", .{bin_path}));
         }
         if (macho.load_commands_truncated) {
-            try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: truncated/malformed Mach-O 64 load commands", .{bin_path}));
+            try violations.append(allocator, try allocator.print("{s}: truncated/malformed Mach-O 64 load commands", .{bin_path}));
         }
         if (macho.code_signature_count > 1) {
-            try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: duplicate Mach-O LC_CODE_SIGNATURE commands ({d})", .{ bin_path, macho.code_signature_count }));
+            try violations.append(allocator, try allocator.print("{s}: duplicate Mach-O LC_CODE_SIGNATURE commands ({d})", .{ bin_path, macho.code_signature_count }));
         }
         for (macho.forbidden) |f| {
-            try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: forbidden Mach-O dylib dependency '{s}'", .{ bin_path, f }));
+            try violations.append(allocator, try allocator.print("{s}: forbidden Mach-O dylib dependency '{s}'", .{ bin_path, f }));
         }
         if (macho.requiresCodeSignature() and (!macho.has_code_signature or macho.code_signature_count != 1 or macho.code_signature_size == 0 or !macho.code_signature_valid_superblob)) {
-            try violations.append(allocator, try std.fmt.allocPrint(
-                allocator,
+            try violations.append(allocator, try allocator.print(
                 "{s}: Mach-O ARM64 binary missing valid LC_CODE_SIGNATURE (has={s}, count={d}, size={d}, superblob={s})",
                 .{
                     bin_path,
@@ -1196,8 +1187,7 @@ fn auditBinaryIsolation(
         if (expect_macho_platform) |exp_str| {
             if (expectedMachOPlatformTag(exp_str)) |exp_tag| {
                 if (!macho.has_build_version or macho.platform != exp_tag) {
-                    try violations.append(allocator, try std.fmt.allocPrint(
-                        allocator,
+                    try violations.append(allocator, try allocator.print(
                         "{s}: Mach-O LC_BUILD_VERSION platform mismatch (got '{s}'/{d}, expected '{s}'/{d})",
                         .{ bin_path, macho.platformName(), macho.platform, exp_str, exp_tag },
                     ));
@@ -1207,7 +1197,7 @@ fn auditBinaryIsolation(
         return false;
     } else if (raw.len >= 2 and raw[0] == 'M' and raw[1] == 'Z') {
         const dlls = inspectPeImportedDllsAlloc(allocator, raw) catch |err| {
-            try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: malformed/truncated PE binary ({s})", .{ bin_path, @errorName(err) }));
+            try violations.append(allocator, try allocator.print("{s}: malformed/truncated PE binary ({s})", .{ bin_path, @errorName(err) }));
             return false;
         };
         defer {
@@ -1215,20 +1205,19 @@ fn auditBinaryIsolation(
             allocator.free(dlls);
         }
         if (expect_macho_platform) |exp_str| {
-            try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: --expect-macho-platform '{s}' requires Mach-O 64 binary but got PE32+", .{ bin_path, exp_str }));
+            try violations.append(allocator, try allocator.print("{s}: --expect-macho-platform '{s}' requires Mach-O 64 binary but got PE32+", .{ bin_path, exp_str }));
         }
         if (require_16kb_align) {
-            try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: --require-16kb-align requires ELF64 binary but got PE32+", .{bin_path}));
+            try violations.append(allocator, try allocator.print("{s}: --require-16kb-align requires ELF64 binary but got PE32+", .{bin_path}));
         }
         for (dlls) |d| {
             if (isForbiddenRuntimeDep(d)) {
-                try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: forbidden PE import '{s}'", .{ bin_path, d }));
+                try violations.append(allocator, try allocator.print("{s}: forbidden PE import '{s}'", .{ bin_path, d }));
             }
         }
         return true;
     }
-    try violations.append(allocator, try std.fmt.allocPrint(
-        allocator,
+    try violations.append(allocator, try allocator.print(
         "{s}: unrecognized or truncated binary format (size={d}; expected ELF64, Mach-O 64, or PE32+)",
         .{ bin_path, raw.len },
     ));
@@ -1251,7 +1240,7 @@ fn checkRuntimeSourceIsolation(
     allocator: std.mem.Allocator,
     rel_path: []const u8,
     bytes: []const u8,
-    violations: *std.ArrayListUnmanaged([]u8),
+    violations: *std.ArrayList([]u8),
 ) !void {
     const forbidden_imports = [_][]const u8{
         "@import(\"tsfg_core_ir",
@@ -1261,8 +1250,7 @@ fn checkRuntimeSourceIsolation(
     };
     for (forbidden_imports) |pat| {
         if (std.mem.indexOf(u8, bytes, pat) != null) {
-            try violations.append(allocator, try std.fmt.allocPrint(
-                allocator,
+            try violations.append(allocator, try allocator.print(
                 "runtime isolation violation: runtime/{s} references '{s}'",
                 .{ rel_path, pat },
             ));
@@ -1275,10 +1263,10 @@ fn auditAotToolchainDir(
     io: std.Io,
     abs_tc: []const u8,
     sdk_res: *SdkAuditResult,
-    violations: *std.ArrayListUnmanaged([]u8),
+    violations: *std.ArrayList([]u8),
 ) !void {
     if (!ju.dirExists(io, abs_tc)) {
-        try violations.append(allocator, try std.fmt.allocPrint(allocator, "aot toolchain directory not found: {s}", .{abs_tc}));
+        try violations.append(allocator, try allocator.print("aot toolchain directory not found: {s}", .{abs_tc}));
         return;
     }
     var has_linker = false;
@@ -1291,7 +1279,7 @@ fn auditAotToolchainDir(
         if (entry.kind == .directory) continue;
         const base = entry.basename;
         if (entry.kind == .sym_link) {
-            try violations.append(allocator, try std.fmt.allocPrint(allocator, "aot-toolchain symlink violation: forbidden symlink '{s}'", .{entry.path}));
+            try violations.append(allocator, try allocator.print("aot-toolchain symlink violation: forbidden symlink '{s}'", .{entry.path}));
             if (isForbiddenNodeArtifact(base, entry.path)) {
                 sdk_res.node_binaries += 1;
             }
@@ -1301,7 +1289,7 @@ fn auditAotToolchainDir(
             continue;
         }
         if (entry.kind != .file) {
-            try violations.append(allocator, try std.fmt.allocPrint(allocator, "aot-toolchain layout violation: forbidden non-regular entry '{s}' ({s})", .{ entry.path, @tagName(entry.kind) }));
+            try violations.append(allocator, try allocator.print("aot-toolchain layout violation: forbidden non-regular entry '{s}' ({s})", .{ entry.path, @tagName(entry.kind) }));
             continue;
         }
         sdk_res.aot_toolchain_files += 1;
@@ -1310,10 +1298,10 @@ fn auditAotToolchainDir(
         if (std.Io.Dir.cwd().statFile(io, full, .{})) |st| {
             sdk_res.aot_toolchain_bytes += st.size;
             if (st.nlink > 1) {
-                try violations.append(allocator, try std.fmt.allocPrint(allocator, "aot-toolchain hardlink violation: forbidden hardlink '{s}' (nlink={d})", .{ entry.path, st.nlink }));
+                try violations.append(allocator, try allocator.print("aot-toolchain hardlink violation: forbidden hardlink '{s}' (nlink={d})", .{ entry.path, st.nlink }));
             }
         } else |err| {
-            try violations.append(allocator, try std.fmt.allocPrint(allocator, "aot-toolchain layout violation: failed to stat '{s}' ({s})", .{ entry.path, @errorName(err) }));
+            try violations.append(allocator, try allocator.print("aot-toolchain layout violation: failed to stat '{s}' ({s})", .{ entry.path, @errorName(err) }));
         }
 
         if (std.mem.eql(u8, base, "lld-link.exe") or std.mem.eql(u8, base, "lld-link") or
@@ -1325,11 +1313,11 @@ fn auditAotToolchainDir(
         if (std.mem.eql(u8, base, "sdk-manifest.json")) has_manifest = true;
         if (isForbiddenNodeArtifact(base, entry.path)) {
             sdk_res.node_binaries += 1;
-            try violations.append(allocator, try std.fmt.allocPrint(allocator, "zero-node violation (aot-toolchain): forbidden Node artifact '{s}'", .{entry.path}));
+            try violations.append(allocator, try allocator.print("zero-node violation (aot-toolchain): forbidden Node artifact '{s}'", .{entry.path}));
         }
         if (endsWithAsciiIgnoreCase(base, ".mjs") or endsWithAsciiIgnoreCase(base, ".cjs")) {
             sdk_res.mjs_scripts += 1;
-            try violations.append(allocator, try std.fmt.allocPrint(allocator, "zero-node violation (aot-toolchain): forbidden product JS module '{s}'", .{entry.path}));
+            try violations.append(allocator, try allocator.print("zero-node violation (aot-toolchain): forbidden product JS module '{s}'", .{entry.path}));
         }
     }
     if (!has_linker) {
@@ -1347,7 +1335,7 @@ pub fn runAuditCommand(
     sdk: *const paths.SdkPaths,
     opts: args_mod.AuditOpts,
 ) !u8 {
-    var violations: std.ArrayListUnmanaged([]u8) = .empty;
+    var violations: std.ArrayList([]u8) = .empty;
     defer {
         for (violations.items) |v| allocator.free(v);
         violations.deinit(allocator);
@@ -1368,7 +1356,7 @@ pub fn runAuditCommand(
         const abs_sd = try ju.resolvePathAlloc(allocator, io, sd);
         defer allocator.free(abs_sd);
         if (!ju.dirExists(io, abs_sd)) {
-            try violations.append(allocator, try std.fmt.allocPrint(allocator, "sdk directory not found: {s}", .{abs_sd}));
+            try violations.append(allocator, try allocator.print("sdk directory not found: {s}", .{abs_sd}));
         } else {
             detected_pkg_kind = try readManifestPackageKindAlloc(allocator, io, abs_sd);
             if (detected_pkg_kind) |pk| sdk_res.package_kind = pk;
@@ -1400,7 +1388,7 @@ pub fn runAuditCommand(
                     if (entry.kind == .directory) continue;
                     const base = entry.basename;
                     if (entry.kind == .sym_link) {
-                        try violations.append(allocator, try std.fmt.allocPrint(allocator, "sdk symlink violation: forbidden symlink '{s}'", .{entry.path}));
+                        try violations.append(allocator, try allocator.print("sdk symlink violation: forbidden symlink '{s}'", .{entry.path}));
                         if (isForbiddenNodeArtifact(base, entry.path)) {
                             sdk_res.node_binaries += 1;
                         }
@@ -1410,7 +1398,7 @@ pub fn runAuditCommand(
                         continue;
                     }
                     if (entry.kind != .file) {
-                        try violations.append(allocator, try std.fmt.allocPrint(allocator, "sdk layout violation: forbidden non-regular entry '{s}' ({s})", .{ entry.path, @tagName(entry.kind) }));
+                        try violations.append(allocator, try allocator.print("sdk layout violation: forbidden non-regular entry '{s}' ({s})", .{ entry.path, @tagName(entry.kind) }));
                         continue;
                     }
                     sdk_res.total_files += 1;
@@ -1419,10 +1407,10 @@ pub fn runAuditCommand(
                     if (std.Io.Dir.cwd().statFile(io, full, .{})) |st| {
                         sdk_res.total_bytes += st.size;
                         if (st.nlink > 1) {
-                            try violations.append(allocator, try std.fmt.allocPrint(allocator, "sdk hardlink violation: forbidden hardlink '{s}' (nlink={d})", .{ entry.path, st.nlink }));
+                            try violations.append(allocator, try allocator.print("sdk hardlink violation: forbidden hardlink '{s}' (nlink={d})", .{ entry.path, st.nlink }));
                         }
                     } else |err| {
-                        try violations.append(allocator, try std.fmt.allocPrint(allocator, "sdk layout violation: failed to stat '{s}' ({s})", .{ entry.path, @errorName(err) }));
+                        try violations.append(allocator, try allocator.print("sdk layout violation: failed to stat '{s}' ({s})", .{ entry.path, @errorName(err) }));
                     }
 
                     if (std.mem.eql(u8, base, "tsfgc.exe") or std.mem.eql(u8, base, "tsfgc")) has_tsfgc = true;
@@ -1440,11 +1428,11 @@ pub fn runAuditCommand(
 
                     if (isForbiddenNodeArtifact(base, entry.path)) {
                         sdk_res.node_binaries += 1;
-                        try violations.append(allocator, try std.fmt.allocPrint(allocator, "zero-node violation: forbidden Node artifact '{s}'", .{entry.path}));
+                        try violations.append(allocator, try allocator.print("zero-node violation: forbidden Node artifact '{s}'", .{entry.path}));
                     }
                     if (endsWithAsciiIgnoreCase(base, ".mjs") or endsWithAsciiIgnoreCase(base, ".cjs")) {
                         sdk_res.mjs_scripts += 1;
-                        try violations.append(allocator, try std.fmt.allocPrint(allocator, "zero-node violation: forbidden product JS module '{s}'", .{entry.path}));
+                        try violations.append(allocator, try allocator.print("zero-node violation: forbidden product JS module '{s}'", .{entry.path}));
                     }
                     if (isProductRuntimeBinaryName(base)) {
                         const before = violations.items.len;
@@ -1478,7 +1466,7 @@ pub fn runAuditCommand(
                 for (required_checks) |req| {
                     if (!req.ok) {
                         sdk_res.missing_native_bins += 1;
-                        try violations.append(allocator, try std.fmt.allocPrint(allocator, "sdk layout violation: missing required native binary '{s}'", .{req.label}));
+                        try violations.append(allocator, try allocator.print("sdk layout violation: missing required native binary '{s}'", .{req.label}));
                     }
                 }
                 if (!has_runtime_h) {
@@ -1496,7 +1484,7 @@ pub fn runAuditCommand(
                     for (desc_checks) |dc| {
                         if (!dc.ok) {
                             sdk_res.missing_descriptors += 1;
-                            try violations.append(allocator, try std.fmt.allocPrint(allocator, "sdk layout violation: missing native build descriptor '{s}'", .{dc.label}));
+                            try violations.append(allocator, try allocator.print("sdk layout violation: missing native build descriptor '{s}'", .{dc.label}));
                         }
                     }
                 }
@@ -1516,7 +1504,7 @@ pub fn runAuditCommand(
         const abs_bp = try ju.resolvePathAlloc(allocator, io, bp);
         defer allocator.free(abs_bp);
         if (!ju.fileExists(io, abs_bp)) {
-            try violations.append(allocator, try std.fmt.allocPrint(allocator, "binary not found: {s}", .{abs_bp}));
+            try violations.append(allocator, try allocator.print("binary not found: {s}", .{abs_bp}));
             continue;
         }
         const is_x86_64_bin = try auditBinaryIsolation(
@@ -1538,7 +1526,7 @@ pub fn runAuditCommand(
     }
 
     // 3. Repository SPDX scan, runtime isolation check & optional SPDX 2.3 SBOM emit (`--repo` / `--out-sbom`)
-    var sbom_files: std.ArrayListUnmanaged(u8) = .empty;
+    var sbom_files: std.ArrayList(u8) = .empty;
     defer sbom_files.deinit(allocator);
     if (opts.repo_dir) |rd| {
         const abs_rd = try ju.resolvePathAlloc(allocator, io, rd);
@@ -1574,7 +1562,7 @@ pub fn runAuditCommand(
                 const spdx_id = extractSpdxLicense(head);
                 if (spdx_id == null) {
                     spdx_missing += 1;
-                    try violations.append(allocator, try std.fmt.allocPrint(allocator, "missing SPDX header: {s}/{s}", .{ root_name, entry.path }));
+                    try violations.append(allocator, try allocator.print("missing SPDX header: {s}/{s}", .{ root_name, entry.path }));
                 }
                 if (std.mem.eql(u8, root_name, "runtime") and std.mem.endsWith(u8, entry.basename, ".zig")) {
                     try checkRuntimeSourceIsolation(allocator, entry.path, bytes, &violations);
@@ -1582,7 +1570,7 @@ pub fn runAuditCommand(
                 if (opts.out_sbom != null) {
                     const rel_posix = try ju.toPosixPathAlloc(allocator, entry.path);
                     defer allocator.free(rel_posix);
-                    const full_rel = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ root_name, rel_posix });
+                    const full_rel = try allocator.print("{s}/{s}", .{ root_name, rel_posix });
                     defer allocator.free(full_rel);
                     const sha_hex = try ju.sha256HexAlloc(allocator, bytes);
                     defer allocator.free(sha_hex);
@@ -1602,8 +1590,7 @@ pub fn runAuditCommand(
     }
 
     if (opts.out_sbom) |sbom_p| {
-        const sbom_doc = try std.fmt.allocPrint(
-            allocator,
+        const sbom_doc = try allocator.print(
             "{{\"spdxVersion\":\"SPDX-2.3\",\"dataLicense\":\"CC0-1.0\",\"SPDXID\":\"SPDXRef-DOCUMENT\",\"name\":\"tsfg-native-product-sdk\",\"documentNamespace\":\"https://tsfg.dev/spdx/tsfg-native-product-sdk-1.0.0\",\"creationInfo\":{{\"created\":\"2026-12-10T00:00:00Z\",\"creators\":[\"Tool: tsfgc-audit-1.0.0\"],\"licenseListVersion\":\"3.24\"}},\"packages\":[{{\"name\":\"tcfg\",\"SPDXID\":\"SPDXRef-Package-tcfg\",\"licenseConcluded\":\"MIT\"}},{{\"name\":\"typescript-fork\",\"SPDXID\":\"SPDXRef-Package-typescript\",\"licenseConcluded\":\"Apache-2.0\"}},{{\"name\":\"llvm-mlir-fork\",\"SPDXID\":\"SPDXRef-Package-llvm\",\"licenseConcluded\":\"Apache-2.0 WITH LLVM-exception\"}}],\"files\":[{s}]}}\n",
             .{sbom_files.items},
         );
@@ -1617,7 +1604,7 @@ pub fn runAuditCommand(
     }
 
     const ok = violations.items.len == 0;
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     try out.print(
         allocator,

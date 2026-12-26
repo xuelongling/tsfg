@@ -454,14 +454,14 @@ pub fn isScriptExportsReserved(name: []const u8) bool {
     return false;
 }
 
-pub fn appendSanitizedIdent(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, name: []const u8) !void {
+pub fn appendSanitizedIdent(out: *std.ArrayList(u8), allocator: std.mem.Allocator, name: []const u8) !void {
     for (name) |c| {
         try out.append(allocator, if (c == '$') '_' else c);
     }
     if (isCKeyword(name)) try out.append(allocator, '_');
 }
 
-pub fn appendSanitizedExportMethodName(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, name: []const u8) !void {
+pub fn appendSanitizedExportMethodName(out: *std.ArrayList(u8), allocator: std.mem.Allocator, name: []const u8) !void {
     for (name) |c| {
         try out.append(allocator, if (c == '$') '_' else c);
     }
@@ -476,13 +476,13 @@ pub fn inferConstType(c: ConstDecl) HostType {
     return .u32;
 }
 
-pub fn appendCleanedNumeric(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, raw: []const u8) !void {
+pub fn appendCleanedNumeric(out: *std.ArrayList(u8), allocator: std.mem.Allocator, raw: []const u8) !void {
     for (raw) |ch| {
         if (ch != '_') try out.append(allocator, ch);
     }
 }
 
-pub fn appendConstLiteral(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, c: ConstDecl, ty: HostType) !void {
+pub fn appendConstLiteral(out: *std.ArrayList(u8), allocator: std.mem.Allocator, c: ConstDecl, ty: HostType) !void {
     if (c.is_bool) {
         try out.appendSlice(allocator, c.raw_value);
         return;
@@ -538,11 +538,11 @@ pub fn appendPrefixVariants(
     const base = std.mem.trimEnd(u8, raw_prefix orelse "tsfg", "_");
     const effective = if (base.len > 0) base else "tsfg";
 
-    var snake: std.ArrayListUnmanaged(u8) = .empty;
+    var snake: std.ArrayList(u8) = .empty;
     errdefer snake.deinit(allocator);
-    var pascal: std.ArrayListUnmanaged(u8) = .empty;
+    var pascal: std.ArrayList(u8) = .empty;
     errdefer pascal.deinit(allocator);
-    var upper: std.ArrayListUnmanaged(u8) = .empty;
+    var upper: std.ArrayList(u8) = .empty;
     errdefer upper.deinit(allocator);
 
     var cap_next = true;
@@ -576,7 +576,7 @@ pub fn matchesExportFilter(name: []const u8, filter_prefix: ?[]const u8) bool {
 }
 
 pub fn appendValBoxExpr(
-    out: *std.ArrayListUnmanaged(u8),
+    out: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
     ty: HostType,
     expr: []const u8,
@@ -606,7 +606,7 @@ pub fn appendValBoxExpr(
 }
 
 pub fn appendValUnboxExpr(
-    out: *std.ArrayListUnmanaged(u8),
+    out: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
     ty: HostType,
     expr: []const u8,
@@ -655,11 +655,11 @@ pub fn runBindgenCommand(
     const abs_out = try ju.resolvePathAlloc(allocator, io, opts.output_path);
     defer allocator.free(abs_out);
 
-    var combined: std.ArrayListUnmanaged(u8) = .empty;
+    var combined: std.ArrayList(u8) = .empty;
     defer combined.deinit(allocator);
 
     const first_src = ju.readFileAlloc(allocator, io, abs_in, 16 * 1024 * 1024) catch |err| {
-        const msg = try std.fmt.allocPrint(allocator, "tsfgc bindgen: failed to read input '{s}': {s}\n", .{ opts.input_path, @errorName(err) });
+        const msg = try allocator.print("tsfgc bindgen: failed to read input '{s}': {s}\n", .{ opts.input_path, @errorName(err) });
         defer allocator.free(msg);
         try ju.writeStderr(io, msg);
         return 2;
@@ -672,7 +672,7 @@ pub fn runBindgenCommand(
         const abs_extra = try ju.resolvePathAlloc(allocator, io, extra_in);
         defer allocator.free(abs_extra);
         const extra_src = ju.readFileAlloc(allocator, io, abs_extra, 16 * 1024 * 1024) catch |err| {
-            const msg = try std.fmt.allocPrint(allocator, "tsfgc bindgen: failed to read input '{s}': {s}\n", .{ extra_in, @errorName(err) });
+            const msg = try allocator.print("tsfgc bindgen: failed to read input '{s}': {s}\n", .{ extra_in, @errorName(err) });
             defer allocator.free(msg);
             try ju.writeStderr(io, msg);
             return 2;
@@ -687,7 +687,7 @@ pub fn runBindgenCommand(
         .ok => |s| s,
         .err => |msg| {
             defer allocator.free(msg);
-            const full = try std.fmt.allocPrint(allocator, "tsfgc bindgen: parse error in '{s}': {s}\n", .{ opts.input_path, msg });
+            const full = try allocator.print("tsfgc bindgen: parse error in '{s}': {s}\n", .{ opts.input_path, msg });
             defer allocator.free(full);
             try ju.writeStderr(io, full);
             return 2;
@@ -718,7 +718,7 @@ pub fn runBindgenCommand(
             .exports_prefix = opts.exports_prefix,
         })
     else {
-        const msg = try std.fmt.allocPrint(allocator, "tsfgc bindgen: unsupported --lang '{s}' (expected 'c' or 'cpp')\n", .{opts.lang});
+        const msg = try allocator.print("tsfgc bindgen: unsupported --lang '{s}' (expected 'c' or 'cpp')\n", .{opts.lang});
         defer allocator.free(msg);
         try ju.writeStderr(io, msg);
         return 2;
@@ -727,7 +727,7 @@ pub fn runBindgenCommand(
 
     try ju.writeFileBytes(io, abs_out, generated);
 
-    var summary: std.ArrayListUnmanaged(u8) = .empty;
+    var summary: std.ArrayList(u8) = .empty;
     defer summary.deinit(allocator);
     try summary.appendSlice(allocator, "{\"status\":\"ok\",\"lang\":");
     try ju.appendJsonString(&summary, allocator, opts.lang);
@@ -762,7 +762,7 @@ fn isIdentContinue(c: u8) bool {
 
 pub fn tokenizeAlloc(allocator: std.mem.Allocator, src_raw: []const u8) ![]Token {
     const src = if (src_raw.len >= 3 and src_raw[0] == 0xEF and src_raw[1] == 0xBB and src_raw[2] == 0xBF) src_raw[3..] else src_raw;
-    var tokens: std.ArrayListUnmanaged(Token) = .empty;
+    var tokens: std.ArrayList(Token) = .empty;
     errdefer tokens.deinit(allocator);
     var i: usize = 0;
     var line: u32 = 1;
@@ -898,7 +898,7 @@ pub fn stripQuotes(raw: []const u8) []const u8 {
 
 pub fn sanitizeMemberNameAlloc(a: std.mem.Allocator, raw: []const u8) ![]const u8 {
     if (raw.len == 0) return a.dupe(u8, "variant");
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    var buf: std.ArrayList(u8) = .empty;
     for (raw, 0..) |ch, i| {
         const ok = (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9') or ch == '_';
         try buf.append(a, if (ok) (if (i == 0 and ch >= 'A' and ch <= 'Z') std.ascii.toLower(ch) else ch) else '_');
@@ -909,7 +909,7 @@ pub fn sanitizeMemberNameAlloc(a: std.mem.Allocator, raw: []const u8) ![]const u
 
 pub fn capitalizeAlloc(a: std.mem.Allocator, raw: []const u8) ![]const u8 {
     if (raw.len == 0) return a.dupe(u8, "Variant");
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    var buf: std.ArrayList(u8) = .empty;
     var cap = true;
     for (raw) |ch| {
         if (std.ascii.isAlphanumeric(ch)) {

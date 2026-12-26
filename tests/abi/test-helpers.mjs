@@ -166,7 +166,7 @@ export async function ensureR04ValidatorExe() {
   const tmpExe = path.join(BUILD_DIR, `tsfg-r04-validator.${process.pid}.${Date.now()}${ext}`);
   const zigArgs = [
     'build-exe', 'validator-cli.zig',
-    '-target', target, '-mcpu', 'x86_64_v2', '-O', 'ReleaseSafe', '-fno-lto',
+    '-target', target, '-mcpu', 'x86_64_v2', '-O', 'safe', '-fno-lto',
     ...(isWin ? [] : ['-lc']),
     `-femit-bin=${tmpExe}`,
   ];

@@ -15,7 +15,7 @@ const tpl = @import("templates-and-workloads.zig");
 
 fn sanitizeProjectNameAlloc(allocator: std.mem.Allocator, dir_path: []const u8) ![]u8 {
     const base = std.fs.path.basename(dir_path);
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     var prev_us = false;
     for (base) |c| {
@@ -34,7 +34,7 @@ fn sanitizeProjectNameAlloc(allocator: std.mem.Allocator, dir_path: []const u8) 
     if (out.items.len == 0) {
         try out.appendSlice(allocator, "tsfg_app");
     } else if (!(out.items[0] >= 'a' and out.items[0] <= 'z')) {
-        const prefixed = try std.fmt.allocPrint(allocator, "app_{s}", .{out.items});
+        const prefixed = try allocator.print("app_{s}", .{out.items});
         out.deinit(allocator);
         return prefixed;
     }
@@ -42,7 +42,7 @@ fn sanitizeProjectNameAlloc(allocator: std.mem.Allocator, dir_path: []const u8) 
 }
 
 fn emitReject(io: std.Io, allocator: std.mem.Allocator, code: []const u8, msg: []const u8) !u8 {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     try out.appendSlice(allocator, "{\"status\":\"reject\",\"code\":");
     try ju.appendJsonString(&out, allocator, code);
@@ -65,7 +65,7 @@ pub fn runInitCommand(
         std.mem.eql(u8, opts.template, "ecs-game") or
         std.mem.eql(u8, opts.template, "c-host");
     if (!valid_tpl) {
-        const msg = try std.fmt.allocPrint(allocator, "r12-init-invalid-template: unsupported template '{s}' (expected minimal|ecs-game|c-host)", .{opts.template});
+        const msg = try allocator.print("r12-init-invalid-template: unsupported template '{s}' (expected minimal|ecs-game|c-host)", .{opts.template});
         defer allocator.free(msg);
         return emitReject(io, allocator, "r12-init-invalid-template", msg);
     }
@@ -75,7 +75,7 @@ pub fn runInitCommand(
 
     if (ju.fileExists(io, abs_dir)) {
         if (!ju.dirExists(io, abs_dir)) {
-            const msg = try std.fmt.allocPrint(allocator, "r12-init-target-not-dir: target path '{s}' exists and is not a directory", .{opts.target_dir});
+            const msg = try allocator.print("r12-init-target-not-dir: target path '{s}' exists and is not a directory", .{opts.target_dir});
             defer allocator.free(msg);
             return emitReject(io, allocator, "r12-init-target-not-dir", msg);
         }
@@ -84,7 +84,7 @@ pub fn runInitCommand(
         var it = d.iterate();
         const has_any = (try it.next(io)) != null;
         if (has_any and !opts.force) {
-            const msg = try std.fmt.allocPrint(allocator, "r12-init-dir-not-empty: target directory '{s}' is not empty (pass --force to overwrite)", .{opts.target_dir});
+            const msg = try allocator.print("r12-init-dir-not-empty: target directory '{s}' is not empty (pass --force to overwrite)", .{opts.target_dir});
             defer allocator.free(msg);
             return emitReject(io, allocator, "r12-init-dir-not-empty", msg);
         }
@@ -98,11 +98,11 @@ pub fn runInitCommand(
     defer allocator.free(prelude_posix);
 
     try std.Io.Dir.cwd().createDirPath(io, abs_dir);
-    var written: std.ArrayListUnmanaged([]const u8) = .empty;
+    var written: std.ArrayList([]const u8) = .empty;
     defer written.deinit(allocator);
 
     const writeRel = struct {
-        fn w(a: std.mem.Allocator, io_: std.Io, base: []const u8, rel: []const u8, data: []const u8, list: *std.ArrayListUnmanaged([]const u8)) !void {
+        fn w(a: std.mem.Allocator, io_: std.Io, base: []const u8, rel: []const u8, data: []const u8, list: *std.ArrayList([]const u8)) !void {
             const full = try std.fs.path.join(a, &.{ base, rel });
             defer a.free(full);
             try ju.writeFileBytes(io_, full, data);
@@ -110,24 +110,21 @@ pub fn runInitCommand(
         }
     }.w;
 
-    const tsconfig = try std.fmt.allocPrint(
-        allocator,
+    const tsconfig = try allocator.print(
         "{{\n  \"compilerOptions\": {{\n    \"target\": \"ES2022\",\n    \"module\": \"ESNext\",\n    \"moduleResolution\": \"Bundler\",\n    \"strict\": true,\n    \"noEmit\": true,\n    \"skipLibCheck\": true\n  }},\n  \"files\": [\"{s}\"],\n  \"include\": [\"src/**/*.ts\"]\n}}\n",
         .{prelude_posix},
     );
     defer allocator.free(tsconfig);
     try writeRel(allocator, io, abs_dir, "tsconfig.json", tsconfig, &written);
 
-    const launch_json = try std.fmt.allocPrint(
-        allocator,
+    const launch_json = try allocator.print(
         "{{\n  \"version\": \"0.2.0\",\n  \"configurations\": [\n    {{\n      \"name\": \"tsfg: Debug {s} (VM)\",\n      \"type\": \"tsfg\",\n      \"request\": \"launch\",\n      \"program\": \"${{workspaceFolder}}/src/main.ts\",\n      \"entry\": \"main\",\n      \"args\": [],\n      \"stopOnEntry\": true\n    }}\n  ]\n}}\n",
         .{proj_name},
     );
     defer allocator.free(launch_json);
     try writeRel(allocator, io, abs_dir, ".vscode/launch.json", launch_json, &written);
 
-    const tasks_json = try std.fmt.allocPrint(
-        allocator,
+    const tasks_json = try allocator.print(
         "{{\n  \"version\": \"2.0.0\",\n  \"tasks\": [\n    {{\"label\": \"tsfg: build\", \"type\": \"shell\", \"command\": \"tsfgc\", \"args\": [\"build\", \".\", \"--timings\"], \"group\": {{\"kind\": \"build\", \"isDefault\": true}}}},\n    {{\"label\": \"tsfg: run\", \"type\": \"shell\", \"command\": \"tsfgc\", \"args\": [\"run\", \"src/main.ts\", \"--entry\", \"main\"]}},\n    {{\"label\": \"tsfg: aot\", \"type\": \"shell\", \"command\": \"tsfgc\", \"args\": [\"aot\", \"src/main.ts\", \"--entry\", \"main\", \"--mode\", \"exe\", \"--profile\", \"release\", \"--run\"]}},\n    {{\"label\": \"tsfg: trace\", \"type\": \"shell\", \"command\": \"tsfgc\", \"args\": [\"trace\", \"src/main.ts\", \"--tier\", \"vm\", \"--out\", \"dist/{s}.trace.json\"]}}\n  ]\n}}\n",
         .{proj_name},
     );
@@ -135,8 +132,7 @@ pub fn runInitCommand(
     try writeRel(allocator, io, abs_dir, ".vscode/tasks.json", tasks_json, &written);
 
     if (std.mem.eql(u8, opts.template, "minimal")) {
-        const proj = try std.fmt.allocPrint(
-            allocator,
+        const proj = try allocator.print(
             "{{\n  \"name\": \"{s}\",\n  \"version\": \"0.1.0\",\n  \"entries\": [\"src/main.ts\"],\n  \"entryFile\": \"src/main.ts\",\n  \"entryFunction\": \"main\",\n  \"reflection\": \"full\",\n  \"effectPolicies\": [{{\"entry\": \"compute\", \"forbid\": [\"heap_alloc\", \"gc_touch\", \"host_io\"]}}]\n}}\n",
             .{proj_name},
         );
@@ -144,8 +140,7 @@ pub fn runInitCommand(
         try writeRel(allocator, io, abs_dir, "tsfg.project.json", proj, &written);
         try writeRel(allocator, io, abs_dir, "src/main.ts", tpl.MINIMAL_MAIN_TS, &written);
     } else if (std.mem.eql(u8, opts.template, "ecs-game")) {
-        const proj = try std.fmt.allocPrint(
-            allocator,
+        const proj = try allocator.print(
             "{{\n  \"name\": \"{s}\",\n  \"version\": \"0.1.0\",\n  \"entries\": [\"src/components.ts\", \"src/main.ts\"],\n  \"entryFile\": \"src/main.ts\",\n  \"entryFunction\": \"main\",\n  \"reflection\": \"full\",\n  \"effectPolicies\": [{{\"entry\": \"integrateSoa\", \"forbid\": [\"heap_alloc\", \"gc_touch\", \"host_io\"]}}]\n}}\n",
             .{proj_name},
         );
@@ -155,8 +150,7 @@ pub fn runInitCommand(
         try writeRel(allocator, io, abs_dir, "src/main.ts", tpl.ECS_MAIN_TS, &written);
         try writeRel(allocator, io, abs_dir, "tweaks/live.tweak.json", "{\n  \"components\": {\n    \"Velocity\": {\n      \"vx\": 2.0,\n      \"vy\": -0.5\n    }\n  }\n}\n", &written);
     } else {
-        const proj = try std.fmt.allocPrint(
-            allocator,
+        const proj = try allocator.print(
             "{{\n  \"name\": \"{s}\",\n  \"version\": \"0.1.0\",\n  \"entries\": [\"src/main.ts\"],\n  \"entryFile\": \"src/main.ts\",\n  \"entryFunction\": \"main\",\n  \"reflection\": \"full\",\n  \"abiFunctions\": [{{\"name\": \"step_frame\", \"params\": [{{\"name\": \"dt_ms\", \"type\": \"i32\"}}, {{\"name\": \"flags\", \"type\": \"i32\"}}], \"returnType\": \"i32\"}}]\n}}\n",
             .{proj_name},
         );
@@ -172,7 +166,7 @@ pub fn runInitCommand(
         }
     }.lt);
 
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     try out.appendSlice(allocator, "{\"status\":\"ok\",\"template\":");
     try ju.appendJsonString(&out, allocator, opts.template);
@@ -220,8 +214,7 @@ fn runCompilerIncrementalBench(
     var used_in_process_core = false;
 
     for (0..(warmup + iters)) |round| {
-        const src = try std.fmt.allocPrint(
-            allocator,
+        const src = try allocator.print(
             "// SPDX-License-Identifier: MIT\nexport function main(x: i32): i32 {{\n  let acc: i32 = {d};\n  for (let i: i32 = 0; i < x; i++) {{ acc = acc + i; }}\n  return acc;\n}}\n",
             .{@as(u32, @intCast(round + 1))},
         );
@@ -287,7 +280,7 @@ fn runCompilerIncrementalBench(
         .total_ns = total_all / iters,
     };
 
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     try out.print(
         allocator,
@@ -340,11 +333,11 @@ fn runVmSingleCallWithInits(
     const runtime = try rt.core_rt.R06Runtime.create(allocator, 32 * 1024 * 1024, 65536);
     defer runtime.destroy();
 
-    var call_args: std.ArrayListUnmanaged(rt.vm.TypedVal) = .empty;
+    var call_args: std.ArrayList(rt.vm.TypedVal) = .empty;
     defer call_args.deinit(allocator);
     for (raw_args) |tok| try call_args.append(allocator, try inspector.parseVmArgToken(runtime, tok));
 
-    var str_buf: std.ArrayListUnmanaged(u8) = .empty;
+    var str_buf: std.ArrayList(u8) = .empty;
     defer str_buf.deinit(allocator);
 
     return rt.vm.eval_bytecode_with_inits(
@@ -378,7 +371,7 @@ fn runVmInProcessBench(
     const runtime = try rt.core_rt.R06Runtime.create(allocator, 32 * 1024 * 1024, 65536);
     defer runtime.destroy();
 
-    var call_args: std.ArrayListUnmanaged(rt.vm.TypedVal) = .empty;
+    var call_args: std.ArrayList(rt.vm.TypedVal) = .empty;
     defer call_args.deinit(allocator);
     for (raw_args) |tok| try call_args.append(allocator, try inspector.parseVmArgToken(runtime, tok));
 
@@ -432,13 +425,13 @@ fn runAotExeBench(
     iters: usize,
     warmup: usize,
 ) !AotTimedBench {
-    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(allocator);
-    const fuel_s = try std.fmt.allocPrint(allocator, "{d}", .{fuel});
+    const fuel_s = try allocator.print("{d}", .{fuel});
     defer allocator.free(fuel_s);
-    const iters_s = try std.fmt.allocPrint(allocator, "{d}", .{iters});
+    const iters_s = try allocator.print("{d}", .{iters});
     defer allocator.free(iters_s);
-    const warmup_s = try std.fmt.allocPrint(allocator, "{d}", .{warmup});
+    const warmup_s = try allocator.print("{d}", .{warmup});
     defer allocator.free(warmup_s);
     var args_joined: ?[]u8 = null;
     defer if (args_joined) |aj| allocator.free(aj);
@@ -502,7 +495,7 @@ pub fn runBenchCommand(
         return runCompilerIncrementalBench(allocator, io, sdk, opts);
     }
 
-    var selected: std.ArrayListUnmanaged(tpl.BenchWorkload) = .empty;
+    var selected: std.ArrayList(tpl.BenchWorkload) = .empty;
     defer selected.deinit(allocator);
     var custom_src: ?[]u8 = null;
     defer if (custom_src) |s| allocator.free(s);
@@ -545,7 +538,7 @@ pub fn runBenchCommand(
 
     const bench_tmp_root = try sdk.tempDirAlloc("tsfgc-bench");
     defer allocator.free(bench_tmp_root);
-    const run_dir_name = try std.fmt.allocPrint(allocator, "run-{d}", .{std.Io.Timestamp.now(io, .real).toMilliseconds()});
+    const run_dir_name = try allocator.print("run-{d}", .{std.Io.Timestamp.now(io, .real).toMilliseconds()});
     defer allocator.free(run_dir_name);
     const bench_work_dir = try std.fs.path.join(allocator, &.{ bench_tmp_root, run_dir_name });
     defer {
@@ -553,7 +546,7 @@ pub fn runBenchCommand(
         allocator.free(bench_work_dir);
     }
 
-    var report_buf: std.ArrayListUnmanaged(u8) = .empty;
+    var report_buf: std.ArrayList(u8) = .empty;
     defer report_buf.deinit(allocator);
     var all_eq = true;
     var any_aot = false;
@@ -562,15 +555,15 @@ pub fn runBenchCommand(
     var total_gc_allocs: u64 = 0;
     var speedup_sum: f64 = 0;
 
-    var workloads_json: std.ArrayListUnmanaged(u8) = .empty;
+    var workloads_json: std.ArrayList(u8) = .empty;
     defer workloads_json.deinit(allocator);
-    var table: std.ArrayListUnmanaged(u8) = .empty;
+    var table: std.ArrayList(u8) = .empty;
     defer table.deinit(allocator);
 
     for (selected.items, 0..) |w, wi| {
         const iters = opts.iters orelse w.default_iters;
         const warmup = opts.warmup orelse 1;
-        const vpath = try std.fmt.allocPrint(allocator, "/src/bench_{s}.ts", .{w.id});
+        const vpath = try allocator.print("/src/bench_{s}.ts", .{w.id});
         defer allocator.free(vpath);
         const w_dir = try std.fs.path.join(allocator, &.{ bench_work_dir, w.id });
         defer allocator.free(w_dir);
@@ -640,7 +633,7 @@ pub fn runBenchCommand(
         defer meta.deinit();
         const fn_idx = meta.entry_fn_idx orelse compile_run.resolveEntryFnIndex(&mod, w.entry) orelse return 2;
 
-        var init_fids: std.ArrayListUnmanaged([32]u8) = .empty;
+        var init_fids: std.ArrayList([32]u8) = .empty;
         defer init_fids.deinit(allocator);
         for (meta.init_fn_indices) |ii| {
             if (ii < mod.functions.len and ii != fn_idx) try init_fids.append(allocator, mod.functions[ii].function_id);
@@ -768,7 +761,7 @@ pub fn runBenchCommand(
     if (opts.json) {
         try ju.writeStdout(io, report_buf.items);
     } else {
-        var hdr: std.ArrayListUnmanaged(u8) = .empty;
+        var hdr: std.ArrayList(u8) = .empty;
         defer hdr.deinit(allocator);
         try hdr.print(
             allocator,
@@ -798,7 +791,7 @@ pub fn runTraceCommand(
     const abs_input = try ju.resolvePathAlloc(allocator, io, opts.ts_file);
     defer allocator.free(abs_input);
     if (!ju.fileExists(io, abs_input)) {
-        const em = try std.fmt.allocPrint(allocator, "r01-d-input: file not found '{s}'\n", .{opts.ts_file});
+        const em = try allocator.print("r01-d-input: file not found '{s}'\n", .{opts.ts_file});
         defer allocator.free(em);
         try ju.writeStderr(io, em);
         return 2;
@@ -867,7 +860,7 @@ pub fn runTraceCommand(
     const bc_us = bc_ns / 1000;
 
     var cur_us: u64 = 0;
-    var trace_doc: std.ArrayListUnmanaged(u8) = .empty;
+    var trace_doc: std.ArrayList(u8) = .empty;
     defer trace_doc.deinit(allocator);
     try trace_doc.print(
         allocator,
@@ -902,7 +895,7 @@ pub fn runTraceCommand(
         .bytecode_emit_ns = bc_ns,
         .total_ns = ju.elapsedNs(t_total, io),
     };
-    var summary: std.ArrayListUnmanaged(u8) = .empty;
+    var summary: std.ArrayList(u8) = .empty;
     defer summary.deinit(allocator);
     try summary.print(allocator, "{{\"status\":\"{s}\",\"tier\":\"{s}\",\"entry\":\"{s}\",\"outPath\":", .{
         if (exec.exit_code == 0) "ok" else "error",

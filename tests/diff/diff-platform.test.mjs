@@ -42,7 +42,7 @@ async function ensureBinaries() {
     if (existsSync(out)) continue;
     const res = spawnSync(ZIG_EXE, [
       'build-exe', src,
-      '-target', 'x86_64-windows-msvc', '-mcpu', 'x86_64_v2', '-O', 'ReleaseSafe', '-fno-lto',
+      '-target', 'x86_64-windows-msvc', '-mcpu', 'x86_64_v2', '-O', 'safe', '-fno-lto',
       `-femit-bin=${out}`,
     ], { cwd: path.resolve('runtime'), windowsHide: true, maxBuffer: 16 * 1024 * 1024 });
     assert.equal(res.status, 0, `zig build-exe ${src} failed:\n${res.stderr.toString('utf8')}`);

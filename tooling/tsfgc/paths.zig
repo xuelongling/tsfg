@@ -351,7 +351,7 @@ pub const SdkPaths = struct {
                 return self.allocator.dupe(u8, v);
             }
         }
-        const name = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ tool_base, EXE_EXT });
+        const name = try self.allocator.print("{s}{s}", .{ tool_base, EXE_EXT });
         defer self.allocator.free(name);
         if (rt.platform.getEnvBuf("TSFG_LOCKED_LLVM", &env_buf)) |llvm_bin| {
             const p = try std.fs.path.join(self.allocator, &.{ llvm_bin, name });
@@ -453,7 +453,7 @@ pub const SdkPaths = struct {
     }
 
     pub fn resolveWindowsSdkPathsAlloc(self: *const SdkPaths) !?WinSdkPaths {
-        var roots: std.ArrayListUnmanaged([]u8) = .empty;
+        var roots: std.ArrayList([]u8) = .empty;
         defer {
             for (roots.items) |r| self.allocator.free(r);
             roots.deinit(self.allocator);
@@ -502,7 +502,7 @@ pub const SdkPaths = struct {
 fn hostAotToolchainDirName() []const u8 {
     if (comptime IS_WINDOWS) return "tsfg-aot-toolchain-windows-x64";
     if (comptime rt.platform.IS_MACOS) return "tsfg-aot-toolchain-macos-arm64";
-    return if (comptime @import("builtin").cpu.arch == .aarch64)
+    return if (comptime @import("builtin").target.cpu.arch == .aarch64)
         "tsfg-aot-toolchain-linux-arm64"
     else
         "tsfg-aot-toolchain-linux-x64";
@@ -677,7 +677,7 @@ pub fn findLockedClosureDir(allocator: std.mem.Allocator, io: std.Io, repo_root:
     } else |_| {}
 
     // 2. Legacy JSON pointer `$TSFG_CACHE_DIR/active/<host-platform>.json`
-    const active_json_name = try std.fmt.allocPrint(allocator, "{s}.json", .{host_platform});
+    const active_json_name = try allocator.print("{s}.json", .{host_platform});
     defer allocator.free(active_json_name);
     const active_ptr = try std.fs.path.join(allocator, &.{ cache_dir, "active", active_json_name });
     defer allocator.free(active_ptr);

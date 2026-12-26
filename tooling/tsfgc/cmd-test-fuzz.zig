@@ -92,16 +92,16 @@ pub const FuzzVal = union(FuzzParamKind) {
 
     pub fn formatCliArgAlloc(self: FuzzVal, allocator: std.mem.Allocator) ![]u8 {
         return switch (self) {
-            .i8 => |v| std.fmt.allocPrint(allocator, "i8:{d}", .{v}),
-            .i16 => |v| std.fmt.allocPrint(allocator, "i16:{d}", .{v}),
-            .i32 => |v| std.fmt.allocPrint(allocator, "{d}", .{v}),
-            .i64 => |v| std.fmt.allocPrint(allocator, "i64:{d}", .{v}),
-            .u8 => |v| std.fmt.allocPrint(allocator, "u8:{d}", .{v}),
-            .u16 => |v| std.fmt.allocPrint(allocator, "u16:{d}", .{v}),
-            .u32 => |v| std.fmt.allocPrint(allocator, "u32:{d}", .{v}),
-            .u64 => |v| std.fmt.allocPrint(allocator, "u64:{d}", .{v}),
-            .f32 => |v| std.fmt.allocPrint(allocator, "f32:{d}", .{v}),
-            .f64 => |v| std.fmt.allocPrint(allocator, "f64:{d}", .{v}),
+            .i8 => |v| allocator.print("i8:{d}", .{v}),
+            .i16 => |v| allocator.print("i16:{d}", .{v}),
+            .i32 => |v| allocator.print("{d}", .{v}),
+            .i64 => |v| allocator.print("i64:{d}", .{v}),
+            .u8 => |v| allocator.print("u8:{d}", .{v}),
+            .u16 => |v| allocator.print("u16:{d}", .{v}),
+            .u32 => |v| allocator.print("u32:{d}", .{v}),
+            .u64 => |v| allocator.print("u64:{d}", .{v}),
+            .f32 => |v| allocator.print("f32:{d}", .{v}),
+            .f64 => |v| allocator.print("f64:{d}", .{v}),
             .bool => |v| allocator.dupe(u8, if (v) "true" else "false"),
         };
     }
@@ -403,7 +403,7 @@ pub fn shrinkCounterexample(
 }
 
 pub fn formatArgsListAlloc(allocator: std.mem.Allocator, vals: []const FuzzVal) ![]u8 {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     for (vals, 0..) |v, i| {
         if (i > 0) try out.append(allocator, ',');

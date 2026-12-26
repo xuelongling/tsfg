@@ -66,7 +66,7 @@ async function ensureGpuCliBuilt() {
   await mkdir(CLI_DIR, { recursive: true });
   const build = spawnSync(
     ZIG,
-    ['build-exe', '-O', 'ReleaseSafe', path.join(REPO_ROOT, 'runtime', 'gpu-cli.zig'), `-femit-bin=${CLI_EXE}`],
+    ['build-exe', '-O', 'safe', path.join(REPO_ROOT, 'runtime', 'gpu-cli.zig'), `-femit-bin=${CLI_EXE}`],
     {
       cwd: REPO_ROOT,
       encoding: 'utf8',

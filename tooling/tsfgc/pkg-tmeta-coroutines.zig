@@ -141,7 +141,7 @@ pub fn extractCoroutinesAlloc(a: std.mem.Allocator, root: std.json.ObjectMap) ![
     if (cv == .null) return try a.alloc(CoroReflectionDesc, 0);
     if (cv != .array) return error.InvalidTmetaCoroutine;
 
-    var list: std.ArrayListUnmanaged(CoroReflectionDesc) = .empty;
+    var list: std.ArrayList(CoroReflectionDesc) = .empty;
     for (cv.array.items) |item| {
         if (item != .object) return error.InvalidTmetaCoroutine;
         const co = item.object;
@@ -151,7 +151,7 @@ pub fn extractCoroutinesAlloc(a: std.mem.Allocator, root: std.json.ObjectMap) ![
         const state_count_u64 = jsonOptU64(co, "stateCount") orelse return error.InvalidTmetaCoroutine;
         if (state_count_u64 > MAX_SUSPEND_STATE) return error.InvalidTmetaCoroutine;
 
-        var sps: std.ArrayListUnmanaged(CoroSuspendPoint) = .empty;
+        var sps: std.ArrayList(CoroSuspendPoint) = .empty;
         if (co.get("suspendPoints")) |spv| {
             if (spv != .array) return error.InvalidTmetaCoroutine;
             for (spv.array.items) |sp_item| {
@@ -161,7 +161,7 @@ pub fn extractCoroutinesAlloc(a: std.mem.Allocator, root: std.json.ObjectMap) ![
                 if (sid_u64 < 1 or sid_u64 > MAX_SUSPEND_STATE) return error.InvalidTmetaCoroutine;
                 const anchor_key = jsonOptStr(spo, "anchorKey") orelse return error.InvalidTmetaCoroutine;
 
-                var slots: std.ArrayListUnmanaged(CoroLiveSlot) = .empty;
+                var slots: std.ArrayList(CoroLiveSlot) = .empty;
                 if (spo.get("liveSlots")) |lsv| {
                     if (lsv != .array) return error.InvalidTmetaCoroutine;
                     for (lsv.array.items) |ls_item| {
@@ -220,46 +220,41 @@ pub fn validateCoroutinesAlloc(a: std.mem.Allocator, coros: []const CoroReflecti
             return try a.dupe(u8, "r04-tmeta-coro-empty-step-fn: empty stepFnId");
         }
         if (c.coro_layout_hash.len == 0) {
-            return try std.fmt.allocPrint(a, "r04-tmeta-coro-empty-hash: '{s}' missing coroLayoutHash", .{c.step_fn_id});
+            return try a.print("r04-tmeta-coro-empty-hash: '{s}' missing coroLayoutHash", .{c.step_fn_id});
         }
         for (coros[0..ci]) |prev| {
             if (std.mem.eql(u8, prev.step_fn_id, c.step_fn_id)) {
-                return try std.fmt.allocPrint(a, "r04-tmeta-coro-dup-fn: duplicate stepFnId '{s}'", .{c.step_fn_id});
+                return try a.print("r04-tmeta-coro-dup-fn: duplicate stepFnId '{s}'", .{c.step_fn_id});
             }
         }
         if (c.state_count < c.suspend_points.len) {
-            return try std.fmt.allocPrint(
-                a,
+            return try a.print(
                 "r04-tmeta-coro-state-count: '{s}' stateCount {d} < suspendPoints {d}",
                 .{ c.step_fn_id, c.state_count, c.suspend_points.len },
             );
         }
         for (c.suspend_points, 0..) |sp, si| {
             if (sp.state_id < 1 or sp.state_id > MAX_SUSPEND_STATE) {
-                return try std.fmt.allocPrint(
-                    a,
+                return try a.print(
                     "r04-tmeta-coro-state-range: '{s}' stateId {d} outside 1..65531",
                     .{ c.step_fn_id, sp.state_id },
                 );
             }
             if (sp.anchor_key.len == 0) {
-                return try std.fmt.allocPrint(
-                    a,
+                return try a.print(
                     "r04-tmeta-coro-empty-anchor: '{s}' stateId {d} empty anchorKey",
                     .{ c.step_fn_id, sp.state_id },
                 );
             }
             for (c.suspend_points[0..si]) |prev| {
                 if (prev.state_id == sp.state_id) {
-                    return try std.fmt.allocPrint(
-                        a,
+                    return try a.print(
                         "r04-tmeta-coro-dup-state: '{s}' duplicate stateId {d}",
                         .{ c.step_fn_id, sp.state_id },
                     );
                 }
                 if (std.mem.eql(u8, prev.anchor_key, sp.anchor_key)) {
-                    return try std.fmt.allocPrint(
-                        a,
+                    return try a.print(
                         "r04-tmeta-coro-dup-anchor: '{s}' duplicate anchorKey '{s}'",
                         .{ c.step_fn_id, sp.anchor_key },
                     );
@@ -267,30 +262,26 @@ pub fn validateCoroutinesAlloc(a: std.mem.Allocator, coros: []const CoroReflecti
             }
             for (sp.live_slots, 0..) |slot, li| {
                 if (slot.name.len == 0 or slot.type_name.len == 0) {
-                    return try std.fmt.allocPrint(
-                        a,
+                    return try a.print(
                         "r04-tmeta-coro-bad-slot: '{s}' stateId {d} slot[{d}] empty name/type",
                         .{ c.step_fn_id, sp.state_id, li },
                     );
                 }
                 const slot_end = std.math.add(u64, slot.slot_offset, coroSlotTypeByteSize(slot.type_name)) catch {
-                    return try std.fmt.allocPrint(
-                        a,
+                    return try a.print(
                         "r04-tmeta-coro-slot-bounds: '{s}' stateId {d} slot '{s}' offset {d} exceeds {d}",
                         .{ c.step_fn_id, sp.state_id, slot.name, slot.slot_offset, MAX_CORO_FRAME_BYTES },
                     );
                 };
                 if (slot_end > MAX_CORO_FRAME_BYTES) {
-                    return try std.fmt.allocPrint(
-                        a,
+                    return try a.print(
                         "r04-tmeta-coro-slot-bounds: '{s}' stateId {d} slot '{s}' end {d} exceeds {d}",
                         .{ c.step_fn_id, sp.state_id, slot.name, slot_end, MAX_CORO_FRAME_BYTES },
                     );
                 }
                 for (sp.live_slots[0..li]) |prev| {
                     if (std.mem.eql(u8, prev.name, slot.name)) {
-                        return try std.fmt.allocPrint(
-                            a,
+                        return try a.print(
                             "r04-tmeta-coro-dup-slot: '{s}' stateId {d} duplicate liveSlot '{s}'",
                             .{ c.step_fn_id, sp.state_id, slot.name },
                         );
@@ -308,7 +299,7 @@ pub fn validateCoroutinesAlloc(a: std.mem.Allocator, coros: []const CoroReflecti
 ///   suspendPoint: anchorKey, liveSlots, stateId
 ///   liveSlot: name, slotOffset, type
 pub fn appendCanonicalCoroutinesJson(
-    out: *std.ArrayListUnmanaged(u8),
+    out: *std.ArrayList(u8),
     a: std.mem.Allocator,
     coros: []const CoroReflectionDesc,
 ) !void {
@@ -368,7 +359,7 @@ pub fn diffCoroutinesAlloc(
     errdefer arena.deinit();
     const a = arena.allocator();
 
-    var entries: std.ArrayListUnmanaged(CoroReloadDiff) = .empty;
+    var entries: std.ArrayList(CoroReloadDiff) = .empty;
     var all_compatible = true;
 
     for (old_coros) |old_c| {
@@ -429,14 +420,14 @@ pub fn diffCoroutinesAlloc(
             continue;
         }
 
-        var remaps_list: std.ArrayListUnmanaged(CoroStateRemap) = .empty;
+        var remaps_list: std.ArrayList(CoroStateRemap) = .empty;
         var compatible = true;
         var reason: ?[]const u8 = null;
 
         for (old_c.suspend_points) |osp| {
             const nsp = findSuspendPointByAnchor(new_c.suspend_points, osp.anchor_key) orelse {
                 compatible = false;
-                reason = try std.fmt.allocPrint(a, "missing suspend anchor '{s}'", .{osp.anchor_key});
+                reason = try a.print("missing suspend anchor '{s}'", .{osp.anchor_key});
                 break;
             };
             for (osp.live_slots) |ols| {
@@ -445,8 +436,7 @@ pub fn diffCoroutinesAlloc(
                     !is_widening_fn(ols.type_name, nls.type_name))
                 {
                     compatible = false;
-                    reason = try std.fmt.allocPrint(
-                        a,
+                    reason = try a.print(
                         "incompatible live slot '{s}' at anchor '{s}': '{s}' -> '{s}'",
                         .{ ols.name, osp.anchor_key, ols.type_name, nls.type_name },
                     );
@@ -510,7 +500,7 @@ test "pkg-tmeta-coroutines extracts, validates, serializes JCS, and classifies T
     try std.testing.expectEqual(@as(?[]const u8, null), try validateCoroutinesAlloc(a, c3));
 
     // Verify canonical JCS output order (stateId sorted 1, 2; liveSlots sorted by slotOffset 8, 12)
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    var buf: std.ArrayList(u8) = .empty;
     try appendCanonicalCoroutinesJson(&buf, a, c1);
     const expected =
         \\[{"coroLayoutHash":"sha256:111","isValueCoroutine":true,"stateCount":2,"stepFnId":"sha256:aaa","suspendPoints":[{"anchorKey":"block0:waitTicksOrSignal:1","liveSlots":[{"name":"atk","slotOffset":8,"type":"Handle<Entity>"}],"stateId":1},{"anchorKey":"block0:waitTicks:2","liveSlots":[{"name":"atk","slotOffset":8,"type":"Handle<Entity>"},{"name":"combo","slotOffset":12,"type":"i16"}],"stateId":2}]}]

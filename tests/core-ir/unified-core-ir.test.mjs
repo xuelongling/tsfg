@@ -1224,7 +1224,7 @@ test('M3 MLIR --emit=spirv Live Vulkan 1.3 Lavapipe GPU Execution of Real TypeSc
   if (!existsSync(gpuCliExe)) {
     const build = spawnSync(
       resolveZigExe(),
-      ['build-exe', '-O', 'ReleaseSafe', r11CliSrc, `-femit-bin=${gpuCliExe}`],
+      ['build-exe', '-O', 'safe', r11CliSrc, `-femit-bin=${gpuCliExe}`],
       {
         cwd: REPO_ROOT,
         encoding: 'utf8',

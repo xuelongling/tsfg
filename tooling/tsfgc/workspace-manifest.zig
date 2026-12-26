@@ -198,9 +198,9 @@ pub fn scanDepsMetadataFromManifest(
     allocator: std.mem.Allocator,
     abs_proj: []const u8,
     mf: std.json.ObjectMap,
-    dep_names: *std.ArrayListUnmanaged([]u8),
-    dep_paths: *std.ArrayListUnmanaged([]u8),
-    explicit_deps: *std.ArrayListUnmanaged([]u8),
+    dep_names: *std.ArrayList([]u8),
+    dep_paths: *std.ArrayList([]u8),
+    explicit_deps: *std.ArrayList([]u8),
 ) !void {
     if (mf.get("dependsOn")) |dov| {
         if (dov == .array) {
@@ -259,7 +259,7 @@ pub fn scanDepsMetadataFromManifest(
 }
 
 pub fn sanitizeArtifactStemAlloc(allocator: std.mem.Allocator, proj_name: []const u8) ![]u8 {
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
     for (proj_name) |ch| {
         if (ch == '/' or ch == '\\') {
@@ -290,19 +290,19 @@ pub fn buildAotOutputPathWithEpochAlloc(
     const eff_mode = aot_mod.effectiveAotMode(norm, aot_mode);
     const is_so = std.mem.eql(u8, eff_mode, "so") or std.mem.eql(u8, eff_mode, "hot-so");
     if (aot_mod.isElfTarget(norm) and is_so) {
-        return std.fmt.allocPrint(allocator, "{s}/lib{s}.so", .{ out_dir, stem });
+        return allocator.print("{s}/lib{s}.so", .{ out_dir, stem });
     }
     const is_dylib = std.mem.eql(u8, eff_mode, "dylib") or std.mem.eql(u8, eff_mode, "hot-dylib");
     if (aot_mod.isMacosArm64Target(norm) and is_dylib) {
         if (watch_epoch > 0) {
-            return std.fmt.allocPrint(allocator, "{s}/lib{s}.{d}.dylib", .{ out_dir, stem, watch_epoch });
+            return allocator.print("{s}/lib{s}.{d}.dylib", .{ out_dir, stem, watch_epoch });
         }
-        return std.fmt.allocPrint(allocator, "{s}/lib{s}.dylib", .{ out_dir, stem });
+        return allocator.print("{s}/lib{s}.dylib", .{ out_dir, stem });
     }
     if (ext.len == 0) {
-        return std.fmt.allocPrint(allocator, "{s}/{s}", .{ out_dir, stem });
+        return allocator.print("{s}/{s}", .{ out_dir, stem });
     }
-    return std.fmt.allocPrint(allocator, "{s}/{s}.{s}", .{ out_dir, stem, ext });
+    return allocator.print("{s}/{s}.{s}", .{ out_dir, stem, ext });
 }
 
 pub fn buildAotOutputPathAlloc(
@@ -322,7 +322,7 @@ pub fn cacheArtifactExt(target: []const u8, aot_mode: []const u8) []const u8 {
 
 pub fn appendUniquePath(
     allocator: std.mem.Allocator,
-    list: *std.ArrayListUnmanaged([]u8),
+    list: *std.ArrayList([]u8),
     seen: *std.StringHashMapUnmanaged(void),
     p: []const u8,
 ) !void {
@@ -333,7 +333,7 @@ pub fn appendUniquePath(
     try list.append(allocator, dup);
 }
 
-pub fn appendNullableJsonStr(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, val: ?[]const u8) !void {
+pub fn appendNullableJsonStr(out: *std.ArrayList(u8), allocator: std.mem.Allocator, val: ?[]const u8) !void {
     if (val) |v| {
         try ju.appendJsonString(out, allocator, v);
     } else {
@@ -342,7 +342,7 @@ pub fn appendNullableJsonStr(out: *std.ArrayListUnmanaged(u8), allocator: std.me
 }
 
 pub fn appendSingleProjectSummaryJson(
-    out: *std.ArrayListUnmanaged(u8),
+    out: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
     res: *const TargetBuildOutcome,
     include_timings: bool,
@@ -412,7 +412,7 @@ pub fn loadWorkspaceTargetsAlloc(
     const arr_val = root_mf.get("workspace") orelse root_mf.get("projects") orelse root_mf.get("targets") orelse return null;
     if (arr_val != .array) return null;
 
-    var targets: std.ArrayListUnmanaged(WorkspaceTarget) = .empty;
+    var targets: std.ArrayList(WorkspaceTarget) = .empty;
     errdefer {
         for (targets.items) |*t| t.deinit(allocator);
         targets.deinit(allocator);
@@ -450,7 +450,7 @@ pub fn loadWorkspaceTargetsAlloc(
             errdefer allocator.free(sub_dir);
 
             if (!ju.fileExists(io, sub_mf_path)) {
-                const em = try std.fmt.allocPrint(allocator, "r12-workspace-member-missing: '{s}' not found\n", .{sub_mf_path});
+                const em = try allocator.print("r12-workspace-member-missing: '{s}' not found\n", .{sub_mf_path});
                 defer allocator.free(em);
                 try ju.writeStderr(io, em);
                 return error.WorkspaceMemberMissing;
@@ -495,9 +495,9 @@ pub fn loadWorkspaceTargetsAlloc(
             } else try std.fs.path.join(allocator, &.{ sub_dir, ".tsfg-cache" });
             errdefer allocator.free(cache_dir);
 
-            var dep_names: std.ArrayListUnmanaged([]u8) = .empty;
-            var dep_paths: std.ArrayListUnmanaged([]u8) = .empty;
-            var exp_deps: std.ArrayListUnmanaged([]u8) = .empty;
+            var dep_names: std.ArrayList([]u8) = .empty;
+            var dep_paths: std.ArrayList([]u8) = .empty;
+            var exp_deps: std.ArrayList([]u8) = .empty;
             errdefer {
                 for (dep_names.items) |s| allocator.free(s);
                 dep_names.deinit(allocator);
@@ -522,7 +522,7 @@ pub fn loadWorkspaceTargetsAlloc(
                 .manifest_path = sub_mf_path,
                 .out_dir = out_dir,
                 .cache_dir = cache_dir,
-                .out_tpkg_path = try std.fmt.allocPrint(allocator, "{s}/{s}.tpkg", .{ out_dir, stem_s }),
+                .out_tpkg_path = try allocator.print("{s}/{s}.tpkg", .{ out_dir, stem_s }),
                 .inline_manifest_json = null,
                 .explicit_depends_on = try exp_deps.toOwnedSlice(allocator),
                 .dep_pkg_names = try dep_names.toOwnedSlice(allocator),
@@ -558,7 +558,7 @@ pub fn loadWorkspaceTargetsAlloc(
                 errdefer allocator.free(sub_dir);
 
                 if (!ju.fileExists(io, sub_mf_path)) {
-                    const em = try std.fmt.allocPrint(allocator, "r12-workspace-member-missing: '{s}' not found\n", .{sub_mf_path});
+                    const em = try allocator.print("r12-workspace-member-missing: '{s}' not found\n", .{sub_mf_path});
                     defer allocator.free(em);
                     try ju.writeStderr(io, em);
                     return error.WorkspaceMemberMissing;
@@ -613,9 +613,9 @@ pub fn loadWorkspaceTargetsAlloc(
                 } else try std.fs.path.join(allocator, &.{ sub_dir, ".tsfg-cache" });
                 errdefer allocator.free(cache_dir);
 
-                var dep_names: std.ArrayListUnmanaged([]u8) = .empty;
-                var dep_paths: std.ArrayListUnmanaged([]u8) = .empty;
-                var exp_deps: std.ArrayListUnmanaged([]u8) = .empty;
+                var dep_names: std.ArrayList([]u8) = .empty;
+                var dep_paths: std.ArrayList([]u8) = .empty;
+                var exp_deps: std.ArrayList([]u8) = .empty;
                 errdefer {
                     for (dep_names.items) |s| allocator.free(s);
                     dep_names.deinit(allocator);
@@ -644,7 +644,7 @@ pub fn loadWorkspaceTargetsAlloc(
                     .manifest_path = sub_mf_path,
                     .out_dir = out_dir,
                     .cache_dir = cache_dir,
-                    .out_tpkg_path = try std.fmt.allocPrint(allocator, "{s}/{s}.tpkg", .{ out_dir, stem_s }),
+                    .out_tpkg_path = try allocator.print("{s}/{s}.tpkg", .{ out_dir, stem_s }),
                     .inline_manifest_json = null,
                     .explicit_depends_on = try exp_deps.toOwnedSlice(allocator),
                     .dep_pkg_names = try dep_names.toOwnedSlice(allocator),
@@ -686,9 +686,9 @@ pub fn loadWorkspaceTargetsAlloc(
                 } else try std.fs.path.join(allocator, &.{ abs_root, ".tsfg-cache", stem_s });
                 errdefer allocator.free(cache_dir);
 
-                var dep_names: std.ArrayListUnmanaged([]u8) = .empty;
-                var dep_paths: std.ArrayListUnmanaged([]u8) = .empty;
-                var exp_deps: std.ArrayListUnmanaged([]u8) = .empty;
+                var dep_names: std.ArrayList([]u8) = .empty;
+                var dep_paths: std.ArrayList([]u8) = .empty;
+                var exp_deps: std.ArrayList([]u8) = .empty;
                 errdefer {
                     for (dep_names.items) |s| allocator.free(s);
                     dep_names.deinit(allocator);
@@ -699,7 +699,7 @@ pub fn loadWorkspaceTargetsAlloc(
                 }
                 try scanDepsMetadataFromManifest(allocator, abs_root, obj, &dep_names, &dep_paths, &exp_deps);
 
-                var canon_buf: std.ArrayListUnmanaged(u8) = .empty;
+                var canon_buf: std.ArrayList(u8) = .empty;
                 errdefer canon_buf.deinit(allocator);
                 try ju.appendCanonicalJsonValue(&canon_buf, allocator, entry);
                 const inline_json = try canon_buf.toOwnedSlice(allocator);
@@ -719,7 +719,7 @@ pub fn loadWorkspaceTargetsAlloc(
                     .manifest_path = try allocator.dupe(u8, root_manifest_path),
                     .out_dir = out_dir,
                     .cache_dir = cache_dir,
-                    .out_tpkg_path = try std.fmt.allocPrint(allocator, "{s}/{s}.tpkg", .{ out_dir, stem_s }),
+                    .out_tpkg_path = try allocator.print("{s}/{s}.tpkg", .{ out_dir, stem_s }),
                     .inline_manifest_json = inline_json,
                     .explicit_depends_on = try exp_deps.toOwnedSlice(allocator),
                     .dep_pkg_names = try dep_names.toOwnedSlice(allocator),
@@ -738,8 +738,7 @@ pub fn loadWorkspaceTargetsAlloc(
     for (targets.items) |*t| {
         const eff_mode = aot_mod.effectiveAotMode(norm_target, t.aot_mode);
         if (t.emit_aot and args_mod.isIosTarget(norm_target) and !args_mod.isModeAllowedForTarget(norm_target, eff_mode)) {
-            const em = try std.fmt.allocPrint(
-                allocator,
+            const em = try allocator.print(
                 "tsfgc build: App Store compliance violation: workspace target '{s}' forbids --mode '{s}' for --target '{s}' (only --mode static-obj or obj is permitted on iOS; use static AOT + .tbc/.tpak)\n",
                 .{ t.name, eff_mode, norm_target },
             );
@@ -765,8 +764,7 @@ pub fn loadWorkspaceTargetsAlloc(
             try aot_mod.sanitizeStaticSlugAlloc(allocator, t.name);
         errdefer allocator.free(resolved_slug);
         if (seen_slugs.get(resolved_slug)) |prev_name| {
-            const em = try std.fmt.allocPrint(
-                allocator,
+            const em = try allocator.print(
                 "r12-static-module-collision: workspace targets '{s}' and '{s}' both resolve to static-obj slug '{s}' (set distinct \"staticModule\" in tsfg.project.json)\n",
                 .{ prev_name, t.name, resolved_slug },
             );
@@ -804,7 +802,7 @@ pub fn readTargetManifestForWatchAlloc(
                         if (eo.get("path") != null or eo.get("project") != null) continue;
                         const ename = if (eo.get("name")) |nv| (if (nv == .string and nv.string.len > 0) nv.string else "target") else "target";
                         if (std.mem.eql(u8, ename, t.name)) {
-                            var canon_buf: std.ArrayListUnmanaged(u8) = .empty;
+                            var canon_buf: std.ArrayList(u8) = .empty;
                             errdefer canon_buf.deinit(allocator);
                             try ju.appendCanonicalJsonValue(&canon_buf, allocator, entry);
                             return canon_buf.toOwnedSlice(allocator);

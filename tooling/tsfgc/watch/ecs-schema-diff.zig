@@ -131,7 +131,7 @@ pub fn parseComponentSchemasFromTmeta(
     var parsed = tmeta_policy.parseTmetaTypesAlloc(allocator, tmeta_json) catch return allocator.alloc(ComponentSchemaDesc, 0);
     defer parsed.deinit();
 
-    var out: std.ArrayListUnmanaged(ComponentSchemaDesc) = .empty;
+    var out: std.ArrayList(ComponentSchemaDesc) = .empty;
     errdefer {
         for (out.items) |*c| c.deinit(allocator);
         out.deinit(allocator);
@@ -141,7 +141,7 @@ pub fn parseComponentSchemasFromTmeta(
         if (!td.is_component) continue;
         if (td.name.len == 0) continue;
 
-        var fields: std.ArrayListUnmanaged(ComponentFieldDesc) = .empty;
+        var fields: std.ArrayList(ComponentFieldDesc) = .empty;
         errdefer {
             for (fields.items) |*f| f.deinit(allocator);
             fields.deinit(allocator);
@@ -194,8 +194,8 @@ pub fn diffTmetaComponents(
     const new_comps = try parseComponentSchemasFromTmeta(allocator, new_tmeta_json);
     defer freeComponentSchemas(allocator, new_comps);
 
-    var comp_diffs: std.ArrayListUnmanaged(ComponentDiffEntry) = .empty;
-    var rejections: std.ArrayListUnmanaged(SchemaRejection) = .empty;
+    var comp_diffs: std.ArrayList(ComponentDiffEntry) = .empty;
+    var rejections: std.ArrayList(SchemaRejection) = .empty;
     errdefer {
         for (comp_diffs.items) |*c| c.deinit(allocator);
         comp_diffs.deinit(allocator);
@@ -219,12 +219,12 @@ pub fn diffTmetaComponents(
                 .component_name = try allocator.dupe(u8, oc.name),
                 .field_name = try allocator.dupe(u8, ""),
                 .code = try allocator.dupe(u8, "r10-ecs-component-removed"),
-                .message = try std.fmt.allocPrint(allocator, "r10-ecs-component-removed: component '{s}' was removed", .{oc.name}),
+                .message = try allocator.print("r10-ecs-component-removed: component '{s}' was removed", .{oc.name}),
             });
             continue;
         };
 
-        var fdiffs: std.ArrayListUnmanaged(FieldDiffEntry) = .empty;
+        var fdiffs: std.ArrayList(FieldDiffEntry) = .empty;
         errdefer {
             for (fdiffs.items) |*f| f.deinit(allocator);
             fdiffs.deinit(allocator);
@@ -266,7 +266,7 @@ pub fn diffTmetaComponents(
                         .component_name = try allocator.dupe(u8, oc.name),
                         .field_name = try allocator.dupe(u8, nf.name),
                         .code = try allocator.dupe(u8, "r10-ecs-schema-incompatible"),
-                        .message = try std.fmt.allocPrint(allocator, "r10-ecs-schema-incompatible: {s}.{s} changed incompatibly from '{s}' to '{s}'", .{ oc.name, nf.name, of.type_name, nf.type_name }),
+                        .message = try allocator.print("r10-ecs-schema-incompatible: {s}.{s} changed incompatibly from '{s}' to '{s}'", .{ oc.name, nf.name, of.type_name, nf.type_name }),
                     });
                 }
             } else {

@@ -110,7 +110,7 @@ test("toolchain lock content-locks both debug closures and bootstrap tools", asy
   assert.equal(lock.tools.ninja.version, "1.13.2");
   assert.equal(lock.tools.node.version, "24.20.0");
   assert.equal(lock.tools.pnpm.version, "11.25.0");
-  assert.equal(lock.tools.zig.version, "0.16.0");
+  assert.equal(lock.tools.zig.version, "0.17.1");
   assert.equal(lock.tools["msvc-tools"].version, "14.44.35207");
   assert.equal(lock.tools["msvc-tools"].buildToolsVersion, "17.14.35");
   assert.equal(lock.tools["windows-sdk"].version, "10.0.26100.9169");

@@ -58,7 +58,7 @@ export async function verifyReleaseAndRuntimePackage(sandbox, report) {
       },
       target: "linux-x86_64-gnu",
       zig: {
-        optimization: "ReleaseSafe",
+        optimization: "safe",
         safetyChecks: true,
       },
     });
@@ -80,7 +80,7 @@ export async function verifyReleaseAndRuntimePackage(sandbox, report) {
       "-fno-fast-math",
     ]) assert.ok(releaseCmakeArguments.includes(flag), `missing release flag ${flag}`);
     assert.match(releaseCmakeArguments, /-DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF/);
-    assert.match(releaseReport.result.steps[2].arguments.join(" "), /-OReleaseSafe/);
+    assert.match(releaseReport.result.steps[2].arguments.join(" "), /-Osafe/);
     assert.match(releaseReport.result.steps[2].arguments.join(" "), /-mcpu x86_64_v2/);
     const releaseMetadata = JSON.parse(await readFile(
       path.join(releaseOutput, "build-metadata.json"),

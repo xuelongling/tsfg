@@ -123,7 +123,7 @@ fn maybeCoalesceMov(
 /// Pass 2: Sound liveness-proved hot pattern collapsing into pre-baked `W^X` macro opcodes `176..183`.
 pub fn runPass2MacroCollapse(
     allocator: std.mem.Allocator,
-    ops: *std.ArrayListUnmanaged(OptOp),
+    ops: *std.ArrayList(OptOp),
     handlers: []bc.ExceptionHandler,
     counters: *PassCounters,
 ) !void {
@@ -134,7 +134,7 @@ pub fn runPass2MacroCollapse(
     const dec = try toDecodedSlice(allocator, old_ops);
     defer allocator.free(dec);
 
-    var out: std.ArrayListUnmanaged(OptOp) = .empty;
+    var out: std.ArrayList(OptOp) = .empty;
     errdefer out.deinit(allocator);
     try out.ensureTotalCapacity(allocator, n);
 
@@ -486,7 +486,7 @@ pub fn runPass2MacroCollapse(
 /// Pass 3: Remove redundant fallthrough `br pc + 1` jumps left behind by inlining/guards.
 pub fn runPass3PeepholeBranches(
     allocator: std.mem.Allocator,
-    ops: *std.ArrayListUnmanaged(OptOp),
+    ops: *std.ArrayList(OptOp),
     handlers: []bc.ExceptionHandler,
 ) !void {
     const old_ops = ops.items;
@@ -495,7 +495,7 @@ pub fn runPass3PeepholeBranches(
     const is_target = try buildTargetFlags(allocator, old_ops, handlers);
     defer allocator.free(is_target);
 
-    var out: std.ArrayListUnmanaged(OptOp) = .empty;
+    var out: std.ArrayList(OptOp) = .empty;
     errdefer out.deinit(allocator);
     try out.ensureTotalCapacity(allocator, n);
 
@@ -898,9 +898,9 @@ pub fn runPass4LocalRegCompaction(
     const old_rc: usize = reg_count.*;
     if (old_rc <= param_count) return;
 
-    var pinned = [_]bool{false} ** bc.MAX_REGS;
-    var used = [_]bool{false} ** bc.MAX_REGS;
-    var weights = [_]u64{0} ** bc.MAX_REGS;
+    var pinned: [bc.MAX_REGS]bool = @splat(false);
+    var used: [bc.MAX_REGS]bool = @splat(false);
+    var weights: [bc.MAX_REGS]u64 = @splat(0);
     collectRegUsageAndPins(ops, param_count, &pinned, &used, &weights);
 
     var reg_map: [bc.MAX_REGS]u16 = undefined;

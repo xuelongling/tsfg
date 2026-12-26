@@ -170,7 +170,7 @@ pub fn effectiveAotMode(target: []const u8, mode: []const u8) []const u8 {
 /// Sanitize a raw module name/stem into the exact C-identifier slug emitted by Core IR
 /// (`compiler/core-ir/unified-mlir-aot.h:sanitizeStaticModuleSlug`).
 pub fn sanitizeStaticSlugAlloc(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
     var has_alnum = false;
     for (raw) |c| {
@@ -219,25 +219,25 @@ pub fn deriveWebVariantPathAlloc(
     base_path: []const u8,
     variant: []const u8,
 ) ![]u8 {
-    const suffix_dot = try std.fmt.allocPrint(allocator, ".{s}", .{variant});
+    const suffix_dot = try allocator.print(".{s}", .{variant});
     defer allocator.free(suffix_dot);
     if (std.mem.endsWith(u8, base_path, ".patch.wasm")) {
         const stem = base_path[0 .. base_path.len - ".patch.wasm".len];
         if (std.mem.endsWith(u8, stem, suffix_dot)) return allocator.dupe(u8, base_path);
-        return std.fmt.allocPrint(allocator, "{s}.{s}.patch.wasm", .{ stem, variant });
+        return allocator.print("{s}.{s}.patch.wasm", .{ stem, variant });
     }
     if (std.mem.endsWith(u8, base_path, ".wasm")) {
         const stem = base_path[0 .. base_path.len - ".wasm".len];
         if (std.mem.endsWith(u8, stem, suffix_dot)) return allocator.dupe(u8, base_path);
-        return std.fmt.allocPrint(allocator, "{s}.{s}.wasm", .{ stem, variant });
+        return allocator.print("{s}.{s}.wasm", .{ stem, variant });
     }
     if (std.mem.endsWith(u8, base_path, ".o")) {
         const stem = base_path[0 .. base_path.len - ".o".len];
         if (std.mem.endsWith(u8, stem, suffix_dot)) return allocator.dupe(u8, base_path);
-        return std.fmt.allocPrint(allocator, "{s}.{s}.o", .{ stem, variant });
+        return allocator.print("{s}.{s}.o", .{ stem, variant });
     }
     if (std.mem.endsWith(u8, base_path, suffix_dot)) return allocator.dupe(u8, base_path);
-    return std.fmt.allocPrint(allocator, "{s}.{s}", .{ base_path, variant });
+    return allocator.print("{s}.{s}", .{ base_path, variant });
 }
 
 pub fn buildCoreIrEmitFlagsWithThreading(
@@ -322,7 +322,7 @@ pub fn writeFileBytesFreshInode(
     executable: bool,
 ) !void {
     const ts: u64 = @intCast(@max(@as(i96, 0), std.Io.Timestamp.now(io, .real).toNanoseconds()));
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tsfg_inode_{d}.tmp", .{ final_path, ts });
+    const tmp_path = try allocator.print("{s}.tsfg_inode_{d}.tmp", .{ final_path, ts });
     defer allocator.free(tmp_path);
     errdefer std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
     if (executable) {
@@ -359,8 +359,7 @@ pub fn linkAotFromCoreOutput(
     const eff_web_variant: []const u8 = if (std.mem.eql(u8, params.web_threading, "shared")) "shared" else "single";
 
     if (isIosTarget(norm_target) and !args_mod.isModeAllowedForTarget(norm_target, eff_mode)) {
-        const msg = try std.fmt.allocPrint(
-            allocator,
+        const msg = try allocator.print(
             "tsfgc aot: App Store compliance violation: --target '{s}' forbids --mode '{s}' (only --mode static-obj or obj is permitted on iOS; use static AOT + .tbc/.tpak)\n",
             .{ norm_target, eff_mode },
         );
@@ -383,7 +382,7 @@ pub fn linkAotFromCoreOutput(
         const tb = try sdk.tempDirAlloc("tsfg-aot");
         defer allocator.free(tb);
         const tag = params.tag orelse "app";
-        break :blk try std.fmt.allocPrint(allocator, "{s}/{s}_{s}", .{ tb, tag, hash_hex[0..12] });
+        break :blk try allocator.print("{s}/{s}_{s}", .{ tb, tag, hash_hex[0..12] });
     };
     defer allocator.free(work_dir);
     try std.Io.Dir.cwd().createDirPath(io, work_dir);
@@ -397,9 +396,9 @@ pub fn linkAotFromCoreOutput(
     const ir_obj_path = if (is_obj_only and params.out_path != null)
         try ju.resolvePathAlloc(allocator, io, params.out_path.?)
     else if (is_wasm_target)
-        try std.fmt.allocPrint(allocator, "{s}/{s}_{s}_ir.{s}", .{ work_dir, stem, eff_web_variant, obj_ext })
+        try allocator.print("{s}/{s}_{s}_ir.{s}", .{ work_dir, stem, eff_web_variant, obj_ext })
     else
-        try std.fmt.allocPrint(allocator, "{s}/{s}_ir.{s}", .{ work_dir, stem, obj_ext });
+        try allocator.print("{s}/{s}_ir.{s}", .{ work_dir, stem, obj_ext });
     errdefer allocator.free(ir_obj_path);
 
     try ju.writeFileBytes(io, ir_obj_path, core_out.aot_obj);
@@ -438,9 +437,9 @@ pub fn linkAotFromCoreOutput(
     };
     if (core_out.aot_entry_obj.len > 0) {
         const ep = if (is_wasm_target)
-            try std.fmt.allocPrint(allocator, "{s}/{s}_{s}_entry.{s}", .{ work_dir, stem, eff_web_variant, obj_ext })
+            try allocator.print("{s}/{s}_{s}_entry.{s}", .{ work_dir, stem, eff_web_variant, obj_ext })
         else
-            try std.fmt.allocPrint(allocator, "{s}/{s}_entry.{s}", .{ work_dir, stem, obj_ext });
+            try allocator.print("{s}/{s}_entry.{s}", .{ work_dir, stem, obj_ext });
         errdefer allocator.free(ep);
         try ju.writeFileBytes(io, ep, core_out.aot_entry_obj);
         entry_obj_path = ep;
@@ -453,21 +452,21 @@ pub fn linkAotFromCoreOutput(
         try ju.resolvePathAlloc(allocator, io, op)
     else if (is_wasm_target)
         if (is_hot)
-            try std.fmt.allocPrint(allocator, "{s}/{s}.{s}.patch.wasm", .{ work_dir, stem, eff_web_variant })
+            try allocator.print("{s}/{s}.{s}.patch.wasm", .{ work_dir, stem, eff_web_variant })
         else
-            try std.fmt.allocPrint(allocator, "{s}/{s}.{s}.wasm", .{ work_dir, stem, eff_web_variant })
+            try allocator.print("{s}/{s}.{s}.wasm", .{ work_dir, stem, eff_web_variant })
     else if (is_macos_arm64)
         if (is_shared)
-            try std.fmt.allocPrint(allocator, "{s}/lib{s}.dylib", .{ work_dir, stem })
+            try allocator.print("{s}/lib{s}.dylib", .{ work_dir, stem })
         else
-            try std.fmt.allocPrint(allocator, "{s}/{s}", .{ work_dir, stem })
+            try allocator.print("{s}/{s}", .{ work_dir, stem })
     else if (is_elf_target)
         if (is_shared)
-            try std.fmt.allocPrint(allocator, "{s}/lib{s}.so", .{ work_dir, stem })
+            try allocator.print("{s}/lib{s}.so", .{ work_dir, stem })
         else
-            try std.fmt.allocPrint(allocator, "{s}/{s}", .{ work_dir, stem })
+            try allocator.print("{s}/{s}", .{ work_dir, stem })
     else
-        try std.fmt.allocPrint(allocator, "{s}/{s}.{s}", .{ work_dir, stem, if (is_shared) "dll" else "exe" });
+        try allocator.print("{s}/{s}.{s}", .{ work_dir, stem, if (is_shared) "dll" else "exe" });
     errdefer allocator.free(out_path);
     if (std.fs.path.dirname(out_path)) |pdir| {
         if (pdir.len > 0) try std.Io.Dir.cwd().createDirPath(io, pdir);
@@ -482,7 +481,7 @@ pub fn linkAotFromCoreOutput(
     if (is_wasm_target) {
         const want_debug_split = params.emit_pdb and !params.fast_dev;
         if (want_debug_split) {
-            debug_symbols_path = try std.fmt.allocPrint(allocator, "{s}.debug", .{out_path});
+            debug_symbols_path = try allocator.print("{s}.debug", .{out_path});
         }
         try linkWasm32(
             allocator,
@@ -517,7 +516,7 @@ pub fn linkAotFromCoreOutput(
     } else if (is_android_arm64) {
         const want_debug_split = is_shared and is_hot and params.emit_pdb and !params.fast_dev;
         if (want_debug_split) {
-            debug_symbols_path = try std.fmt.allocPrint(allocator, "{s}.debug", .{out_path});
+            debug_symbols_path = try allocator.print("{s}.debug", .{out_path});
         }
         try linkAndroidArm64Elf(
             allocator,
@@ -541,7 +540,7 @@ pub fn linkAotFromCoreOutput(
     } else if (is_linux_arm64 or isLinuxArm64MuslTarget(norm_target) or isOhosArm64Target(norm_target)) {
         const want_debug_split = is_shared and is_hot and params.emit_pdb and !params.fast_dev;
         if (want_debug_split) {
-            debug_symbols_path = try std.fmt.allocPrint(allocator, "{s}.debug", .{out_path});
+            debug_symbols_path = try allocator.print("{s}.debug", .{out_path});
         }
         try linkLinuxArm64Elf(
             allocator,
@@ -590,7 +589,7 @@ pub fn linkAotFromCoreOutput(
             }
         }
     } else {
-        const msg = try std.fmt.allocPrint(allocator, "tsfgc aot: unsupported link target '{s}'\n", .{norm_target});
+        const msg = try allocator.print("tsfgc aot: unsupported link target '{s}'\n", .{norm_target});
         defer allocator.free(msg);
         try ju.writeStderr(io, msg);
         return error.UnsupportedTarget;
@@ -636,8 +635,7 @@ pub fn compileAotArtifact(
     const norm_target = normalizeTarget(params.target);
     const eff_mode_check = effectiveAotMode(norm_target, params.mode);
     if (isIosTarget(norm_target) and !args_mod.isModeAllowedForTarget(norm_target, eff_mode_check)) {
-        const msg = try std.fmt.allocPrint(
-            allocator,
+        const msg = try allocator.print(
             "tsfgc aot: App Store compliance violation: --target '{s}' forbids --mode '{s}' (only --mode static-obj or obj is permitted on iOS; use static AOT + .tbc/.tpak)\n",
             .{ norm_target, eff_mode_check },
         );
@@ -709,7 +707,7 @@ pub fn compileAotArtifact(
         primary_threading,
     );
 
-    var only_buf: std.ArrayListUnmanaged(u8) = .empty;
+    var only_buf: std.ArrayList(u8) = .empty;
     defer only_buf.deinit(allocator);
     for (params.emit_only_fn_ids) |id| {
         if (id.len == 0) continue;
@@ -862,7 +860,7 @@ fn linkWasm32(
     }
 
     const raw_wasm_path = if (debug_symbols_path != null)
-        try std.fmt.allocPrint(allocator, "{s}.raw.tmp", .{out_path})
+        try allocator.print("{s}.raw.tmp", .{out_path})
     else
         try allocator.dupe(u8, out_path);
     defer {
@@ -872,7 +870,7 @@ fn linkWasm32(
         allocator.free(raw_wasm_path);
     }
 
-    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(allocator);
     try argv.append(allocator, wasm_ld);
     try argv.append(allocator, "--threads=1");
@@ -979,9 +977,9 @@ fn linkWindowsPe(
         return error.RuntimeLibNotFound;
     }
 
-    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(allocator);
-    var owned: std.ArrayListUnmanaged([]u8) = .empty;
+    var owned: std.ArrayList([]u8) = .empty;
     defer {
         for (owned.items) |s| allocator.free(s);
         owned.deinit(allocator);
@@ -995,7 +993,7 @@ fn linkWindowsPe(
 
     try argv.appendSlice(allocator, &.{ "/MACHINE:X64", "/NODEFAULTLIB" });
     if (!is_shared and !is_hot) try argv.append(allocator, "/STACK:8388608");
-    const out_flag = try std.fmt.allocPrint(allocator, "/OUT:{s}", .{out_path});
+    const out_flag = try allocator.print("/OUT:{s}", .{out_path});
     try owned.append(allocator, out_flag);
     try argv.append(allocator, out_flag);
 
@@ -1003,19 +1001,19 @@ fn linkWindowsPe(
         try argv.appendSlice(allocator, &.{ "/DEBUG:NONE", "/INCREMENTAL:NO", "/OPT:NOREF", "/OPT:NOICF" });
     } else if (pdb_path) |pp| {
         try argv.append(allocator, "/DEBUG:FULL");
-        const pdb_flag = try std.fmt.allocPrint(allocator, "/PDB:{s}", .{pp});
+        const pdb_flag = try allocator.print("/PDB:{s}", .{pp});
         try owned.append(allocator, pdb_flag);
         try argv.append(allocator, pdb_flag);
         try argv.append(allocator, "/PDBALTPATH:%_PDB%");
     }
 
-    const lp_msvc = try std.fmt.allocPrint(allocator, "/LIBPATH:{s}", .{win_sdk.msvc_lib});
+    const lp_msvc = try allocator.print("/LIBPATH:{s}", .{win_sdk.msvc_lib});
     try owned.append(allocator, lp_msvc);
     try argv.append(allocator, lp_msvc);
-    const lp_ucrt = try std.fmt.allocPrint(allocator, "/LIBPATH:{s}", .{win_sdk.ucrt_lib});
+    const lp_ucrt = try allocator.print("/LIBPATH:{s}", .{win_sdk.ucrt_lib});
     try owned.append(allocator, lp_ucrt);
     try argv.append(allocator, lp_ucrt);
-    const lp_um = try std.fmt.allocPrint(allocator, "/LIBPATH:{s}", .{win_sdk.um_lib});
+    const lp_um = try allocator.print("/LIBPATH:{s}", .{win_sdk.um_lib});
     try owned.append(allocator, lp_um);
     try argv.append(allocator, lp_um);
 
@@ -1055,7 +1053,7 @@ fn linkLinuxElf(
     if (is_shared and is_hot) {
         if (sdk.resolveLdLldExeAlloc()) |lld_exe| {
             defer allocator.free(lld_exe);
-            var lld_argv: std.ArrayListUnmanaged([]const u8) = .empty;
+            var lld_argv: std.ArrayList([]const u8) = .empty;
             defer lld_argv.deinit(allocator);
             try lld_argv.appendSlice(allocator, &.{
                 lld_exe,
@@ -1080,7 +1078,7 @@ fn linkLinuxElf(
                     return error.LinkerFailed;
                 };
                 defer allocator.free(zig_fallback);
-                var z_argv: std.ArrayListUnmanaged([]const u8) = .empty;
+                var z_argv: std.ArrayList([]const u8) = .empty;
                 defer z_argv.deinit(allocator);
                 try z_argv.appendSlice(allocator, &.{
                     zig_fallback,
@@ -1122,7 +1120,7 @@ fn linkLinuxElf(
     const zig_exe = try sdk.resolveZigExeAlloc();
     defer allocator.free(zig_exe);
 
-    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(allocator);
     try argv.appendSlice(allocator, &.{
         zig_exe,
@@ -1208,7 +1206,7 @@ fn linkLinuxArm64Elf(
         defer allocator.free(lld_exe);
 
         const raw_out = if (debug_symbols_path != null)
-            try std.fmt.allocPrint(allocator, "{s}.raw.tmp", .{out_path})
+            try allocator.print("{s}.raw.tmp", .{out_path})
         else
             try allocator.dupe(u8, out_path);
         defer {
@@ -1249,8 +1247,7 @@ fn linkLinuxArm64Elf(
 
     if (std.mem.eql(u8, norm_target, "ohos-arm64")) {
         const mode_lbl: []const u8 = if (is_shared) "so" else "exe";
-        const msg = try std.fmt.allocPrint(
-            allocator,
+        const msg = try allocator.print(
             "tsfgc aot: standalone OpenHarmony ARM64 linking (--mode {s}) requires an OpenHarmony NDK/SDK sysroot; use --mode static-obj (link inside your OHOS CMake/DevEco build) or --mode hot-so (CRT-less host-shared plugin)\n",
             .{mode_lbl},
         );
@@ -1275,7 +1272,7 @@ fn linkLinuxArm64Elf(
 
     const zig_target: []const u8 = if (is_musl) "aarch64-linux-musl" else "aarch64-linux-gnu.2.36";
 
-    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(allocator);
     try argv.appendSlice(allocator, &.{
         zig_exe,
@@ -1318,7 +1315,7 @@ fn linkAndroidArm64Elf(
         defer allocator.free(lld_exe);
 
         const raw_out = if (debug_symbols_path != null)
-            try std.fmt.allocPrint(allocator, "{s}.raw.tmp", .{out_path})
+            try allocator.print("{s}.raw.tmp", .{out_path})
         else
             try allocator.dupe(u8, out_path);
         defer {
@@ -1364,9 +1361,8 @@ fn linkAndroidArm64Elf(
 
     const ndk_sysroot = (try discoverAndroidNdkSysrootAlloc(allocator, io)) orelse {
         const mode_lbl: []const u8 = if (is_shared) "so" else "exe";
-        const msg = try std.fmt.allocPrint(
-            allocator,
-            "tsfgc aot: standalone Android ARM64 linking (--mode {s}) requires an Android NDK Bionic sysroot (Zig 0.16 does not bundle Android libc/libm/liblog).\n" ++
+        const msg = try allocator.print(
+            "tsfgc aot: standalone Android ARM64 linking (--mode {s}) requires an Android NDK Bionic sysroot (Zig 0.17.1 does not bundle Android libc/libm/liblog).\n" ++
                 "Set ANDROID_NDK_HOME / ANDROID_NDK_ROOT or TSFG_ANDROID_NDK_SYSROOT=<ndk>/toolchains/llvm/prebuilt/<host>/sysroot (optionally TSFG_ANDROID_API_LEVEL=24),\n" ++
                 "or use --mode static-obj (link inside your Android NDK/CMake/Gradle build) or --mode hot-so (CRT-less host-shared plugin, zero NDK required).\n",
             .{mode_lbl},
@@ -1386,22 +1382,22 @@ fn linkAndroidArm64Elf(
     const zig_exe = try sdk.resolveZigExeAlloc();
     defer allocator.free(zig_exe);
 
-    const sysroot_flag = try std.fmt.allocPrint(allocator, "--sysroot={s}", .{ndk_sysroot.sysroot});
+    const sysroot_flag = try allocator.print("--sysroot={s}", .{ndk_sysroot.sysroot});
     defer allocator.free(sysroot_flag);
-    const arch_lib_flag = try std.fmt.allocPrint(allocator, "-L{s}", .{ndk_sysroot.arch_libdir});
+    const arch_lib_flag = try allocator.print("-L{s}", .{ndk_sysroot.arch_libdir});
     defer allocator.free(arch_lib_flag);
     const api_lib_flag: ?[]u8 = if (ndk_sysroot.api_libdir) |al|
-        try std.fmt.allocPrint(allocator, "-L{s}", .{al})
+        try allocator.print("-L{s}", .{al})
     else
         null;
     defer if (api_lib_flag) |f| allocator.free(f);
     const api_b_flag: ?[]u8 = if (ndk_sysroot.api_libdir) |al|
-        try std.fmt.allocPrint(allocator, "-B{s}", .{al})
+        try allocator.print("-B{s}", .{al})
     else
         null;
     defer if (api_b_flag) |f| allocator.free(f);
 
-    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(allocator);
     try argv.appendSlice(allocator, &.{
         zig_exe,
@@ -1538,7 +1534,7 @@ fn linkMacosArm64MachO(
     // Always link into a fresh sibling temp file and atomically rename into `out_path` so
     // macOS `dyld` code-signature pages on any previously mapped inode are never corrupted.
     const ts: u64 = @intCast(@max(@as(i96, 0), std.Io.Timestamp.now(io, .real).toNanoseconds()));
-    const tmp_out = try std.fmt.allocPrint(allocator, "{s}.tsfg_inode_{d}.tmp", .{ out_path, ts });
+    const tmp_out = try allocator.print("{s}.tsfg_inode_{d}.tmp", .{ out_path, ts });
     defer allocator.free(tmp_out);
     errdefer std.Io.Dir.cwd().deleteFile(io, tmp_out) catch {};
 
@@ -1547,7 +1543,7 @@ fn linkMacosArm64MachO(
         defer allocator.free(ld64_exe);
 
         const base_name = std.fs.path.basename(out_path);
-        const install_name = try std.fmt.allocPrint(allocator, "@rpath/{s}", .{base_name});
+        const install_name = try allocator.print("@rpath/{s}", .{base_name});
         defer allocator.free(install_name);
 
         const lld_argv = [_][]const u8{
@@ -1590,7 +1586,7 @@ fn linkMacosArm64MachO(
     const zig_exe = try sdk.resolveZigExeAlloc();
     defer allocator.free(zig_exe);
 
-    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(allocator);
     try argv.appendSlice(allocator, &.{
         zig_exe,
@@ -1605,7 +1601,7 @@ fn linkMacosArm64MachO(
     defer if (install_name_flag) |f| allocator.free(f);
     if (is_shared) {
         const base_name = std.fs.path.basename(out_path);
-        install_name_flag = try std.fmt.allocPrint(allocator, "-Wl,-install_name,@rpath/{s}", .{base_name});
+        install_name_flag = try allocator.print("-Wl,-install_name,@rpath/{s}", .{base_name});
         try argv.appendSlice(allocator, &.{ "-dynamiclib", install_name_flag.? });
     }
     try argv.appendSlice(allocator, &.{ entry_obj_path, ir_obj_path, rt_lib, "-o", tmp_out });
@@ -1625,8 +1621,8 @@ fn collectWindowsExportFlags(
     allocator: std.mem.Allocator,
     aot_meta: []const u8,
     is_hot: bool,
-    argv: *std.ArrayListUnmanaged([]const u8),
-    owned: *std.ArrayListUnmanaged([]u8),
+    argv: *std.ArrayList([]const u8),
+    owned: *std.ArrayList([]u8),
 ) !void {
     try argv.append(allocator, "/EXPORT:tsfg_aot_profile_id");
     if (is_hot) {
@@ -1646,7 +1642,7 @@ fn collectWindowsExportFlags(
             if (prt.object.get("enabled")) |en| {
                 if (en == .bool and en.bool) {
                     for (aot_profile.PATCH_REDIRECT_EXPORT_SYMS) |sym| {
-                        const fl = try std.fmt.allocPrint(allocator, "/EXPORT:{s}", .{sym});
+                        const fl = try allocator.print("/EXPORT:{s}", .{sym});
                         try owned.append(allocator, fl);
                         try argv.append(allocator, fl);
                     }
@@ -1660,7 +1656,7 @@ fn collectWindowsExportFlags(
             if (ev == .array) {
                 for (ev.array.items) |it| {
                     if (it == .integer and it.integer >= 0) {
-                        const fl = try std.fmt.allocPrint(allocator, "/EXPORT:tsfg_hot_fn_{d}", .{it.integer});
+                        const fl = try allocator.print("/EXPORT:tsfg_hot_fn_{d}", .{it.integer});
                         try owned.append(allocator, fl);
                         try argv.append(allocator, fl);
                     }
@@ -1676,7 +1672,7 @@ fn collectWindowsExportFlags(
                             if (kv == .string and std.mem.eql(u8, kv.string, "gpu_kernel")) continue;
                         }
                     }
-                    const fl = try std.fmt.allocPrint(allocator, "/EXPORT:tsfg_hot_fn_{d}", .{idx});
+                    const fl = try allocator.print("/EXPORT:tsfg_hot_fn_{d}", .{idx});
                     try owned.append(allocator, fl);
                     try argv.append(allocator, fl);
                 }
@@ -1695,7 +1691,7 @@ fn collectWindowsExportFlags(
                 }
                 if (entry.value_ptr.object.get("hotSym")) |hs| {
                     if (hs == .string and hs.string.len > 0) {
-                        const fl = try std.fmt.allocPrint(allocator, "/EXPORT:{s}", .{hs.string});
+                        const fl = try allocator.print("/EXPORT:{s}", .{hs.string});
                         try owned.append(allocator, fl);
                         try argv.append(allocator, fl);
                     }
@@ -1709,14 +1705,14 @@ fn collectWindowsExportFlags(
                 if (item != .object) continue;
                 if (item.object.get("symV2")) |s2| {
                     if (s2 == .string and s2.string.len > 0) {
-                        const fl = try std.fmt.allocPrint(allocator, "/EXPORT:{s}", .{s2.string});
+                        const fl = try allocator.print("/EXPORT:{s}", .{s2.string});
                         try owned.append(allocator, fl);
                         try argv.append(allocator, fl);
                     }
                 }
                 if (item.object.get("symAvx2")) |sa| {
                     if (sa == .string and sa.string.len > 0) {
-                        const fl = try std.fmt.allocPrint(allocator, "/EXPORT:{s}", .{sa.string});
+                        const fl = try allocator.print("/EXPORT:{s}", .{sa.string});
                         try owned.append(allocator, fl);
                         try argv.append(allocator, fl);
                     }
@@ -1729,7 +1725,7 @@ fn collectWindowsExportFlags(
 fn replaceExtAlloc(allocator: std.mem.Allocator, p: []const u8, new_ext: []const u8) ![]u8 {
     const ext = std.fs.path.extension(p);
     const stem = if (ext.len > 0) p[0 .. p.len - ext.len] else p;
-    return std.fmt.allocPrint(allocator, "{s}{s}", .{ stem, new_ext });
+    return allocator.print("{s}{s}", .{ stem, new_ext });
 }
 
 
@@ -1744,7 +1740,7 @@ fn writeAotOptGoalsSidecar(
     defer parsed.deinit();
     if (parsed.value != .object) return;
     const og = parsed.value.object.get("optGoals") orelse return;
-    const serialized = try std.fmt.allocPrint(allocator, "{f}\n", .{std.json.fmt(og, .{ .whitespace = .indent_2 })});
+    const serialized = try allocator.print("{f}\n", .{std.json.fmt(og, .{ .whitespace = .indent_2 })});
     defer allocator.free(serialized);
     if (std.mem.eql(u8, dest_path, "-")) {
         try ju.writeStdout(io, serialized);
@@ -1762,8 +1758,7 @@ pub fn runAotCommand(
     opts: args_mod.AotOpts,
 ) !u8 {
     _ = aot_profile.parseProfile(opts.profile) catch {
-        const msg = try std.fmt.allocPrint(
-            allocator,
+        const msg = try allocator.print(
             "r12-aot-profile-invalid: unsupported --profile '{s}' (expected dev-hotreload|release-patchable|release-lto|debug|release)\n",
             .{opts.profile},
         );
@@ -1775,8 +1770,7 @@ pub fn runAotCommand(
     const norm_target = normalizeTarget(opts.target);
     const req_mode = if (opts.run) "exe" else opts.mode;
     if (isIosTarget(norm_target) and !args_mod.isModeAllowedForTarget(norm_target, req_mode)) {
-        const msg = try std.fmt.allocPrint(
-            allocator,
+        const msg = try allocator.print(
             "tsfgc aot: App Store compliance violation: --target '{s}' forbids --mode '{s}' (only --mode static-obj or obj is permitted on iOS; use static AOT + .tbc/.tpak)\n",
             .{ norm_target, req_mode },
         );
@@ -1785,7 +1779,7 @@ pub fn runAotCommand(
         return 2;
     }
     if (opts.run and (std.mem.eql(u8, norm_target, WASM32_WEB_TARGET) or isIosTarget(norm_target) or isAndroidArm64Target(norm_target))) {
-        const msg = try std.fmt.allocPrint(allocator, "tsfgc aot usage: --run is not supported for --target {s}\n", .{norm_target});
+        const msg = try allocator.print("tsfgc aot usage: --run is not supported for --target {s}\n", .{norm_target});
         defer allocator.free(msg);
         try ju.writeStderr(io, msg);
         return 2;
@@ -1798,7 +1792,7 @@ pub fn runAotCommand(
     const abs_input = try ju.resolvePathAlloc(allocator, io, opts.ts_file);
     defer allocator.free(abs_input);
     if (!ju.fileExists(io, abs_input)) {
-        const msg = try std.fmt.allocPrint(allocator, "r01-d-input: file not found '{s}'\n", .{opts.ts_file});
+        const msg = try allocator.print("r01-d-input: file not found '{s}'\n", .{opts.ts_file});
         defer allocator.free(msg);
         try ju.writeStderr(io, msg);
         return 2;
@@ -1850,7 +1844,7 @@ pub fn runAotCommand(
             .ok => |l| norm_args = l,
             .reject => |em| {
                 defer allocator.free(em);
-                var rej: std.ArrayListUnmanaged(u8) = .empty;
+                var rej: std.ArrayList(u8) = .empty;
                 defer rej.deinit(allocator);
                 try rej.appendSlice(allocator, "{\"status\":\"reject\",\"code\":\"r05-arg-type-mismatch\",\"message\":");
                 try ju.appendJsonString(&rej, allocator, em);
@@ -1862,7 +1856,7 @@ pub fn runAotCommand(
             },
         }
 
-        var run_argv: std.ArrayListUnmanaged([]const u8) = .empty;
+        var run_argv: std.ArrayList([]const u8) = .empty;
         defer run_argv.deinit(allocator);
         try run_argv.appendSlice(allocator, &.{ art.out_path, "--entry", opts.entry });
         var args_joined: ?[]u8 = null;
@@ -1874,7 +1868,7 @@ pub fn runAotCommand(
         var fuel_str: ?[]u8 = null;
         defer if (fuel_str) |fs| allocator.free(fs);
         if (opts.fuel) |f| {
-            fuel_str = try std.fmt.allocPrint(allocator, "{d}", .{f});
+            fuel_str = try allocator.print("{d}", .{f});
             try run_argv.appendSlice(allocator, &.{ "--fuel", fuel_str.? });
         }
 
@@ -1884,7 +1878,7 @@ pub fn runAotCommand(
         if (split.console_prefix.len > 0) try ju.writeStdout(io, split.console_prefix);
         if (cap.stderr.len > 0) try ju.writeStderr(io, cap.stderr);
 
-        var out: std.ArrayListUnmanaged(u8) = .empty;
+        var out: std.ArrayList(u8) = .empty;
         defer out.deinit(allocator);
         const body = std.mem.trim(u8, split.json_line, " \t\r\n");
         if (body.len >= 2 and body[0] == '{' and body[body.len - 1] == '}') {
@@ -1920,7 +1914,7 @@ pub fn runAotCommand(
         return if (cap.exit_code == 0) 0 else 2;
     }
 
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     try out.appendSlice(allocator, "{\"status\":\"ok\",\"target\":");
     try ju.appendJsonString(&out, allocator, art.target);

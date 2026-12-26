@@ -52,7 +52,7 @@ pub fn inspectTbcToJsonAlloc(allocator: std.mem.Allocator, bytes: []const u8) ![
     var mod = try rt.bytecode.verifyAndPredecode(allocator, bytes, null);
     defer mod.deinit();
 
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
     const mod_hex = std.fmt.bytesToHex(mod.module_id, .lower);
@@ -190,12 +190,12 @@ pub const VmDebugSession = struct {
     entry_name: []u8,
     mod: rt.bytecode.VerifiedModule,
     runtime: *rt.core_rt.R06Runtime,
-    events: std.ArrayListUnmanaged(rt.vm.DebugPauseEvent) = .empty,
+    events: std.ArrayList(rt.vm.DebugPauseEvent) = .empty,
     outcome: rt.vm.ExecutionOutcome = .{ .status = .ok },
     cursor: usize = 0,
     paused: bool = false,
     terminated: bool = false,
-    breakpoint_lines: std.ArrayListUnmanaged(u32) = .empty,
+    breakpoint_lines: std.ArrayList(u32) = .empty,
 
     pub fn initFromBytecode(
         allocator: std.mem.Allocator,
@@ -214,7 +214,7 @@ pub const VmDebugSession = struct {
         const runtime = try rt.core_rt.R06Runtime.create(allocator, 32 * 1024 * 1024, 65536);
         errdefer runtime.destroy();
 
-        var init_fids: std.ArrayListUnmanaged([32]u8) = .empty;
+        var init_fids: std.ArrayList([32]u8) = .empty;
         defer init_fids.deinit(allocator);
         for (init_fn_indices) |ii| {
             if (ii < mod.functions.len and ii != entry_fn_idx) {
@@ -222,7 +222,7 @@ pub const VmDebugSession = struct {
             }
         }
 
-        var call_args: std.ArrayListUnmanaged(rt.vm.TypedVal) = .empty;
+        var call_args: std.ArrayList(rt.vm.TypedVal) = .empty;
         defer call_args.deinit(allocator);
         for (raw_args) |tok| {
             try call_args.append(allocator, parseVmArgToken(runtime, tok) catch rt.vm.TypedVal.fromI32(0));
@@ -234,7 +234,7 @@ pub const VmDebugSession = struct {
         };
         errdefer dbg_hook.deinit(allocator);
 
-        var str_buf: std.ArrayListUnmanaged(u8) = .empty;
+        var str_buf: std.ArrayList(u8) = .empty;
         defer str_buf.deinit(allocator);
 
         const target_fid = mod.functions[entry_fn_idx].function_id;
@@ -474,7 +474,7 @@ pub const VmDebugSession = struct {
 
     pub fn getVariablesAlloc(self: *const VmDebugSession, allocator: std.mem.Allocator, var_ref: u32) ![]DapVariable {
         const ev = self.currentEvent() orelse return allocator.alloc(DapVariable, 0);
-        var list: std.ArrayListUnmanaged(DapVariable) = .empty;
+        var list: std.ArrayList(DapVariable) = .empty;
         errdefer {
             for (list.items) |*v| v.deinit(allocator);
             list.deinit(allocator);
@@ -482,7 +482,7 @@ pub const VmDebugSession = struct {
         if (var_ref == 11 or var_ref == 1) {
             for (0..ev.local_count) |i| {
                 const loc = ev.locals[i];
-                const name = try std.fmt.allocPrint(allocator, "r{d}", .{loc.reg});
+                const name = try allocator.print("r{d}", .{loc.reg});
                 errdefer allocator.free(name);
                 const val_str = try formatLocalSnapshotAlloc(allocator, loc);
                 try list.append(allocator, .{
@@ -496,17 +496,17 @@ pub const VmDebugSession = struct {
             const stats = self.runtime.gc.stats;
             try list.append(allocator, .{
                 .name = try allocator.dupe(u8, "gc.liveBytes"),
-                .value = try std.fmt.allocPrint(allocator, "{d}", .{stats.live_bytes}),
+                .value = try allocator.print("{d}", .{stats.live_bytes}),
                 .type_name = "u64",
             });
             try list.append(allocator, .{
                 .name = try allocator.dupe(u8, "gc.minorCollections"),
-                .value = try std.fmt.allocPrint(allocator, "{d}", .{stats.minor_collections}),
+                .value = try allocator.print("{d}", .{stats.minor_collections}),
                 .type_name = "u64",
             });
             try list.append(allocator, .{
                 .name = try allocator.dupe(u8, "pc"),
-                .value = try std.fmt.allocPrint(allocator, "{d}", .{ev.pc}),
+                .value = try allocator.print("{d}", .{ev.pc}),
                 .type_name = "u32",
             });
         }
@@ -529,16 +529,16 @@ pub const VmDebugSession = struct {
             } else |_| {}
         }
         if (std.mem.eql(u8, trimmed, "$pc") or std.mem.eql(u8, trimmed, "pc")) {
-            return .{ .result = try std.fmt.allocPrint(allocator, "{d}", .{ev.pc}), .type_name = "u32" };
+            return .{ .result = try allocator.print("{d}", .{ev.pc}), .type_name = "u32" };
         }
         if (std.mem.eql(u8, trimmed, "$depth")) {
-            return .{ .result = try std.fmt.allocPrint(allocator, "{d}", .{ev.call_depth}), .type_name = "u32" };
+            return .{ .result = try allocator.print("{d}", .{ev.call_depth}), .type_name = "u32" };
         }
         if (std.mem.eql(u8, trimmed, "$fnIdx")) {
-            return .{ .result = try std.fmt.allocPrint(allocator, "{d}", .{ev.fn_idx}), .type_name = "u32" };
+            return .{ .result = try allocator.print("{d}", .{ev.fn_idx}), .type_name = "u32" };
         }
         if (std.fmt.parseInt(i64, trimmed, 10)) |iv| {
-            return .{ .result = try std.fmt.allocPrint(allocator, "{d}", .{iv}), .type_name = "i64" };
+            return .{ .result = try allocator.print("{d}", .{iv}), .type_name = "i64" };
         } else |_| {}
         return error.UnknownExpression;
     }
@@ -549,14 +549,14 @@ fn formatLocalSnapshotAlloc(allocator: std.mem.Allocator, loc: rt.vm.DebugLocalS
         .@"undefined" => allocator.dupe(u8, "undefined"),
         .@"null" => allocator.dupe(u8, "null"),
         .bool => allocator.dupe(u8, if (loc.payload != 0) "true" else "false"),
-        .i32 => std.fmt.allocPrint(allocator, "{d}", .{loc.i32_val}),
-        .u32 => std.fmt.allocPrint(allocator, "{d}", .{@as(u32, @truncate(loc.payload))}),
-        .i64 => std.fmt.allocPrint(allocator, "{d}", .{@as(i64, @bitCast(loc.payload))}),
-        .u64 => std.fmt.allocPrint(allocator, "{d}", .{loc.payload}),
-        .f32 => std.fmt.allocPrint(allocator, "{d}", .{@as(f32, @bitCast(@as(u32, @truncate(loc.payload))))}),
-        .f64 => std.fmt.allocPrint(allocator, "{d}", .{@as(f64, @bitCast(loc.payload))}),
-        .ref, .closure, .array, .span, .string, .map, .set => std.fmt.allocPrint(allocator, "Handle<{s}>#{d}", .{ valTagName(loc.tag), loc.payload }),
-        else => std.fmt.allocPrint(allocator, "{s}(0x{x})", .{ valTagName(loc.tag), loc.payload }),
+        .i32 => allocator.print("{d}", .{loc.i32_val}),
+        .u32 => allocator.print("{d}", .{@as(u32, @truncate(loc.payload))}),
+        .i64 => allocator.print("{d}", .{@as(i64, @bitCast(loc.payload))}),
+        .u64 => allocator.print("{d}", .{loc.payload}),
+        .f32 => allocator.print("{d}", .{@as(f32, @bitCast(@as(u32, @truncate(loc.payload))))}),
+        .f64 => allocator.print("{d}", .{@as(f64, @bitCast(loc.payload))}),
+        .ref, .closure, .array, .span, .string, .map, .set => allocator.print("Handle<{s}>#{d}", .{ valTagName(loc.tag), loc.payload }),
+        else => allocator.print("{s}(0x{x})", .{ valTagName(loc.tag), loc.payload }),
     };
 }
 

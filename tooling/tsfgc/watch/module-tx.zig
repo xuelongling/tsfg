@@ -78,7 +78,7 @@ pub fn buildPatchBatchStageJsonAlloc(
     tmeta_path_opt: ?[]const u8,
     auto_commit: bool,
 ) ![]u8 {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.print(allocator, "{{\"op\":\"patch_batch_stage\",\"txId\":{d},\"bcPath\":", .{tx_id});
     try ju.appendJsonString(&out, allocator, bc_path);
@@ -130,7 +130,7 @@ pub fn buildPatchBatchNativeJsonAlloc(
     tmeta_path_opt: ?[]const u8,
     defer_commit: bool,
 ) ![]u8 {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.print(allocator, "{{\"op\":\"patch_batch_native\",\"txId\":{d},\"dllPath\":", .{tx_id});
     try ju.appendJsonString(&out, allocator, dll_path);
@@ -181,7 +181,7 @@ pub fn buildDiscardPendingJsonAlloc(allocator: std.mem.Allocator) ![]u8 {
 }
 
 pub fn buildMigrateBeginJsonAlloc(allocator: std.mem.Allocator, new_schema_hash: []const u8, to_epoch: u64) ![]u8 {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, "{\"op\":\"migrate_begin\",\"staticSchemaHash\":");
     try ju.appendJsonString(&out, allocator, new_schema_hash);
@@ -205,7 +205,7 @@ pub fn buildMigrateStageWithTmetaJsonAlloc(
     init_fn_indices: []const u32,
     tmeta_path_opt: ?[]const u8,
 ) ![]u8 {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, "{\"op\":\"migrate_stage\",\"bcPath\":");
     try ju.appendJsonString(&out, allocator, bc_path);
@@ -241,7 +241,7 @@ pub fn buildMigrateCommitWithTmetaJsonAlloc(
 ) ![]u8 {
     const manifest = try diff_mod.buildRuntimeManifestJsonAlloc(allocator, new_snap);
     defer allocator.free(manifest);
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, "{\"op\":\"migrate_commit\",\"functions\":");
     try out.appendSlice(allocator, manifest);
@@ -284,7 +284,7 @@ pub fn extractRpcErrorAlloc(allocator: std.mem.Allocator, resp_line: []const u8)
             if (ev == .string and ev.string.len > 0) {
                 if (parsed.value.object.get("reason")) |rv| {
                     if (rv == .string and rv.string.len > 0) {
-                        return std.fmt.allocPrint(allocator, "{s} ({s})", .{ ev.string, rv.string });
+                        return allocator.print("{s} ({s})", .{ ev.string, rv.string });
                     }
                 }
                 return allocator.dupe(u8, ev.string);

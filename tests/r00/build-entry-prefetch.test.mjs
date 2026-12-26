@@ -70,7 +70,7 @@ test("prefetch atomically publishes and reuses a content-verified minimal closur
         ],
       },
       zig: {
-        version: "0.16.0",
+        version: "0.17.1",
         license: "MIT",
         signature: { kind: "fixture", signer: "tsfg test fixture" },
         artifacts: [
@@ -120,7 +120,7 @@ test("prefetch atomically publishes and reuses a content-verified minimal closur
     assert.deepEqual(firstReport.result.tools, [
       { id: "node", version: "24.20.0" },
       { id: "pnpm", version: "11.25.0" },
-      { id: "zig", version: "0.16.0" },
+      { id: "zig", version: "0.17.1" },
     ]);
 
     const closurePath = path.join(

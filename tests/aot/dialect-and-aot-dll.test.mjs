@@ -22,7 +22,7 @@ async function ensureR07LoaderExe() {
   const exe = path.join(BUILD_DIR, 'tsfg-r07-loader.exe');
   const res = spawnSync(ZIG_EXE, [
     'build-exe', 'aot-loader.zig',
-    '-target', 'x86_64-windows-msvc', '-mcpu', 'x86_64_v2', '-O', 'ReleaseSafe', '-fno-lto',
+    '-target', 'x86_64-windows-msvc', '-mcpu', 'x86_64_v2', '-O', 'safe', '-fno-lto',
     `-femit-bin=${exe}`,
   ], { cwd: path.resolve('runtime'), windowsHide: true, maxBuffer: 16 * 1024 * 1024 });
   assert.equal(res.status, 0, `zig build-exe r07-aot-loader failed:\n${res.stderr.toString('utf8')}`);

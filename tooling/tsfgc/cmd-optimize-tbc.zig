@@ -181,14 +181,14 @@ fn projectedInlineOps(callee: *const bc.VerifiedFunction) usize {
 
 fn emitInlinedCallee(
     allocator: std.mem.Allocator,
-    out_ops: *std.ArrayListUnmanaged(OptOp),
+    out_ops: *std.ArrayList(OptOp),
     mod: *const bc.VerifiedModule,
     callee_idx: u32,
     call_ins: OptOp,
     arg_start: u16,
     arg_count: u16,
     reg_base: u16,
-    join_patch_indices: *std.ArrayListUnmanaged(usize),
+    join_patch_indices: *std.ArrayList(usize),
 ) !void {
     const callee = &mod.functions[callee_idx];
     const callee_locs = try buildOrigLocs(allocator, callee);
@@ -293,7 +293,7 @@ fn runPass1GuardsAndInline(
     mod: *const bc.VerifiedModule,
     fn_idx: u32,
     fn_prof: *const pgo.FnProfile,
-    ops: *std.ArrayListUnmanaged(OptOp),
+    ops: *std.ArrayList(OptOp),
     handlers: []bc.ExceptionHandler,
     reg_count: *u16,
     ref_reg_mask: *u64,
@@ -301,14 +301,14 @@ fn runPass1GuardsAndInline(
     stats: *OptimizeStats,
 ) !void {
     const old_ops = ops.items;
-    var out: std.ArrayListUnmanaged(OptOp) = .empty;
+    var out: std.ArrayList(OptOp) = .empty;
     errdefer out.deinit(allocator);
     try out.ensureTotalCapacity(allocator, old_ops.len + 16);
 
     const old_to_new = try allocator.alloc(u32, old_ops.len + 1);
     defer allocator.free(old_to_new);
 
-    var join_patches: std.ArrayListUnmanaged(usize) = .empty;
+    var join_patches: std.ArrayList(usize) = .empty;
     defer join_patches.deinit(allocator);
 
     for (old_ops, 0..) |ins, pc| {
@@ -511,7 +511,7 @@ fn runPass1GuardsAndInline(
 
 /// Reconstruct strictly ascending `TSFGDBG1` line entries from per-instruction `OptLoc`.
 fn buildAscendingDebugLines(allocator: std.mem.Allocator, ops: []const OptOp) ![]bc.DebugLineEntry {
-    var list: std.ArrayListUnmanaged(bc.DebugLineEntry) = .empty;
+    var list: std.ArrayList(bc.DebugLineEntry) = .empty;
     errdefer list.deinit(allocator);
     var have_prev = false;
     var prev_file: u16 = 0;
@@ -604,7 +604,7 @@ pub fn optimizeTbcBytes(
         const orig_locs = try buildOrigLocs(allocator, f);
         defer allocator.free(orig_locs);
 
-        var opt_ops: std.ArrayListUnmanaged(OptOp) = .empty;
+        var opt_ops: std.ArrayList(OptOp) = .empty;
         defer opt_ops.deinit(allocator);
         try opt_ops.ensureTotalCapacity(allocator, f.unfused_ops.len);
         for (f.unfused_ops, 0..) |d, pc| {
@@ -719,7 +719,7 @@ pub fn runOptimizeTbcCommand(
     const abs_in = try ju.resolvePathAlloc(allocator, io, opts.input_tbc);
     defer allocator.free(abs_in);
     if (!ju.fileExists(io, abs_in)) {
-        const msg = try std.fmt.allocPrint(allocator, "r05-pgo-input: input .tbc file not found '{s}'\n", .{opts.input_tbc});
+        const msg = try allocator.print("r05-pgo-input: input .tbc file not found '{s}'\n", .{opts.input_tbc});
         defer allocator.free(msg);
         try ju.writeStderr(io, msg);
         return 2;
@@ -728,7 +728,7 @@ pub fn runOptimizeTbcCommand(
     const abs_prof = try ju.resolvePathAlloc(allocator, io, opts.profile_path);
     defer allocator.free(abs_prof);
     if (!ju.fileExists(io, abs_prof)) {
-        const msg = try std.fmt.allocPrint(allocator, "r05-pgo-profile: profile .tprof file not found '{s}'\n", .{opts.profile_path});
+        const msg = try allocator.print("r05-pgo-profile: profile .tprof file not found '{s}'\n", .{opts.profile_path});
         defer allocator.free(msg);
         try ju.writeStderr(io, msg);
         return 2;
@@ -752,12 +752,12 @@ pub fn runOptimizeTbcCommand(
             else => "r05-pgo-optimize-failed",
         };
         if (opts.json) {
-            var jbuf: std.ArrayListUnmanaged(u8) = .empty;
+            var jbuf: std.ArrayList(u8) = .empty;
             defer jbuf.deinit(allocator);
             try jbuf.print(allocator, "{{\"status\":\"reject\",\"code\":\"{s}\",\"error\":\"{s}\"}}\n", .{ code, @errorName(err) });
             try ju.writeStdout(io, jbuf.items);
         }
-        const emsg = try std.fmt.allocPrint(allocator, "{s}: {s}\n", .{ code, @errorName(err) });
+        const emsg = try allocator.print("{s}: {s}\n", .{ code, @errorName(err) });
         defer allocator.free(emsg);
         try ju.writeStderr(io, emsg);
         return 2;
@@ -768,7 +768,7 @@ pub fn runOptimizeTbcCommand(
     defer allocator.free(abs_out);
     try ju.writeFileBytes(io, abs_out, res.bytes);
 
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     if (opts.json) {
         try out.appendSlice(allocator, "{\"status\":\"ok\",\"input\":");
@@ -821,7 +821,7 @@ pub fn runOptimizeTbcCommand(
 // Unit Tests: Offline PGO Rewriting, Handler & DebugLine Remapping, Fail-Closed
 // ============================================================================
 fn testFnId(tag: u8) [32]u8 {
-    var out = [_]u8{0} ** 32;
+    var out: [32]u8 = @splat(0);
     out[0] = tag;
     return out;
 }
@@ -861,9 +861,9 @@ test "S9 optimize-tbc: profile capture -> optimize -> guards + macros + handler 
 
     const in_bytes = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x51} ** 32,
-        .abi_hash = [_]u8{0x52} ** 32,
-        .static_schema_hash = [_]u8{0x53} ** 32,
+        .module_id = @splat(0x51),
+        .abi_hash = @splat(0x52),
+        .static_schema_hash = @splat(0x53),
         .debug_files = &.{"pgo_unit.ts"},
         .functions = &.{.{
             .function_id = testFnId(1),
@@ -906,9 +906,9 @@ test "S9 optimize-tbc: profile capture -> optimize -> guards + macros + handler 
     // Stale/mismatched profile MUST fail closed
     const bad_tbc = try bc.encodeModule(alloc, .{
         .force_v3 = true,
-        .module_id = [_]u8{0x99} ** 32,
-        .abi_hash = [_]u8{0x52} ** 32,
-        .static_schema_hash = [_]u8{0x53} ** 32,
+        .module_id = @splat(0x99),
+        .abi_hash = @splat(0x52),
+        .static_schema_hash = @splat(0x53),
         .functions = &.{.{ .function_id = testFnId(1), .param_count = 2, .reg_count = 12, .ops = &ops }},
     });
     defer alloc.free(bad_tbc);

@@ -40,7 +40,7 @@ pub export fn _start() callconv(.c) noreturn {
 }
 
 pub export fn main() callconv(.c) c_int {
-    if (builtin.os.tag == .windows) {
+    if (builtin.target.os.tag == .windows) {
         var written: u32 = 0;
         const stderr = windows.GetStdHandle(-12);
         _ = windows.WriteFile(stderr, message.ptr, message.len, &written, null);

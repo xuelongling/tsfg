@@ -355,7 +355,7 @@ test("Windows release build uses the safe release profile and x86-64-v2 baseline
         higherFeatures: ["avx2"],
       },
       target: "windows-x86_64-msvc",
-      zig: { optimization: "ReleaseSafe", safetyChecks: true },
+      zig: { optimization: "safe", safetyChecks: true },
     });
     for (const relative of [
       "bin/tsfg-r00-cpp-smoke.exe",

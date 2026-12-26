@@ -225,6 +225,7 @@ export function probeEnvironment(options = {}) {
 
   const zigBin = firstExisting([
     pickManifestPath(manifest, ["zig", "tools.zig", "binaries.zig"]),
+    path.join(scratch, "zig-0.17.1", "zig"),
     path.join(scratch, "zig-0.16.0", "zig"),
     "zig",
   ]);

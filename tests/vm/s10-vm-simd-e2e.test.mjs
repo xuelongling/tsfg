@@ -559,7 +559,7 @@ test('S10 E2E: real TS @system lowers to OP_ECS_CHUNK_LEN (184) + vcol_* (185..1
   const buildArgs = [
     'build-exe',
     '-fllvm',
-    '-OReleaseFast',
+    '-Ofast',
     ...(IS_WIN ? [] : ['-lc']),
     `-femit-bin=${harnessExePath}`,
     '--dep', 'rt',

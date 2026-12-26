@@ -29,7 +29,7 @@ pub fn parseAot(arena: std.mem.Allocator, raw_args: []const []const u8) !Command
                 .err => |e| return .{ .usage_error = e },
             };
             const norm_target = args.normalizeTargetName(raw_target) orelse {
-                return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc aot usage: invalid --target '{s}' (expected windows-x86_64-msvc, linux-x86_64-gnu, linux-aarch64-gnu, linux-aarch64-musl, ohos-arm64, macos-arm64, android-arm64, ios-arm64, ios-arm64-sim, or wasm32-web)", .{raw_target}) };
+                return .{ .usage_error = try arena.print("tsfgc aot usage: invalid --target '{s}' (expected windows-x86_64-msvc, linux-x86_64-gnu, linux-aarch64-gnu, linux-aarch64-musl, ohos-arm64, macos-arm64, android-arm64, ios-arm64, ios-arm64-sim, or wasm32-web)", .{raw_target}) };
             };
             opts.target = norm_target;
         } else if (std.mem.eql(u8, a, "--web-threading") or std.mem.startsWith(u8, a, "--web-threading=")) {
@@ -43,7 +43,7 @@ pub fn parseAot(arena: std.mem.Allocator, raw_args: []const []const u8) !Command
                 .err => |e| return .{ .usage_error = e },
             };
             if (!args.isValidWebThreading(raw_wt)) {
-                return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc aot usage: invalid --web-threading '{s}' (expected auto, single, or shared)", .{raw_wt}) };
+                return .{ .usage_error = try arena.print("tsfgc aot usage: invalid --web-threading '{s}' (expected auto, single, or shared)", .{raw_wt}) };
             }
             opts.web_threading = raw_wt;
             explicit_web_threading = true;
@@ -74,7 +74,7 @@ pub fn parseAot(arena: std.mem.Allocator, raw_args: []const []const u8) !Command
                 .err => |e| return .{ .usage_error = e },
             };
             if (!args.isValidAotModeToken(raw_mode)) {
-                return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc aot usage: invalid --mode '{s}' (expected exe, dll, so, dylib, hot-dll, hot-so, hot-dylib, wasm, hot-wasm, obj, or static-obj)", .{raw_mode}) };
+                return .{ .usage_error = try arena.print("tsfgc aot usage: invalid --mode '{s}' (expected exe, dll, so, dylib, hot-dll, hot-so, hot-dylib, wasm, hot-wasm, obj, or static-obj)", .{raw_mode}) };
             }
             opts.mode = raw_mode;
         } else if (std.mem.eql(u8, a, "--static-module") or std.mem.startsWith(u8, a, "--static-module=")) {
@@ -88,7 +88,7 @@ pub fn parseAot(arena: std.mem.Allocator, raw_args: []const []const u8) !Command
                 .err => |e| return .{ .usage_error = e },
             };
             if (!args.isValidExplicitStaticSlug(raw_slug)) {
-                return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc aot usage: invalid --static-module '{s}' (expected C identifier [A-Za-z_][A-Za-z0-9_]*, not all underscores)", .{raw_slug}) };
+                return .{ .usage_error = try arena.print("tsfgc aot usage: invalid --static-module '{s}' (expected C identifier [A-Za-z_][A-Za-z0-9_]*, not all underscores)", .{raw_slug}) };
             }
             opts.static_module = raw_slug;
         } else if (std.mem.eql(u8, a, "--emit") or std.mem.startsWith(u8, a, "--emit=")) {
@@ -132,7 +132,7 @@ pub fn parseAot(arena: std.mem.Allocator, raw_args: []const []const u8) !Command
                 .err => |e| return .{ .usage_error = e },
             };
             _ = aot_profile.parseProfile(raw_prof) catch {
-                return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc aot usage: invalid --profile '{s}' (expected dev-hotreload, release-patchable, release-lto, debug, release, or lto)", .{raw_prof}) };
+                return .{ .usage_error = try arena.print("tsfgc aot usage: invalid --profile '{s}' (expected dev-hotreload, release-patchable, release-lto, debug, release, or lto)", .{raw_prof}) };
             };
             opts.profile = raw_prof;
             opts.profile_explicit = true;
@@ -189,7 +189,7 @@ pub fn parseAot(arena: std.mem.Allocator, raw_args: []const []const u8) !Command
             switch (try args.requireVal(arena, "aot", raw_args, i)) {
                 .val => |v| {
                     opts.fuel = std.fmt.parseInt(u64, v, 10) catch {
-                        return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc aot usage: invalid --fuel value '{s}'", .{v}) };
+                        return .{ .usage_error = try arena.print("tsfgc aot usage: invalid --fuel value '{s}'", .{v}) };
                     };
                     i += 1;
                 },
@@ -200,7 +200,7 @@ pub fn parseAot(arena: std.mem.Allocator, raw_args: []const []const u8) !Command
         } else if (args.isHelpFlag(a)) {
             return .{ .help = .{ .text = args.subcommandHelp("aot"), .exit_code = 0 } };
         } else {
-            return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc aot usage: unknown option '{s}'", .{a}) };
+            return .{ .usage_error = try arena.print("tsfgc aot usage: unknown option '{s}'", .{a}) };
         }
     }
     if (explicit_web_threading and !std.mem.eql(u8, opts.target, "wasm32-web")) {
@@ -213,11 +213,10 @@ pub fn parseAot(arena: std.mem.Allocator, raw_args: []const []const u8) !Command
         return .{ .usage_error = "tsfgc aot usage: --run is not supported for --mode static-obj" };
     }
     if (opts.run and (std.mem.eql(u8, opts.target, "wasm32-web") or args.isIosTarget(opts.target) or std.mem.eql(u8, opts.target, "android-arm64") or std.mem.eql(u8, opts.target, "ohos-arm64"))) {
-        return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc aot usage: --run is not supported for --target {s}", .{opts.target}) };
+        return .{ .usage_error = try arena.print("tsfgc aot usage: --run is not supported for --target {s}", .{opts.target}) };
     }
     if (args.isIosTarget(opts.target) and !args.isModeAllowedForTarget(opts.target, opts.mode)) {
-        return .{ .usage_error = try std.fmt.allocPrint(
-            arena,
+        return .{ .usage_error = try arena.print(
             "tsfgc aot: App Store compliance violation: --target '{s}' forbids --mode '{s}' (only --mode static-obj or obj is permitted on iOS; use static AOT + .tbc/.tpak)",
             .{ opts.target, opts.mode },
         ) };
@@ -225,10 +224,10 @@ pub fn parseAot(arena: std.mem.Allocator, raw_args: []const []const u8) !Command
     if (opts.fast_dev) {
         if (explicit_profile) {
             const parsed_prof = aot_profile.parseProfile(opts.profile) catch {
-                return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc aot usage: invalid --profile '{s}'", .{opts.profile}) };
+                return .{ .usage_error = try arena.print("tsfgc aot usage: invalid --profile '{s}'", .{opts.profile}) };
             };
             if (parsed_prof != .dev_hotreload) {
-                return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc aot: --fast-dev cannot be combined with --profile {s}", .{opts.profile}) };
+                return .{ .usage_error = try arena.print("tsfgc aot: --fast-dev cannot be combined with --profile {s}", .{opts.profile}) };
             }
         } else {
             opts.profile = "debug";
@@ -286,7 +285,7 @@ pub fn parsePkg(arena: std.mem.Allocator, raw_args: []const []const u8) !Command
                 .err => |e| return .{ .usage_error = e },
             };
             const norm_target = args.normalizeTargetName(raw_target) orelse {
-                return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc pkg usage: invalid --target '{s}' (expected windows-x86_64-msvc, linux-x86_64-gnu, linux-aarch64-gnu, linux-aarch64-musl, ohos-arm64, macos-arm64, android-arm64, ios-arm64, ios-arm64-sim, or wasm32-web)", .{raw_target}) };
+                return .{ .usage_error = try arena.print("tsfgc pkg usage: invalid --target '{s}' (expected windows-x86_64-msvc, linux-x86_64-gnu, linux-aarch64-gnu, linux-aarch64-musl, ohos-arm64, macos-arm64, android-arm64, ios-arm64, ios-arm64-sim, or wasm32-web)", .{raw_target}) };
             };
             opts.build_target = norm_target;
         } else if (std.mem.eql(u8, a, "--abi-hash")) {
@@ -310,7 +309,7 @@ pub fn parsePkg(arena: std.mem.Allocator, raw_args: []const []const u8) !Command
         } else if (args.isHelpFlag(a)) {
             return .{ .help = .{ .text = args.subcommandHelp("pkg"), .exit_code = 0 } };
         } else {
-            return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc pkg usage: unknown option '{s}'", .{a}) };
+            return .{ .usage_error = try arena.print("tsfgc pkg usage: unknown option '{s}'", .{a}) };
         }
     }
     return .{ .pkg = opts };
@@ -343,7 +342,7 @@ pub fn parseBench(arena: std.mem.Allocator, raw_args: []const []const u8) !Comma
             switch (try args.requireVal(arena, "bench", raw_args, i)) {
                 .val => |v| {
                     const n = std.fmt.parseInt(usize, v, 10) catch 0;
-                    if (n < 1) return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc bench usage: invalid --iters value '{s}' (expected positive integer)", .{v}) };
+                    if (n < 1) return .{ .usage_error = try arena.print("tsfgc bench usage: invalid --iters value '{s}' (expected positive integer)", .{v}) };
                     opts.iters = n;
                     i += 1;
                 },
@@ -353,7 +352,7 @@ pub fn parseBench(arena: std.mem.Allocator, raw_args: []const []const u8) !Comma
             switch (try args.requireVal(arena, "bench", raw_args, i)) {
                 .val => |v| {
                     opts.warmup = std.fmt.parseInt(usize, v, 10) catch {
-                        return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc bench usage: invalid --warmup value '{s}' (expected non-negative integer)", .{v}) };
+                        return .{ .usage_error = try arena.print("tsfgc bench usage: invalid --warmup value '{s}' (expected non-negative integer)", .{v}) };
                     };
                     i += 1;
                 },
@@ -362,7 +361,7 @@ pub fn parseBench(arena: std.mem.Allocator, raw_args: []const []const u8) !Comma
         } else if (args.isHelpFlag(a)) {
             return .{ .help = .{ .text = args.subcommandHelp("bench"), .exit_code = 0 } };
         } else {
-            return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc bench usage: unknown option '{s}'", .{a}) };
+            return .{ .usage_error = try arena.print("tsfgc bench usage: unknown option '{s}'", .{a}) };
         }
     }
     return .{ .bench = opts };
@@ -387,7 +386,7 @@ pub fn parseTrace(arena: std.mem.Allocator, raw_args: []const []const u8) !Comma
             switch (try args.requireVal(arena, "trace", raw_args, i)) {
                 .val => |v| {
                     if (!std.mem.eql(u8, v, "vm") and !std.mem.eql(u8, v, "aot")) {
-                        return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc trace usage: invalid --tier '{s}' (expected 'vm' or 'aot')", .{v}) };
+                        return .{ .usage_error = try arena.print("tsfgc trace usage: invalid --tier '{s}' (expected 'vm' or 'aot')", .{v}) };
                     }
                     tier = v;
                     i += 1;
@@ -414,7 +413,7 @@ pub fn parseTrace(arena: std.mem.Allocator, raw_args: []const []const u8) !Comma
             switch (try args.requireVal(arena, "trace", raw_args, i)) {
                 .val => |v| {
                     fuel = std.fmt.parseInt(u64, v, 10) catch {
-                        return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc trace usage: invalid --fuel value '{s}'", .{v}) };
+                        return .{ .usage_error = try arena.print("tsfgc trace usage: invalid --fuel value '{s}'", .{v}) };
                     };
                     i += 1;
                 },
@@ -433,7 +432,7 @@ pub fn parseTrace(arena: std.mem.Allocator, raw_args: []const []const u8) !Comma
         } else if (args.isHelpFlag(a)) {
             return .{ .help = .{ .text = args.subcommandHelp("trace"), .exit_code = 0 } };
         } else {
-            return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc trace usage: unknown option '{s}'", .{a}) };
+            return .{ .usage_error = try arena.print("tsfgc trace usage: unknown option '{s}'", .{a}) };
         }
     }
     const final_out = out_path orelse return .{ .usage_error = "tsfgc trace usage: --out <trace.json> is required" };
@@ -454,7 +453,7 @@ pub fn parseInspect(arena: std.mem.Allocator, raw_args: []const []const u8) !Com
         return .{ .usage_error = "tsfgc inspect usage: artifact file path required" };
     }
     if (raw_args.len > 2) {
-        return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc inspect usage: unexpected argument '{s}'", .{raw_args[2]}) };
+        return .{ .usage_error = try arena.print("tsfgc inspect usage: unexpected argument '{s}'", .{raw_args[2]}) };
     }
     return .{ .inspect = raw_args[1] };
 }
@@ -513,7 +512,7 @@ pub fn parseWatch(arena: std.mem.Allocator, raw_args: []const []const u8, is_wat
             switch (try args.requireVal(arena, cmd_name, raw_args, i)) {
                 .val => |v| {
                     opts.debounce_ms = std.fmt.parseInt(u64, v, 10) catch {
-                        return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc {s} usage: invalid --debounce-ms '{s}' (expected non-negative integer)", .{ cmd_name, v }) };
+                        return .{ .usage_error = try arena.print("tsfgc {s} usage: invalid --debounce-ms '{s}' (expected non-negative integer)", .{ cmd_name, v }) };
                     };
                     i += 1;
                 },
@@ -524,7 +523,7 @@ pub fn parseWatch(arena: std.mem.Allocator, raw_args: []const []const u8, is_wat
         } else if (args.isHelpFlag(a)) {
             return .{ .help = .{ .text = args.subcommandHelp(cmd_name), .exit_code = 0 } };
         } else {
-            return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc {s} usage: unknown option '{s}'", .{ cmd_name, a }) };
+            return .{ .usage_error = try arena.print("tsfgc {s} usage: unknown option '{s}'", .{ cmd_name, a }) };
         }
     }
     return .{ .service = opts };
@@ -536,7 +535,7 @@ pub fn parseBindgen(arena: std.mem.Allocator, raw_args: []const []const u8) !Com
     }
     var lang: ?[]const u8 = null;
     var input_path: ?[]const u8 = null;
-    var extra_inputs: std.ArrayListUnmanaged([]const u8) = .empty;
+    var extra_inputs: std.ArrayList([]const u8) = .empty;
     var output_path: ?[]const u8 = null;
     var namespace: ?[]const u8 = null;
     var prefix: ?[]const u8 = null;
@@ -552,7 +551,7 @@ pub fn parseBindgen(arena: std.mem.Allocator, raw_args: []const []const u8) !Com
             switch (try args.requireVal(arena, "bindgen", raw_args, i)) {
                 .val => |v| {
                     if (!std.mem.eql(u8, v, "c") and !std.mem.eql(u8, v, "cpp")) {
-                        return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc bindgen usage: invalid --lang '{s}' (expected 'c' or 'cpp')", .{v}) };
+                        return .{ .usage_error = try arena.print("tsfgc bindgen usage: invalid --lang '{s}' (expected 'c' or 'cpp')", .{v}) };
                     }
                     lang = v;
                     i += 1;
@@ -626,7 +625,7 @@ pub fn parseBindgen(arena: std.mem.Allocator, raw_args: []const []const u8) !Com
         } else if (args.isHelpFlag(a)) {
             return .{ .help = .{ .text = args.subcommandHelp("bindgen"), .exit_code = 0 } };
         } else {
-            return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc bindgen usage: unknown option '{s}'", .{a}) };
+            return .{ .usage_error = try arena.print("tsfgc bindgen usage: unknown option '{s}'", .{a}) };
         }
     }
 
@@ -717,7 +716,7 @@ pub fn parseAudit(arena: std.mem.Allocator, raw_args: []const []const u8) !Comma
                 !std.mem.eql(u8, raw_plat, "ios-sim") and
                 !std.mem.eql(u8, raw_plat, "iossimulator"))
             {
-                return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc audit usage: invalid --expect-macho-platform '{s}' (expected macos, ios, or ios-sim)", .{raw_plat}) };
+                return .{ .usage_error = try arena.print("tsfgc audit usage: invalid --expect-macho-platform '{s}' (expected macos, ios, or ios-sim)", .{raw_plat}) };
             }
             opts.expect_macho_platform = raw_plat;
         } else if (std.mem.eql(u8, a, "--skip-isa")) {
@@ -725,7 +724,7 @@ pub fn parseAudit(arena: std.mem.Allocator, raw_args: []const []const u8) !Comma
         } else if (args.isHelpFlag(a)) {
             return .{ .help = .{ .text = args.subcommandHelp("audit"), .exit_code = 0 } };
         } else {
-            return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc audit usage: unknown option '{s}'", .{a}) };
+            return .{ .usage_error = try arena.print("tsfgc audit usage: unknown option '{s}'", .{a}) };
         }
     }
     return .{ .audit = opts };
@@ -788,7 +787,7 @@ pub fn parseOptimizeTbc(arena: std.mem.Allocator, raw_args: []const []const u8) 
             switch (try args.requireVal(arena, "optimize-tbc", raw_args, i)) {
                 .val => |v| {
                     min_hot_count = std.fmt.parseInt(u64, v, 10) catch {
-                        return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc optimize-tbc usage: invalid --min-hot-count '{s}'", .{v}) };
+                        return .{ .usage_error = try arena.print("tsfgc optimize-tbc usage: invalid --min-hot-count '{s}'", .{v}) };
                     };
                     i += 1;
                 },
@@ -805,7 +804,7 @@ pub fn parseOptimizeTbc(arena: std.mem.Allocator, raw_args: []const []const u8) 
         } else if (args.isHelpFlag(a)) {
             return .{ .help = .{ .text = args.subcommandHelp("optimize-tbc"), .exit_code = 0 } };
         } else {
-            return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc optimize-tbc usage: unknown option '{s}'", .{a}) };
+            return .{ .usage_error = try arena.print("tsfgc optimize-tbc usage: unknown option '{s}'", .{a}) };
         }
     }
 
@@ -855,7 +854,7 @@ pub fn parseTest(arena: std.mem.Allocator, raw_args: []const []const u8) !Comman
             switch (try args.requireVal(arena, "test", raw_args, i)) {
                 .val => |v| {
                     opts.seed = std.fmt.parseInt(u64, v, 0) catch {
-                        return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc test usage: invalid --seed '{s}'", .{v}) };
+                        return .{ .usage_error = try arena.print("tsfgc test usage: invalid --seed '{s}'", .{v}) };
                     };
                     i += 1;
                 },
@@ -864,13 +863,13 @@ pub fn parseTest(arena: std.mem.Allocator, raw_args: []const []const u8) !Comman
         } else if (std.mem.startsWith(u8, a, "--seed=")) {
             const v = a["--seed=".len..];
             opts.seed = std.fmt.parseInt(u64, v, 0) catch {
-                return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc test usage: invalid --seed '{s}'", .{v}) };
+                return .{ .usage_error = try arena.print("tsfgc test usage: invalid --seed '{s}'", .{v}) };
             };
         } else if (std.mem.eql(u8, a, "--runs") or std.mem.eql(u8, a, "--fuzz-runs")) {
             switch (try args.requireVal(arena, "test", raw_args, i)) {
                 .val => |v| {
                     const n = std.fmt.parseInt(u32, v, 10) catch 0;
-                    if (n == 0) return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc test usage: invalid {s} '{s}' (expected positive integer)", .{ a, v }) };
+                    if (n == 0) return .{ .usage_error = try arena.print("tsfgc test usage: invalid {s} '{s}' (expected positive integer)", .{ a, v }) };
                     opts.runs = n;
                     i += 1;
                 },
@@ -880,12 +879,12 @@ pub fn parseTest(arena: std.mem.Allocator, raw_args: []const []const u8) !Comman
             const eq_pos = std.mem.indexOfScalar(u8, a, '=').?;
             const v = a[eq_pos + 1 ..];
             const n = std.fmt.parseInt(u32, v, 10) catch 0;
-            if (n == 0) return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc test usage: invalid {s} '{s}' (expected positive integer)", .{ a[0..eq_pos], v }) };
+            if (n == 0) return .{ .usage_error = try arena.print("tsfgc test usage: invalid {s} '{s}' (expected positive integer)", .{ a[0..eq_pos], v }) };
             opts.runs = n;
         } else if (args.isHelpFlag(a)) {
             return .{ .help = .{ .text = args.subcommandHelp("test"), .exit_code = 0 } };
         } else {
-            return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc test usage: unknown option '{s}'", .{a}) };
+            return .{ .usage_error = try arena.print("tsfgc test usage: unknown option '{s}'", .{a}) };
         }
     }
     return .{ .@"test" = opts };

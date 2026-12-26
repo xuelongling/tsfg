@@ -16,7 +16,7 @@ pub fn runLsp(allocator: std.mem.Allocator, io: std.Io, sdk: *const paths.SdkPat
         .stderr = .inherit,
         .create_no_window = false,
     }) catch |err| {
-        const msg = try std.fmt.allocPrint(allocator, "tsfgc lsp: failed to launch '{s} --lsp': {s}\n", .{ fe_exe, @errorName(err) });
+        const msg = try allocator.print("tsfgc lsp: failed to launch '{s} --lsp': {s}\n", .{ fe_exe, @errorName(err) });
         defer allocator.free(msg);
         try ju.writeStderr(io, msg);
         return 2;

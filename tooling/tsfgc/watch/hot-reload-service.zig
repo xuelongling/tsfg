@@ -38,7 +38,7 @@ pub const RuntimeServeConn = struct {
         init_fn_indices: []const u32,
         tmeta_path: ?[]const u8,
     ) !struct { conn: RuntimeServeConn, ready_line: []u8 } {
-        var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+        var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(allocator);
         try argv.appendSlice(allocator, &.{
             runtime_exe,
@@ -52,7 +52,7 @@ pub const RuntimeServeConn = struct {
         var init_joined: ?[]u8 = null;
         defer if (init_joined) |s| allocator.free(s);
         if (init_fn_indices.len > 0) {
-            var buf: std.ArrayListUnmanaged(u8) = .empty;
+            var buf: std.ArrayList(u8) = .empty;
             defer buf.deinit(allocator);
             for (init_fn_indices, 0..) |idx, i| {
                 if (i > 0) try buf.append(allocator, ',');
@@ -108,7 +108,7 @@ pub const RuntimeServeConn = struct {
 
     fn readLineWithAllocator(self: *RuntimeServeConn, out_alloc: std.mem.Allocator) ![]u8 {
         const sout = self.child.stdout orelse return error.RuntimeClosed;
-        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        var buf: std.ArrayList(u8) = .empty;
         errdefer buf.deinit(out_alloc);
         var one: [1]u8 = undefined;
         while (true) {
@@ -182,13 +182,13 @@ fn emitTweakFileUpdate(
     tw_raw: []const u8,
 ) void {
     const seq = conn.nextRpcSeq() catch |err| {
-        const eev = std.fmt.allocPrint(allocator, "{{\"event\":\"tmeta-tweak-error\",\"message\":\"{s}\"}}\n", .{@errorName(err)}) catch return;
+        const eev = allocator.print("{{\"event\":\"tmeta-tweak-error\",\"message\":\"{s}\"}}\n", .{@errorName(err)}) catch return;
         defer allocator.free(eev);
         writeStderrLocked(stdout_mu, io, eev);
         return;
     };
     const rpc_line = tweak_mod.buildTweakRpcLineAlloc(allocator, seq, tw_raw) catch |err| {
-        const eev = std.fmt.allocPrint(allocator, "{{\"event\":\"tmeta-tweak-error\",\"message\":\"{s}\"}}\n", .{@errorName(err)}) catch return;
+        const eev = allocator.print("{{\"event\":\"tmeta-tweak-error\",\"message\":\"{s}\"}}\n", .{@errorName(err)}) catch return;
         defer allocator.free(eev);
         writeStderrLocked(stdout_mu, io, eev);
         return;
@@ -196,7 +196,7 @@ fn emitTweakFileUpdate(
     defer allocator.free(rpc_line);
 
     const resp = conn.sendLineAlloc(rpc_line) catch |err| {
-        const eev = std.fmt.allocPrint(allocator, "{{\"event\":\"tmeta-tweak-error\",\"message\":\"{s}\"}}\n", .{@errorName(err)}) catch return;
+        const eev = allocator.print("{{\"event\":\"tmeta-tweak-error\",\"message\":\"{s}\"}}\n", .{@errorName(err)}) catch return;
         defer allocator.free(eev);
         writeStderrLocked(stdout_mu, io, eev);
         return;
@@ -215,7 +215,7 @@ fn emitRejectionsEvent(
     contract_rejections: []const diff_mod.Rejection,
     ecs_rejections: []const ecs_diff_mod.SchemaRejection,
 ) !void {
-    var rej: std.ArrayListUnmanaged(u8) = .empty;
+    var rej: std.ArrayList(u8) = .empty;
     defer rej.deinit(allocator);
     try rej.appendSlice(allocator, "{\"event\":\"hot-reload\",\"status\":\"rejected\",\"rejected\":[");
     var emitted: usize = 0;
@@ -315,7 +315,7 @@ pub fn runWatchServiceCommand(
 
     if (opts.watch_file == null) {
         try std.Io.Dir.cwd().createDirPath(io, work_base);
-        var out: std.ArrayListUnmanaged(u8) = .empty;
+        var out: std.ArrayList(u8) = .empty;
         defer out.deinit(allocator);
         try out.appendSlice(allocator, "{\"status\":\"ready\",\"service\":\"tsfg-compiler-service\",\"workRoot\":");
         try ju.appendJsonString(&out, allocator, work_base);
@@ -336,7 +336,7 @@ pub fn runWatchServiceCommand(
     const abs_watch = try ju.resolvePathAlloc(allocator, io, opts.watch_file.?);
     defer allocator.free(abs_watch);
     if (!ju.fileExists(io, abs_watch)) {
-        const em = try std.fmt.allocPrint(allocator, "r01-d-input: file not found '{s}'\n", .{opts.watch_file.?});
+        const em = try allocator.print("r01-d-input: file not found '{s}'\n", .{opts.watch_file.?});
         defer allocator.free(em);
         try ju.writeStderr(io, em);
         return 2;
@@ -346,7 +346,7 @@ pub fn runWatchServiceCommand(
     if (opts.tweak_file) |tf| {
         abs_tweak = try ju.resolvePathAlloc(allocator, io, tf);
         if (!ju.fileExists(io, abs_tweak.?)) {
-            const em = try std.fmt.allocPrint(allocator, "r01-d-input: tweak file not found '{s}'\n", .{tf});
+            const em = try allocator.print("r01-d-input: tweak file not found '{s}'\n", .{tf});
             defer allocator.free(em);
             try ju.writeStderr(io, em);
             return 2;
@@ -357,14 +357,14 @@ pub fn runWatchServiceCommand(
     if (opts.tmeta_file) |tmf| {
         abs_tmeta = try ju.resolvePathAlloc(allocator, io, tmf);
         if (!ju.fileExists(io, abs_tmeta.?)) {
-            const em = try std.fmt.allocPrint(allocator, "r01-d-input: tmeta file not found '{s}'\n", .{tmf});
+            const em = try allocator.print("r01-d-input: tmeta file not found '{s}'\n", .{tmf});
             defer allocator.free(em);
             try ju.writeStderr(io, em);
             return 2;
         }
     }
 
-    const sess_dir = try std.fmt.allocPrint(allocator, "{s}/sess_{d}_{x}", .{
+    const sess_dir = try allocator.print("{s}/sess_{d}_{x}", .{
         work_base,
         rt.platform.currentProcessId(),
         @as(u64, @bitCast(rt.platform.monotonicTicks())),
@@ -438,7 +438,7 @@ pub fn runWatchServiceCommand(
         base_snap.init_fn_indices,
         abs_tmeta,
     ) catch |err| {
-        const em = try std.fmt.allocPrint(allocator, "tsfgc watch: failed to spawn '{s} --serve': {s}\n", .{ rt_exe, @errorName(err) });
+        const em = try allocator.print("tsfgc watch: failed to spawn '{s} --serve': {s}\n", .{ rt_exe, @errorName(err) });
         defer allocator.free(em);
         try ju.writeStderr(io, em);
         return 2;
@@ -462,7 +462,7 @@ pub fn runWatchServiceCommand(
 
     // Emit initial watching banner matching `tooling/cli/commands.mjs` + additive S5 debounce metadata
     {
-        var banner: std.ArrayListUnmanaged(u8) = .empty;
+        var banner: std.ArrayList(u8) = .empty;
         defer banner.deinit(allocator);
         try banner.appendSlice(allocator, "{\"status\":\"watching\",\"file\":");
         try ju.appendJsonString(&banner, allocator, abs_watch);
@@ -566,7 +566,7 @@ pub fn runWatchServiceCommand(
             if (upd_core.status != 0 or upd_core.bytecode.len == 0 or upd_core.tmeta.len == 0) {
                 const err_txt = if (upd_core.error_utf8.len > 0) upd_core.error_utf8 else "core-ir compilation failed";
                 if (extractContractDiagCode(err_txt)) |diag_code| {
-                    var rej: std.ArrayListUnmanaged(u8) = .empty;
+                    var rej: std.ArrayList(u8) = .empty;
                     defer rej.deinit(allocator);
                     try rej.appendSlice(allocator, "{\"event\":\"hot-reload\",\"status\":\"rejected\",\"rejected\":[{\"fn\":\"module\",\"code\":");
                     try ju.appendJsonString(&rej, allocator, diag_code);
@@ -601,7 +601,7 @@ pub fn runWatchServiceCommand(
                     continue;
                 },
                 .unchanged => {
-                    const unch = try std.fmt.allocPrint(allocator, "{{\"event\":\"hot-reload\",\"status\":\"unchanged\",\"appliedCount\":0,\"codeVersion\":{d},\"batchGeneration\":{d}}}\n", .{ code_version, batch.generation });
+                    const unch = try allocator.print("{{\"event\":\"hot-reload\",\"status\":\"unchanged\",\"appliedCount\":0,\"codeVersion\":{d},\"batchGeneration\":{d}}}\n", .{ code_version, batch.generation });
                     defer allocator.free(unch);
                     writeStdoutLocked(&stdout_mu, io, unch);
                     continue;
@@ -611,11 +611,11 @@ pub fn runWatchServiceCommand(
                     _ = edit_gen.fetchAdd(1, .acq_rel);
                     joinAndFreeBgJob(allocator, &bg_thread, &bg_job);
                     patch_seq += 1;
-                    const mig_bc = try std.fmt.allocPrint(allocator, "{s}/migrate_v{d}.tbc", .{ sess_dir, patch_seq });
+                    const mig_bc = try allocator.print("{s}/migrate_v{d}.tbc", .{ sess_dir, patch_seq });
                     defer allocator.free(mig_bc);
                     try ju.writeFileBytes(io, mig_bc, upd_core.bytecode);
 
-                    const mig_tmeta = try std.fmt.allocPrint(allocator, "{s}/migrate_v{d}.tmeta", .{ sess_dir, patch_seq });
+                    const mig_tmeta = try allocator.print("{s}/migrate_v{d}.tmeta", .{ sess_dir, patch_seq });
                     defer allocator.free(mig_tmeta);
                     try ju.writeFileBytes(io, mig_tmeta, upd_core.tmeta);
 
@@ -625,7 +625,7 @@ pub fn runWatchServiceCommand(
                     if (!tx_res.committed) {
                         const err_s = tx_mod.extractRpcErrorAlloc(allocator, tx_res.response_json) catch try allocator.dupe(u8, "migration-failed");
                         defer allocator.free(err_s);
-                        var rej: std.ArrayListUnmanaged(u8) = .empty;
+                        var rej: std.ArrayList(u8) = .empty;
                         defer rej.deinit(allocator);
                         try rej.print(allocator, "{{\"event\":\"hot-reload\",\"status\":\"rejected\",\"phase\":\"{s}\",\"staticEpoch\":{d},\"error\":", .{ tx_res.phase, tx_res.static_epoch });
                         try ju.appendJsonString(&rej, allocator, err_s);
@@ -646,7 +646,7 @@ pub fn runWatchServiceCommand(
                     allocator.free(prev_tmeta);
                     prev_tmeta = try allocator.dupe(u8, upd_core.tmeta);
 
-                    const mev = try std.fmt.allocPrint(allocator, "{{\"event\":\"hot-reload\",\"status\":\"migrated\",\"staticEpoch\":{d},\"batchGeneration\":{d},\"affectedModules\":{d}}}\n", .{ static_epoch, batch.generation, @max(affected.len, 1) });
+                    const mev = try allocator.print("{{\"event\":\"hot-reload\",\"status\":\"migrated\",\"staticEpoch\":{d},\"batchGeneration\":{d},\"affectedModules\":{d}}}\n", .{ static_epoch, batch.generation, @max(affected.len, 1) });
                     defer allocator.free(mev);
                     writeStdoutLocked(&stdout_mu, io, mev);
                     continue;
@@ -664,7 +664,7 @@ pub fn runWatchServiceCommand(
             var transfer_cell_map = false;
             defer if (!transfer_cell_map) allocator.free(cell_map);
 
-            const patch_tmeta = try std.fmt.allocPrint(allocator, "{s}/patch_v{d}.tmeta", .{ sess_dir, patch_seq });
+            const patch_tmeta = try allocator.print("{s}/patch_v{d}.tmeta", .{ sess_dir, patch_seq });
             defer allocator.free(patch_tmeta);
             try ju.writeFileBytes(io, patch_tmeta, upd_core.tmeta);
             const effective_patch_tmeta: []const u8 = if (abs_tmeta) |ext_tmeta|
@@ -680,7 +680,7 @@ pub fn runWatchServiceCommand(
                     for (targets_copy) |*t| t.deinit(allocator);
                     allocator.free(targets_copy);
                 }
-                const job_tag = try std.fmt.allocPrint(allocator, "hot_v{d}", .{patch_seq});
+                const job_tag = try allocator.print("hot_v{d}", .{patch_seq});
                 defer allocator.free(job_tag);
                 const applied_native = executeNativeBatchPatch(.{
                     .allocator = allocator, .io = io, .sdk = sdk, .conn = &spawned.conn,
@@ -708,7 +708,7 @@ pub fn runWatchServiceCommand(
             // Phase 1/2: SINGLE atomic `patch_batch_stage` + `commit_pending_hot_reload` RPC (verify `.tbc` ONCE!)
             code_version += 1;
             const bc_ver = code_version;
-            const patch_bc = try std.fmt.allocPrint(allocator, "{s}/patch_v{d}.tbc", .{ sess_dir, patch_seq });
+            const patch_bc = try allocator.print("{s}/patch_v{d}.tbc", .{ sess_dir, patch_seq });
             defer allocator.free(patch_bc);
             try ju.writeFileBytes(io, patch_bc, upd_core.bytecode);
 
@@ -769,7 +769,7 @@ pub fn runWatchServiceCommand(
             }
 
             if (applied_count == 0) {
-                var rej: std.ArrayListUnmanaged(u8) = .empty;
+                var rej: std.ArrayList(u8) = .empty;
                 defer rej.deinit(allocator);
                 try rej.print(allocator, "{{\"event\":\"hot-reload\",\"status\":\"rejected\",\"appliedCount\":0,\"codeVersion\":{d},\"tier\":\"patch_bytecode\",\"error\":", .{bc_ver});
                 try ju.appendJsonString(&rej, allocator, last_rpc_err orelse "runtime-rejected-patch-batch-stage");
@@ -789,7 +789,7 @@ pub fn runWatchServiceCommand(
 
             // Emit Phase 1/2 event BEFORE spawning Phase 3 background native thread
             {
-                var ev: std.ArrayListUnmanaged(u8) = .empty;
+                var ev: std.ArrayList(u8) = .empty;
                 defer ev.deinit(allocator);
                 try ev.print(allocator, "{{\"event\":\"hot-reload\",\"status\":\"patched\",\"appliedCount\":{d},\"changedFunctions\":[", .{applied_count});
                 for (diff.changed, 0..) |t, ci| {
@@ -845,7 +845,7 @@ pub fn runWatchServiceCommand(
                                 .my_gen = gen,
                                 .watch_path = allocator.dupe(u8, abs_watch) catch "",
                                 .sess_dir = allocator.dupe(u8, sess_dir) catch "",
-                                .tag = std.fmt.allocPrint(allocator, "hot_v{d}", .{patch_seq}) catch "",
+                                .tag = allocator.print("hot_v{d}", .{patch_seq}) catch "",
                                 .static_schema_hash = allocator.dupe(u8, prev_snap.static_schema_hash) catch "",
                                 .abi_hash = allocator.dupe(u8, base_snap.abi_hash) catch "",
                                 .tmeta_path = allocator.dupe(u8, effective_patch_tmeta) catch "",
@@ -910,7 +910,7 @@ const BgTarget = struct {
 };
 
 fn copyBgTargets(allocator: std.mem.Allocator, list: []const diff_mod.ChangedTarget) ![]BgTarget {
-    var out: std.ArrayListUnmanaged(BgTarget) = .empty;
+    var out: std.ArrayList(BgTarget) = .empty;
     errdefer {
         for (out.items) |*t| t.deinit(allocator);
         out.deinit(allocator);
@@ -981,7 +981,7 @@ fn joinAndFreeBgJob(allocator: std.mem.Allocator, bg_thread: *?std.Thread, bg_jo
 }
 
 fn logPhaseError(allocator: std.mem.Allocator, io: std.Io, stdout_mu: *std.Io.Mutex, phase: []const u8, msg: []const u8) void {
-    var ev: std.ArrayListUnmanaged(u8) = .empty;
+    var ev: std.ArrayList(u8) = .empty;
     defer ev.deinit(allocator);
     ev.print(allocator, "{{\"event\":\"hot-reload-error\",\"phase\":\"{s}\",\"message\":", .{phase}) catch return;
     ju.appendJsonString(&ev, allocator, msg) catch return;
@@ -1021,7 +1021,7 @@ fn executeNativeBatchPatch(p: NativeBatchParams, bridge: *core_mod.CoreIrBridge)
     if (p.edit_gen.load(.acquire) != p.my_gen) return 0;
     if (p.targets.len == 0 or p.watch_path.len == 0 or p.hir_payload.len == 0) return 0;
 
-    var dirty_ids: std.ArrayListUnmanaged([]const u8) = .empty;
+    var dirty_ids: std.ArrayList([]const u8) = .empty;
     defer dirty_ids.deinit(allocator);
     for (p.targets) |t| dirty_ids.append(allocator, t.hir_id) catch return 0;
 
@@ -1032,7 +1032,7 @@ fn executeNativeBatchPatch(p: NativeBatchParams, bridge: *core_mod.CoreIrBridge)
     const profile = if (p.fast_link) "debug" else "release";
     const emit_flags = aot_mod.buildCoreIrEmitFlags(rt.platform.TARGET_NAME, mode, profile, p.fast_link, null, false);
     const triple = aot_mod.targetToTriple(rt.platform.TARGET_NAME) catch |err| {
-        const msg = std.fmt.allocPrint(allocator, "native patch unsupported host target '{s}': {s}", .{ rt.platform.TARGET_NAME, @errorName(err) }) catch return 0;
+        const msg = allocator.print("native patch unsupported host target '{s}': {s}", .{ rt.platform.TARGET_NAME, @errorName(err) }) catch return 0;
         defer allocator.free(msg);
         logPhaseError(allocator, p.io, p.stdout_mu, "native", msg);
         return 0;
@@ -1045,7 +1045,7 @@ fn executeNativeBatchPatch(p: NativeBatchParams, bridge: *core_mod.CoreIrBridge)
         .target_triple = triple,
         .emit_only_fn_ids = only_joined,
     }) catch |err| {
-        const msg = std.fmt.allocPrint(allocator, "native patch compile failed: {s}", .{@errorName(err)}) catch return 0;
+        const msg = allocator.print("native patch compile failed: {s}", .{@errorName(err)}) catch return 0;
         defer allocator.free(msg);
         logPhaseError(allocator, p.io, p.stdout_mu, "native", msg);
         return 0;
@@ -1065,7 +1065,7 @@ fn executeNativeBatchPatch(p: NativeBatchParams, bridge: *core_mod.CoreIrBridge)
         .source_hint = p.watch_path,
         .mlir_llvm_codegen_ns = codegen_ns,
     }) catch |err| {
-        const msg = std.fmt.allocPrint(allocator, "native patch link failed: {s}", .{@errorName(err)}) catch return 0;
+        const msg = allocator.print("native patch link failed: {s}", .{@errorName(err)}) catch return 0;
         defer allocator.free(msg);
         logPhaseError(allocator, p.io, p.stdout_mu, "native", msg);
         return 0;
@@ -1120,7 +1120,7 @@ fn executeNativeBatchPatch(p: NativeBatchParams, bridge: *core_mod.CoreIrBridge)
     }
 
     if (upgraded > 0) {
-        var ev: std.ArrayListUnmanaged(u8) = .empty;
+        var ev: std.ArrayList(u8) = .empty;
         defer ev.deinit(allocator);
         ev.print(allocator, "{{\"event\":\"hot-reload\",\"phase\":\"native\",\"status\":\"patched\",\"appliedCount\":{d},\"changedFunctions\":[", .{upgraded}) catch return upgraded;
         for (p.targets, 0..) |t, ci| {
@@ -1142,7 +1142,7 @@ fn executeNativeBatchPatch(p: NativeBatchParams, bridge: *core_mod.CoreIrBridge)
 fn runBgNativePatch(job: *const BgNativeJob) void {
     if (job.edit_gen.load(.acquire) != job.my_gen) return;
     // Thread-owned allocator: background thread NEVER mutates main thread's allocator!
-    var bg_gpa: std.heap.DebugAllocator(.{}) = .init;
+    var bg_gpa: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
     defer _ = bg_gpa.deinit();
     const bg_alloc = bg_gpa.allocator();
 

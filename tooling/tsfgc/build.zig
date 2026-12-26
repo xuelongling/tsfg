@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Unified Zig 0.16 build graph for the native `tsfgc` Master CLI (`tooling/tsfgc/`).
+// Unified Zig 0.17.1 build graph for the native `tsfgc` Master CLI (`tooling/tsfgc/`).
 // Isolation invariant: `tooling/tsfgc` imports `../../runtime/` modules one-way and may
 // load/link `tsfg_core_ir`, while `runtime/build.zig` targets NEVER depend on `tooling/tsfgc`
 // or `tsfg_core_ir`.
@@ -16,7 +16,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     const optimize = b.standardOptimizeOption(.{
-        .preferred_optimize_mode = .ReleaseSafe,
+        .preferred_optimize_mode = .safe,
     });
     const flat = b.option(
         bool,
@@ -86,14 +86,14 @@ pub fn build(b: *std.Build) void {
     const test_runtime_mod = b.createModule(.{
         .root_source_file = b.path("../../runtime/tsfg-runtime.zig"),
         .target = host_target,
-        .optimize = .Debug,
+        .optimize = .debug,
         .link_libc = host_link_libc,
     });
 
     const test_mod = b.createModule(.{
         .root_source_file = b.path("tests.zig"),
         .target = host_target,
-        .optimize = .Debug,
+        .optimize = .debug,
         .link_libc = host_link_libc,
     });
     test_mod.addImport("tsfg_runtime", test_runtime_mod);

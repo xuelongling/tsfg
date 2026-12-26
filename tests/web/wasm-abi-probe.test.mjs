@@ -3,7 +3,7 @@
  * Multi-Target 32-bit `wasm32-web` ABI Layout Probe & Binary Hygiene Verification.
  *
  * 1. Compiles a real C probe with locked Clang 22.1.6 (`--target=wasm32-unknown-unknown`)
- *    AND a real Zig probe with locked Zig 0.16.0 (`-target wasm32-freestanding`) and executes
+ *    AND a real Zig probe with locked Zig 0.17.1 (`-target wasm32-freestanding`) and executes
  *    both `.wasm` probes in Node 24.20.0 to verify 100% field-for-field size/align/offset agreement
  *    for `usize`, `isize`, `Handle<T>`, `StringView`, `Span<T>`, `ReadSpan<T>`, `TsfgVal`,
  *    `CAotShadowFrame`, `RootFrameHeader`, `FunctionEntry`, and an aligned `@component` struct
@@ -239,7 +239,7 @@ export fn z_comp_off_vec() u32 { return @offsetOf(ProbeComponentStruct, "simd_ve
 export fn z_comp_off_flag() u32 { return @offsetOf(ProbeComponentStruct, "flag"); }
 `;
 
-test("wasm32-web ABI probe: Clang 22.1.6 === Zig 0.16.0 === compiler/abi.mjs === contracts/abi.schema.json", async () => {
+test("wasm32-web ABI probe: Clang 22.1.6 === Zig 0.17.1 === compiler/abi.mjs === contracts/abi.schema.json", async () => {
   const tools = resolveLockedTools();
 
   // 1. Verify contracts/abi.schema.json and compiler/tsfg-identity.mjs match exact LLVM 22.1.6 DataLayout.
@@ -365,7 +365,7 @@ test("wasm32-web ABI probe: Clang 22.1.6 === Zig 0.16.0 === compiler/abi.mjs ===
       "--zig-lib-dir", tools.zigLibDir,
       "-target", "wasm32-freestanding",
       "-mcpu", ZIG_MCPU_SINGLE,
-      "-OReleaseSafe",
+      "-Osafe",
       "-fsingle-threaded",
       "-fno-lto",
       `-femit-bin=${zObjPath}`,

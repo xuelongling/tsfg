@@ -95,7 +95,7 @@ const MiniTsLexer = struct {
     }
 };
 
-fn appendUniqueSpec(allocator: std.mem.Allocator, specs: *std.ArrayListUnmanaged([]u8), spec: []const u8) !void {
+fn appendUniqueSpec(allocator: std.mem.Allocator, specs: *std.ArrayList([]u8), spec: []const u8) !void {
     if (!std.mem.startsWith(u8, spec, ".")) return;
     for (specs.items) |ex| if (std.mem.eql(u8, ex, spec)) return;
     try specs.append(allocator, try allocator.dupe(u8, spec));
@@ -107,7 +107,7 @@ pub fn extractRelativeImportSpecifiersAlloc(
     allocator: std.mem.Allocator,
     source: []const u8,
 ) ![][]u8 {
-    var specs: std.ArrayListUnmanaged([]u8) = .empty;
+    var specs: std.ArrayList([]u8) = .empty;
     errdefer {
         for (specs.items) |s| allocator.free(s);
         specs.deinit(allocator);
@@ -181,11 +181,11 @@ fn resolveRelativeTsImportAlloc(
         return try allocator.dupe(u8, joined);
     }
     if (std.mem.endsWith(u8, joined, ".js")) {
-        const ts_alt = try std.fmt.allocPrint(allocator, "{s}.ts", .{joined[0 .. joined.len - 3]});
+        const ts_alt = try allocator.print("{s}.ts", .{joined[0 .. joined.len - 3]});
         if (ju.fileExists(io, ts_alt)) return ts_alt;
         allocator.free(ts_alt);
     }
-    const with_ts = try std.fmt.allocPrint(allocator, "{s}.ts", .{joined});
+    const with_ts = try allocator.print("{s}.ts", .{joined});
     if (ju.fileExists(io, with_ts)) return with_ts;
     allocator.free(with_ts);
 
@@ -200,8 +200,8 @@ fn resolveRelativeTsImportAlloc(
 /// and expands changed files into a deterministic topological reload plan (callees before callers).
 pub const ReverseImportGraph = struct {
     allocator: std.mem.Allocator,
-    reverse_edges: std.StringHashMapUnmanaged(std.ArrayListUnmanaged([]u8)) = .empty,
-    forward_edges: std.StringHashMapUnmanaged(std.ArrayListUnmanaged([]u8)) = .empty,
+    reverse_edges: std.StringHashMapUnmanaged(std.ArrayList([]u8)) = .empty,
+    forward_edges: std.StringHashMapUnmanaged(std.ArrayList([]u8)) = .empty,
     canonical_paths: std.StringHashMapUnmanaged([]u8) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) ReverseImportGraph {
@@ -265,7 +265,7 @@ pub const ReverseImportGraph = struct {
 
     fn appendUniqueEdge(
         allocator: std.mem.Allocator,
-        map: *std.StringHashMapUnmanaged(std.ArrayListUnmanaged([]u8)),
+        map: *std.StringHashMapUnmanaged(std.ArrayList([]u8)),
         key: []const u8,
         val: []const u8,
     ) !void {
@@ -276,7 +276,7 @@ pub const ReverseImportGraph = struct {
         }
         const k_copy = try allocator.dupe(u8, key);
         errdefer allocator.free(k_copy);
-        var list: std.ArrayListUnmanaged([]u8) = .empty;
+        var list: std.ArrayList([]u8) = .empty;
         errdefer {
             for (list.items) |s| allocator.free(s);
             list.deinit(allocator);
@@ -320,7 +320,7 @@ pub const ReverseImportGraph = struct {
             while (vit.next()) |kp| allocator.free(kp.*);
             visited.deinit(allocator);
         }
-        var queue: std.ArrayListUnmanaged([]u8) = .empty;
+        var queue: std.ArrayList([]u8) = .empty;
         defer {
             for (queue.items) |q| allocator.free(q);
             queue.deinit(allocator);
@@ -364,7 +364,7 @@ pub const ReverseImportGraph = struct {
         const indeg = try allocator.alloc(usize, n);
         defer allocator.free(indeg);
         @memset(indeg, 0);
-        const adj = try allocator.alloc(std.ArrayListUnmanaged(usize), n);
+        const adj = try allocator.alloc(std.ArrayList(usize), n);
         for (0..n) |i| adj[i] = .empty;
         defer {
             for (adj) |*l| l.deinit(allocator);
@@ -382,11 +382,11 @@ pub const ReverseImportGraph = struct {
             }
         }
 
-        var ready: std.ArrayListUnmanaged(usize) = .empty;
+        var ready: std.ArrayList(usize) = .empty;
         defer ready.deinit(allocator);
         for (0..n) |i| if (indeg[i] == 0) try ready.append(allocator, i);
 
-        var ordered: std.ArrayListUnmanaged([]u8) = .empty;
+        var ordered: std.ArrayList([]u8) = .empty;
         errdefer {
             for (ordered.items) |p| allocator.free(p);
             ordered.deinit(allocator);

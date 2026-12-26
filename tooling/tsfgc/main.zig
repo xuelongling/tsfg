@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Official Native Zig 0.16 Master CLI Entrypoint (`tsfgc` / `tsfgc.exe`).
+//! Official Native Zig 0.17.1 Master CLI Entrypoint (`tsfgc` / `tsfgc.exe`).
 //! Unifies check, build, run (in-process VM), aot, pkg, lsp, dap, watch/service, init, bench,
 //! trace, inspect, and release audit with zero Node.js dependency.
 const std = @import("std");
@@ -106,8 +106,7 @@ pub fn main(init: std.process.Init) !void {
     const cmd = try args_mod.parseArgs(arena, arg_slices);
     switch (cmd) {
         .version => {
-            const msg = try std.fmt.allocPrint(
-                arena,
+            const msg = try arena.print(
                 "{{\"name\":\"tsfgc\",\"version\":\"1.0.0\",\"target\":\"{s}\",\"contractSetId\":\"{s}\"}}\n",
                 .{ rt.platform.TARGET_NAME, rt.r04_identity.CURRENT_CONTRACT_SET_ID },
             );

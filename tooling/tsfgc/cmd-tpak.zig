@@ -102,7 +102,7 @@ fn parsePlatformFlags(raw: []const u8) !u16 {
     return error.InvalidPlatform;
 }
 
-fn parseSlotMapEntries(allocator: std.mem.Allocator, raw: []const u8, out: *std.ArrayListUnmanaged(SlotMapSpec)) !void {
+fn parseSlotMapEntries(allocator: std.mem.Allocator, raw: []const u8, out: *std.ArrayList(SlotMapSpec)) !void {
     var it = std.mem.splitScalar(u8, raw, ',');
     while (it.next()) |tok_raw| {
         const tok = std.mem.trim(u8, tok_raw, " \t");
@@ -160,8 +160,8 @@ fn isHelp(a: []const u8) bool {
 
 pub const OutputSink = struct {
     io: std.Io,
-    stdout_capture: ?*std.ArrayListUnmanaged(u8) = null,
-    stderr_capture: ?*std.ArrayListUnmanaged(u8) = null,
+    stdout_capture: ?*std.ArrayList(u8) = null,
+    stderr_capture: ?*std.ArrayList(u8) = null,
 
     fn writeOut(self: OutputSink, allocator: std.mem.Allocator, bytes: []const u8) !void {
         if (self.stdout_capture) |buf| {
@@ -181,7 +181,7 @@ pub const OutputSink = struct {
 };
 
 fn writeJsonErr(allocator: std.mem.Allocator, sink: OutputSink, cmd: []const u8, code: []const u8, detail: []const u8) !u8 {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     try out.appendSlice(allocator, "{\"ok\":false,\"command\":");
     try ju.appendJsonString(&out, allocator, cmd);
@@ -273,17 +273,17 @@ pub fn runKeygenArgsSink(allocator: std.mem.Allocator, sink: OutputSink, argv: [
     const pub_hex = std.fmt.bytesToHex(kp.public_key.toBytes(), .lower);
 
     if (out_priv) |pp| {
-        const line = try std.fmt.allocPrint(allocator, "{s}\n", .{priv_hex});
+        const line = try allocator.print("{s}\n", .{priv_hex});
         defer allocator.free(line);
         try writePrivateKeyFile(io, pp, line);
     }
     if (out_pub) |pubp| {
-        const line = try std.fmt.allocPrint(allocator, "{s}\n", .{pub_hex});
+        const line = try allocator.print("{s}\n", .{pub_hex});
         defer allocator.free(line);
         try ju.writeFileBytes(io, pubp, line);
     }
 
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     if (json_out) {
         try out.print(allocator, "{{\"ok\":true,\"command\":\"keygen\",\"publicKeyHex\":\"{s}\"", .{pub_hex});
@@ -307,9 +307,9 @@ pub fn runPackPatchArgs(allocator: std.mem.Allocator, io: std.Io, argv: []const 
 
 pub fn runPackPatchArgsSink(allocator: std.mem.Allocator, sink: OutputSink, argv: []const []const u8) !u8 {
     const io = sink.io;
-    var input_files: std.ArrayListUnmanaged([]const u8) = .empty;
+    var input_files: std.ArrayList([]const u8) = .empty;
     defer input_files.deinit(allocator);
-    var slot_maps: std.ArrayListUnmanaged(SlotMapSpec) = .empty;
+    var slot_maps: std.ArrayList(SlotMapSpec) = .empty;
     defer slot_maps.deinit(allocator);
 
     var signing_key_path: ?[]const u8 = null;
@@ -389,7 +389,7 @@ pub fn runPackPatchArgsSink(allocator: std.mem.Allocator, sink: OutputSink, argv
     defer allocator.free(key_raw);
     const kp = loadKeyPairFromBytes(key_raw) catch return writeJsonErr(allocator, sink, "pack-patch", "invalid-signing-key", key_file);
 
-    var base_hash: [32]u8 = [_]u8{0} ** 32;
+    var base_hash: [32]u8 = @splat(0);
     if (base_hash_raw) |bhr| {
         base_hash = parseHex32(bhr) catch return writeJsonErr(allocator, sink, "pack-patch", "invalid-base-hash", bhr);
     } else if (base_tmeta_path) |btp| {
@@ -411,17 +411,17 @@ pub fn runPackPatchArgsSink(allocator: std.mem.Allocator, sink: OutputSink, argv
     defer if (native_bytes.len > 0) allocator.free(native_bytes);
 
     // Load & statically verify every input `.tbc` module before packing!
-    var loaded_tbc: std.ArrayListUnmanaged([]u8) = .empty;
+    var loaded_tbc: std.ArrayList([]u8) = .empty;
     defer {
         for (loaded_tbc.items) |b| allocator.free(b);
         loaded_tbc.deinit(allocator);
     }
-    var verified_mods: std.ArrayListUnmanaged(bc.VerifiedModule) = .empty;
+    var verified_mods: std.ArrayList(bc.VerifiedModule) = .empty;
     defer {
         for (verified_mods.items) |*vm_m| vm_m.deinit();
         verified_mods.deinit(allocator);
     }
-    var entries: std.ArrayListUnmanaged(tpak.TpakBuildEntry) = .empty;
+    var entries: std.ArrayList(tpak.TpakBuildEntry) = .empty;
     defer entries.deinit(allocator);
 
     for (input_files.items) |raw_in_spec| {
@@ -523,7 +523,7 @@ pub fn runPackPatchArgsSink(allocator: std.mem.Allocator, sink: OutputSink, argv
     const base_hex = std.fmt.bytesToHex(check.base_build_hash, .lower);
     const pub_hex = std.fmt.bytesToHex(kp.public_key.toBytes(), .lower);
 
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     try out.print(
         allocator,
@@ -640,7 +640,7 @@ pub fn runVerifyPatchArgsSink(allocator: std.mem.Allocator, sink: OutputSink, ar
     const content_hex = std.fmt.bytesToHex(parsed.content_sha256, .lower);
     const base_hex = std.fmt.bytesToHex(parsed.base_build_hash, .lower);
 
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     try out.print(
         allocator,
@@ -682,9 +682,9 @@ test "S12 CLI cmd-tpak: keygen -> pack-patch -> verify-patch -> tamper / downgra
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    var cap_out: std.ArrayListUnmanaged(u8) = .empty;
+    var cap_out: std.ArrayList(u8) = .empty;
     defer cap_out.deinit(alloc);
-    var cap_err: std.ArrayListUnmanaged(u8) = .empty;
+    var cap_err: std.ArrayList(u8) = .empty;
     defer cap_err.deinit(alloc);
     const sink = OutputSink{ .io = io, .stdout_capture = &cap_out, .stderr_capture = &cap_err };
 
@@ -723,18 +723,18 @@ test "S12 CLI cmd-tpak: keygen -> pack-patch -> verify-patch -> tamper / downgra
         .{ .op = .ret, .a = 2 },
     };
     const fns = [_]bc.RawFnSpec{.{
-        .function_id = [_]u8{0x55} ** 32,
+        .function_id = @splat(0x55),
         .param_count = 1,
         .reg_count = 3,
         .is_exported = true,
         .name = "damage",
-        .sig_hash = [_]u8{0xab} ** 32,
+        .sig_hash = @splat(0xab),
         .ops = &ops,
     }};
     const raw_tbc = try bc.encodeModule(alloc, .{
-        .module_id = [_]u8{0x11} ** 32,
-        .abi_hash = [_]u8{0x22} ** 32,
-        .static_schema_hash = [_]u8{0} ** 32,
+        .module_id = @splat(0x11),
+        .abi_hash = @splat(0x22),
+        .static_schema_hash = @splat(0),
         .functions = &fns,
         .force_v3 = true,
     });
@@ -790,9 +790,9 @@ test "S12 CLI cmd-tpak regressions: --slot-map auto-slot skip, verify-patch sig_
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    var cap_out: std.ArrayListUnmanaged(u8) = .empty;
+    var cap_out: std.ArrayList(u8) = .empty;
     defer cap_out.deinit(alloc);
-    var cap_err: std.ArrayListUnmanaged(u8) = .empty;
+    var cap_err: std.ArrayList(u8) = .empty;
     defer cap_err.deinit(alloc);
     const sink = OutputSink{ .io = io, .stdout_capture = &cap_out, .stderr_capture = &cap_err };
 
@@ -828,28 +828,28 @@ test "S12 CLI cmd-tpak regressions: --slot-map auto-slot skip, verify-patch sig_
     // Unmapped export `alpha` precedes explicitly mapped `beta:0:0`: `alpha` must skip slot 0 -> slot 1!
     const fns = [_]bc.RawFnSpec{
         .{
-            .function_id = [_]u8{0x01} ** 32,
+            .function_id = @splat(0x01),
             .param_count = 1,
             .reg_count = 2,
             .is_exported = true,
             .name = "alpha",
-            .sig_hash = [_]u8{0xa1} ** 32,
+            .sig_hash = @splat(0xa1),
             .ops = &ops,
         },
         .{
-            .function_id = [_]u8{0x02} ** 32,
+            .function_id = @splat(0x02),
             .param_count = 1,
             .reg_count = 2,
             .is_exported = true,
             .name = "beta",
-            .sig_hash = [_]u8{0xb2} ** 32,
+            .sig_hash = @splat(0xb2),
             .ops = &ops,
         },
     };
     const raw_tbc = try bc.encodeModule(alloc, .{
-        .module_id = [_]u8{0x33} ** 32,
-        .abi_hash = [_]u8{0x44} ** 32,
-        .static_schema_hash = [_]u8{0} ** 32,
+        .module_id = @splat(0x33),
+        .abi_hash = @splat(0x44),
+        .static_schema_hash = @splat(0),
         .functions = &fns,
         .force_v3 = true,
     });
@@ -871,7 +871,7 @@ test "S12 CLI cmd-tpak regressions: --slot-map auto-slot skip, verify-patch sig_
     const key_raw = try ju.readFileAlloc(alloc, io, priv_path, 4096);
     defer alloc.free(key_raw);
     const kp = try loadKeyPairFromBytes(key_raw);
-    const wrong_sig = [_]u8{0xff} ** 32;
+    const wrong_sig: [32]u8 = @splat(0xff);
     const bad_entries = [_]tpak.TpakBuildEntry{.{
         .slot_id = 0,
         .function_id = 0,

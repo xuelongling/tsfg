@@ -85,7 +85,7 @@ pub const DebounceWindow = struct {
     pub fn flushAlloc(self: *DebounceWindow, allocator: std.mem.Allocator, now_ns: u64) !?DebouncedBatch {
         if (!self.isReadyToFlush(now_ns)) return null;
 
-        var out_paths: std.ArrayListUnmanaged([]u8) = .empty;
+        var out_paths: std.ArrayList([]u8) = .empty;
         errdefer {
             for (out_paths.items) |p| allocator.free(p);
             out_paths.deinit(allocator);
@@ -193,7 +193,7 @@ fn sha256FileBytes(io: std.Io, allocator: std.mem.Allocator, full_path: []const 
 /// additions, edits, and deletions using `(mtime_ns, size)` fast-screen + SHA-256 verification.
 pub const DirectoryTreeWatcher = struct {
     allocator: std.mem.Allocator,
-    roots: std.ArrayListUnmanaged([]u8) = .empty,
+    roots: std.ArrayList([]u8) = .empty,
     files: std.StringHashMapUnmanaged(FileFingerprint) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, root_dirs: []const []const u8) !DirectoryTreeWatcher {
@@ -236,9 +236,9 @@ pub const DirectoryTreeWatcher = struct {
         io: std.Io,
         out_alloc: std.mem.Allocator,
     ) !TreeScanDelta {
-        var changed: std.ArrayListUnmanaged([]u8) = .empty;
-        var added: std.ArrayListUnmanaged([]u8) = .empty;
-        var removed: std.ArrayListUnmanaged([]u8) = .empty;
+        var changed: std.ArrayList([]u8) = .empty;
+        var added: std.ArrayList([]u8) = .empty;
+        var removed: std.ArrayList([]u8) = .empty;
         errdefer {
             for (changed.items) |p| out_alloc.free(p);
             changed.deinit(out_alloc);
@@ -254,7 +254,7 @@ pub const DirectoryTreeWatcher = struct {
         const now_real_ns: i96 = std.Io.Timestamp.now(io, .real).toNanoseconds();
         var scan_incomplete = false;
 
-        var dir_stack: std.ArrayListUnmanaged([]u8) = .empty;
+        var dir_stack: std.ArrayList([]u8) = .empty;
         defer {
             for (dir_stack.items) |dp| self.allocator.free(dp);
             dir_stack.deinit(self.allocator);
@@ -342,7 +342,7 @@ pub const DirectoryTreeWatcher = struct {
 
         // Only sweep deleted files when the directory scan completed without transient I/O errors!
         if (!scan_incomplete) {
-            var to_remove: std.ArrayListUnmanaged([]const u8) = .empty;
+            var to_remove: std.ArrayList([]const u8) = .empty;
             defer to_remove.deinit(self.allocator);
             var it = self.files.iterator();
             while (it.next()) |kv| {
@@ -374,7 +374,7 @@ pub const DirectoryTreeWatcher = struct {
     }
 
     pub fn listTrackedTsFilesAlloc(self: *const DirectoryTreeWatcher, allocator: std.mem.Allocator) ![][]u8 {
-        var out: std.ArrayListUnmanaged([]u8) = .empty;
+        var out: std.ArrayList([]u8) = .empty;
         errdefer {
             for (out.items) |p| allocator.free(p);
             out.deinit(allocator);
@@ -408,7 +408,7 @@ pub fn emitWatchRebuiltEvent(
     initial: bool,
     changed_files: []const []const u8,
 ) !void {
-    var ev: std.ArrayListUnmanaged(u8) = .empty;
+    var ev: std.ArrayList(u8) = .empty;
     defer ev.deinit(allocator);
     try ev.appendSlice(allocator, "{\"event\":\"rebuilt\",\"initial\":");
     try ev.appendSlice(allocator, if (initial) "true" else "false");
@@ -450,7 +450,7 @@ pub fn emitWatchErrorEvent(
     err_msg: []const u8,
     elapsed_ns: u64,
 ) !void {
-    var ev: std.ArrayListUnmanaged(u8) = .empty;
+    var ev: std.ArrayList(u8) = .empty;
     defer ev.deinit(allocator);
     try ev.appendSlice(allocator, "{\"event\":\"error\",\"target\":");
     try ju.appendJsonString(&ev, allocator, target_name);
@@ -574,13 +574,13 @@ pub fn runBuildWatchLoop(
 
     var tpkg_map = std.StringHashMapUnmanaged([]const u8).empty;
     defer tpkg_map.deinit(allocator);
-    var tpkg_owned: std.ArrayListUnmanaged([]u8) = .empty;
+    var tpkg_owned: std.ArrayList([]u8) = .empty;
     defer {
         for (tpkg_owned.items) |s| allocator.free(s);
         tpkg_owned.deinit(allocator);
     }
 
-    var watched: std.ArrayListUnmanaged(WatchedFileState) = .empty;
+    var watched: std.ArrayList(WatchedFileState) = .empty;
     defer {
         for (watched.items) |*w| w.deinit(allocator);
         watched.deinit(allocator);
@@ -653,7 +653,7 @@ pub fn runBuildWatchLoop(
 
     // Emit ready banner for host LiveReloader
     {
-        var ready_ev: std.ArrayListUnmanaged(u8) = .empty;
+        var ready_ev: std.ArrayList(u8) = .empty;
         defer ready_ev.deinit(allocator);
         try ready_ev.appendSlice(allocator, "{\"event\":\"watching\",\"project\":");
         try ju.appendJsonString(&ready_ev, allocator, abs_root);
@@ -726,7 +726,7 @@ pub fn runBuildWatchLoop(
         defer allocator.free(failed_upstream);
         @memset(failed_upstream, false);
 
-        var changed_slices: std.ArrayListUnmanaged([]const u8) = .empty;
+        var changed_slices: std.ArrayList([]const u8) = .empty;
         defer changed_slices.deinit(allocator);
 
         for (batch.paths) |bp| {

@@ -202,7 +202,7 @@ export async function verifyCleanBuildIdentity(sandbox) {
     assert.match(report.result.steps[0].arguments.join(" "), /debian-sysroot/);
     assert.match(report.result.steps[0].arguments.join(" "), /llvm/);
     assert.match(report.result.steps[0].arguments.join(" "), /-DCMAKE_AR=/);
-    assert.match(report.result.steps[2].arguments.join(" "), /-ODebug/);
+    assert.match(report.result.steps[2].arguments.join(" "), /-Odebug/);
     assert.match(report.result.steps[2].arguments.join(" "), /--zig-lib-dir .*zig[\\/]lib/);
     assert.match(report.result.steps[2].arguments.join(" "), /-fno-incremental/);
     assert.match(report.result.steps[3].arguments.join(" "), /build-exe .* -fentry=_start/);

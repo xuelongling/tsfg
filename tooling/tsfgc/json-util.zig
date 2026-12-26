@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Shared JSON formatting, 5-stage compile telemetry, SHA-256/base64, and Zig 0.16 I/O utilities.
+//! Shared JSON formatting, 5-stage compile telemetry, SHA-256/base64, and Zig 0.17.1 I/O utilities.
 const std = @import("std");
 
 pub fn writeAllFile(io: std.Io, file: std.Io.File, bytes: []const u8) !void {
@@ -56,7 +56,7 @@ pub fn dirExists(io: std.Io, path: []const u8) bool {
     return true;
 }
 
-pub fn appendJsonString(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, s: []const u8) !void {
+pub fn appendJsonString(out: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
     try out.append(allocator, '"');
     for (s) |c| {
         switch (c) {
@@ -79,7 +79,7 @@ pub fn appendJsonString(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.All
     try out.append(allocator, '"');
 }
 
-pub fn appendJsonPath(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, p: []const u8) !void {
+pub fn appendJsonPath(out: *std.ArrayList(u8), allocator: std.mem.Allocator, p: []const u8) !void {
     try appendJsonString(out, allocator, p);
 }
 
@@ -98,7 +98,7 @@ pub fn sha256PrefixedAlloc(allocator: std.mem.Allocator, data: []const u8) ![]u8
     var raw: [32]u8 = undefined;
     h.final(&raw);
     const hex = std.fmt.bytesToHex(raw, .lower);
-    return std.fmt.allocPrint(allocator, "sha256:{s}", .{hex});
+    return allocator.print("sha256:{s}", .{hex});
 }
 
 pub fn base64EncodeAlloc(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
@@ -139,7 +139,7 @@ pub const StageTimingsNs = struct {
         return @round(ms * 100.0) / 100.0;
     }
 
-    pub fn appendJson(self: StageTimingsNs, out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator) !void {
+    pub fn appendJson(self: StageTimingsNs, out: *std.ArrayList(u8), allocator: std.mem.Allocator) !void {
         try out.print(
             allocator,
             "{{\"frontendSnapshot\":{d:.2},\"hirCoreIr\":{d:.2},\"bytecodeEmit\":{d:.2},\"mlirLlvmCodegen\":{d:.2},\"lldLink\":{d:.2},\"total\":{d:.2}}}",
@@ -178,7 +178,7 @@ pub fn normalizeVirtualTsPathAlloc(allocator: std.mem.Allocator, file_path: []co
         return allocator.dupe(u8, norm);
     }
     const base_raw = std.fs.path.basename(norm);
-    var clean: std.ArrayListUnmanaged(u8) = .empty;
+    var clean: std.ArrayList(u8) = .empty;
     defer clean.deinit(allocator);
     for (base_raw) |c| {
         const ok = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or
@@ -187,9 +187,9 @@ pub fn normalizeVirtualTsPathAlloc(allocator: std.mem.Allocator, file_path: []co
     }
     if (clean.items.len == 0) try clean.appendSlice(allocator, "main.ts");
     if (std.mem.endsWith(u8, clean.items, ".ts")) {
-        return std.fmt.allocPrint(allocator, "/src/{s}", .{clean.items});
+        return allocator.print("/src/{s}", .{clean.items});
     }
-    return std.fmt.allocPrint(allocator, "/src/{s}.ts", .{clean.items});
+    return allocator.print("/src/{s}.ts", .{clean.items});
 }
 
 /// Resolve a path against the current working directory if relative.
@@ -297,7 +297,7 @@ pub fn splitStdoutJsonLine(raw: []const u8) SplitJsonLine {
 }
 
 /// Format an arbitrary `std.json.Value` canonically (keys sorted lexicographically by UTF-8 bytes).
-pub fn appendCanonicalJsonValue(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, val: std.json.Value) !void {
+pub fn appendCanonicalJsonValue(out: *std.ArrayList(u8), allocator: std.mem.Allocator, val: std.json.Value) !void {
     switch (val) {
         .null => try out.appendSlice(allocator, "null"),
         .bool => |b| try out.appendSlice(allocator, if (b) "true" else "false"),
@@ -314,7 +314,7 @@ pub fn appendCanonicalJsonValue(out: *std.ArrayListUnmanaged(u8), allocator: std
             try out.append(allocator, ']');
         },
         .object => |obj| {
-            var keys: std.ArrayListUnmanaged([]const u8) = .empty;
+            var keys: std.ArrayList([]const u8) = .empty;
             defer keys.deinit(allocator);
             var it = obj.iterator();
             while (it.next()) |e| {

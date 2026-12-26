@@ -31,7 +31,7 @@ fn stripBom(s: []const u8) []const u8 {
 /// Normalize a relative module path into a canonical POSIX path with no leading `./` or `/`
 /// and no `..` traversal escaping the package root.
 pub fn normalizeRelPosixPathAlloc(allocator: std.mem.Allocator, raw: []const u8) !?[]u8 {
-    var parts: std.ArrayListUnmanaged([]const u8) = .empty;
+    var parts: std.ArrayList([]const u8) = .empty;
     defer parts.deinit(allocator);
 
     var it = std.mem.tokenizeAny(u8, raw, "/\\");
@@ -68,7 +68,7 @@ fn hasWordBefore(src: []const u8, quote_pos: usize) bool {
 /// Extract relative `./` or `../` module specifiers from `import`/`export ... from` statements,
 /// ignoring `//` line comments and `/* ... */` block comments.
 pub fn extractRelativeImportsAlloc(allocator: std.mem.Allocator, src: []const u8) ![][]u8 {
-    var out: std.ArrayListUnmanaged([]u8) = .empty;
+    var out: std.ArrayList([]u8) = .empty;
     errdefer {
         for (out.items) |s| allocator.free(s);
         out.deinit(allocator);
@@ -144,7 +144,7 @@ fn resolveRelativeCandidateAlloc(
     if (fe_mod.isForbiddenJsPath(spec)) return null;
     const base_dir = posixDirname(from_rel);
     const joined = if (base_dir.len > 0)
-        try std.fmt.allocPrint(allocator, "{s}/{s}", .{ base_dir, spec })
+        try allocator.print("{s}/{s}", .{ base_dir, spec })
     else
         try allocator.dupe(u8, spec);
     defer allocator.free(joined);
@@ -162,7 +162,7 @@ fn resolveRelativeCandidateAlloc(
 
     const suffixes = [_][]const u8{ ".ts", ".d.ts", "/index.ts", "/index.d.ts" };
     for (suffixes) |sfx| {
-        const cand_raw = try std.fmt.allocPrint(allocator, "{s}{s}", .{ joined, sfx });
+        const cand_raw = try allocator.print("{s}{s}", .{ joined, sfx });
         defer allocator.free(cand_raw);
         if (try normalizeRelPosixPathAlloc(allocator, cand_raw)) |norm| {
             const full = try std.fs.path.join(allocator, &.{ abs_proj, norm });
@@ -184,7 +184,7 @@ pub fn collectPackageSourceModulesAlloc(
     primary_rel: []const u8,
     extra_rels: []const []const u8,
 ) ![]SourceModule {
-    var queue: std.ArrayListUnmanaged([]u8) = .empty;
+    var queue: std.ArrayList([]u8) = .empty;
     defer {
         for (queue.items) |p| allocator.free(p);
         queue.deinit(allocator);
@@ -192,7 +192,7 @@ pub fn collectPackageSourceModulesAlloc(
     var seen = std.StringHashMapUnmanaged(void).empty;
     defer seen.deinit(allocator);
 
-    var modules: std.ArrayListUnmanaged(SourceModule) = .empty;
+    var modules: std.ArrayList(SourceModule) = .empty;
     errdefer {
         for (modules.items) |*m| m.deinit(allocator);
         modules.deinit(allocator);
@@ -201,7 +201,7 @@ pub fn collectPackageSourceModulesAlloc(
     const enqueue = struct {
         fn add(
             alloc: std.mem.Allocator,
-            q: *std.ArrayListUnmanaged([]u8),
+            q: *std.ArrayList([]u8),
             s: *std.StringHashMapUnmanaged(void),
             raw_rel: []const u8,
         ) !void {
@@ -263,7 +263,7 @@ pub fn wrapAmbientModuleDtsAlloc(allocator: std.mem.Allocator, pkg_name: []const
     if (std.mem.indexOf(u8, raw_dts, "declare module ") != null) {
         return allocator.dupe(u8, raw_dts);
     }
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.print(allocator, "declare module \"{s}\" {{\n", .{pkg_name});
     var lines = std.mem.splitScalar(u8, raw_dts, '\n');
@@ -308,11 +308,11 @@ pub fn mountTpkgVirtualFiles(
     source_modules: []const SourceModule,
     dts_declarations: []const u8,
     mounted_paths: *std.StringHashMapUnmanaged(void),
-    dep_owned: *std.ArrayListUnmanaged([]u8),
-    dep_files: *std.ArrayListUnmanaged(fe_mod.VirtualFile),
+    dep_owned: *std.ArrayList([]u8),
+    dep_files: *std.ArrayList(fe_mod.VirtualFile),
 ) !void {
     if (source_modules.len == 0) {
-        const vp = try std.fmt.allocPrint(allocator, "/__tpkg__/{s}.d.ts", .{dep_name});
+        const vp = try allocator.print("/__tpkg__/{s}.d.ts", .{dep_name});
         if (mounted_paths.contains(vp)) {
             allocator.free(vp);
             return;
@@ -337,7 +337,7 @@ pub fn mountTpkgVirtualFiles(
         if (std.mem.eql(u8, norm_rel, "index.ts")) has_root_index = true;
         if (std.mem.eql(u8, norm_rel, effective_entry)) entry_content = m.content;
 
-        const vp = try std.fmt.allocPrint(allocator, "/node_modules/{s}/{s}", .{ dep_name, norm_rel });
+        const vp = try allocator.print("/node_modules/{s}/{s}", .{ dep_name, norm_rel });
         if (mounted_paths.contains(vp)) {
             allocator.free(vp);
             continue;
@@ -350,7 +350,7 @@ pub fn mountTpkgVirtualFiles(
     }
 
     if (!has_root_index) {
-        const idx_vp = try std.fmt.allocPrint(allocator, "/node_modules/{s}/index.ts", .{dep_name});
+        const idx_vp = try allocator.print("/node_modules/{s}/index.ts", .{dep_name});
         if (mounted_paths.contains(idx_vp)) {
             allocator.free(idx_vp);
             return;
@@ -358,9 +358,9 @@ pub fn mountTpkgVirtualFiles(
         const entry_no_ext = stripTsExt(effective_entry);
         const has_default = std.mem.indexOf(u8, entry_content, "export default") != null;
         const shim = if (has_default)
-            try std.fmt.allocPrint(allocator, "export * from \"./{s}\";\nexport {{ default }} from \"./{s}\";\n", .{ entry_no_ext, entry_no_ext })
+            try allocator.print("export * from \"./{s}\";\nexport {{ default }} from \"./{s}\";\n", .{ entry_no_ext, entry_no_ext })
         else
-            try std.fmt.allocPrint(allocator, "export * from \"./{s}\";\n", .{entry_no_ext});
+            try allocator.print("export * from \"./{s}\";\n", .{entry_no_ext});
         try dep_owned.append(allocator, idx_vp);
         try dep_owned.append(allocator, shim);
         try mounted_paths.put(allocator, idx_vp, {});
