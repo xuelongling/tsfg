@@ -424,6 +424,26 @@ pub fn execCallDirectOrMethodSlow(
     if (engine_cell_opt) |live_cell| {
         if (self.hot_dispatch_hook) |hook| {
             if (hookNeedsDispatch(hook, live_cell, false)) {
+                if (hook.dispatch_unboxed_fn) |ub_hook| {
+                    const ur = ub_hook(hook.ctx, self, live_cell, frame, ins.a, ins.b, ins.dst, false);
+                    switch (ur.status) {
+                        .handled_wrote_frame => return .{ .call_continue = cur_pc + 1 },
+                        .handled_value => {
+                            self.storeCallResult(func, fctx, ins.dst, ur.value);
+                            return .{ .call_continue = cur_pc + 1 };
+                        },
+                        .trapped => {
+                            _ = self.applyHotDispatchResult(.{ .handled = true, .trapped = true, .trap_code = ur.trap_code }, tctx.span(0));
+                            return .{ .ret = TypedVal.undef() };
+                        },
+                        .threw => {
+                            _ = self.applyHotDispatchResult(.{ .handled = true, .threw = true, .exc_val = ur.exc_val }, tctx.span(0));
+                            if (VmInstance.findHandlerInSlice(active_handlers, cur_pc)) |hpc| return .{ .call_continue = hpc };
+                            return .{ .ret = TypedVal.undef() };
+                        },
+                        .not_handled => {},
+                    }
+                }
                 var stack_buf: [16]TypedVal = undefined;
                 var mat = frame.materializeTypedArgs(ins.a, ins.b, &stack_buf, self.rt.allocator) catch {
                     self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
@@ -504,6 +524,26 @@ pub fn execCallHotSlow(
     if (engine_cell_opt) |live_cell| {
         if (self.hot_dispatch_hook) |hook| {
             if (hookNeedsDispatch(hook, live_cell, true)) {
+                if (hook.dispatch_unboxed_fn) |ub_hook| {
+                    const ur = ub_hook(hook.ctx, self, live_cell, frame, ins.a, ins.b, ins.dst, true);
+                    switch (ur.status) {
+                        .handled_wrote_frame => return .{ .call_continue = cur_pc + 1 },
+                        .handled_value => {
+                            self.storeCallResult(func, fctx, ins.dst, ur.value);
+                            return .{ .call_continue = cur_pc + 1 };
+                        },
+                        .trapped => {
+                            _ = self.applyHotDispatchResult(.{ .handled = true, .trapped = true, .trap_code = ur.trap_code }, tctx.span(0));
+                            return .{ .ret = TypedVal.undef() };
+                        },
+                        .threw => {
+                            _ = self.applyHotDispatchResult(.{ .handled = true, .threw = true, .exc_val = ur.exc_val }, tctx.span(0));
+                            if (VmInstance.findHandlerInSlice(active_handlers, cur_pc)) |hpc| return .{ .call_continue = hpc };
+                            return .{ .ret = TypedVal.undef() };
+                        },
+                        .not_handled => {},
+                    }
+                }
                 var stack_buf: [16]TypedVal = undefined;
                 var mat = frame.materializeTypedArgs(ins.a, ins.b, &stack_buf, self.rt.allocator) catch {
                     self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");

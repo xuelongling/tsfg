@@ -7,6 +7,9 @@ const bc = @import("../tsfg-bytecode.zig");
 const vm = @import("../tsfg-vm.zig");
 const gc_mod = @import("../gen-gc.zig");
 const rt_mod = @import("../tsfg-core-runtime.zig");
+const proto = @import("../protocols.zig");
+const r04_id = @import("../identity.zig");
+const ct_registry = @import("../cross-tier/registry.zig");
 const types = @import("types.zig");
 const manager = @import("manager.zig");
 
@@ -1075,4 +1078,278 @@ pub fn invokeWithLease(self: *HotReloadRuntime, lease: SlotLease, arg0: i32, arg
         .tier = vr.tier,
         .trap_code = vr.trap_code,
     };
+}
+
+// ============================================================================
+// Phase 5: Differential Hybrid AOT Binding by Normalized 64-bit `fnSemanticHash`
+// ============================================================================
+pub const HybridAotFnCandidate = struct {
+    fn_id: u32,
+    fn_name: []const u8 = "",
+    semantic_hash: u64,
+    aot_fn_ptr: ?rt_mod.TsfgHotNativeFn = null,
+    unboxed_fn: ?rt_mod.TsfgUnboxedNativeFn = null,
+    scalar_arg_count: u16 = 0,
+    vreg_arg_count: u16 = 0,
+    vreg_ret_slots: u8 = 0,
+    env_param_shift: bool = false,
+    param_count: u16 = 0,
+    global_block_idx: u32 = 0,
+    module_id: u32 = 0,
+};
+
+pub const HybridBindReport = struct {
+    aot_kept: u32 = 0,
+    vm_routed: u32 = 0,
+    unboxed_count: u32 = 0,
+};
+
+/// Parse optional `functionHashes` entries from a `tsfg.tmeta` 1.5.0 envelope (or bare payload JSON).
+pub fn parseTmetaFunctionHashesAlloc(
+    allocator: std.mem.Allocator,
+    tmeta_bytes: []const u8,
+) ![]proto.TmetaFunctionHash {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const payload_json: []const u8 = blk: {
+        if (r04_id.verifyEnvelope(a, tmeta_bytes, "tsfg.tmeta", 1, "1", r04_id.SCHEMA_TMETA, 8388608, 64)) |env| {
+            break :blk env.value.payload;
+        } else |_| {
+            break :blk tmeta_bytes;
+        }
+    };
+
+    const FnHashesOnly = struct {
+        functionHashes: ?[]const proto.TmetaFunctionHash = null,
+    };
+    const parsed = try std.json.parseFromSlice(FnHashesOnly, a, payload_json, .{
+        .allocate = .alloc_always,
+        .ignore_unknown_fields = true,
+    });
+    const src = parsed.value.functionHashes orelse return &.{};
+    const out = try allocator.alloc(proto.TmetaFunctionHash, src.len);
+    var built: usize = 0;
+    errdefer {
+        for (out[0..built]) |e| {
+            allocator.free(e.name);
+            allocator.free(e.semanticHash);
+            if (e.unboxedSymbol) |sym| allocator.free(sym);
+        }
+        allocator.free(out);
+    }
+    for (src, 0..) |e, i| {
+        const name_copy = try allocator.dupe(u8, e.name);
+        errdefer allocator.free(name_copy);
+        const hash_copy = try allocator.dupe(u8, e.semanticHash);
+        errdefer allocator.free(hash_copy);
+        const sym_copy: ?[]const u8 = if (e.unboxedSymbol) |s| try allocator.dupe(u8, s) else null;
+        out[i] = .{
+            .fnIndex = e.fnIndex,
+            .name = name_copy,
+            .scalarArgCount = e.scalarArgCount,
+            .semanticHash = hash_copy,
+            .unboxedSymbol = sym_copy,
+            .vregArgCount = e.vregArgCount,
+            .vregRetSlots = e.vregRetSlots,
+        };
+        built += 1;
+    }
+    return out;
+}
+
+pub fn freeTmetaFunctionHashes(allocator: std.mem.Allocator, list: []proto.TmetaFunctionHash) void {
+    for (list) |e| {
+        allocator.free(e.name);
+        allocator.free(e.semanticHash);
+        if (e.unboxedSymbol) |sym| allocator.free(sym);
+    }
+    if (list.len > 0) allocator.free(list);
+}
+
+fn findTmetaEntry(
+    tmeta_hashes: ?[]const proto.TmetaFunctionHash,
+    fn_idx: u32,
+    fn_name: []const u8,
+) ?proto.TmetaFunctionHash {
+    const list = tmeta_hashes orelse return null;
+    for (list) |e| {
+        if (e.fnIndex == fn_idx) return e;
+    }
+    if (fn_name.len > 0) {
+        for (list) |e| {
+            if (std.mem.eql(u8, e.name, fn_name)) return e;
+        }
+    }
+    return null;
+}
+
+fn findMatchingAotCandidate(
+    candidates: []const HybridAotFnCandidate,
+    fn_idx: u32,
+    fn_name: []const u8,
+    bc_hash: u64,
+    tmeta_entry: ?proto.TmetaFunctionHash,
+) ?HybridAotFnCandidate {
+    if (bc_hash == 0) return null;
+    for (candidates) |cand| {
+        if (cand.aot_fn_ptr == null and cand.unboxed_fn == null) continue;
+        if (!ct_registry.isValidVregRetSlots(cand.vreg_ret_slots)) continue;
+        if (cand.semantic_hash != bc_hash) continue;
+        // Require matching name when both sides provide names (prevents cross-name hash aliasing).
+        if (cand.fn_name.len > 0 and fn_name.len > 0) {
+            if (!std.mem.eql(u8, cand.fn_name, fn_name)) continue;
+        } else if (cand.fn_id != fn_idx) {
+            continue;
+        }
+        // Verify optional `.tmeta` 1.5.0 slot layout compatibility when provided.
+        if (tmeta_entry) |tm| {
+            if (tm.scalarArgCount) |sc| {
+                if (cand.scalar_arg_count != sc) continue;
+            }
+            if (tm.vregArgCount) |vc| {
+                if (cand.vreg_arg_count != vc) continue;
+            }
+            if (tm.vregRetSlots) |vr| {
+                if (cand.vreg_ret_slots != vr) continue;
+            }
+        }
+        return cand;
+    }
+    return null;
+}
+
+/// Differential hybrid AOT/VM binding driven by normalized 64-bit `fnSemanticHash`:
+///   - Unchanged functions (`hash_bytecode == hash_aot` and matching signature/slot layout) keep
+///     their `CrossTierFnCell` (and optional `HotReloadRuntime.FunctionCell`) bound directly to
+///     native AOT (`unboxed_fn` when available, else boxed `aot_fn_ptr`).
+///   - Modified or newly added functions (`hash_bytecode != hash_aot`, missing from AOT table, or
+///     slot-layout mismatch) route to VM (`vm_mod` / `vm_inst`, honoring `--stencil` when enabled).
+/// Works both when `.tmeta` 1.5.0 supplies `functionHashes` AND when comparing loaded bytecode
+/// modules directly via `ct_registry.computeFnSemanticHash`.
+pub fn bindHybridPatchBySemanticHash(
+    hot_opt: ?*HotReloadRuntime,
+    cross_tier: *ct_registry.CrossTierRegistry,
+    vm_mod: *const bc.VerifiedModule,
+    vm_inst: *vm.VmInstance,
+    aot_candidates: []const HybridAotFnCandidate,
+    tmeta_hashes: ?[]const proto.TmetaFunctionHash,
+    cell_base_opt: ?u32,
+    code_version: u64,
+) !HybridBindReport {
+    var report = HybridBindReport{};
+    const cell_base: u32 = cell_base_opt orelse if (vm_inst.has_engine_cell_base) vm_inst.cell_base else 0;
+    const gblock_idx: u32 = if (vm_inst.shared_globals) |sg| sg.block_idx else 0;
+
+    for (0..vm_mod.functions.len) |i| {
+        const local_idx: u32 = @intCast(i);
+        const f = &vm_mod.functions[local_idx];
+        const cell_id = cell_base + local_idx;
+        const tm_opt = findTmetaEntry(tmeta_hashes, local_idx, f.name);
+        const bc_hash: u64 = if (tm_opt) |tm|
+            (ct_registry.parseSemanticHashHex(tm.semanticHash) orelse ct_registry.computeFnSemanticHash(vm_mod, local_idx))
+        else
+            ct_registry.computeFnSemanticHash(vm_mod, local_idx);
+
+        if (findMatchingAotCandidate(aot_candidates, local_idx, f.name, bc_hash, tm_opt)) |cand| {
+            const eff_pcount: u16 = if (cand.param_count > 0) cand.param_count else f.param_count;
+            const eff_gblk: u32 = if (cand.global_block_idx != 0) cand.global_block_idx else gblock_idx;
+            const inferred_ret: ?vm.ValTag = if (cand.vreg_ret_slots == 4)
+                .mat4f
+            else
+                ct_registry.inferUniformRetTag(vm_mod, local_idx);
+            const eff_ret_tag: ?vm.ValTag = if (cand.vreg_ret_slots == 0)
+                (if (inferred_ret) |rt| switch (rt) {
+                    .vec3f, .vec4f, .quatf, .mat4f => null,
+                    else => rt,
+                } else null)
+            else
+                inferred_ret;
+            try cross_tier.registerAotCellUnboxed(
+                cell_id,
+                cand.aot_fn_ptr,
+                .{
+                    .unboxed_fn = cand.unboxed_fn,
+                    .semantic_hash = bc_hash,
+                    .scalar_arg_count = cand.scalar_arg_count,
+                    .vreg_arg_count = cand.vreg_arg_count,
+                    .vreg_ret_slots = cand.vreg_ret_slots,
+                    .ret_tag = eff_ret_tag,
+                },
+                cand.module_id,
+                local_idx,
+                eff_gblk,
+                cand.env_param_shift,
+                eff_pcount,
+            );
+            if (hot_opt) |hr| {
+                if (cand.aot_fn_ptr) |boxed_fp| {
+                    publishHotHybridCell(hr, cell_id, local_idx, f, vm_mod, code_version, true, boxed_fp);
+                }
+            }
+            report.aot_kept += 1;
+            if (cand.unboxed_fn != null) report.unboxed_count += 1;
+        } else {
+            const expects_env = ct_registry.CrossTierRegistry.fnExpectsEnvParam(f);
+            try cross_tier.registerVmCell(cell_id, 0, vm_mod, vm_inst, local_idx, gblock_idx, expects_env);
+            if (cross_tier.lookupPtr(cell_id)) |cptr| {
+                cptr.semantic_hash = bc_hash;
+            }
+            if (hot_opt) |hr| {
+                publishHotHybridCell(hr, cell_id, local_idx, f, vm_mod, code_version, false, null);
+            }
+            report.vm_routed += 1;
+        }
+    }
+    return report;
+}
+
+fn publishHotHybridCell(
+    hr: *HotReloadRuntime,
+    cell_id: u32,
+    local_idx: u32,
+    f: *const bc.VerifiedFunction,
+    vm_mod: *const bc.VerifiedModule,
+    code_version: u64,
+    is_aot: bool,
+    aot_fn_ptr: ?rt_mod.TsfgHotNativeFn,
+) void {
+    hr.publish_lock.lock();
+    defer hr.publish_lock.unlock();
+    const cell = hr.cells.get(cell_id) orelse return;
+    const old_desc = cell.current.load(.acquire);
+    const next_ver = if (code_version > old_desc.code_version) code_version else old_desc.code_version + 1;
+    const new_desc = hr.allocator.create(SlotDescriptor) catch return;
+    const bridged_fn: ?types.TsfgHotNativeFn = if (is_aot and aot_fn_ptr != null)
+        @ptrCast(@alignCast(aot_fn_ptr.?))
+    else
+        null;
+    new_desc.* = .{
+        .function_id = cell_id,
+        .code_version = next_ver,
+        .tier = if (is_aot) .native else .bytecode,
+        .is_base = false,
+        .kind = cell.kind,
+        .is_exported = f.is_exported,
+        .native_abi = if (is_aot) .unified_val else .none,
+        .signature_hash = old_desc.signature_hash,
+        .effect_hash = old_desc.effect_hash,
+        .capture_layout_hash = old_desc.capture_layout_hash,
+        .static_schema_hash = hr.static_state.schema_hash,
+        .hot_native_entry = bridged_fn,
+        .bc_module = if (is_aot) null else vm_mod,
+        .bc_fn_id = f.function_id,
+        .bc_fn_idx = local_idx,
+    };
+    const ep = hr.global_epoch.fetchAdd(1, .acq_rel) + 1;
+    old_desc.retired_epoch = ep;
+    old_desc.retired = true;
+    hr.retired.append(hr.allocator, old_desc) catch {
+        hr.allocator.destroy(new_desc);
+        return;
+    };
+    cell.current.store(new_desc, .release);
+    mirrorToAttachedVmLocked(hr, cell_id, new_desc);
+    hr.total_publishes += 1;
 }

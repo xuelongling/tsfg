@@ -791,6 +791,32 @@ pub fn execFunctionArgs(self: *VmInstance, fn_idx: u32, call_args: @import("reg-
                         }
                         break :blk mat_buf[0..argc];
                     },
+                    .unboxed_slice => |us| blk: {
+                        var s_idx: usize = 0;
+                        const ref_mask = if (us.param_ref_mask != 0) us.param_ref_mask else us.fallback_ref_mask;
+                        for (0..argc) |k| {
+                            const is_vreg = k < us.vreg_map.len and us.vreg_map[k] != @import("reg-file.zig").NO_VREG;
+                            if (is_vreg) {
+                                mat_buf[k] = TypedVal.undef();
+                                continue;
+                            }
+                            const raw: u64 = if (us.scalars != null and s_idx < us.scalar_count) us.scalars.?[s_idx] else 0;
+                            s_idx += 1;
+                            if (us.param_tags) |pt| {
+                                const tg = pt[k];
+                                mat_buf[k] = if (tg.isManagedRef()) blk2: {
+                                    const p: ?*gc_mod.GcObject = if (raw == 0) null else @ptrFromInt(@as(usize, @intCast(raw)));
+                                    break :blk2 .{ .tag = tg, .payload = if (p) |o| o.getExistingStableId() else 0, .obj_ptr = p };
+                                } else .{ .tag = tg, .payload = raw, .obj_ptr = null };
+                            } else if (k < 64 and ((ref_mask >> @intCast(k)) & 1) != 0 and raw != 0) {
+                                const p: *gc_mod.GcObject = @ptrFromInt(@as(usize, @intCast(raw)));
+                                mat_buf[k] = .{ .tag = .ref, .payload = p.getExistingStableId(), .obj_ptr = p };
+                            } else {
+                                mat_buf[k] = .{ .tag = .i64, .payload = raw, .obj_ptr = null };
+                            }
+                        }
+                        break :blk mat_buf[0..argc];
+                    },
                 };
                 var arg_tags: [32]u16 = @splat(0);
                 var arg_pays: [32]u64 = @splat(0);

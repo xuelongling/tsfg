@@ -252,11 +252,23 @@ pub const CallArgs = union(enum) {
         prepend_env: bool = false,
         env_obj: ?*gc_mod.GcObject = null,
     },
+    unboxed_slice: struct {
+        scalars: ?[*]const u64,
+        scalar_count: usize,
+        vregs: ?[*]const [4]f32,
+        vreg_count: usize,
+        param_count: usize,
+        vreg_map: []const u16,
+        param_tags: ?[*]const ValTag = null,
+        param_ref_mask: u64 = 0,
+        fallback_ref_mask: u64 = 0,
+    },
 
     pub inline fn totalCount(self: CallArgs) usize {
         return switch (self) {
             .typed => |s| s.len,
             .frame_slice => |fs| fs.count + (if (fs.prepend_env) @as(usize, 1) else 0),
+            .unboxed_slice => |us| us.param_count,
         };
     }
 };
@@ -971,8 +983,93 @@ pub const VmRegFile = struct {
                 }
                 res.copied = offset + n;
             },
+            .unboxed_slice => |us| {
+                const n = @min(us.param_count, pcnt);
+                var s_idx: usize = 0;
+                const ref_mask = if (us.param_ref_mask != 0) us.param_ref_mask else us.fallback_ref_mask;
+                for (0..n) |i| {
+                    const is_vreg = i < us.vreg_map.len and us.vreg_map[i] != NO_VREG;
+                    if (is_vreg) {
+                        const vtag: ValTag = if (us.param_tags) |pt|
+                            pt[i]
+                        else
+                            .vec4f;
+                        dst_tags[i] = vtag;
+                        dst_scalars[i] = 0;
+                        continue;
+                    }
+                    const raw: u64 = if (us.scalars != null and s_idx < us.scalar_count) us.scalars.?[s_idx] else 0;
+                    s_idx += 1;
+                    dst_scalars[i] = raw;
+                    if (us.param_tags) |pt| {
+                        const tg = pt[i];
+                        dst_tags[i] = tg;
+                        if (tg.isManagedRef() and raw != 0) {
+                            if (i < 64) {
+                                res.entry_ref_mask |= (@as(u64, 1) << @intCast(i));
+                            } else {
+                                res.has_high_ref = true;
+                            }
+                        }
+                    } else if (i < 64 and ((ref_mask >> @intCast(i)) & 1) != 0 and raw != 0) {
+                        dst_tags[i] = .ref;
+                        res.entry_ref_mask |= (@as(u64, 1) << @intCast(i));
+                    } else {
+                        dst_tags[i] = .i64;
+                    }
+                }
+                res.copied = n;
+            },
         }
         return res;
+    }
+
+    /// Zero-copy direct transfer of unboxed 16B `[4]f32` vector arguments into callee `vregs[]`.
+    /// Never touches `TsfgVal` or `rt.vec_store`.
+    pub fn copyUnboxedVectorArgsIntoFrame(
+        self: *VmRegFile,
+        dst_scalars: [*]u64,
+        dst_tags: [*]ValTag,
+        copied: usize,
+        callee_vreg_base: usize,
+        callee_vreg_stride: u16,
+        callee_vreg_map: []const u16,
+        vregs_src: ?[*]const [4]f32,
+        vreg_count: usize,
+        param_tags: ?[*]const ValTag,
+    ) void {
+        if (copied == 0 or callee_vreg_map.len == 0 or vregs_src == null or vreg_count == 0) return;
+        assertVregsAligned(self.vregs);
+        const src = vregs_src.?;
+        const lim = @min(copied, callee_vreg_map.len);
+        var v_cursor: usize = 0;
+        var i: usize = 0;
+        while (i < lim) : (i += 1) {
+            const v_idx = callee_vreg_map[i];
+            if (v_idx == NO_VREG) continue;
+            const tg: ValTag = if (param_tags) |pt| pt[i] else blk: {
+                var next_v: u16 = callee_vreg_stride;
+                var j: usize = i + 1;
+                while (j < callee_vreg_map.len) : (j += 1) {
+                    if (callee_vreg_map[j] != NO_VREG) {
+                        next_v = callee_vreg_map[j];
+                        break;
+                    }
+                }
+                break :blk if (next_v >= v_idx + 4) .mat4f else .vec4f;
+            };
+            const slots = vregSlotCountForTag(tg);
+            if (slots == 0) continue;
+            const dst_abs = callee_vreg_base + v_idx;
+            if (v_cursor + slots > vreg_count or dst_abs + slots > self.vregs.len) break;
+            var k: usize = 0;
+            while (k < slots) : (k += 1) {
+                self.vregs[dst_abs + k] = src[v_cursor + k];
+            }
+            dst_scalars[i] = packInlineVregRaw(dst_abs);
+            dst_tags[i] = tg;
+            v_cursor += slots;
+        }
     }
 
     /// Fast packed `u64` tag-template initialization for pure-scalar frames (1-4 `u64` stores

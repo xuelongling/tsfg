@@ -783,6 +783,11 @@ pub fn main(init: std.process.Init) !void {
 
         var frames: usize = 1;
         var profile = false;
+        var use_stencil = false;
+        var hybrid_aot = false;
+        var hybrid_base_path: ?[]const u8 = null;
+        var hybrid_tmeta_path: ?[]const u8 = null;
+        var hybrid_lib_path: ?[:0]const u8 = null;
         var init_indices: std.ArrayList(usize) = .empty;
         defer init_indices.deinit(allocator);
         var call_args: std.ArrayList(engine.vm.TypedVal) = .empty;
@@ -810,6 +815,22 @@ pub fn main(init: std.process.Init) !void {
         while (ai < args.len) : (ai += 1) {
             if (std.mem.eql(u8, args[ai], "--profile-trace")) {
                 profile = true;
+            } else if (std.mem.eql(u8, args[ai], "--stencil")) {
+                use_stencil = true;
+            } else if (std.mem.eql(u8, args[ai], "--hybrid-aot")) {
+                hybrid_aot = true;
+            } else if (std.mem.eql(u8, args[ai], "--hybrid-base") and ai + 1 < args.len) {
+                ai += 1;
+                hybrid_base_path = args[ai];
+                hybrid_aot = true;
+            } else if (std.mem.eql(u8, args[ai], "--hybrid-tmeta") and ai + 1 < args.len) {
+                ai += 1;
+                hybrid_tmeta_path = args[ai];
+                hybrid_aot = true;
+            } else if (std.mem.eql(u8, args[ai], "--hybrid-lib") and ai + 1 < args.len) {
+                ai += 1;
+                hybrid_lib_path = args[ai];
+                hybrid_aot = true;
             } else if (std.mem.eql(u8, args[ai], "--frames") and ai + 1 < args.len) {
                 ai += 1;
                 frames = try std.fmt.parseInt(usize, args[ai], 10);
@@ -835,9 +856,78 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("tsfg-runtime: function '{s}' not found\n", .{fn_selector});
             std.process.exit(5);
         }
+
+        var hybrid_report: engine.HybridBindReport = .{};
+        var hybrid_hash_matched: u32 = 0;
+        var hybrid_hash_changed: u32 = 0;
+        var hybrid_lib_handle: ?*anyopaque = null;
+        defer if (hybrid_lib_handle) |lh| engine.tsfg_engine_unload_module(eng, lh);
+
+        if (hybrid_aot) {
+            var base_mod_opt: ?engine.bytecode.VerifiedModule = null;
+            defer if (base_mod_opt) |*bm| bm.deinit();
+            if (hybrid_base_path) |bp| {
+                const base_bytes = try std.Io.Dir.cwd().readFileAlloc(io, bp, allocator, .limited(8 * 1024 * 1024));
+                defer allocator.free(base_bytes);
+                base_mod_opt = try engine.bytecode.verifyAndPredecode(allocator, base_bytes, null);
+            }
+
+            var tmeta_hashes_opt: ?[]engine.r04_protocols.TmetaFunctionHash = null;
+            defer if (tmeta_hashes_opt) |th| hr.cross_tier.freeTmetaFunctionHashes(allocator, th);
+            if (hybrid_tmeta_path) |tp| {
+                const tm_bytes = try std.Io.Dir.cwd().readFileAlloc(io, tp, allocator, .limited(8 * 1024 * 1024));
+                defer allocator.free(tm_bytes);
+                tmeta_hashes_opt = try hr.cross_tier.parseTmetaFunctionHashesAlloc(allocator, tm_bytes);
+            }
+
+            var aot_candidates: std.ArrayList(engine.HybridAotFnCandidate) = .empty;
+            defer aot_candidates.deinit(allocator);
+
+            if (hybrid_lib_path) |lp| {
+                hybrid_lib_handle = engine.tsfg_engine_load_hot_library_ex(eng, lp.ptr, 0) orelse {
+                    std.debug.print("tsfg-runtime: failed to load --hybrid-lib '{s}'\n", .{lp});
+                    std.process.exit(6);
+                };
+                try engine.collectHybridAotCandidatesFromModule(
+                    allocator,
+                    &aot_candidates,
+                    hybrid_lib_handle.?,
+                    if (base_mod_opt) |*bm| bm else null,
+                );
+            }
+
+            if (base_mod_opt) |*bm| {
+                for (0..inst.mod.functions.len) |fi| {
+                    const f = &inst.mod.functions[fi];
+                    const h_new = engine.computeFnSemanticHash(inst.mod, @intCast(fi));
+                    const matched = if (bm.findFunctionByName(f.name)) |bi|
+                        engine.computeFnSemanticHash(bm, bi) == h_new
+                    else if (fi < bm.functions.len)
+                        engine.computeFnSemanticHash(bm, @intCast(fi)) == h_new
+                    else
+                        false;
+                    if (matched) hybrid_hash_matched += 1 else hybrid_hash_changed += 1;
+                }
+            }
+
+            if (aot_candidates.items.len > 0 or hybrid_lib_handle != null) {
+                hybrid_report = try eng.bindHybridPatchBySemanticHash(
+                    inst.mod,
+                    inst,
+                    aot_candidates.items,
+                    tmeta_hashes_opt,
+                    null,
+                    inst.mod.code_version,
+                );
+            } else {
+                hybrid_report.vm_routed = @intCast(inst.mod.functions.len);
+            }
+        }
+
+        const run_limits = engine.vm.RequestLimits{ .enable_stencil = use_stencil };
         for (init_indices.items) |ii| {
             if (ii < inst.mod.functions.len) {
-                _ = inst.callFunction(inst.mod.functions[ii].function_id, &.{}, .{}, null);
+                _ = inst.callFunction(inst.mod.functions[ii].function_id, &.{}, run_limits, null);
             }
         }
 
@@ -846,7 +936,7 @@ pub fn main(init: std.process.Init) !void {
         defer str_buf.deinit(allocator);
         for (0..frames) |_| {
             str_buf.clearRetainingCapacity();
-            last = inst.callFunction(inst.mod.functions[fn_idx].function_id, call_args.items, .{}, &str_buf);
+            last = inst.callFunction(inst.mod.functions[fn_idx].function_id, call_args.items, run_limits, &str_buf);
             if (last.status != .ok) break;
         }
 
@@ -876,6 +966,13 @@ pub fn main(init: std.process.Init) !void {
             ",\"code\":\"{s}\",\"fuelConsumed\":{d},\"gcMinor\":{d},\"gcRelocated\":{d}",
             .{ last.code, last.fuel_consumed, eng.rt.gc.stats.minor_collections, eng.rt.gc.stats.objects_relocated },
         );
+        if (hybrid_aot) {
+            try out.print(
+                allocator,
+                ",\"hybridAot\":true,\"aotKept\":{d},\"vmRouted\":{d},\"unboxedCount\":{d},\"hashMatched\":{d},\"hashChanged\":{d}",
+                .{ hybrid_report.aot_kept, hybrid_report.vm_routed, hybrid_report.unboxed_count, hybrid_hash_matched, hybrid_hash_changed },
+            );
+        }
         if (profile) {
             const tj = try eng.exportChromeTraceJsonAlloc(allocator);
             defer allocator.free(tj);
@@ -888,6 +985,6 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    std.debug.print("tsfg-runtime-usage: --info | --version | --verify <file.tbc> | --run <file.tbc> <fn_idx_or_name> [--args a,b] [--frames N] [--profile-trace] | --serve <file.tbc>\n", .{});
+    std.debug.print("tsfg-runtime-usage: --info | --version | --verify <file.tbc> | --run <file.tbc> <fn_idx_or_name> [--args a,b] [--frames N] [--stencil] [--hybrid-aot] [--hybrid-base <base.tbc>] [--hybrid-tmeta <file.tmeta>] [--hybrid-lib <lib.dll|.so>] [--profile-trace] | --serve <file.tbc>\n", .{});
     std.process.exit(2);
 }

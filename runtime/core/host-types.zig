@@ -404,6 +404,52 @@ pub const TsfgHotNativeFn = *const fn (
     out_val: ?*TsfgVal,
 ) callconv(.c) i32;
 
+/// Zero-marshaling unboxed AOT entrypoint C-ABI signature (`__tsfg_ub_<symbol>`).
+/// Reads scalars/refs directly from `scalars_base` (`Vec2f` stays inline 64-bit) and
+/// 16B-aligned wide vectors (`Vec3f`/`Vec4f`/`Quatf` = 1 slot, `Mat4f` = 4 slots) from
+/// `vregs_base`, returning `0` on success or non-zero matching `TsfgEngine` error state.
+pub const TsfgUnboxedNativeFn = *const fn (
+    eng: *anyopaque,
+    scalars_base: ?[*]const u64,
+    vregs_base: ?[*]const [4]f32,
+    out_scalar: ?*u64,
+    out_vreg: ?*align(16) [4]f32,
+) callconv(.c) i32;
+
+/// Static per-function metadata descriptor exported by AOT modules for `--hybrid-aot`
+/// semantic-hash differential binding (`tsfg.tmeta` 1.5.0 `functionHashes` parity,
+/// `48 B` on 64-bit / `40 B` on `wasm32`, matching `p5-compiler-aot` `tsfg_aot_fn_meta_table`).
+pub const TsfgAotFnMetaEntry = extern struct {
+    semantic_hash: u64 = 0,
+    fn_index: u32 = 0,
+    scalar_arg_count: u16 = 0,
+    vreg_arg_count: u16 = 0,
+    vreg_ret_slots: u8 = 0,
+    flags: u8 = 0, // bit0 = has_unboxed, bit1 = is_exported
+    reserved: u16 = 0,
+    reserved2: u32 = 0,
+    name: ?[*:0]const u8 = null,
+    boxed_fn: ?TsfgHotNativeFn = null,
+    unboxed_fn: ?TsfgUnboxedNativeFn = null,
+};
+
+comptime {
+    if (@sizeOf(*anyopaque) == 8) {
+        if (@sizeOf(TsfgAotFnMetaEntry) != 48) @compileError("TsfgAotFnMetaEntry must be 48 bytes on 64-bit");
+        if (@offsetOf(TsfgAotFnMetaEntry, "semantic_hash") != 0) @compileError("TsfgAotFnMetaEntry.semantic_hash offset drift");
+        if (@offsetOf(TsfgAotFnMetaEntry, "fn_index") != 8) @compileError("TsfgAotFnMetaEntry.fn_index offset drift");
+        if (@offsetOf(TsfgAotFnMetaEntry, "scalar_arg_count") != 12) @compileError("TsfgAotFnMetaEntry.scalar_arg_count offset drift");
+        if (@offsetOf(TsfgAotFnMetaEntry, "vreg_arg_count") != 14) @compileError("TsfgAotFnMetaEntry.vreg_arg_count offset drift");
+        if (@offsetOf(TsfgAotFnMetaEntry, "vreg_ret_slots") != 16) @compileError("TsfgAotFnMetaEntry.vreg_ret_slots offset drift");
+        if (@offsetOf(TsfgAotFnMetaEntry, "flags") != 17) @compileError("TsfgAotFnMetaEntry.flags offset drift");
+        if (@offsetOf(TsfgAotFnMetaEntry, "name") != 24) @compileError("TsfgAotFnMetaEntry.name offset drift");
+        if (@offsetOf(TsfgAotFnMetaEntry, "boxed_fn") != 32) @compileError("TsfgAotFnMetaEntry.boxed_fn offset drift");
+        if (@offsetOf(TsfgAotFnMetaEntry, "unboxed_fn") != 40) @compileError("TsfgAotFnMetaEntry.unboxed_fn offset drift");
+    } else if (@sizeOf(*anyopaque) == 4) {
+        if (@sizeOf(TsfgAotFnMetaEntry) != 40) @compileError("TsfgAotFnMetaEntry must be 40 bytes on 32-bit/wasm32");
+    }
+}
+
 pub const TsfgHotExportEntry = extern struct {
     name: ?[*:0]const u8,
     fn_ptr: ?TsfgHotNativeFn,

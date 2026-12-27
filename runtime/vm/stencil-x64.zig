@@ -60,7 +60,6 @@ pub const StencilResumeEntry = struct {
 pub inline fn resumeEntry(fs: *LoopFrameState, pc: usize) ?StencilResumeEntry {
     const self = fs.vm;
     if (self.active_stencil_fs == null or
-        self.hot_dispatch_hook != null or
         self.total_hot_patches != 0 or
         fs.cur_mod != self.mod or
         self.code_version_epoch != self.stencil_cache.compiled_epoch)

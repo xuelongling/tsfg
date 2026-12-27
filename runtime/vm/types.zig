@@ -302,6 +302,21 @@ pub const HotDispatchResult = struct {
     exc_val: TypedVal = TypedVal.undef(),
 };
 
+pub const UnboxedDispatchStatus = enum(u8) {
+    not_handled = 0,
+    handled_wrote_frame = 1,
+    handled_value = 2,
+    trapped = 3,
+    threw = 4,
+};
+
+pub const UnboxedDispatchResult = struct {
+    status: UnboxedDispatchStatus = .not_handled,
+    value: TypedVal = TypedVal.undef(),
+    trap_code: []const u8 = "",
+    exc_val: TypedVal = TypedVal.undef(),
+};
+
 pub const HotDispatchHook = struct {
     ctx: *anyopaque,
     dispatch_fn: *const fn (
@@ -321,6 +336,18 @@ pub const HotDispatchHook = struct {
     /// Optional O(1) check returning false when `cell_id` is pure intra-VM bytecode so callers
     /// skip materializing `[16]TypedVal` arguments on every VM-to-VM call.
     is_native_cell_fn: ?*const fn (ctx: *anyopaque, cell_id: u32, is_explicit_hot: bool) bool = null,
+    /// Optional zero-marshaling unboxed dispatch attempted before `materializeTypedArgs` so
+    /// `VM -> AOT` calls on wide vectors pass `scalars`/`vregs` directly with `0` `vec_store` allocs.
+    dispatch_unboxed_fn: ?*const fn (
+        ctx: *anyopaque,
+        vm_inst: *VmInstance,
+        cell_id: u32,
+        frame: @import("reg-file.zig").RegFrame,
+        arg_base: u16,
+        arg_count: u16,
+        dst: u16,
+        is_explicit_hot: bool,
+    ) UnboxedDispatchResult = null,
 };
 
 pub const HostFnHook = struct {

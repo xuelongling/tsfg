@@ -840,6 +840,162 @@ fn runRunCommandImpl(
                 try ju.writeFileBytes(io, abs_gp, gjson);
             }
         }
+        if (opts.hybrid_aot) {
+            const schema = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+            const eng = try rt.TsfgEngine.create(allocator, 32 * 1024 * 1024, 65536, 4, schema);
+            defer eng.destroy();
+            if (opts.profile_trace != null) eng.enableProfiling(true);
+
+            const inst = eng.loadBytecodeInstance(bytes, null) catch return 2;
+            const fn_idx = resolveEntryFnIndex(inst.mod, opts.entry) orelse {
+                const em = try allocator.print("r01-d-entry: function '{s}' not found\n", .{opts.entry});
+                defer allocator.free(em);
+                try ju.writeStderr(io, em);
+                return 2;
+            };
+
+            var base_mod_opt: ?rt.bytecode.VerifiedModule = null;
+            defer if (base_mod_opt) |*bm| bm.deinit();
+            var matched: u32 = 0;
+            var changed: u32 = 0;
+            if (opts.hybrid_base) |bp| {
+                const abs_bp = try ju.resolvePathAlloc(allocator, io, bp);
+                defer allocator.free(abs_bp);
+                const base_bytes = try ju.readFileAlloc(allocator, io, abs_bp, 8 * 1024 * 1024);
+                defer allocator.free(base_bytes);
+                base_mod_opt = rt.bytecode.verifyAndPredecode(allocator, base_bytes, null) catch return 2;
+                const bm = &base_mod_opt.?;
+                for (0..inst.mod.functions.len) |fi| {
+                    const h_new = rt.cross_tier.computeFnSemanticHash(inst.mod, @intCast(fi));
+                    const f = &inst.mod.functions[fi];
+                    const is_match = if (bm.findFunctionByName(f.name)) |bi|
+                        rt.cross_tier.computeFnSemanticHash(bm, bi) == h_new
+                    else if (fi < bm.functions.len)
+                        rt.cross_tier.computeFnSemanticHash(bm, @intCast(fi)) == h_new
+                    else
+                        false;
+                    if (is_match) matched += 1 else changed += 1;
+                }
+            } else {
+                changed = @intCast(inst.mod.functions.len);
+            }
+
+            var tmeta_hashes_opt: ?[]rt.r04_protocols.TmetaFunctionHash = null;
+            defer if (tmeta_hashes_opt) |th| rt.hot_reload.cross_tier.freeTmetaFunctionHashes(allocator, th);
+            if (opts.hybrid_tmeta) |tp| {
+                const abs_tp = try ju.resolvePathAlloc(allocator, io, tp);
+                defer allocator.free(abs_tp);
+                const tm_bytes = try ju.readFileAlloc(allocator, io, abs_tp, 8 * 1024 * 1024);
+                defer allocator.free(tm_bytes);
+                tmeta_hashes_opt = rt.hot_reload.cross_tier.parseTmetaFunctionHashesAlloc(allocator, tm_bytes) catch null;
+            }
+
+            var hybrid_lib_handle: ?*anyopaque = null;
+            defer if (hybrid_lib_handle) |lh| rt.tsfg_engine_unload_module(eng, lh);
+            var aot_candidates: std.ArrayList(rt.HybridAotFnCandidate) = .empty;
+            defer aot_candidates.deinit(allocator);
+            if (opts.hybrid_lib) |lp| {
+                const abs_lp = try ju.resolvePathAlloc(allocator, io, lp);
+                defer allocator.free(abs_lp);
+                const abs_lp_z = try allocator.alloc(u8, abs_lp.len + 1);
+                defer allocator.free(abs_lp_z);
+                @memcpy(abs_lp_z[0..abs_lp.len], abs_lp);
+                abs_lp_z[abs_lp.len] = 0;
+                hybrid_lib_handle = rt.tsfg_engine_load_hot_library_ex(eng, @ptrCast(abs_lp_z.ptr), 0) orelse {
+                    const em = try allocator.print("r09-hybrid-load: failed to load --hybrid-lib '{s}'\n", .{lp});
+                    defer allocator.free(em);
+                    try ju.writeStderr(io, em);
+                    return 2;
+                };
+                try rt.collectHybridAotCandidatesFromModule(
+                    allocator,
+                    &aot_candidates,
+                    hybrid_lib_handle.?,
+                    if (base_mod_opt) |*bm| bm else null,
+                );
+            }
+
+            var hybrid_report: rt.HybridBindReport = .{};
+            if (aot_candidates.items.len > 0 or hybrid_lib_handle != null) {
+                hybrid_report = try eng.bindHybridPatchBySemanticHash(
+                    inst.mod,
+                    inst,
+                    aot_candidates.items,
+                    tmeta_hashes_opt,
+                    null,
+                    inst.mod.code_version,
+                );
+            } else {
+                hybrid_report.vm_routed = @intCast(inst.mod.functions.len);
+            }
+
+            var call_args: std.ArrayList(rt.vm.TypedVal) = .empty;
+            defer call_args.deinit(allocator);
+            for (opts.args) |tok| {
+                const tv = inspector.parseVmArgToken(eng.rt, tok) catch {
+                    const em = try allocator.print("r05-arg-type-mismatch: invalid runtime argument '{s}'\n", .{tok});
+                    defer allocator.free(em);
+                    try ju.writeStderr(io, em);
+                    return 2;
+                };
+                try call_args.append(allocator, tv);
+            }
+
+            const run_limits = rt.vm.RequestLimits{
+                .semantic_fuel = fuel,
+                .physical_instructions = @max(@as(u64, 10_000_000), fuel *| 64),
+                .use_superinstructions = !opts.unfused,
+            };
+            for (inst.mod.functions, 0..) |f, i| {
+                if (i == fn_idx) continue;
+                if (isNonEmptyModuleInit(&f)) {
+                    _ = inst.callFunction(f.function_id, &.{}, run_limits, null);
+                }
+            }
+            var str_buf: std.ArrayList(u8) = .empty;
+            defer str_buf.deinit(allocator);
+            const res = inst.callFunction(inst.mod.functions[fn_idx].function_id, call_args.items, run_limits, &str_buf);
+
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(allocator);
+            try out.print(
+                allocator,
+                "{{\"status\":\"{s}\",\"tag\":{d},\"i32\":{d},\"i64\":{d},\"i64Str\":\"{d}\",\"u32\":{d},\"u64\":{d},\"u64Str\":\"{d}\",\"f32Bits\":\"{x:0>8}\",\"f64Bits\":\"{x:0>16}\",\"bool\":{s},\"str\":",
+                .{
+                    @tagName(res.status),
+                    @intFromEnum(res.value.tag),
+                    res.value.asI32(),
+                    res.value.asI64(),
+                    res.value.asI64(),
+                    res.value.asU32(),
+                    res.value.asU64(),
+                    res.value.asU64(),
+                    @as(u32, @truncate(res.value.payload)),
+                    res.value.payload,
+                    if (res.value.payload != 0) "true" else "false",
+                },
+            );
+            try ju.appendJsonString(&out, allocator, str_buf.items);
+            try out.print(
+                allocator,
+                ",\"code\":\"{s}\",\"fuelConsumed\":{d},\"instructions\":{d},\"gcMinorCollections\":{d},\"gcMajorCollections\":{d},\"hybridAot\":true,\"aotKept\":{d},\"vmRouted\":{d},\"unboxedCount\":{d},\"hashMatched\":{d},\"hashChanged\":{d},\"tmetaFunctionHashes\":{d}}}\n",
+                .{
+                    res.code,
+                    res.fuel_consumed,
+                    res.instructions_executed,
+                    eng.rt.gc.stats.minor_collections,
+                    eng.rt.gc.stats.major_collections,
+                    hybrid_report.aot_kept,
+                    hybrid_report.vm_routed,
+                    hybrid_report.unboxed_count,
+                    matched,
+                    changed,
+                    if (tmeta_hashes_opt) |th| th.len else 0,
+                },
+            );
+            try ju.writeStdout(io, out.items);
+            return if (res.status == .ok) 0 else 2;
+        }
         const exec = try executeBytecodeInProcessWithPgo(
             allocator,
             io,
