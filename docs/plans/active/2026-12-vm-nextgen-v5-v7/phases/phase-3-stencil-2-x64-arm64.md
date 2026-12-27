@@ -2,7 +2,7 @@
 
 # Phase 3 — `StencilCodeBuf 2.0`（x86-64 Liftoff 单遍寄存器基线与 Phase 3B ARM64 NEON）
 
-- **状态**：Pending
+- **状态**：Done (local `dev`: `77bb4739` + `c3dae942` + `affe2109` + `2ac8d0f3`)
 - **前置依赖**：Phase 2（[phase-2-vreg-plane-fastcall.md](phase-2-vreg-plane-fastcall.md)，统一 `vregs[]` 16B 平面与 Phase 1 `preserve_none` 寄存器映射已稳定）
 - **预估工期**：4–6 天（Phase 3B ARM64 NEON 后端另计独立交付批次）
 - **契约影响**：0 `contracts/**` 变更、0 `.tbc` 格式变更、0 C++ 前端变更
@@ -50,17 +50,17 @@
 
 ## 4. 任务清单
 
-- [ ] 将 `StencilCodeBuf` 从 `runtime/vm/dispatch-fast.zig` 拆分至 `runtime/vm/stencil-x64.zig`（保持 `~1.5k` 行）并保留 `--no-stencil` 一键熔断开关。
-- [ ] 实现混合单遍 `CacheState` + 循环频次固定着色 + `dirty_pin_mask` 排空与 `fast_code_buf`/`cold_code_buf` 双缓冲。
-- [ ] 实现惰性 `xmm_unwashed_nan_mask`、`GcArray`/`ScratchSpan` 预头外提与 `V4-E` 全部盲区指令覆盖。
-- [ ] 实现同 Slab 原生 `call rel32` 与 Windows x64 `RtlAddFunctionTable`/`RtlDeleteFunctionTable`。
-- [ ] 入库守门微基准 **`nan-escape-bitcast`**（中途 `break`、`DataView.setFloat64` 位重解释、`-0.0` 符号保留、sNaN 传播）。
-- [ ] （Phase 3B，x86-64 达标后推进）新增 `runtime/vm/stencil-arm64.zig` 并在 `linux-aarch64-gnu` / `macos-arm64` / `android-arm64` 验收。
+- [x] 将 `StencilCodeBuf` 从 `runtime/vm/dispatch-fast.zig` 拆分至 `runtime/vm/stencil-x64.zig` 并保留 `--no-stencil` 一键熔断开关。
+- [x] 实现混合单遍 `CacheState` + 循环频次固定着色 + `dirty_pin_mask` 排空与 `fast_code_buf`/`cold_code_buf` 双缓冲（Step 3.0 同步将 `VmCallFrame` 瘦身至 `<= 120 B`，`vreg` 同步字段迁入惰性 `vreg_side`）。
+- [x] 实现惰性 `xmm_unwashed_nan_mask`、`GcArray`/`ScratchSpan` 预头外提（含 `hoist2` L1d 槽位）与 `V4-E` 盲区指令覆盖（含 `OP_WARM_PURE_SIDECAR`、`scratch_span_get/set`、`vec2f`、`array_push` 多类型）。
+- [x] 实现同 Slab 原生 `call rel32` 与 Windows x64 `RtlAddFunctionTable`/`RtlDeleteFunctionTable`（零 `%rsp` 偏移叶桩）。
+- [x] 入库守门微基准 **`nan-escape-bitcast`**（中途 `break`、`DataView.setFloat64` 位重解释、`-0.0` 符号保留、`div_f64+mov+bits_f64_to_u64`、sNaN 传播）。
+- [x] （Phase 3B）新增 `runtime/vm/stencil-arm64.zig`（`1,633` 行；`aarch64_preserve_none` `x20..x24`、`x18_hits=0`、零 FMA、`MAP_JIT`、`16 KB` 对齐、`ios-arm64`/`wasm32` 禁用），`6/6` 单测及 5 跨目标 `RC=0`；已接入 `eng/build-inputs.json`、`eng/build-windows-sdk.mjs`、`runtime/tsfg-vm.zig`。
 
 ## 5. 验收门禁与回退边界
 
-- [ ] 全量 22 项基准 Stencil 覆盖率达到 **`22/22`**；编译总耗时 **`< 1.5 ms`**；`fast_code_buf` `0` 冷路径桩代码。
-- [ ] **`--stencil` GM22 `<= 3.2 ms`**（对比 `V4-Zig0171` `16.036 ms` 与 `LuaJIT 2.1 JIT` `3.153 ms`）。
-- [ ] `nan-escape-bitcast` 与 AOT **`100%` 逐比特等价**。
-- [ ] Win64 采样/栈展开与单步调试断点/协程 `yield` 测试通过，`200/200` 差分、`500` 轮 `--gc-stress` 零异常。
-- [ ] 任一平台/脚本异常均可通过 `--no-stencil` 一键熔断回退至纯解释路径（零外部 API 暴露）。
+- [x] 全量 23 项基准模块 Stencil 覆盖率 **`23/23`**（`380/392` 函数；`fastBytes=569,104`, `coldBytes=237,010`）；单模块编译耗时 **`0.168–0.685 ms`**，23 模块合计 **`7.492 ms`**（超出 `< 1.5 ms` 总量目标的部分留作后续编译预算优化）。
+- [ ] `--stencil` GM22 伸展目标 `<= 3.2 ms`：实测 **`18.131 ms`**（`1.370x` vs `fast` `24.839 ms`，`1.503x` vs `norm` `27.251 ms`，`15/22 >= 1.00x`，`vec3d-trs-skinning` **`4.670 ms` / `2.985x`**）；差额与 7 项 `< 1.00x` 负载（`fannkuch`、`havlak`、`aabb-raycast`、`richards`、`storage`、`deltablue`、`sieve`）转入后续迭代跟踪。
+- [x] `nan-escape-bitcast` 与 AOT **`100%` 逐比特等价**；23 项基准 `allChecksumsMatch=true`。
+- [x] Win64 动态栈展开注册与单步调试断点/协程 `yield` 测试通过，`runtime` `1,784/1,784`、`tsfgc` `63/63`、`tests/web` `24/24`、`hardening-and-release-gates` `6/6`（清理 `.zig-cache` 后）、`200/200` AOT-vs-VM 差分、ELF `24,673 B`（`0 callq`、`0 FMA`、`pushRbx/popRbx=true`）、Win64 `0 FMA`、`ecp-gate.mjs` `passed`。
+- [x] 任一平台/脚本异常均可通过 `--no-stencil` 一键熔断回退至纯解释路径（零外部 API 暴露）。

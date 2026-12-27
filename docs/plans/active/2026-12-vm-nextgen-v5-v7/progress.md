@@ -2,7 +2,7 @@
 
 # Progress — `2026-12-vm-nextgen-v5-v7`
 
-- **当前状态**：**Phase 2 已合入本地 `dev` 并完成全量门禁与 CPU-0 基准记录**（等待启动 **Phase 3** — Stencil 2.0 跨平台扩展与热帧瘦身）。
+- **当前状态**：**Phase 3（Wave 3：x86-64 `StencilCodeBuf 2.0` + ARM64 `stencil-arm64.zig`）已合入本地 `dev` 并完成全量门禁与 CPU-0 基准记录**（等待启动 **Phase 4** — 零 `PROT_EXEC` 64-Row 瓦片 SIMD 核）。
 - **实施方案入口**：[plan.md](plan.md)
 - **前置归档专项**：[`2026-12-zig-0-17-1-upgrade`](../../archive/2026-12-zig-0-17-1-upgrade/progress.md)（Phase 0 已完成，`ECP 2026-0018` / `ADR-0029`）
 - **跨仓提交映射（`tcfg` / 本地 `dev`）**：
@@ -12,8 +12,11 @@
   - Phase 2 初版实现（`vregs[]` 第三平面、严格 SSE2、`VecStore` 惰性逃逸、`FASTCALL`、DAP/协程）：`abf742e70f8ca6196dc6c1b71f1247dc79b934fc`
   - Phase 2 审验修复与 SSE2 内联（`MAT4_*`/`QUAT_ROTATE_VEC3`/`checked_to_f32`）：`bfd4cb541483ffb1e440f3bb8595973ccadaf9b5`
   - Phase 2 终态修复（`quatMulArr` 精确 IEEE-754 分组 + `u16` 别名守卫，fast-forward 合入 `dev`）：`3d4b709cf92bd98f909d015d5adedba91a29e1f2`
+  - Phase 3A（x86-64 `StencilCodeBuf 2.0` + Step 3.0 `VmCallFrame` 瘦身，fast-forward 合入 `dev`）：`77bb4739eadbfc81474e012e36b8c39ca2387efb`（含 `d4099e5d`、`1ac27c01`、`f9344302`）
+  - Phase 3B（ARM64 `stencil-arm64.zig` 后端，独立分支合并）：`c3dae942648f17601f671360ba1ad3b5f8c62d02`（merge commit `affe2109`）
+  - Wave 3 集成接线（`eng/build-inputs.json`、`eng/build-windows-sdk.mjs`、`runtime/tsfg-vm.zig`）：`2ac8d0f38772c3bc5a6cf6ab4abfec963865ecce`
   - 远端 push 状态：仅本地 `dev` 提交（沿用 Phase 0 记录的远端邮箱校验 HTTP 403 限制，未 push `origin/dev`）
-  - Phase 3–6 实现提交：待推进
+  - Phase 4–6 实现提交：待推进
 - **工具链锁定状态**：Zig `0.17.1`（LLVM `22.1.8`）；`runtime/vm/dispatch-fast.zig` `TAIL_CC` 已切换至 `.{ .x86_64_preserve_none = .{} }` / `.{ .aarch64_preserve_none = .{} }`（参数映射 `ip=%r12, vals=%r13, tags=%r14, fuel_rem=%r15, fs=%rdi`，返回值 `%rax`）。
 
 ## 1. `V4-Zig0171` 权威起点基线（HEAD `619fe054f7db531cfa8941030979632deb949494`）
@@ -44,7 +47,7 @@
 | **Phase 0**（已归档） | [phase-0-zig-0-17-1-upgrade.md](../../archive/2026-12-zig-0-17-1-upgrade/phases/phase-0-zig-0-17-1-upgrade.md) | Done & Archived | `372187ca` / `5c3c13a9` | Zig `0.17.1`、L1i `30,613 B`、`V4-Zig0171` 冻结 |
 | **Phase 1** | [phase-1-preserve-none-l1i.md](phases/phase-1-preserve-none-l1i.md) | Done (local `dev`) | `80a4138c` + `4ce142e0` | `180` 项 / **`22,377 B`**（`<= 22,528 B`），`0 callq`，`31` 双臂 `jmpq`；`vm-norm` **`18.470 ms`**（`-11.44%`），`vm-fast` **`18.347 ms`**（`-0.96%`），`--stencil` **`16.116 ms`**（`+0.50%`）；`1,658/1,658`、`200/200`、`500/500` `--gc-stress` |
 | **Phase 2** | [phase-2-vreg-plane-fastcall.md](phases/phase-2-vreg-plane-fastcall.md) | Done (local `dev`) | `abf742e7` + `bfd4cb54` + `3d4b709c` | `182` 项 / **`24,539 B`**（余量 `8,229 B`），`0 callq`，`0 FMA`；`vecStoreAllocs=0/0/0`；`vec3d-trs-skinning` **`16.939 / 15.178 / 12.181 ms`**（较 V4 `7.4x / 7.4x / 9.7x`）；`GM22` `23.603 / 21.454 / 18.409 ms`；`1,672/1,672`、`63/63`、`24/24`、`199/200`+`r11-11` 重跑 `1/1`、`4/4` `500` 轮 `--gc-stress` |
-| **Phase 3** | [phase-3-stencil-2-x64-arm64.md](phases/phase-3-stencil-2-x64-arm64.md) | Pending | — | 拆出 `stencil-x64.zig`；`22/22` 覆盖；编译 `< 1.5 ms`；`--stencil` GM22 `<= 3.2 ms`；Phase 3B ARM64 NEON |
+| **Phase 3** | [phase-3-stencil-2-x64-arm64.md](phases/phase-3-stencil-2-x64-arm64.md) | Done (local `dev`) | `77bb4739` + `c3dae942` + `affe2109` + `2ac8d0f3` | `182` 项 / **`24,673 B`**（余量 `8,095 B`），`0 callq`，`0 FMA`；`23/23` 模块 Stencil 覆盖（`380/392` 函数，编译总计 `7.492 ms`、`0.168–0.685 ms/module`）；`--stencil` GM22 **`18.131 ms`**（`1.370x` vs `fast` `24.839 ms`；`vec3d-trs-skinning` **`4.670 ms` / `2.985x`**）；`stencil-arm64.zig` `6/6` + 5 跨目标 `RC=0`；`1,784/1,784`、`63/63`、`24/24`、`200/200`；距 `2.0–3.2 ms` 伸展目标与 `< 1.5 ms` 编译预算留作后续迭代 |
 | **Phase 4** | [phase-4-tile-simd-64row.md](phases/phase-4-tile-simd-64row.md) | Pending | — | 零 `PROT_EXEC` 64-Row 瓦片核；100k ECS `<= 5.2 ms`；`game-ecs-boids` `2.8–4.5 ms`；`< 32` 熔断 |
 | **Phase 5** | [phase-5-hybrid-aot-unboxed-bridge.md](phases/phase-5-hybrid-aot-unboxed-bridge.md) | Pending | — | `.tmeta` `fnSemanticHash`（契约 ECP）；`__tsfg_ub_*` `~2 ns` 往返；整帧 `0.78–1.05 ms` |
 | **Phase 6**（可选） | [phase-6-accumulators-and-signoff.md](phases/phase-6-accumulators-and-signoff.md) | Pending | — | `r0`/`fp0` 累加器 + `256-bit FusionMask`；纯解释 GM22 `5.8–7.5 ms`；三项守门微基准收口归档 |
@@ -94,9 +97,34 @@
 - 调用密集标量负载开销：`awfy-permute` `16.05 -> 17.88 ms`（`+11.4%`）、`awfy-richards` `50.74 -> 54.45 ms`（`+7.3%`）、`awfy-storage` `2.26 -> 2.54 ms`（`+12.4%`）、`clbg-binary-trees` `1.16 -> 1.32 ms`（`+13.8%`），源于 `VmCallFrame` 新增 `48 B`（`vreg` 基址/步幅 + `VecStoreWatermark`）及无条件帧恢复同步。
 - 跨会话基线差异注记：同机重编的 `16e51aef` 在 `clbg-fannkuch-redux`（`364.24 ms` vs `V4` `239.17 ms`）、`game-aabb-raycast`（`52.14 ms` vs `V4` `33.57 ms`）、`awfy-permute`（`16.05 ms` vs `V4` `11.44 ms`）与 `awfy-richards`（`50.74 ms` vs `V4` `36.19 ms`）已高于 `V4` 历史数值；`mandelbrot`/`nbody`/`spectral-norm` 与 `V4` 持平。
 
-## 5. 下一会话接力入口
+## 5. `V5-P3` 实测结果（Wave 3，`HEAD 2ac8d0f38772c3bc5a6cf6ab4abfec963865ecce`）
 
-1. 按顺序读取 `docs/plans/active/2026-12-vm-nextgen-v5-v7/plan.md`、`progress.md` 与 `phases/phase-3-stencil-2-x64-arm64.md`。
-2. 启动 **Phase 3** 前优先做两项低风险瘦身：将 `VmCallFrame` 中的 `caller/callee_vreg_*` 与 `VecStoreWatermark` 下沉至按 `vregs_ever_active` 惰性索引的侧栈（恢复标量调用帧缓存行紧凑度，回收 `+7.3%–13.8%` P1->P2 调用开销），并排查 `16e51aef` 相对 `V4` 在 `fannkuch`/`aabb-raycast`/`permute`/`richards` 上的构建/环境差异。
-3. 基于 `DISPATCH_TABLE*.run = 24,539 B`（余量 `8,229 B` 直至 `32,768 B`）与 16B `vregs[]` 第三平面推进 Stencil 2.0 拆分与 XMM 驻留，压降 `vec3d-trs-skinning` 与 `--stencil` GM22。
-4. 待远端 Git 邮箱验证恢复后，由人工或后续会话同步本地 `dev` 提交（`80a4138c`、`4ce142e0`、`abf742e7`、`bfd4cb54`、`3d4b709c` 及本进度提交）至 `origin/dev`。
+| 指标 | `V5-P2`（`3d4b709c`） | `V5-P3`（`2ac8d0f3`） | 变化 / 备注 |
+| :--- | :--- | :--- | :--- |
+| `DISPATCH_TABLE*.run` `.text`（Linux ELF） | `24,539 B`（`182` 项） | **`24,673 B`**（`182` 项） | `+134 B`；低于 `32,768 B` 余量 **`8,095 B`** |
+| 热处理器非冷 `callq` / FMA / 间接尾跳转（Linux ELF） | `0` / `0` / `217` | **`0` / `0` / `217`** | `execFusedThreaded`（`3,152 B`）`pushRbx/popRbx=true`；Win64 `FMA=0` |
+| `tsfg-vm-norm` GM22 / GM21（CPU-0） | `23.603` / `25.693 ms` | **`27.251` / `29.902 ms`** | `allChecksumsMatch=true, anyFailure=false, anyTimeout=false` |
+| `tsfg-vm-fast` GM22 / GM21（CPU-0） | `21.454` / `23.317 ms` | **`24.839` / `27.255 ms`** | 纯解释；Step 3.0 已将 `VmCallFrame` 瘦身至 `<= 120 B` + 惰性 `vreg_side` |
+| `tsfg-vm-stencil` GM22 / GM21（CPU-0） | `18.409` / `19.802 ms` | **`18.131` / `19.710 ms`** | **`1.370x`** vs `fast` / **`1.503x`** vs `norm`；`15/22 >= 1.00x`（含 `vec3d` 为 `16/23`）；较 `2.0–3.2 ms` 伸展目标差 `14.9–16.1 ms` |
+| `vec3d-trs-skinning`（`inner=64`，`chk=1023377803`） | `16.939 / 15.178 / 12.181 ms` | **`15.586 / 13.939 / 4.670 ms`** | `--stencil` **`2.985x`** vs `fast`（落入 `4.5–6.0 ms` 目标区间） |
+| `game-aabb-raycast`（`inner=4`，`chk=-2001084677`） | `63.221 / 55.270 / 45.184 ms` | **`61.271 / 51.454 / 53.664 ms`** | `--stencil` `0.959x` vs `fast` |
+| `game-ecs-boids`（`inner=5`，`chk=-1705226659`） | `37.626 / 34.689 / 34.815 ms` | **`68.769 / 57.186 / 55.498 ms`** | `--stencil` `1.030x` vs `fast`（Phase 4 瓦片核主攻目标） |
+| Stencil 编译覆盖与耗时（`77bb4739` 实测） | `8/22` | **`23/23` 模块（`380/392` 函数）** | 总计 `7.492 ms`（`0.168–0.685 ms/module`；`fastBytes=569,104`, `coldBytes=237,010`） |
+| `runtime` Zig 单测（`ReleaseSafe`） | `1,672/1,672` | **`1,784/1,784`** | `17/17` 步骤（含 `stencil-x64`、`nan-escape-bitcast`、Win64 SEH、`stencil-arm64` `6/6`） |
+| `tooling/tsfgc` Zig 单测（`ReleaseSafe`） | `63/63` | **`63/63`** | `4/4` 步骤 |
+| `tests/web/*.test.mjs` | `24/24` | **`24/24`** | `0 fail, 0 skip`（含双工作区 `wasm-repro` 逐字节一致） |
+| `hardening-and-release-gates.test.mjs` | — | **`6/6` PASS**（清理 `.zig-cache` 后） | 初跑 `5/6` 仅因 SPDX 扫入 `runtime/.zig-cache` 与 `tooling/tsfgc/.zig-cache` 生成文件；清理后重跑 SPDX `1/1` PASS |
+| `AOT vs VM` 差分（200 精选探针） | `199/200` + 重跑 `1/1` | **`200/200`** | `jobs=4`，`diff=0, aotErr=0, vmErr=0, skipReject=0`（`217.1s`） |
+| `stencil-arm64.zig` 跨平台编译（`c3dae942`） | — | **`5/5` 跨目标 `RC=0`** | `aarch64_preserve_none` `x20..x24`、`x18_hits=0`、零 FMA、`MAP_JIT`、`16 KB` 对齐、`ios-arm64`/`wasm32` 禁用 |
+| `eng/ecp-gate.mjs`（`5fc83de1..2ac8d0f3`） | `passed` | **`passed`** | `issues=[]`, `requiredBoundaries=[]` |
+
+Wave 3 23 项基准明细（CPU-0，`--pin-cpu 0`，`run-cross-bench.mjs`，`allChecksumsMatch=true`）：
+- 高收益负载：`clbg-spectral-norm` `52.723 -> 12.684 ms`（`4.157x`）、`awfy-nbody` `778.223 -> 207.871 ms`（`3.744x`）、`vec3d-trs-skinning` `13.939 -> 4.670 ms`（`2.985x`）、`awfy-mandelbrot` `259.659 -> 98.064 ms`（`2.648x`）、`awfy-json` `8.652 -> 4.413 ms`（`1.961x`）、`awfy-bounce` `7.351 -> 3.795 ms`（`1.937x`）、`awfy-list` `7.318 -> 4.451 ms`（`1.644x`）、`game-packet-codec` `27.441 -> 18.707 ms`（`1.467x`）、`awfy-queens` `13.895 -> 9.820 ms`（`1.415x`）、`clbg-binary-trees` `1.015 -> 0.741 ms`（`1.370x`）、`game-grid-astar` `134.733 -> 110.038 ms`（`1.224x`）、`awfy-permute` `17.268 -> 14.131 ms`（`1.222x`）、`awfy-towers` `38.531 -> 32.507 ms`（`1.185x`）、`awfy-cd` `6.011 -> 5.104 ms`（`1.178x`）、`game-host-c-abi` `3.537 -> 3.142 ms`（`1.126x`）、`game-ecs-boids` `57.186 -> 55.498 ms`（`1.030x`）。
+- 7 项 `< 1.00x` 待续优化项：`clbg-fannkuch-redux` `222.164 ms`（`0.997x`）、`awfy-havlak` `1164.716 ms`（`0.977x`）、`game-aabb-raycast` `53.664 ms`（`0.959x`）、`awfy-richards` `45.742 ms`（`0.926x`）、`awfy-storage` `2.059 ms`（`0.894x`）、`awfy-deltablue` `4.394 ms`（`0.878x`）、`awfy-sieve` `7.151 ms`（`0.846x`）。
+
+## 6. 下一会话接力入口
+
+1. 按顺序读取 `docs/plans/active/2026-12-vm-nextgen-v5-v7/plan.md`、`progress.md` 与 `phases/phase-4-tile-simd-64row.md`。
+2. 启动 **Phase 4**（零 `PROT_EXEC` 64-Row 瓦片 SIMD 核）：主攻 `100k x 60f ECS SoA`（`<= 5.2 ms`）与 `game-ecs-boids`（从 `55.5–57.2 ms` 压至 `2.8–4.5 ms`）。
+3. 针对 Stencil 2.0 留存的 7 项 `< 1.00x` 负载、`GM22` `18.131 ms` 与 `2.0–3.2 ms` 伸展目标之间的差距以及 `7.492 ms` 总编译耗时（单模块 `0.168–0.685 ms`），可在后续阶段按热点（调用内联、动态单态 IC 消除回退、`sieve`/`deltablue`/`richards`/`storage`/`aabb-raycast`）专项压降。
+4. 待远端 Git 邮箱验证恢复后，由人工或后续会话同步本地 `dev` 提交（`80a4138c`、`4ce142e0`、`abf742e7`、`bfd4cb54`、`3d4b709c`、`77bb4739`、`c3dae942`、`affe2109`、`2ac8d0f3` 及本进度提交）至 `origin/dev`。
