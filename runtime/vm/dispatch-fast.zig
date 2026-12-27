@@ -2255,48 +2255,7 @@ fn execColdDispatchArm(
             helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
             return;
         },
-        @intFromEnum(Op.fuel) => {
-            if (self.limits.enable_tile_simd and fs.cur_func.predecoded.has_tile_program) {
-                var tile_phys = fs.phys_ops;
-                if (dispatch_tile_simd.tryExecArrayTileAtLoopHeader(self, fs.cur_func, cur_pc, vals, tags, &fuel_rem, &tile_phys, fs.phys_limit, fs.blk_cost, fs.fuel_enabled)) |exit_pc| {
-                    fs.phys_ops = tile_phys + fs.blk_cost;
-                    const next_blk = fs.blocks[exit_pc];
-                    fs.blk_start = exit_pc;
-                    fs.blk_cost = next_blk.phys_cost;
-                    ip = fs.ops_base + exit_pc;
-                    helpers.refreshVmNurseryCursor(self, fs);
-                    stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
-                    return;
-                }
-                fs.phys_ops = tile_phys;
-            }
-            if (fs.fuel_enabled) {
-                if (fuel_rem == 0) {
-                    @call(TAIL_MOD, &execTrapFuelCold, .{ ip, vals, tags, fuel_rem, fs });
-                    return;
-                }
-                fuel_rem -= 1;
-            }
-            ip += 1;
-            helpers.refreshVmNurseryCursor(self, fs);
-            stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
-            return;
-        },
         @intFromEnum(Op.super_br_if_cmp_i32), @intFromEnum(Op.super_fuel_br_if_cmp) => {
-            if (s16.op == @intFromEnum(Op.super_fuel_br_if_cmp) and self.limits.enable_tile_simd and fs.cur_func.predecoded.has_tile_program) {
-                var tile_phys = fs.phys_ops;
-                if (dispatch_tile_simd.tryExecArrayTileAtLoopHeader(self, fs.cur_func, cur_pc, vals, tags, &fuel_rem, &tile_phys, fs.phys_limit, fs.blk_cost, fs.fuel_enabled)) |exit_pc| {
-                    fs.phys_ops = tile_phys + fs.blk_cost;
-                    const next_blk = fs.blocks[exit_pc];
-                    fs.blk_start = exit_pc;
-                    fs.blk_cost = next_blk.phys_cost;
-                    ip = fs.ops_base + exit_pc;
-                    helpers.refreshVmNurseryCursor(self, fs);
-                    stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
-                    return;
-                }
-                fs.phys_ops = tile_phys;
-            }
             if (s16.op == @intFromEnum(Op.super_fuel_br_if_cmp) and fs.fuel_enabled) {
                 if (fuel_rem == 0) {
                     @call(TAIL_MOD, &execTrapFuelCold, .{ ip, vals, tags, fuel_rem, fs });
@@ -2429,8 +2388,53 @@ fn execColdDispatchArm(
                 }
             }
         },
-        @intFromEnum(Op.const_f32) => {
-            writeDyn(vals, tags, s16.dst, .f32, @as(u32, @bitCast(s16.imm32)));
+        @intFromEnum(Op.const_i32),
+        @intFromEnum(Op.const_u32),
+        @intFromEnum(Op.const_f32),
+        @intFromEnum(Op.const_f64),
+        @intFromEnum(Op.mov),
+        regtypes.OP_CONST_I32_SS,
+        regtypes.OP_CONST_U32_SS,
+        regtypes.OP_CONST_F32_SS,
+        regtypes.OP_CONST_F64_SS,
+        regtypes.OP_MOV_SS,
+        => {
+            switch (s16.op) {
+                @intFromEnum(Op.const_i32), regtypes.OP_CONST_I32_SS => writeDyn(vals, tags, s16.dst, .i32, @as(u32, @bitCast(s16.imm32))),
+                @intFromEnum(Op.const_u32), regtypes.OP_CONST_U32_SS => writeDyn(vals, tags, s16.dst, .u32, @as(u32, @bitCast(s16.imm32))),
+                @intFromEnum(Op.const_f32), regtypes.OP_CONST_F32_SS => writeDyn(vals, tags, s16.dst, .f32, @as(u32, @bitCast(s16.imm32))),
+                @intFromEnum(Op.const_f64), regtypes.OP_CONST_F64_SS => writeDyn(vals, tags, s16.dst, .f64, fs.const_f64[@intCast(s16.imm32)]),
+                @intFromEnum(Op.mov), regtypes.OP_MOV_SS => {
+                    vals[s16.dst] = vals[s16.a];
+                    tags[s16.dst] = tags[s16.a];
+                },
+                else => unreachable,
+            }
+            const next_pc = cur_pc + 1;
+            if (self.limits.enable_tile_simd and fs.cur_func.predecoded.has_tile_program) {
+                const hdr_blk_cost: u64 = fs.blocks[next_pc].phys_cost;
+                var tile_phys = fs.phys_ops;
+                if (dispatch_tile_simd.tryExecArrayTileAtLoopHeader(self, fs.cur_func, next_pc, vals, tags, &fuel_rem, &tile_phys, fs.phys_limit, fs.blk_cost, fs.fuel_enabled)) |exit_pc| {
+                    fs.phys_ops = tile_phys + fs.blk_cost;
+                    const next_blk = fs.blocks[exit_pc];
+                    fs.blk_start = exit_pc;
+                    fs.blk_cost = next_blk.phys_cost;
+                    ip = fs.ops_base + exit_pc;
+                    helpers.refreshVmNurseryCursor(self, fs);
+                    stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
+                    return;
+                }
+                if (tile_phys != fs.phys_ops) {
+                    const pre_cost = fs.blk_cost -| hdr_blk_cost;
+                    fs.phys_ops = tile_phys + pre_cost;
+                    fs.blk_start = next_pc;
+                    fs.blk_cost = hdr_blk_cost;
+                    ip = fs.ops_base + next_pc;
+                    helpers.refreshVmNurseryCursor(self, fs);
+                    stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
+                    return;
+                }
+            }
             ip += 1;
             helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
             return;
