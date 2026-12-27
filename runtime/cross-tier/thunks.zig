@@ -354,6 +354,8 @@ pub fn invokeNativeFnFromVm(
     const prev_has_exc = eng.aot.has_exc;
     const prev_exc_val = eng.aot.exc_val;
     const was_outer = (eng.aot.cur_depth == 0);
+    const fuel_before = vm_inst.fuel;
+    const consumed_before = vm_inst.fuel_consumed;
 
     eng.aot.fuel = vm_inst.fuel;
     eng.aot.max_depth = @min(prev_max_depth, eng.aot.cur_depth +| rem_depth);
@@ -374,7 +376,12 @@ pub fn invokeNativeFnFromVm(
     }
     const raw_env: ?*anyopaque = if (rooted.env_slot) |ep| ep else null;
     const rc = native_fn(eng, raw_env, rooted.ptr, @intCast(eff_args.len), &out_val);
+    const total_drop = fuel_before -| eng.aot.fuel;
+    const inner_vm_consumed = vm_inst.fuel_consumed -| consumed_before;
+    const aot_only_consumed = total_drop -| inner_vm_consumed;
     vm_inst.fuel = eng.aot.fuel;
+    vm_inst.fuel_consumed +|= aot_only_consumed;
+    eng.rt.total_fuel_consumed +|= aot_only_consumed;
 
     const tr = eng.aot.trap_code;
     if (tr != c_eng.TRAP_NONE) {
@@ -590,31 +597,218 @@ noinline fn callAotUnboxedFallbackCold(
         }
         if (out_vreg) |ov| {
             if (reg_isWideVecTag(res.value.tag) and cell.vreg_ret_slots > 0) {
-                const dst_many: [*]align(16) [4]f32 = @ptrCast(ov);
-                switch (res.value.tag) {
-                    .vec3f => if (eng.rt.vec_store.loadVec3(res.value.payload) catch null) |v| {
-                        dst_many[0] = .{ v.x, v.y, v.z, 0.0 };
-                    },
-                    .vec4f => if (eng.rt.vec_store.loadVec4(res.value.payload) catch null) |v| {
-                        dst_many[0] = .{ v.x, v.y, v.z, v.w };
-                    },
-                    .quatf => if (eng.rt.vec_store.loadQuat(res.value.payload) catch null) |q| {
-                        dst_many[0] = .{ q.x, q.y, q.z, q.w };
-                    },
-                    .mat4f => if (cell.vreg_ret_slots >= 4) {
-                        if (eng.rt.vec_store.loadMat4(res.value.payload) catch null) |m| {
-                            dst_many[0] = .{ m.c0.x, m.c0.y, m.c0.z, m.c0.w };
-                            dst_many[1] = .{ m.c1.x, m.c1.y, m.c1.z, m.c1.w };
-                            dst_many[2] = .{ m.c2.x, m.c2.y, m.c2.z, m.c2.w };
-                            dst_many[3] = .{ m.c3.x, m.c3.y, m.c3.z, m.c3.w };
-                        }
-                    },
-                    else => {},
+                var unpacked: [4][4]f32 align(16) = undefined;
+                if (vm.reg_file.VmRegFile.unpackVecStoreToSlots(&eng.rt.vec_store, res.value.tag, res.value.payload, &unpacked)) {
+                    const dst_many: [*]align(16) [4]f32 = @ptrCast(ov);
+                    var k: usize = 0;
+                    while (k < cell.vreg_ret_slots) : (k += 1) dst_many[k] = unpacked[k];
                 }
             }
         }
     }
     return res;
+}
+
+pub fn buildScalarTypedVal(ret_tag: vm.ValTag, raw: u64) vm.TypedVal {
+    if (ret_tag.isManagedRef()) {
+        if (raw == 0) return vm.TypedVal.nullVal();
+        const obj: *gc.GcObject = @ptrFromInt(@as(usize, @intCast(raw)));
+        return .{
+            .tag = ret_tag,
+            .payload = obj.getExistingStableId(),
+            .obj_ptr = obj,
+        };
+    }
+    const bits: u64 = switch (ret_tag) {
+        .i32, .u32, .f32 => @as(u32, @truncate(raw)),
+        .bool => @intFromBool(raw != 0),
+        .@"undefined", .@"null" => 0,
+        else => raw,
+    };
+    return .{ .tag = ret_tag, .payload = bits, .obj_ptr = null };
+}
+
+pub fn callAotUnboxedFromTypedArgs(
+    eng: *TsfgEngine,
+    vm_inst: *vm.VmInstance,
+    cell: *const CrossTierFnCell,
+    args: []const vm.TypedVal,
+) vm.HotDispatchResult {
+    var scalars_buf: [64]u64 = @splat(0);
+    var vregs_buf: [64][4]f32 align(16) = @splat(.{ 0, 0, 0, 0 });
+    var sc_idx: usize = 0;
+    var vr_idx: usize = 0;
+    for (args) |a| {
+        if (vm.reg_file.isWideVecTag(a.tag)) {
+            const n = vm.reg_file.vregSlotCountForTag(a.tag);
+            if (vr_idx + n > vregs_buf.len) {
+                return .{ .handled = true, .trapped = true, .trap_code = "r01-t-invalid-handle" };
+            }
+            if (vm.reg_file.isInlineVregRaw(a.payload)) {
+                const src_abs = vm.reg_file.inlineVregAbsIdx(a.payload);
+                if (src_abs + n > vm_inst.reg_file.vregs.len) {
+                    return .{ .handled = true, .trapped = true, .trap_code = "r01-t-invalid-handle" };
+                }
+                for (0..n) |k| vregs_buf[vr_idx + k] = vm_inst.reg_file.vregs[src_abs + k];
+            } else if (!vm.reg_file.VmRegFile.unpackVecStoreToSlots(&eng.rt.vec_store, a.tag, a.payload, vregs_buf[vr_idx..].ptr)) {
+                return .{ .handled = true, .trapped = true, .trap_code = "r01-t-invalid-handle" };
+            }
+            vr_idx += n;
+        } else {
+            if (sc_idx >= scalars_buf.len) {
+                return .{ .handled = true, .trapped = true, .trap_code = "r01-t-invalid-handle" };
+            }
+            scalars_buf[sc_idx] = if (a.tag.isManagedRef())
+                (if (a.obj_ptr) |p| @intFromPtr(p) else 0)
+            else
+                a.payload;
+            sc_idx += 1;
+        }
+    }
+    if (sc_idx != cell.scalar_arg_count or vr_idx != cell.vreg_arg_count) {
+        if (cell.aot_fn_ptr != null) {
+            return vmToAotThunk(eng, vm_inst, cell.*, null, args);
+        }
+        return .{ .handled = true, .trapped = true, .trap_code = "r01-t-invalid-handle" };
+    }
+    var out_scalar: u64 = 0;
+    var out_vregs: [4][4]f32 align(16) = undefined;
+    const out_v_ptr: ?*align(16) [4]f32 = if (cell.vreg_ret_slots > 0) &out_vregs[0] else null;
+    const hr = callAotUnboxedCellPtrFromVm(
+        eng,
+        vm_inst,
+        cell,
+        if (sc_idx > 0) scalars_buf[0..sc_idx].ptr else null,
+        if (vr_idx > 0) vregs_buf[0..vr_idx].ptr else null,
+        &out_scalar,
+        out_v_ptr,
+        null,
+        null,
+        null,
+    );
+    if (hr.trapped or hr.threw or !hr.handled) return hr;
+    if (cell.vreg_ret_slots > 0) {
+        const ret_tag: vm.ValTag = if (cell.ret_tag) |t| t else if (cell.vreg_ret_slots == 4) .mat4f else .vec3f;
+        const handle = vm.reg_file.VmRegFile.storeVecSlotsToStore(&eng.rt.vec_store, ret_tag, &out_vregs) orelse {
+            return .{ .handled = true, .trapped = true, .trap_code = "r01-t-oom" };
+        };
+        return .{ .handled = true, .value = .{ .tag = ret_tag, .payload = handle, .obj_ptr = null } };
+    }
+    const ret_tag: vm.ValTag = cell.ret_tag orelse .@"undefined";
+    return .{ .handled = true, .value = buildScalarTypedVal(ret_tag, out_scalar) };
+}
+
+/// Zero-marshaling `VM -> AOT` hook invoked before `frame.materializeTypedArgs`.
+pub fn vmEngineUnboxedDispatchHook(
+    ctx: *anyopaque,
+    vm_inst: *vm.VmInstance,
+    cell_id: u32,
+    frame: vm.reg_file.RegFrame,
+    arg_base: u16,
+    arg_count: u16,
+    dst: u16,
+    _: bool,
+) vm.UnboxedDispatchResult {
+    const eng: *TsfgEngine = @ptrCast(@alignCast(ctx));
+    const clean_id = cell_id & 0x7FFF_FFFF;
+    const cell = eng.cross_tier.lookupPtr(clean_id) orelse return .{ .status = .not_handled };
+    if (cell.tier != .aot or !cell.active or cell.unboxed_fn == null or cell.env_param_shift) {
+        return .{ .status = .not_handled };
+    }
+    if (cell.vreg_ret_slots > 0) {
+        if (dst == 0xFFFF or frame.vreg_file == null or dst >= frame.vreg_map.len or frame.vreg_map[dst] == vm.reg_file.NO_VREG) {
+            return .{ .status = .not_handled };
+        }
+        if (cell.ret_tag == null and cell.vreg_ret_slots != 4) {
+            return .{ .status = .not_handled };
+        }
+    } else if (dst != 0xFFFF and (cell.ret_tag == null and cell.vreg_ret_slots != 4)) {
+        return .{ .status = .not_handled };
+    }
+
+    const base_i: usize = arg_base;
+    const argc_i: usize = arg_count;
+    if (base_i + argc_i > frame.len) return .{ .status = .not_handled };
+
+    var scalars_buf: [16]u64 = undefined;
+    var vregs_buf: [16][4]f32 align(16) = undefined;
+    var scalars_ptr: ?[*]const u64 = null;
+    var vregs_ptr: ?[*]const [4]f32 = null;
+
+    if (cell.vreg_arg_count == 0) {
+        if (argc_i != cell.scalar_arg_count) return .{ .status = .not_handled };
+        for (0..argc_i) |k| {
+            if (vm.reg_file.isWideVecTag(frame.tags[base_i + k])) return .{ .status = .not_handled };
+        }
+        if (argc_i > 0) scalars_ptr = frame.scalars + base_i;
+    } else {
+        if (argc_i > 16) return .{ .status = .not_handled };
+        var sc_idx: usize = 0;
+        var vr_idx: usize = 0;
+        for (0..argc_i) |k| {
+            const slot = base_i + k;
+            const tg = frame.tags[slot];
+            const raw = frame.scalars[slot];
+            if (vm.reg_file.isWideVecTag(tg)) {
+                const n = vm.reg_file.vregSlotCountForTag(tg);
+                if (vr_idx + n > vregs_buf.len) return .{ .status = .not_handled };
+                if (vm.reg_file.isInlineVregRaw(raw)) {
+                    const vf = frame.vreg_file orelse return .{ .status = .not_handled };
+                    const src_abs = vm.reg_file.inlineVregAbsIdx(raw);
+                    if (src_abs + n > vf.vregs.len) return .{ .status = .not_handled };
+                    for (0..n) |j| vregs_buf[vr_idx + j] = vf.vregs[src_abs + j];
+                } else if (!vm.reg_file.VmRegFile.unpackVecStoreToSlots(&eng.rt.vec_store, tg, raw, vregs_buf[vr_idx..].ptr)) {
+                    return .{ .status = .not_handled };
+                }
+                vr_idx += n;
+            } else {
+                if (sc_idx >= scalars_buf.len) return .{ .status = .not_handled };
+                scalars_buf[sc_idx] = raw;
+                sc_idx += 1;
+            }
+        }
+        if (sc_idx != cell.scalar_arg_count or vr_idx != cell.vreg_arg_count) {
+            return .{ .status = .not_handled };
+        }
+        if (sc_idx > 0) scalars_ptr = scalars_buf[0..sc_idx].ptr;
+        if (vr_idx > 0) vregs_ptr = vregs_buf[0..vr_idx].ptr;
+    }
+
+    var out_scalar: u64 = 0;
+    var out_vregs: [4][4]f32 align(16) = undefined;
+    const ret_slots = cell.vreg_ret_slots;
+    const out_v_ptr: ?*align(16) [4]f32 = if (ret_slots > 0) &out_vregs[0] else null;
+    const hr = callAotUnboxedCellPtrFromVm(
+        eng,
+        vm_inst,
+        cell,
+        scalars_ptr,
+        vregs_ptr,
+        &out_scalar,
+        out_v_ptr,
+        null,
+        null,
+        null,
+    );
+    if (hr.trapped) return .{ .status = .trapped, .trap_code = hr.trap_code };
+    if (hr.threw) return .{ .status = .threw, .exc_val = hr.exc_val };
+    if (!hr.handled) return .{ .status = .not_handled };
+
+    if (ret_slots > 0) {
+        const ret_tag: vm.ValTag = if (cell.ret_tag) |t| t else if (ret_slots == 4) .mat4f else .vec3f;
+        const dst_abs = frame.vreg_base + frame.vreg_map[dst];
+        // Re-read `vm_inst.reg_file.vregs` in case a re-entrant `AOT -> VM` call grew the buffer.
+        if (dst_abs + ret_slots > vm_inst.reg_file.vregs.len) {
+            return .{ .status = .trapped, .trap_code = "r05-execution-abort-invalid-frame" };
+        }
+        for (0..ret_slots) |j| vm_inst.reg_file.vregs[dst_abs + j] = out_vregs[j];
+        frame.scalars[dst] = vm.reg_file.packInlineVregRaw(dst_abs);
+        frame.tags[dst] = ret_tag;
+        return .{ .status = .handled_wrote_frame };
+    }
+    if (dst == 0xFFFF) return .{ .status = .handled_wrote_frame };
+    const ret_tag: vm.ValTag = cell.ret_tag orelse .@"undefined";
+    return .{ .status = .handled_value, .value = buildScalarTypedVal(ret_tag, out_scalar) };
 }
 
 noinline fn handleUnboxedAotErrorCold(
@@ -693,6 +887,8 @@ pub inline fn callAotUnboxedCellPtrFromVm(
     const prev_has_exc = eng.aot.has_exc;
     const was_outer = (eng.aot.cur_depth == 0);
     const prev_exc_val: TsfgVal = if (!was_outer and prev_has_exc) eng.aot.exc_val else undefined;
+    const fuel_before = vm_inst.fuel;
+    const consumed_before = vm_inst.fuel_consumed;
 
     eng.aot.fuel = vm_inst.fuel;
     eng.aot.max_depth = @min(prev_max_depth, eng.aot.cur_depth +| rem_depth);
@@ -703,19 +899,35 @@ pub inline fn callAotUnboxedCellPtrFromVm(
     }
     eng.aot.cur_depth += 1;
 
+    // `out_vreg` is written only after `ub_fn` returns, so callers MUST pass a non-`vregs` stack buffer.
+    if (out_vreg) |ov| {
+        if (vm_inst.reg_file.vregs.len > 0) {
+            const ov_addr = @intFromPtr(ov);
+            const vr_start = @intFromPtr(vm_inst.reg_file.vregs.ptr);
+            const vr_end = vr_start + vm_inst.reg_file.vregs.len * @sizeOf([4]f32);
+            std.debug.assert(ov_addr < vr_start or ov_addr >= vr_end);
+        }
+    }
+
     const ret_slots: u8 = cell.vreg_ret_slots;
     var tmp_vregs: [4][4]f32 align(16) = undefined;
     const write_vreg = (ret_slots > 0 and out_vreg != null);
     const out_vreg_arg: ?*align(16) [4]f32 = if (write_vreg) &tmp_vregs[0] else null;
 
+    eng.rt.gc.refreshAotNurseryLimit();
     const rc = ub_fn(eng, scalars_base, vregs_base, out_scalar, out_vreg_arg);
+    const total_drop = fuel_before -| eng.aot.fuel;
+    const inner_vm_consumed = vm_inst.fuel_consumed -| consumed_before;
+    const aot_only_consumed = total_drop -| inner_vm_consumed;
     vm_inst.fuel = eng.aot.fuel;
+    vm_inst.fuel_consumed +|= aot_only_consumed;
+    eng.rt.total_fuel_consumed +|= aot_only_consumed;
     eng.aot.cur_depth -= 1;
     eng.aot.max_depth = prev_max_depth;
+    syncNurseryIfDirty(&eng.rt.gc);
 
     if (rc != 0 or eng.aot.trap_code != c_eng.TRAP_NONE or eng.aot.has_exc) {
         @branchHint(.cold);
-        syncNurseryIfDirty(&eng.rt.gc);
         return handleUnboxedAotErrorCold(eng, rc, was_outer, prev_trap, prev_has_exc, prev_exc_val);
     }
     if (!was_outer) {
@@ -739,9 +951,10 @@ pub inline fn callAotUnboxedCellPtrFromVm(
 
 /// Zero-marshaling `VM -> AOT` unboxed bridge invoking `__tsfg_ub_*` directly over caller
 /// `(scalars_base, vregs_base)` with `0` `TsfgVal` boxings and `0` `rt.vec_store` allocations.
-/// Caller `VmRegFile` remains GC-rooted via `VmInstance.visitVmRoots` (`RefBitSet`), and wide
-/// vector returns stage into a 16B-aligned stack buffer so re-entrant `AOT -> VM` `vregs` growth
-/// can never dangle `out_vreg`. Falls back seamlessly to boxed `vmToAotThunk` when `unboxed_fn == null`.
+/// Caller `VmRegFile` remains GC-rooted via `VmInstance.visitVmRoots` (`RefBitSet`).
+/// Callers MUST pass a stack/non-`vregs` `out_vreg` buffer (never `&vm_inst.reg_file.vregs[...]`)
+/// because re-entrant `AOT -> VM` calls may reallocate `vm_inst.reg_file.vregs`.
+/// Falls back seamlessly to boxed `vmToAotThunk` when `unboxed_fn == null`.
 pub fn callAotUnboxedFromVm(
     eng: *TsfgEngine,
     vm_inst: *vm.VmInstance,

@@ -108,8 +108,10 @@ pub const TsfgModule = struct {
     cross_tier_mod_id: u32 = 0,
     companion_cross_tier_mod_id: u32 = 0,
     global_block_idx: u32 = 0,
+    global_slot_count: usize = 0,
     aot_cell_base: u32 = 0,
     aot_fn_count: u32 = 0,
+    bind_cell_map_fn: ?*const fn (?[*]const u32, u32) callconv(.c) void = null,
     mod: ?*bytecode.VerifiedModule = null,
     inst: ?*vm.VmInstance = null,
     native_lib: ?platform.DynLibHandle = null,
@@ -131,245 +133,6 @@ pub fn vmEngineIsNativeCellFn(ctx: *anyopaque, cell_id: u32, _: bool) bool {
         return hc.current.load(.acquire).tier == .native;
     }
     return false;
-}
-
-fn loadVecStoreSlots(store: *@import("../core/vec-math.zig").VecStore, tag: vm.ValTag, handle: u64, dst: [*][4]f32) bool {
-    return switch (tag) {
-        .vec3f => blk: {
-            const v = store.loadVec3(handle) catch break :blk false;
-            dst[0] = .{ v.x, v.y, v.z, 0.0 };
-            break :blk true;
-        },
-        .vec4f => blk: {
-            const v = store.loadVec4(handle) catch break :blk false;
-            dst[0] = .{ v.x, v.y, v.z, v.w };
-            break :blk true;
-        },
-        .quatf => blk: {
-            const q = store.loadQuat(handle) catch break :blk false;
-            dst[0] = .{ q.x, q.y, q.z, q.w };
-            break :blk true;
-        },
-        .mat4f => blk: {
-            const m = store.loadMat4(handle) catch break :blk false;
-            dst[0] = .{ m.c0.x, m.c0.y, m.c0.z, m.c0.w };
-            dst[1] = .{ m.c1.x, m.c1.y, m.c1.z, m.c1.w };
-            dst[2] = .{ m.c2.x, m.c2.y, m.c2.z, m.c2.w };
-            dst[3] = .{ m.c3.x, m.c3.y, m.c3.z, m.c3.w };
-            break :blk true;
-        },
-        else => false,
-    };
-}
-
-fn storeVecSlotsToStore(store: *@import("../core/vec-math.zig").VecStore, tag: vm.ValTag, src: [*]const [4]f32) ?u64 {
-    return switch (tag) {
-        .vec3f => store.storeVec3(.{ .x = src[0][0], .y = src[0][1], .z = src[0][2], ._pad = 0.0 }) catch null,
-        .vec4f => store.storeVec4(.{ .x = src[0][0], .y = src[0][1], .z = src[0][2], .w = src[0][3] }) catch null,
-        .quatf => store.storeQuat(.{ .x = src[0][0], .y = src[0][1], .z = src[0][2], .w = src[0][3] }) catch null,
-        .mat4f => store.storeMat4(.{
-            .c0 = .{ .x = src[0][0], .y = src[0][1], .z = src[0][2], .w = src[0][3] },
-            .c1 = .{ .x = src[1][0], .y = src[1][1], .z = src[1][2], .w = src[1][3] },
-            .c2 = .{ .x = src[2][0], .y = src[2][1], .z = src[2][2], .w = src[2][3] },
-            .c3 = .{ .x = src[3][0], .y = src[3][1], .z = src[3][2], .w = src[3][3] },
-        }) catch null,
-        else => null,
-    };
-}
-
-fn buildScalarTypedVal(ret_tag: vm.ValTag, raw: u64) vm.TypedVal {
-    if (ret_tag.isManagedRef()) {
-        const obj_opt: ?*gc.GcObject = if (raw == 0) null else @ptrFromInt(@as(usize, @intCast(raw)));
-        return .{
-            .tag = ret_tag,
-            .payload = if (obj_opt) |o| o.getExistingStableId() else 0,
-            .obj_ptr = obj_opt,
-        };
-    }
-    const bits: u64 = switch (ret_tag) {
-        .i32, .u32, .f32 => @as(u32, @truncate(raw)),
-        .bool => @intFromBool(raw != 0),
-        .@"undefined", .@"null" => 0,
-        else => raw,
-    };
-    return .{ .tag = ret_tag, .payload = bits, .obj_ptr = null };
-}
-
-fn callAotUnboxedFromTypedArgs(
-    eng: *TsfgEngine,
-    vm_inst: *vm.VmInstance,
-    cell: *const cross_tier_reg.CrossTierFnCell,
-    args: []const vm.TypedVal,
-) vm.HotDispatchResult {
-    var scalars_buf: [64]u64 = undefined;
-    var vregs_buf: [64][4]f32 align(16) = undefined;
-    var sc_idx: usize = 0;
-    var vr_idx: usize = 0;
-    for (args) |a| {
-        if (vm.reg_file.isWideVecTag(a.tag)) {
-            const n = vm.reg_file.vregSlotCountForTag(a.tag);
-            if (vr_idx + n > vregs_buf.len) {
-                return .{ .handled = true, .trapped = true, .trap_code = "r01-t-invalid-handle" };
-            }
-            if (vm.reg_file.isInlineVregRaw(a.payload)) {
-                const src_abs = vm.reg_file.inlineVregAbsIdx(a.payload);
-                if (src_abs + n > vm_inst.reg_file.vregs.len) {
-                    return .{ .handled = true, .trapped = true, .trap_code = "r01-t-invalid-handle" };
-                }
-                for (0..n) |k| vregs_buf[vr_idx + k] = vm_inst.reg_file.vregs[src_abs + k];
-            } else if (!loadVecStoreSlots(&eng.rt.vec_store, a.tag, a.payload, vregs_buf[vr_idx..].ptr)) {
-                return .{ .handled = true, .trapped = true, .trap_code = "r01-t-invalid-handle" };
-            }
-            vr_idx += n;
-        } else {
-            if (sc_idx >= scalars_buf.len) {
-                return .{ .handled = true, .trapped = true, .trap_code = "r01-t-invalid-handle" };
-            }
-            scalars_buf[sc_idx] = if (a.tag.isManagedRef())
-                (if (a.obj_ptr) |p| @intFromPtr(p) else 0)
-            else
-                a.payload;
-            sc_idx += 1;
-        }
-    }
-    var out_scalar: u64 = 0;
-    var out_vregs: [4][4]f32 align(16) = undefined;
-    const out_v_ptr: ?*align(16) [4]f32 = if (cell.vreg_ret_slots > 0) &out_vregs[0] else null;
-    const hr = cross_tier_thunks.callAotUnboxedCellPtrFromVm(
-        eng,
-        vm_inst,
-        cell,
-        if (sc_idx > 0) scalars_buf[0..sc_idx].ptr else null,
-        if (vr_idx > 0) vregs_buf[0..vr_idx].ptr else null,
-        &out_scalar,
-        out_v_ptr,
-        null,
-        null,
-        null,
-    );
-    if (hr.trapped or hr.threw or !hr.handled) return hr;
-    if (cell.vreg_ret_slots > 0) {
-        const ret_tag: vm.ValTag = if (cell.ret_tag) |t| t else if (cell.vreg_ret_slots == 4) .mat4f else .vec3f;
-        const handle = storeVecSlotsToStore(&eng.rt.vec_store, ret_tag, &out_vregs) orelse {
-            return .{ .handled = true, .trapped = true, .trap_code = "r01-t-oom" };
-        };
-        return .{ .handled = true, .value = .{ .tag = ret_tag, .payload = handle, .obj_ptr = null } };
-    }
-    const ret_tag: vm.ValTag = cell.ret_tag orelse .i32;
-    return .{ .handled = true, .value = buildScalarTypedVal(ret_tag, out_scalar) };
-}
-
-/// Zero-marshaling `VM -> AOT` hook invoked before `frame.materializeTypedArgs`.
-pub fn vmEngineUnboxedDispatchHook(
-    ctx: *anyopaque,
-    vm_inst: *vm.VmInstance,
-    cell_id: u32,
-    frame: vm.reg_file.RegFrame,
-    arg_base: u16,
-    arg_count: u16,
-    dst: u16,
-    _: bool,
-) vm.UnboxedDispatchResult {
-    const eng: *TsfgEngine = @ptrCast(@alignCast(ctx));
-    const clean_id = cell_id & 0x7FFF_FFFF;
-    const cell = eng.cross_tier.lookupPtr(clean_id) orelse return .{ .status = .not_handled };
-    if (cell.tier != .aot or !cell.active or cell.unboxed_fn == null or cell.env_param_shift) {
-        return .{ .status = .not_handled };
-    }
-    if (cell.vreg_ret_slots > 0) {
-        if (dst == 0xFFFF or frame.vreg_file == null or dst >= frame.vreg_map.len or frame.vreg_map[dst] == vm.reg_file.NO_VREG) {
-            return .{ .status = .not_handled };
-        }
-        if (cell.ret_tag == null and cell.vreg_ret_slots != 4 and cell.aot_fn_ptr != null) {
-            return .{ .status = .not_handled };
-        }
-    } else if (dst != 0xFFFF and cell.ret_tag == null and cell.aot_fn_ptr != null) {
-        return .{ .status = .not_handled };
-    }
-
-    const base_i: usize = arg_base;
-    const argc_i: usize = arg_count;
-    if (base_i + argc_i > frame.len) return .{ .status = .not_handled };
-
-    var scalars_buf: [16]u64 = undefined;
-    var vregs_buf: [16][4]f32 align(16) = undefined;
-    var scalars_ptr: ?[*]const u64 = null;
-    var vregs_ptr: ?[*]const [4]f32 = null;
-
-    if (cell.vreg_arg_count == 0) {
-        if (argc_i != cell.scalar_arg_count) return .{ .status = .not_handled };
-        for (0..argc_i) |k| {
-            if (vm.reg_file.isWideVecTag(frame.tags[base_i + k])) return .{ .status = .not_handled };
-        }
-        if (argc_i > 0) scalars_ptr = frame.scalars + base_i;
-    } else {
-        if (argc_i > 16) return .{ .status = .not_handled };
-        var sc_idx: usize = 0;
-        var vr_idx: usize = 0;
-        for (0..argc_i) |k| {
-            const slot = base_i + k;
-            const tg = frame.tags[slot];
-            const raw = frame.scalars[slot];
-            if (vm.reg_file.isWideVecTag(tg)) {
-                const n = vm.reg_file.vregSlotCountForTag(tg);
-                if (vr_idx + n > vregs_buf.len) return .{ .status = .not_handled };
-                if (vm.reg_file.isInlineVregRaw(raw)) {
-                    const vf = frame.vreg_file orelse return .{ .status = .not_handled };
-                    const src_abs = vm.reg_file.inlineVregAbsIdx(raw);
-                    if (src_abs + n > vf.vregs.len) return .{ .status = .not_handled };
-                    for (0..n) |j| vregs_buf[vr_idx + j] = vf.vregs[src_abs + j];
-                } else if (!loadVecStoreSlots(&eng.rt.vec_store, tg, raw, vregs_buf[vr_idx..].ptr)) {
-                    return .{ .status = .not_handled };
-                }
-                vr_idx += n;
-            } else {
-                if (sc_idx >= scalars_buf.len) return .{ .status = .not_handled };
-                scalars_buf[sc_idx] = raw;
-                sc_idx += 1;
-            }
-        }
-        if (sc_idx != cell.scalar_arg_count or vr_idx != cell.vreg_arg_count) {
-            return .{ .status = .not_handled };
-        }
-        if (sc_idx > 0) scalars_ptr = scalars_buf[0..sc_idx].ptr;
-        if (vr_idx > 0) vregs_ptr = vregs_buf[0..vr_idx].ptr;
-    }
-
-    var out_scalar: u64 = 0;
-    var out_vregs: [4][4]f32 align(16) = undefined;
-    const ret_slots = cell.vreg_ret_slots;
-    const out_v_ptr: ?*align(16) [4]f32 = if (ret_slots > 0) &out_vregs[0] else null;
-    const hr = cross_tier_thunks.callAotUnboxedCellPtrFromVm(
-        eng,
-        vm_inst,
-        cell,
-        scalars_ptr,
-        vregs_ptr,
-        &out_scalar,
-        out_v_ptr,
-        null,
-        null,
-        null,
-    );
-    if (hr.trapped) return .{ .status = .trapped, .trap_code = hr.trap_code };
-    if (hr.threw) return .{ .status = .threw, .exc_val = hr.exc_val };
-    if (!hr.handled) return .{ .status = .not_handled };
-
-    if (ret_slots > 0) {
-        const ret_tag: vm.ValTag = if (cell.ret_tag) |t| t else if (ret_slots == 4) .mat4f else .vec3f;
-        const dst_abs = frame.vreg_base + frame.vreg_map[dst];
-        // Re-read `vm_inst.reg_file.vregs` in case a re-entrant `AOT -> VM` call grew the buffer.
-        if (dst_abs + ret_slots > vm_inst.reg_file.vregs.len) {
-            return .{ .status = .trapped, .trap_code = "r05-execution-abort-invalid-frame" };
-        }
-        for (0..ret_slots) |j| vm_inst.reg_file.vregs[dst_abs + j] = out_vregs[j];
-        frame.scalars[dst] = vm.reg_file.packInlineVregRaw(dst_abs);
-        frame.tags[dst] = ret_tag;
-        return .{ .status = .handled_wrote_frame };
-    }
-    if (dst == 0xFFFF) return .{ .status = .handled_wrote_frame };
-    const ret_tag: vm.ValTag = cell.ret_tag orelse .i32;
-    return .{ .status = .handled_value, .value = buildScalarTypedVal(ret_tag, out_scalar) };
 }
 
 /// Populate `out` with AOT function candidates exported by a loaded `--hybrid-lib` handle
@@ -402,6 +165,8 @@ pub fn collectHybridAotCandidatesFromModule(
                 .scalar_arg_count = e.scalar_arg_count,
                 .vreg_arg_count = e.vreg_arg_count,
                 .vreg_ret_slots = e.vreg_ret_slots,
+                // flags bit 2 encodes `expectsEnv` from `aot-llvm-emit.cpp`.
+                .env_param_shift = (e.flags & 4) != 0,
                 .global_block_idx = mh.global_block_idx,
                 .module_id = mh.cross_tier_mod_id,
             });
@@ -462,7 +227,7 @@ pub fn vmEngineHotDispatchHook(
         switch (cell.tier) {
             .aot => {
                 if (cell.aot_fn_ptr == null and cell.unboxed_fn != null) {
-                    return callAotUnboxedFromTypedArgs(eng, vm_inst, cell, args);
+                    return cross_tier_thunks.callAotUnboxedFromTypedArgs(eng, vm_inst, cell, args);
                 }
                 return cross_tier_thunks.vmToAotThunk(eng, vm_inst, cell.*, env_obj, args);
             },
@@ -1209,6 +974,10 @@ pub fn loadHotLibraryEx(
     mh.stable_mod_id = aot_reg.module_id;
     mh.cross_tier_mod_id = aot_reg.module_id;
     mh.global_block_idx = aot_reg.global_block.block_idx;
+    mh.global_slot_count = mod_gcnt;
+    mh.aot_cell_base = aot_reg.cell_base;
+    mh.aot_fn_count = @intCast(shared_cell_ids.len);
+    mh.bind_cell_map_fn = bind_map_opt;
 
     if (get_fn_opt) |get_fn| {
         for (shared_cell_ids, 0..) |cid, i| {
@@ -1284,6 +1053,85 @@ pub fn loadHotLibraryEx(
         }
     }
     return mh;
+}
+
+pub fn getHybridLibBindingInfo(mod_handle: *anyopaque) hot_reload.cross_tier.HybridLibInfo {
+    const mh: *TsfgModule = @ptrCast(@alignCast(mod_handle));
+    return .{
+        .cell_base = mh.aot_cell_base,
+        .global_block_idx = mh.global_block_idx,
+        .global_slot_count = mh.global_slot_count,
+        .fn_count = mh.aot_fn_count,
+    };
+}
+
+/// Remap a loaded `--hybrid-lib`'s `gMapPtr` by function name from `v1_idx -> cell_base + v2_idx`
+/// (or `0xFFFF_FFFF` if deleted in `v2`), and clear stale `v1` AOT cells registered during load
+/// before `bindHybridPatchBySemanticHash` installs the authoritative `v2` bindings.
+pub fn rebindHybridLibCellMap(
+    allocator: std.mem.Allocator,
+    mod_handle: *anyopaque,
+    vm_mod: *const bytecode.VerifiedModule,
+    cell_base: u32,
+) !void {
+    const mh: *TsfgModule = @ptrCast(@alignCast(mod_handle));
+    const eng = mh.engine;
+
+    // Clear stale v1 AOT cells (handles deleted/renamed/reordered functions when v1_fn_count > v2.functions.len).
+    for (mh.aot_cell_ids.items) |cid| {
+        if (eng.cross_tier.cells.remove(cid)) {
+            eng.cross_tier.bumpGeneration();
+        }
+    }
+    mh.aot_cell_ids.clearRetainingCapacity();
+
+    const bind_map = mh.bind_cell_map_fn orelse return;
+    const hmod = mh.native_lib orelse return;
+    const meta_ptr_raw = platform.lookupSymbol(hmod, "tsfg_aot_fn_meta_table");
+    const meta_cnt_raw = platform.lookupSymbol(hmod, "tsfg_aot_fn_meta_count");
+    if (meta_ptr_raw != null and meta_cnt_raw != null) {
+        const cnt_ptr: *const u32 = @ptrCast(@alignCast(meta_cnt_raw.?));
+        const tbl_ptr: [*]const c_eng.TsfgAotFnMetaEntry = @ptrCast(@alignCast(meta_ptr_raw.?));
+        const meta_count = @min(@as(usize, cnt_ptr.*), 65536);
+        var map_len: usize = @max(@as(usize, mh.aot_fn_count), meta_count);
+        for (0..meta_count) |mi| {
+            const idx_plus_1 = @as(usize, tbl_ptr[mi].fn_index) + 1;
+            if (idx_plus_1 > map_len and idx_plus_1 <= 65536) map_len = idx_plus_1;
+        }
+        if (map_len == 0) {
+            bind_map(null, 0);
+            return;
+        }
+        const map = try allocator.alloc(u32, map_len);
+        defer allocator.free(map);
+        @memset(map, 0xFFFF_FFFF);
+        for (0..meta_count) |mi| {
+            const e = tbl_ptr[mi];
+            const v1_idx: usize = e.fn_index;
+            if (v1_idx >= map.len) continue;
+            const name = if (e.name) |np| std.mem.span(np) else "";
+            if (name.len > 0) {
+                if (vm_mod.findFunctionByName(name)) |v2_idx| {
+                    map[v1_idx] = cell_base + v2_idx;
+                }
+            } else if (v1_idx < vm_mod.functions.len and vm_mod.functions[v1_idx].name.len == 0) {
+                map[v1_idx] = cell_base + @as(u32, @intCast(v1_idx));
+            }
+        }
+        bind_map(map.ptr, @intCast(map.len));
+        return;
+    }
+
+    // Fallback when `tsfg_aot_fn_meta_table` is absent: preserve identity map up to v2.functions.len.
+    if (mh.aot_fn_count > 0) {
+        const map = try allocator.alloc(u32, mh.aot_fn_count);
+        defer allocator.free(map);
+        @memset(map, 0xFFFF_FFFF);
+        for (0..map.len) |i| {
+            if (i < vm_mod.functions.len) map[i] = cell_base + @as(u32, @intCast(i));
+        }
+        bind_map(map.ptr, @intCast(map.len));
+    }
 }
 
 pub fn loadHotLibrary(handle: ?*anyopaque, path_raw: ?[*:0]const u8) ?*anyopaque {
@@ -1413,6 +1261,7 @@ pub fn loadStaticHotModuleEx(
     mh.stable_mod_id = aot_reg.module_id;
     mh.cross_tier_mod_id = aot_reg.module_id;
     mh.global_block_idx = aot_reg.global_block.block_idx;
+    mh.global_slot_count = comp_global_count;
     mh.aot_cell_base = aot_reg.cell_base;
     mh.aot_fn_count = fn_span;
 

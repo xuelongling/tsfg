@@ -18,14 +18,17 @@ std::string sanitizeSym(llvm::StringRef s) {
 }
 
 uint16_t defaultTagForType(llvm::StringRef t) {
-  if (t == "i32" || t == "i8" || t == "i16") return TAG_I32;
+  t = t.trim();
+  t.consume_front("ro:");
+  t = t.trim();
+  if (t == "i32" || t == "i8" || t == "i16" || t == "fx32") return TAG_I32;
   if (t == "u32" || t == "u8" || t == "u16") return TAG_U32;
-  if (t == "i64" || t == "isize") return TAG_I64;
-  if (t == "u64" || t == "usize") return TAG_U64;
+  if (t == "i64" || t == "isize" || t == "fx64" || t == "Vec2fx") return TAG_I64;
+  if (t == "u64" || t == "usize" || t == "Entity" || isHandleType(t)) return TAG_U64;
   if (t == "f32" || t == "f16") return TAG_F32;
   if (t == "f64" || t == "number") return TAG_F64;
   if (t == "bool" || t == "boolean") return TAG_BOOL;
-  if (t == "string") return TAG_STRING;
+  if (t == "string" || isStringViewType(t)) return TAG_STRING;
   if (t == "null") return TAG_NULL;
   if (t == "undefined" || t == "void") return TAG_UNDEF;
   if (isArrayType(t)) return TAG_ARRAY;
@@ -111,7 +114,9 @@ bool mayHoldGcPtrTypeAot(llvm::StringRef rawTy) {
                   a == "f16" || a == "f32" || a == "f64" || a == "number" ||
                   a == "Vec2f" || a == "Vec3f" || a == "Vec4f" ||
                   a == "Quatf" || a == "Mat4f" || a == "ScratchArena" ||
-                  isScratchSpanType(a));
+                  a == "Entity" || a == "ByteReader" || a == "ByteWriter" ||
+                  a == "fx32" || a == "fx64" || a == "Vec2fx" ||
+                  isHandleType(a) || isScratchSpanType(a));
     if (!nonGc) return true;
   }
   return false;

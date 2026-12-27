@@ -1487,7 +1487,7 @@ void bindDirectUnboxedVecParam(FnLowerer &fl, LexicalBindingId bid, mlir::Value 
     mb.b.setInsertionPointToStart(ldB);
     auto sp = mlir::LLVM::GEPOp::create(mb.b, fl.loc(), mb.ptrTy, v4Ty, vregsBasePtr,
                                         llvm::ArrayRef<mlir::LLVM::GEPArg>{static_cast<int32_t>(slotIdx)});
-    mlir::Value lv = mlir::LLVM::LoadOp::create(mb.b, fl.loc(), v4Ty, sp, /*alignment=*/16);
+    mlir::Value lv = mlir::LLVM::LoadOp::create(mb.b, fl.loc(), v4Ty, sp, /*alignment=*/4);
     mlir::cf::BranchOp::create(mb.b, fl.loc(), mgB, mlir::ValueRange{lv});
     mb.b.setInsertionPointToStart(zB);
     mlir::cf::BranchOp::create(mb.b, fl.loc(), mgB, mlir::ValueRange{zeroV4});

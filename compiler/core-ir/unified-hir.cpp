@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 
 namespace tsfg::unified {
 
@@ -1295,11 +1296,20 @@ static bool isSingleNullOrRefUnion(llvm::StringRef rawType, bool &outNullable) {
   llvm::StringRef clean = nonNullArm;
   clean.consume_front("ro:");
   if (isScalarType(clean) || isVecMathType(clean) || isScratchSpanType(clean) ||
-      isByteReaderType(clean) || isByteWriterType(clean)) {
+      isByteReaderType(clean) || isByteWriterType(clean) || isHandleType(clean) ||
+      clean == "Entity" || clean == "fx32" || clean == "fx64" ||
+      clean == "Vec2fx" || clean == "Vec3fx") {
     return false;
   }
   outNullable = true;
   return true;
+}
+
+static bool isUnsupportedUnboxedBridgeType(llvm::StringRef rawType) {
+  llvm::StringRef t = rawType.trim();
+  t.consume_front("ro:");
+  t = t.trim();
+  return t == "Vec2fx" || t == "Vec3fx";
 }
 
 FnUnboxedBridgeMeta classifyFnUnboxedBridge(const HirProgram &prog, uint32_t fnIdx,
@@ -1316,6 +1326,8 @@ FnUnboxedBridgeMeta classifyFnUnboxedBridge(const HirProgram &prog, uint32_t fnI
   uint32_t scalarCount = 0;
   uint32_t vregCount = 0;
   for (const auto &p : fn.params) {
+    if (p.optional || p.defaultVal != nullptr) return meta;
+    if (isUnsupportedUnboxedBridgeType(p.type)) return meta;
     bool nullable = false;
     if (!isSingleNullOrRefUnion(p.type, nullable)) return meta;
     uint32_t vs = wideVecVregSlotsForType(p.type);
@@ -1329,6 +1341,7 @@ FnUnboxedBridgeMeta classifyFnUnboxedBridge(const HirProgram &prog, uint32_t fnI
   uint32_t retVregSlots = 0;
   llvm::StringRef retTy = llvm::StringRef(fn.returnType).trim();
   if (retTy != "void" && retTy != "undefined") {
+    if (isUnsupportedUnboxedBridgeType(retTy)) return meta;
     bool retNullable = false;
     if (!isSingleNullOrRefUnion(retTy, retNullable)) return meta;
     retVregSlots = wideVecVregSlotsForType(retTy);
@@ -1346,16 +1359,62 @@ FnUnboxedBridgeMeta classifyFnUnboxedBridge(const HirProgram &prog, uint32_t fnI
 
 namespace {
 
+struct FnSemIndex {
+  std::map<std::string, uint32_t> staticFieldSlots;
+  std::map<std::string, std::vector<std::string>> subclassesByBase;
+  std::map<std::string, uint32_t> fnIdxById;
+
+  explicit FnSemIndex(const HirProgram &prog) {
+    uint32_t totalGlobals = static_cast<uint32_t>(prog.globals.size());
+    for (const auto &g : prog.globals) {
+      if (g.slotIndex >= 0 && static_cast<uint32_t>(g.slotIndex) + 1u > totalGlobals) {
+        totalGlobals = static_cast<uint32_t>(g.slotIndex) + 1u;
+      }
+    }
+    for (const auto &td : prog.types) {
+      if (!td.baseClass.empty()) subclassesByBase[td.baseClass].push_back(td.id);
+      for (const auto &sf : td.staticFields) {
+        staticFieldSlots[td.id + "#" + sf.name] = totalGlobals++;
+      }
+    }
+    for (size_t i = 0; i < prog.functions.size(); ++i) {
+      fnIdxById[prog.functions[i].id] = static_cast<uint32_t>(i);
+    }
+  }
+
+  void collectDescendants(const HirProgram &prog, const std::string &rootId,
+                          std::set<std::string> &visited,
+                          std::vector<const HirTypeDecl *> &out) const {
+    if (rootId.empty() || !visited.insert(rootId).second) return;
+    if (const HirTypeDecl *td = prog.findType(rootId)) {
+      out.push_back(td);
+      if (td->kind == "interface") {
+        for (const auto &implId : td->implementingClasses) {
+          collectDescendants(prog, implId, visited, out);
+        }
+      }
+    }
+    auto it = subclassesByBase.find(rootId);
+    if (it != subclassesByBase.end()) {
+      for (const auto &subId : it->second) {
+        collectDescendants(prog, subId, visited, out);
+      }
+    }
+  }
+};
+
 struct FnSemHasher {
   const HirProgram &prog;
+  const FnSemIndex &idx;
   std::string buf;
   std::vector<std::map<std::string, uint32_t>> varScopes;
   std::vector<std::map<std::string, uint32_t>> labelScopes;
   uint32_t nextVarId = 0;
   uint32_t nextLabelId = 0;
   std::set<std::string> refTypeLayouts;
+  std::set<uint32_t> calleeIndices;
 
-  explicit FnSemHasher(const HirProgram &p) : prog(p) {
+  FnSemHasher(const HirProgram &p, const FnSemIndex &ix) : prog(p), idx(ix) {
     buf.reserve(2048);
     static constexpr const char kDomain[] = "tsfg.fn-sem.v1";
     buf.append(kDomain, sizeof(kDomain)); // includes trailing NUL
@@ -1467,6 +1526,68 @@ struct FnSemHasher {
     putStr(label);
   }
 
+  void recordCalleeId(llvm::StringRef fnId) {
+    if (fnId.empty()) return;
+    auto it = idx.fnIdxById.find(fnId.str());
+    if (it != idx.fnIdxById.end()) calleeIndices.insert(it->second);
+  }
+
+  void hashTypeAndCha(llvm::StringRef rawType, llvm::StringRef methodName,
+                      int32_t vtableSlot, bool includeCha, bool includeCtor) {
+    llvm::StringRef t = rawType.trim();
+    t.consume_front("ro:");
+    t = t.trim();
+    if (t.empty()) return;
+    const HirTypeDecl *td = prog.findType(t);
+    if (!td && isUnionType(t)) {
+      std::string stripped = stripNullish(t);
+      td = prog.findType(llvm::StringRef(stripped).trim());
+    }
+    if (!td) return;
+    putByte('T');
+    putI32(td->numericTypeId);
+    putStr(td->id);
+    putStr(td->layoutHash);
+    putU32(static_cast<uint32_t>(td->fields.size()));
+    for (const auto &f : td->fields) {
+      putI32(f.index);
+      putStr(f.name);
+      putType(f.type);
+      putBool(f.readonly);
+    }
+    if (includeCtor && !td->constructorId.empty()) {
+      putByte('K');
+      putStr(td->constructorId);
+      recordCalleeId(td->constructorId);
+    }
+    if (!includeCha) return;
+    std::set<std::string> visited;
+    std::vector<const HirTypeDecl *> desc;
+    idx.collectDescendants(prog, td->id, visited, desc);
+    std::sort(desc.begin(), desc.end(), [](const HirTypeDecl *a, const HirTypeDecl *b) {
+      if (a->numericTypeId != b->numericTypeId) return a->numericTypeId < b->numericTypeId;
+      return a->id < b->id;
+    });
+    putByte('C');
+    putU32(static_cast<uint32_t>(desc.size()));
+    for (const HirTypeDecl *d : desc) {
+      putI32(d->numericTypeId);
+      putStr(d->id);
+      if (d->kind == "interface") continue;
+      for (const auto &m : d->methods) {
+        const bool matchName = !methodName.empty() && m.name == methodName;
+        const bool matchSlot = vtableSlot >= 0 && m.vtableSlot == vtableSlot;
+        if (matchName || matchSlot) {
+          putByte('M');
+          putI32(m.vtableSlot);
+          putStr(m.name);
+          putStr(m.functionId);
+          recordCalleeId(m.functionId);
+        }
+      }
+    }
+  }
+
   void hashExpr(const HirExpr *e) {
     if (!e) {
       putByte(0);
@@ -1485,6 +1606,41 @@ struct FnSemHasher {
       putStr(e->name);
     }
     putStr(e->target);
+    if (e->kind == "global") {
+      if (const auto *g = prog.findGlobal(e->target)) {
+        putByte('G');
+        putI32(g->slotIndex);
+        putType(g->type);
+        putBool(g->mutableVar);
+      } else if (auto sit = idx.staticFieldSlots.find(e->target); sit != idx.staticFieldSlots.end()) {
+        putByte('S');
+        putU32(sit->second);
+      } else {
+        putByte('?');
+      }
+    } else if (e->kind == "call" || e->kind == "fn_ref" || e->kind == "closure") {
+      recordCalleeId(e->target);
+    } else if (e->kind == "new_obj") {
+      llvm::StringRef tyKey = !e->target.empty() ? llvm::StringRef(e->target) : llvm::StringRef(e->type);
+      hashTypeAndCha(tyKey, "", -1, true, true);
+    } else if (e->kind == "instanceof") {
+      llvm::StringRef tyKey = !e->target.empty() ? llvm::StringRef(e->target) : llvm::StringRef(e->ownerType);
+      hashTypeAndCha(tyKey, "", -1, true, false);
+    } else if (e->kind == "field_get" || e->kind == "field_set") {
+      llvm::StringRef tyKey = !e->ownerType.empty()
+                                  ? llvm::StringRef(e->ownerType)
+                                  : (e->receiver ? llvm::StringRef(e->receiver->type) : llvm::StringRef(""));
+      hashTypeAndCha(tyKey, "", -1, false, false);
+    } else if (e->kind == "method_call") {
+      recordCalleeId(e->target);
+      llvm::StringRef tyKey = !e->ownerType.empty()
+                                  ? llvm::StringRef(e->ownerType)
+                                  : (e->receiver ? llvm::StringRef(e->receiver->type) : llvm::StringRef(""));
+      hashTypeAndCha(tyKey, e->name, e->vtableSlot, true, false);
+      if (e->receiver && !e->receiver->type.empty() && e->receiver->type != e->ownerType) {
+        hashTypeAndCha(e->receiver->type, e->name, e->vtableSlot, true, false);
+      }
+    }
     putStr(e->intVal);
     if (!e->floatBits.empty()) {
       putByte('B');
@@ -1708,6 +1864,10 @@ struct FnSemHasher {
       putByte(0);
     }
 
+    for (const auto &dc : fn.directCalls) {
+      recordCalleeId(dc);
+    }
+
     hashStmts(fn.body);
 
     putU32(static_cast<uint32_t>(refTypeLayouts.size()));
@@ -1717,10 +1877,133 @@ struct FnSemHasher {
   }
 };
 
+std::vector<std::string> computeAllFnSemanticHashesVec(const HirProgram &prog) {
+  const size_t n = prog.functions.size();
+  std::vector<std::string> finalHashes(n);
+  if (n == 0) return finalHashes;
+
+  FnSemIndex ix(prog);
+  std::vector<std::string> localHashes(n);
+  std::vector<std::vector<uint32_t>> adj(n);
+  for (size_t i = 0; i < n; ++i) {
+    FnSemHasher hasher(prog, ix);
+    localHashes[i] = hasher.finalize(prog.functions[i]);
+    adj[i].assign(hasher.calleeIndices.begin(), hasher.calleeIndices.end());
+  }
+
+  // Deterministic Tarjan SCC in reverse topological order (callees finalized before callers).
+  std::vector<int32_t> index(n, -1);
+  std::vector<int32_t> low(n, 0);
+  std::vector<bool> onStack(n, false);
+  std::vector<uint32_t> tarjanStack;
+  std::vector<std::vector<uint32_t>> sccs;
+  std::vector<uint32_t> sccIdOf(n, 0);
+  int32_t nextIdx = 0;
+
+  std::function<void(uint32_t)> strongConnect = [&](uint32_t v) {
+    index[v] = nextIdx;
+    low[v] = nextIdx;
+    nextIdx++;
+    tarjanStack.push_back(v);
+    onStack[v] = true;
+    for (uint32_t w : adj[v]) {
+      if (w >= n) continue;
+      if (index[w] == -1) {
+        strongConnect(w);
+        low[v] = std::min(low[v], low[w]);
+      } else if (onStack[w]) {
+        low[v] = std::min(low[v], index[w]);
+      }
+    }
+    if (low[v] == index[v]) {
+      std::vector<uint32_t> comp;
+      while (true) {
+        uint32_t w = tarjanStack.back();
+        tarjanStack.pop_back();
+        onStack[w] = false;
+        sccIdOf[w] = static_cast<uint32_t>(sccs.size());
+        comp.push_back(w);
+        if (w == v) break;
+      }
+      std::sort(comp.begin(), comp.end());
+      sccs.push_back(std::move(comp));
+    }
+  };
+  for (uint32_t i = 0; i < static_cast<uint32_t>(n); ++i) {
+    if (index[i] == -1) strongConnect(i);
+  }
+
+  for (size_t ci = 0; ci < sccs.size(); ++ci) {
+    const auto &comp = sccs[ci];
+    std::set<std::string> extDepHashes;
+    for (uint32_t u : comp) {
+      for (uint32_t w : adj[u]) {
+        if (w < n && sccIdOf[w] != ci) {
+          extDepHashes.insert(finalHashes[w]);
+        }
+      }
+    }
+    if (comp.size() == 1) {
+      uint32_t u = comp[0];
+      if (extDepHashes.empty()) {
+        finalHashes[u] = localHashes[u];
+      } else {
+        std::string depBuf = "tsfg.fn-dep.v1";
+        depBuf.push_back('\0');
+        depBuf += localHashes[u];
+        for (const auto &dh : extDepHashes) {
+          depBuf.push_back('|');
+          depBuf += dh;
+        }
+        finalHashes[u] = sha256Hex(depBuf).substr(0, 16);
+      }
+    } else {
+      std::vector<std::string> compLocals;
+      compLocals.reserve(comp.size());
+      for (uint32_t u : comp) compLocals.push_back(localHashes[u]);
+      std::sort(compLocals.begin(), compLocals.end());
+      std::string sccBuf = "tsfg.fn-scc.v1";
+      sccBuf.push_back('\0');
+      for (const auto &lh : compLocals) {
+        sccBuf.push_back('|');
+        sccBuf += lh;
+      }
+      for (const auto &dh : extDepHashes) {
+        sccBuf.push_back('#');
+        sccBuf += dh;
+      }
+      const std::string sccBase = sha256Hex(sccBuf);
+      for (uint32_t u : comp) {
+        std::string depBuf = "tsfg.fn-dep.v1";
+        depBuf.push_back('\0');
+        depBuf += localHashes[u];
+        depBuf.push_back('|');
+        depBuf += sccBase;
+        finalHashes[u] = sha256Hex(depBuf).substr(0, 16);
+      }
+    }
+  }
+  return finalHashes;
+}
+
 } // namespace
 
+void computeAllFnSemanticHashes(HirProgram &prog) {
+  auto hashes = computeAllFnSemanticHashesVec(prog);
+  for (size_t i = 0; i < prog.functions.size(); ++i) {
+    prog.functions[i].semanticHash = std::move(hashes[i]);
+  }
+}
+
 std::string computeFnSemanticHash(const HirProgram &prog, const HirFunction &fn) {
-  FnSemHasher hasher(prog);
+  for (size_t i = 0; i < prog.functions.size(); ++i) {
+    if (&prog.functions[i] == &fn || (!fn.id.empty() && prog.functions[i].id == fn.id)) {
+      auto all = computeAllFnSemanticHashesVec(prog);
+      return all[i];
+    }
+  }
+  FnSemIndex ix(prog);
+  FnSemHasher hasher(prog, ix);
   return hasher.finalize(fn);
 }
 

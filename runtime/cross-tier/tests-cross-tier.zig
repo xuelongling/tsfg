@@ -1743,3 +1743,566 @@ test "Wave 6: HybridAotFnCandidate HIR-domain guard and sibling .tmeta auto-disc
         eng.bindHybridPatchBySemanticHash(inst.mod, inst, &hir_cands_match, raw_tm, 0x3000_0000, 6),
     );
 }
+
+var g_rf_fuel_inner_vm_cell: ?rt.cross_tier.CrossTierFnCell = null;
+var g_rf_fuel_eng: ?*TsfgEngine = null;
+
+fn rfUbFuelPure(eng_raw: *anyopaque, _: ?[*]const u64, _: ?[*]const [4]f32, out_s: ?*u64, _: ?*align(16) [4]f32) callconv(.c) i32 {
+    const eng: *TsfgEngine = @ptrCast(@alignCast(eng_raw));
+    eng.aot.fuel -|= 7;
+    if (out_s) |os| os.* = 99;
+    return 0;
+}
+
+fn rfUbFuelReentrant(eng_raw: *anyopaque, _: ?[*]const u64, _: ?[*]const [4]f32, out_s: ?*u64, _: ?*align(16) [4]f32) callconv(.c) i32 {
+    const eng: *TsfgEngine = @ptrCast(@alignCast(eng_raw));
+    eng.aot.fuel -|= 5;
+    if (g_rf_fuel_inner_vm_cell) |vc| {
+        var vm_out: u64 = 0;
+        const rc = rt.cross_tier_thunks.callVmUnboxedFromAotEx(eng, vc, null, null, null, 0, &vm_out, null);
+        if (rc != 0) return rc;
+        eng.aot.fuel -|= 3;
+        if (out_s) |os| os.* = vm_out + 1;
+        return 0;
+    }
+    return rt.TRAP_INVALID_HANDLE;
+}
+
+fn rfUbNullRef(_: *anyopaque, _: ?[*]const u64, _: ?[*]const [4]f32, out_s: ?*u64, _: ?*align(16) [4]f32) callconv(.c) i32 {
+    if (out_s) |os| os.* = 0;
+    return 0;
+}
+
+fn rfUbBoxedNoop(_: ?*anyopaque, _: ?*anyopaque, _: ?[*]const rt.TsfgVal, _: u32, out_v: ?*rt.TsfgVal) callconv(.c) i32 {
+    if (out_v) |ov| ov.* = rt.TsfgVal.fromI32(123);
+    return 0;
+}
+
+fn rfUbAllocNursery(eng_raw: *anyopaque, _: ?[*]const u64, _: ?[*]const [4]f32, out_s: ?*u64, _: ?*align(16) [4]f32) callconv(.c) i32 {
+    const eng: *TsfgEngine = @ptrCast(@alignCast(eng_raw));
+    const obj = eng.rt.gc.alloc(17, .class_instance, 1, 0) catch return rt.TRAP_OOM;
+    obj.scalars[0] = 77;
+    if (out_s) |os| os.* = @intFromPtr(obj);
+    return 0;
+}
+
+test "RF Finding #2: transitive Tarjan-SCC computeFnSemanticHash catches callee & cycle edits" {
+    const alloc = std.testing.allocator;
+    const makeMod = struct {
+        fn build(a: std.mem.Allocator, leaf_val: i32, cycle_val: i32) ![]u8 {
+            const leaf = [_]bc.RawOpSpec{
+                .{ .op = .fuel, .a = 1 },
+                .{ .op = .const_i32, .dst = 0, .imm32 = leaf_val },
+                .{ .op = .ret, .a = 0 },
+            };
+            const mid = [_]bc.RawOpSpec{
+                .{ .op = .fuel, .a = 1 },
+                .{ .op = .call_direct, .dst = 0, .a = 0, .b = 0, .imm32 = 0 },
+                .{ .op = .ret, .a = 0 },
+            };
+            const top = [_]bc.RawOpSpec{
+                .{ .op = .fuel, .a = 1 },
+                .{ .op = .call_direct, .dst = 0, .a = 0, .b = 0, .imm32 = 1 },
+                .{ .op = .ret, .a = 0 },
+            };
+            const cyc_a = [_]bc.RawOpSpec{
+                .{ .op = .fuel, .a = 1 },
+                .{ .op = .call_direct, .dst = 0, .a = 0, .b = 0, .imm32 = 4 },
+                .{ .op = .ret, .a = 0 },
+            };
+            const cyc_b = [_]bc.RawOpSpec{
+                .{ .op = .fuel, .a = 1 },
+                .{ .op = .const_i32, .dst = 0, .imm32 = cycle_val },
+                .{ .op = .call_direct, .dst = 1, .a = 0, .b = 0, .imm32 = 3 },
+                .{ .op = .ret, .a = 1 },
+            };
+            const unrelated = [_]bc.RawOpSpec{
+                .{ .op = .fuel, .a = 1 },
+                .{ .op = .const_i32, .dst = 0, .imm32 = 5 },
+                .{ .op = .ret, .a = 0 },
+            };
+            return bc.encodeModule(a, .{
+                .module_id = makeId(0xE1),
+                .abi_hash = makeId(0x01),
+                .static_schema_hash = makeId(0x02),
+                .global_count = 0,
+                .force_v3 = true,
+                .functions = &.{
+                    .{ .function_id = makeId(0xE2), .param_count = 0, .reg_count = 1, .name = "leaf", .ops = &leaf },
+                    .{ .function_id = makeId(0xE3), .param_count = 0, .reg_count = 1, .name = "mid", .ops = &mid },
+                    .{ .function_id = makeId(0xE4), .param_count = 0, .reg_count = 1, .name = "top", .ops = &top },
+                    .{ .function_id = makeId(0xE5), .param_count = 0, .reg_count = 1, .name = "cycA", .ops = &cyc_a },
+                    .{ .function_id = makeId(0xE6), .param_count = 0, .reg_count = 2, .name = "cycB", .ops = &cyc_b },
+                    .{ .function_id = makeId(0xE7), .param_count = 0, .reg_count = 1, .name = "unrelated", .ops = &unrelated },
+                },
+            });
+        }
+    }.build;
+
+    const bytes1 = try makeMod(alloc, 1, 10);
+    defer alloc.free(bytes1);
+    const bytes2 = try makeMod(alloc, 2, 10);
+    defer alloc.free(bytes2);
+    const bytes3 = try makeMod(alloc, 1, 20);
+    defer alloc.free(bytes3);
+
+    var m1 = try bc.verifyAndPredecode(alloc, bytes1, null);
+    defer m1.deinit();
+    var m2 = try bc.verifyAndPredecode(alloc, bytes2, null);
+    defer m2.deinit();
+    var m3 = try bc.verifyAndPredecode(alloc, bytes3, null);
+    defer m3.deinit();
+
+    // Leaf change flips leaf, mid, and top, while leaving cycA/cycB/unrelated identical.
+    try std.testing.expect(rt.cross_tier.computeFnSemanticHash(&m1, 0) != rt.cross_tier.computeFnSemanticHash(&m2, 0));
+    try std.testing.expect(rt.cross_tier.computeFnSemanticHash(&m1, 1) != rt.cross_tier.computeFnSemanticHash(&m2, 1));
+    try std.testing.expect(rt.cross_tier.computeFnSemanticHash(&m1, 2) != rt.cross_tier.computeFnSemanticHash(&m2, 2));
+    try std.testing.expectEqual(rt.cross_tier.computeFnSemanticHash(&m1, 3), rt.cross_tier.computeFnSemanticHash(&m2, 3));
+    try std.testing.expectEqual(rt.cross_tier.computeFnSemanticHash(&m1, 5), rt.cross_tier.computeFnSemanticHash(&m2, 5));
+
+    // Mutual-cycle change in cycB flips both cycA and cycB, leaving top/unrelated identical.
+    try std.testing.expect(rt.cross_tier.computeFnSemanticHash(&m1, 3) != rt.cross_tier.computeFnSemanticHash(&m3, 3));
+    try std.testing.expect(rt.cross_tier.computeFnSemanticHash(&m1, 4) != rt.cross_tier.computeFnSemanticHash(&m3, 4));
+    try std.testing.expectEqual(rt.cross_tier.computeFnSemanticHash(&m1, 2), rt.cross_tier.computeFnSemanticHash(&m3, 2));
+}
+
+test "RF Finding #5: AOT->VM preserves Vec3f args when vreg_stride == 0 and unpacks VecStore return" {
+    const alloc = std.testing.allocator;
+    const eng = try TsfgEngine.create(alloc, 4 * 1024 * 1024, 65536, 1, TEST_SCHEMA);
+    defer eng.destroy();
+
+    // fn0: idVec(v: Vec3f) -> Vec3f (NO vec_op -> vreg_stride == 0!)
+    const id_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .ret, .a = 0 },
+    };
+    const mod_bytes = try bc.encodeModule(alloc, .{
+        .module_id = makeId(0xE8),
+        .abi_hash = makeId(0x01),
+        .static_schema_hash = makeId(0x02),
+        .global_count = 0,
+        .force_v3 = true,
+        .functions = &.{
+            .{ .function_id = makeId(0xE9), .param_count = 1, .reg_count = 1, .name = "idVec", .ops = &id_ops },
+        },
+    });
+    defer alloc.free(mod_bytes);
+
+    const inst = try eng.loadBytecodeInstance(mod_bytes, null);
+    try std.testing.expectEqual(@as(u16, 0), inst.mod.functions[0].predecoded.vreg_stride);
+    const vm_cell = rt.cross_tier.CrossTierFnCell{
+        .fn_id = 0,
+        .tier = .vm,
+        .vm_mod = inst.mod,
+        .vm_inst = inst,
+        .local_fn_idx = 0,
+        .scalar_arg_count = 0,
+        .vreg_arg_count = 1,
+        .vreg_ret_slots = 1,
+    };
+    const in_v = [_][4]f32{.{ 3.5, -2.25, 7.75, 99.0 }};
+    const ptags = [_]vm.ValTag{.vec3f};
+    var out_v: [4]f32 align(16) = .{ -1.0, -1.0, -1.0, -1.0 };
+    eng.aot.fuel = 100;
+    const rc = rt.cross_tier_thunks.callVmUnboxedFromAotEx(eng, vm_cell, null, &in_v, &ptags, 0, null, &out_v);
+    try std.testing.expectEqual(@as(i32, 0), rc);
+    try std.testing.expectEqual(@as(f32, 3.5), out_v[0]);
+    try std.testing.expectEqual(@as(f32, -2.25), out_v[1]);
+    try std.testing.expectEqual(@as(f32, 7.75), out_v[2]);
+    try std.testing.expectEqual(@as(f32, 0.0), out_v[3]);
+}
+
+test "RF Findings #6, #7, #8, #9: nullable ref null, ret_tag guard, expectsEnv OR, fuel_consumed, nursery sync, protocols helpers" {
+    const alloc = std.testing.allocator;
+    const eng = try TsfgEngine.create(alloc, 4 * 1024 * 1024, 65536, 1, TEST_SCHEMA);
+    defer eng.destroy();
+
+    // Finding #9: shared protocols validators
+    try std.testing.expect(rt.r04_protocols.isValidSemanticHash16("0123456789abcdef"));
+    try std.testing.expect(!rt.r04_protocols.isValidSemanticHash16("0123456789ABCDEF"));
+    try std.testing.expect(rt.r04_protocols.isValidVregRetSlots(0));
+    try std.testing.expect(rt.r04_protocols.isValidVregRetSlots(1));
+    try std.testing.expect(rt.r04_protocols.isValidVregRetSlots(4));
+    try std.testing.expect(!rt.r04_protocols.isValidVregRetSlots(2));
+
+    // Finding #6: nullable managed ref with raw == 0 -> .@"null" (not .ref)
+    const null_tv = rt.cross_tier_thunks.buildScalarTypedVal(.ref, 0);
+    try std.testing.expectEqual(vm.ValTag.@"null", null_tv.tag);
+    try std.testing.expectEqual(@as(u64, 0), null_tv.payload);
+    try std.testing.expectEqual(@as(?*gc.GcObject, null), null_tv.obj_ptr);
+
+    // Build VM module with: fn0 = env-expecting closure, fn1 = fuelStep, fn2 = caller
+    const env_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .env_get, .dst = 1, .a = 0, .imm32 = 0 },
+        .{ .op = .ret, .a = 1 },
+    };
+    const fuel_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 0, .imm32 = 41 },
+        .{ .op = .ret, .a = 0 },
+    };
+    const mod_bytes = try bc.encodeModule(alloc, .{
+        .module_id = makeId(0xEA),
+        .abi_hash = makeId(0x01),
+        .static_schema_hash = makeId(0x02),
+        .global_count = 0,
+        .force_v3 = true,
+        .functions = &.{
+            .{ .function_id = makeId(0xEB), .param_count = 1, .reg_count = 2, .ref_reg_mask = 1, .name = "closureFn", .ops = &env_ops },
+            .{ .function_id = makeId(0xEC), .param_count = 0, .reg_count = 1, .name = "fuelStep", .ops = &fuel_ops },
+        },
+    });
+    defer alloc.free(mod_bytes);
+    const inst = try eng.loadBytecodeInstance(mod_bytes, null);
+
+    // Finding #7: bindHybridPatchBySemanticHash ORs fnExpectsEnvParam(f) even if cand.env_param_shift == false
+    const h0 = rt.cross_tier.computeFnSemanticHash(inst.mod, 0);
+    const cands = [_]rt.HybridAotFnCandidate{.{
+        .fn_id = 0,
+        .fn_name = "closureFn",
+        .semantic_hash = h0,
+        .aot_fn_ptr = &rfUbBoxedNoop,
+        .env_param_shift = false,
+        .param_count = 1,
+    }};
+    _ = try eng.bindHybridPatchBySemanticHash(inst.mod, inst, &cands, null, 0x3000_0000, 2);
+    try std.testing.expect(eng.cross_tier.lookup(0x3000_0000).?.env_param_shift);
+
+    // Finding #6: vmEngineUnboxedDispatchHook returns .not_handled when ret_tag == null && vreg_ret_slots != 4 (even if aot_fn_ptr == null)
+    try eng.cross_tier.registerAotCellUnboxed(0x3000_0010, null, .{
+        .unboxed_fn = &rfUbNullRef,
+        .vreg_ret_slots = 0,
+        .ret_tag = null,
+    }, 0, 0, 0, false, 0);
+    var dummy_sc: [2]u64 = .{ 0, 0 };
+    var dummy_tg: [2]vm.ValTag = .{ .i32, .i32 };
+    const dummy_frame = vm.reg_file.RegFrame{
+        .scalars = &dummy_sc,
+        .tags = &dummy_tg,
+        .len = 2,
+        .may_hold_ref = &inst.mod.functions[1].predecoded.may_hold_ref,
+        .is_pure_scalar = true,
+    };
+    const hook_res = rt.cross_tier_thunks.vmEngineUnboxedDispatchHook(eng, inst, 0x3000_0010, dummy_frame, 0, 0, 0, false);
+    try std.testing.expectEqual(vm.UnboxedDispatchStatus.not_handled, hook_res.status);
+
+    // Finding #8: pure AOT and re-entrant VM -> AOT -> VM -> AOT fuel_consumed accounting + nursery limit/sync
+    const pure_cell = rt.cross_tier.CrossTierFnCell{
+        .fn_id = 0x3000_0011,
+        .tier = .aot,
+        .unboxed_fn = &rfUbFuelPure,
+        .ret_tag = .i32,
+    };
+    inst.fuel = 100;
+    inst.fuel_consumed = 2;
+    eng.rt.gc.gc_stress_mode = true;
+    eng.rt.gc.eff_nursery_limit = 999999;
+    var out_s: u64 = 0;
+    const pr = rt.cross_tier_thunks.callAotUnboxedCellPtrFromVm(eng, inst, &pure_cell, null, null, &out_s, null, null, null, null);
+    try std.testing.expect(pr.handled and !pr.trapped and !pr.threw);
+    try std.testing.expectEqual(@as(u64, 93), inst.fuel);
+    try std.testing.expectEqual(@as(u64, 9), inst.fuel_consumed);
+    try std.testing.expectEqual(@as(usize, 0), eng.rt.gc.eff_nursery_limit);
+    eng.rt.gc.gc_stress_mode = false;
+
+    const reent_cell = rt.cross_tier.CrossTierFnCell{
+        .fn_id = 0x3000_0012,
+        .tier = .aot,
+        .unboxed_fn = &rfUbFuelReentrant,
+        .ret_tag = .i32,
+    };
+    g_rf_fuel_eng = eng;
+    g_rf_fuel_inner_vm_cell = .{
+        .fn_id = 1,
+        .tier = .vm,
+        .vm_mod = inst.mod,
+        .vm_inst = inst,
+        .local_fn_idx = 1,
+    };
+    defer {
+        g_rf_fuel_inner_vm_cell = null;
+        g_rf_fuel_eng = null;
+    }
+    inst.fuel = 100;
+    inst.fuel_consumed = 0;
+    const rr = rt.cross_tier_thunks.callAotUnboxedCellPtrFromVm(eng, inst, &reent_cell, null, null, &out_s, null, null, null, null);
+    try std.testing.expect(rr.handled and !rr.trapped and !rr.threw);
+    try std.testing.expectEqual(@as(u64, 42), out_s);
+    // 5 (AOT) + 1 (VM fuelStep) + 3 (AOT) = 9 (zero double-counting!)
+    try std.testing.expectEqual(@as(u64, 91), inst.fuel);
+    try std.testing.expectEqual(@as(u64, 9), inst.fuel_consumed);
+
+    // Nursery sync on rc == 0 exit
+    const alloc_cell = rt.cross_tier.CrossTierFnCell{
+        .fn_id = 0x3000_0013,
+        .tier = .aot,
+        .unboxed_fn = &rfUbAllocNursery,
+        .ret_tag = .ref,
+    };
+    const ar = rt.cross_tier_thunks.callAotUnboxedCellPtrFromVm(eng, inst, &alloc_cell, null, null, &out_s, null, null, null, null);
+    try std.testing.expect(ar.handled and !ar.trapped and !ar.threw);
+    try std.testing.expectEqual(eng.rt.gc.young.items.len, eng.rt.gc.stats.young_count);
+}
+
+test "RF Finding #1 & #9: explicit --hybrid-tmeta parse error and $moduleInit trap handling" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const eng = try TsfgEngine.create(alloc, 4 * 1024 * 1024, 65536, 1, TEST_SCHEMA);
+    defer eng.destroy();
+
+    const init_trap_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .unreachable_trap },
+    };
+    const main_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 0, .imm32 = 7 },
+        .{ .op = .ret, .a = 0 },
+    };
+    const mod_bytes = try bc.encodeModule(alloc, .{
+        .module_id = makeId(0xED),
+        .abi_hash = makeId(0x01),
+        .static_schema_hash = makeId(0x02),
+        .global_count = 0,
+        .force_v3 = true,
+        .functions = &.{
+            .{ .function_id = makeId(0xEE), .param_count = 0, .reg_count = 1, .name = "$moduleInit", .ops = &init_trap_ops },
+            .{ .function_id = makeId(0xEF), .param_count = 0, .reg_count = 1, .name = "main", .ops = &main_ops },
+        },
+    });
+    defer alloc.free(mod_bytes);
+    const inst = try eng.loadBytecodeInstance(mod_bytes, null);
+
+    // 1. Explicit malformed --hybrid-tmeta returns error.InvalidHybridTmeta (never swallowed!)
+    try std.testing.expectError(
+        error.InvalidHybridTmeta,
+        eng.loadAndBindHybridCliSession(alloc, io, inst, .{
+            .bytecode_path = "nonexistent.tbc",
+            .in_memory_tmeta = "{not valid json",
+        }),
+    );
+
+    // 2. isNonEmptyModuleInit recognizes both 2-op and 3-op mov+ret empty inits vs real trap init
+    try std.testing.expect(rt.hot_reload.cross_tier.isNonEmptyModuleInit(&inst.mod.functions[0]));
+
+    // 3. callHybridFunction propagates $moduleInit trap cleanly
+    const init_out = eng.callHybridFunction(alloc, inst, 0, 0, &.{}, .{ .semantic_fuel = 100 }, null);
+    try std.testing.expect(init_out.status != .ok);
+
+    // 4. callHybridFunction dispatches top-level `main` through AOT when bound to .aot
+    try eng.cross_tier.registerAotCellUnboxed(0x2000_0001, &rfUbBoxedNoop, .{
+        .unboxed_fn = null,
+        .ret_tag = .i32,
+    }, 0, 1, 0, false, 0);
+    const aot_out = eng.callHybridFunction(alloc, inst, 0x2000_0000, 1, &.{}, .{ .semantic_fuel = 100 }, null);
+    try std.testing.expectEqual(vm.OutcomeStatus.ok, aot_out.status);
+    try std.testing.expectEqual(@as(i32, 123), aot_out.value.asI32());
+}
+
+test "RF Verifier #1: callHybridFunction arity check, ret_tag fallback, and callAotUnboxedFromTypedArgs arg-count guard" {
+    const alloc = std.testing.allocator;
+    const eng = try TsfgEngine.create(alloc, 4 * 1024 * 1024, 65536, 1, TEST_SCHEMA);
+    defer eng.destroy();
+
+    const add_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .add_i32, .dst = 2, .a = 0, .b = 1 },
+        .{ .op = .ret, .a = 2 },
+    };
+    const mod_bytes = try bc.encodeModule(alloc, .{
+        .module_id = makeId(0xD1),
+        .abi_hash = makeId(0x01),
+        .static_schema_hash = makeId(0x02),
+        .global_count = 0,
+        .force_v3 = true,
+        .functions = &.{
+            .{ .function_id = makeId(0xD2), .param_count = 2, .reg_count = 3, .name = "add2", .ops = &add_ops },
+        },
+    });
+    defer alloc.free(mod_bytes);
+    const inst = try eng.loadBytecodeInstance(mod_bytes, null);
+
+    // 1. Wrong arity returns invalid_request / r05-request-arity (never reads uninitialized stack slots).
+    const bad_arity = eng.callHybridFunction(alloc, inst, 0x2000_0000, 0, &.{vm.TypedVal.fromI32(1)}, .{ .semantic_fuel = 100 }, null);
+    try std.testing.expectEqual(vm.OutcomeStatus.invalid_request, bad_arity.status);
+    try std.testing.expectEqualStrings("r05-request-arity", bad_arity.code);
+
+    // 2. Unboxed-only cell with mismatched scalar_arg_count traps instead of reading garbage stack memory.
+    const ub_only_cell = rt.cross_tier.CrossTierFnCell{
+        .fn_id = 0x2000_0000,
+        .tier = .aot,
+        .unboxed_fn = &rfUbFuelPure,
+        .scalar_arg_count = 2,
+        .vreg_arg_count = 0,
+        .ret_tag = .i32,
+    };
+    const bad_sc = rt.cross_tier_thunks.callAotUnboxedFromTypedArgs(eng, inst, &ub_only_cell, &.{vm.TypedVal.fromI32(7)});
+    try std.testing.expect(bad_sc.trapped);
+    try std.testing.expectEqualStrings("r01-t-invalid-handle", bad_sc.trap_code);
+
+    // 3. Mismatched scalar_arg_count with boxed fallback invokes aot_fn_ptr cleanly.
+    const ub_with_fb = rt.cross_tier.CrossTierFnCell{
+        .fn_id = 0x2000_0000,
+        .tier = .aot,
+        .aot_fn_ptr = &rfUbBoxedNoop,
+        .unboxed_fn = &rfUbFuelPure,
+        .scalar_arg_count = 2,
+        .vreg_arg_count = 0,
+        .ret_tag = .i32,
+    };
+    inst.fuel = 100;
+    const fb_ok = rt.cross_tier_thunks.callAotUnboxedFromTypedArgs(eng, inst, &ub_with_fb, &.{vm.TypedVal.fromI32(7)});
+    try std.testing.expect(fb_ok.handled and !fb_ok.trapped and !fb_ok.threw);
+    try std.testing.expectEqual(@as(i32, 123), fb_ok.value.asI32());
+
+    // 4. callHybridFunction with ret_tag == null && vreg_ret_slots == 0 && aot_fn_ptr == null falls back to VM (not .@"undefined").
+    try eng.cross_tier.registerAotCellUnboxed(0x2000_0000, null, .{
+        .unboxed_fn = &rfUbNullRef,
+        .scalar_arg_count = 2,
+        .vreg_ret_slots = 0,
+        .ret_tag = null,
+    }, 0, 0, 0, false, 2);
+    const vm_fb = eng.callHybridFunction(alloc, inst, 0x2000_0000, 0, &.{ vm.TypedVal.fromI32(19), vm.TypedVal.fromI32(23) }, .{ .semantic_fuel = 100 }, null);
+    try std.testing.expectEqual(vm.OutcomeStatus.ok, vm_fb.status);
+    try std.testing.expectEqual(vm.ValTag.i32, vm_fb.value.tag);
+    try std.testing.expectEqual(@as(i32, 42), vm_fb.value.asI32());
+}
+
+test "RF Verifier #2: findTmetaEntry matches by name when fnIndex shifts" {
+    const alloc = std.testing.allocator;
+    const eng = try TsfgEngine.create(alloc, 4 * 1024 * 1024, 65536, 1, TEST_SCHEMA);
+    defer eng.destroy();
+
+    const ops_a = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 0, .imm32 = 1 },
+        .{ .op = .ret, .a = 0 },
+    };
+    const ops_b = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 0, .imm32 = 2 },
+        .{ .op = .ret, .a = 0 },
+    };
+    // v2 swaps indices: index 0 = "bumpCounter", index 1 = "getCounter".
+    const mod_bytes = try bc.encodeModule(alloc, .{
+        .module_id = makeId(0xD3),
+        .abi_hash = makeId(0x01),
+        .static_schema_hash = makeId(0x02),
+        .global_count = 0,
+        .force_v3 = true,
+        .functions = &.{
+            .{ .function_id = makeId(0xD4), .param_count = 0, .reg_count = 1, .name = "bumpCounter", .ops = &ops_a },
+            .{ .function_id = makeId(0xD5), .param_count = 0, .reg_count = 1, .name = "getCounter", .ops = &ops_b },
+        },
+    });
+    defer alloc.free(mod_bytes);
+    const inst = try eng.loadBytecodeInstance(mod_bytes, null);
+
+    // v1 .tmeta has shifted indices: index 0 = "getCounter" (unchanged hash), index 1 = "bumpCounter" (stale hash).
+    const h_get: u64 = 0x1111_2222_3333_4444;
+    const h_bump_old: u64 = 0xaaaa_bbbb_cccc_dddd;
+    const tm_json = try alloc.print(
+        "{{\"functionHashes\":[{{\"fnIndex\":0,\"name\":\"getCounter\",\"scalarArgCount\":0,\"semanticHash\":\"{s}\",\"vregArgCount\":0,\"vregRetSlots\":0}},{{\"fnIndex\":1,\"name\":\"bumpCounter\",\"scalarArgCount\":0,\"semanticHash\":\"{s}\",\"vregArgCount\":0,\"vregRetSlots\":0}}]}}",
+        .{ rt.cross_tier.formatSemanticHashHex(h_get), rt.cross_tier.formatSemanticHashHex(h_bump_old) },
+    );
+    defer alloc.free(tm_json);
+    const parsed_tm = try rt.hot_reload.cross_tier.parseTmetaFunctionHashesAlloc(alloc, tm_json);
+    defer rt.hot_reload.cross_tier.freeTmetaFunctionHashes(alloc, parsed_tm);
+
+    // AOT library only matches "getCounter" with h_get (must NOT cross-match index 1 -> bumpCounter!).
+    const cands = [_]rt.HybridAotFnCandidate{.{
+        .fn_id = 0,
+        .fn_name = "getCounter",
+        .semantic_hash = h_get,
+        .hash_is_hir_domain = true,
+        .aot_fn_ptr = &rfUbBoxedNoop,
+        .scalar_arg_count = 0,
+        .vreg_arg_count = 0,
+        .vreg_ret_slots = 0,
+    }};
+    const rep = try eng.bindHybridPatchBySemanticHash(inst.mod, inst, &cands, parsed_tm, 0x3000_0000, 2);
+    try std.testing.expectEqual(@as(u32, 1), rep.aot_kept);
+    try std.testing.expectEqual(@as(u32, 1), rep.vm_routed);
+    try std.testing.expectEqual(rt.cross_tier.TierKind.vm, eng.cross_tier.lookup(0x3000_0000).?.tier);
+    try std.testing.expectEqual(rt.cross_tier.TierKind.aot, eng.cross_tier.lookup(0x3000_0001).?.tier);
+}
+
+test "RF Verifier #3: bytecode computeFnSemanticHash tracks call_vtable CHA targets and overrides" {
+    const alloc = std.testing.allocator;
+    const makeVtMod = struct {
+        fn build(a: std.mem.Allocator, dog_val: i32, add_cat: bool) ![]u8 {
+            const caller_ops = [_]bc.RawOpSpec{
+                .{ .op = .fuel, .a = 1 },
+                .{ .op = .call_vtable, .dst = 1, .a = 0, .b = 1, .imm32 = 0 },
+                .{ .op = .ret, .a = 1 },
+            };
+            const animal_ops = [_]bc.RawOpSpec{
+                .{ .op = .fuel, .a = 1 },
+                .{ .op = .const_i32, .dst = 0, .imm32 = 1 },
+                .{ .op = .ret, .a = 0 },
+            };
+            const dog_ops = [_]bc.RawOpSpec{
+                .{ .op = .fuel, .a = 1 },
+                .{ .op = .const_i32, .dst = 0, .imm32 = dog_val },
+                .{ .op = .ret, .a = 0 },
+            };
+            const cat_ops = [_]bc.RawOpSpec{
+                .{ .op = .fuel, .a = 1 },
+                .{ .op = .const_i32, .dst = 0, .imm32 = 9 },
+                .{ .op = .ret, .a = 0 },
+            };
+            var vt_animal = [_]u32{1};
+            var vt_dog = [_]u32{2};
+            var vt_cat = [_]u32{3};
+            const types_2 = [_]bc.RawTypeSpec{
+                .{ .numeric_type_id = 100, .kind = .class, .scalar_fields = 0, .ref_fields = 0, .vtable_fn_indices = &vt_animal },
+                .{ .numeric_type_id = 101, .kind = .class, .scalar_fields = 0, .ref_fields = 0, .vtable_fn_indices = &vt_dog },
+            };
+            const types_3 = [_]bc.RawTypeSpec{
+                .{ .numeric_type_id = 100, .kind = .class, .scalar_fields = 0, .ref_fields = 0, .vtable_fn_indices = &vt_animal },
+                .{ .numeric_type_id = 101, .kind = .class, .scalar_fields = 0, .ref_fields = 0, .vtable_fn_indices = &vt_dog },
+                .{ .numeric_type_id = 102, .kind = .class, .scalar_fields = 0, .ref_fields = 0, .vtable_fn_indices = &vt_cat },
+            };
+            const fns_3 = [_]bc.RawFnSpec{
+                .{ .function_id = makeId(0xD6), .param_count = 1, .reg_count = 2, .ref_reg_mask = 1, .name = "caller", .ops = &caller_ops },
+                .{ .function_id = makeId(0xD7), .param_count = 1, .reg_count = 1, .ref_reg_mask = 1, .name = "Animal#val", .ops = &animal_ops },
+                .{ .function_id = makeId(0xD8), .param_count = 1, .reg_count = 1, .ref_reg_mask = 1, .name = "Dog#val", .ops = &dog_ops },
+            };
+            const fns_4 = [_]bc.RawFnSpec{
+                .{ .function_id = makeId(0xD6), .param_count = 1, .reg_count = 2, .ref_reg_mask = 1, .name = "caller", .ops = &caller_ops },
+                .{ .function_id = makeId(0xD7), .param_count = 1, .reg_count = 1, .ref_reg_mask = 1, .name = "Animal#val", .ops = &animal_ops },
+                .{ .function_id = makeId(0xD8), .param_count = 1, .reg_count = 1, .ref_reg_mask = 1, .name = "Dog#val", .ops = &dog_ops },
+                .{ .function_id = makeId(0xD9), .param_count = 1, .reg_count = 1, .ref_reg_mask = 1, .name = "Cat#val", .ops = &cat_ops },
+            };
+            return bc.encodeModule(a, .{
+                .module_id = makeId(0xDA),
+                .abi_hash = makeId(0x01),
+                .static_schema_hash = makeId(0x02),
+                .global_count = 0,
+                .force_v3 = true,
+                .type_table = if (add_cat) &types_3 else &types_2,
+                .functions = if (add_cat) &fns_4 else &fns_3,
+            });
+        }
+    }.build;
+
+    const b1 = try makeVtMod(alloc, 2, false);
+    defer alloc.free(b1);
+    const b2 = try makeVtMod(alloc, 55, false);
+    defer alloc.free(b2);
+    const b3 = try makeVtMod(alloc, 2, true);
+    defer alloc.free(b3);
+
+    var m1 = try bc.verifyAndPredecode(alloc, b1, null);
+    defer m1.deinit();
+    var m2 = try bc.verifyAndPredecode(alloc, b2, null);
+    defer m2.deinit();
+    var m3 = try bc.verifyAndPredecode(alloc, b3, null);
+    defer m3.deinit();
+
+    // Editing Dog#val (reachable only via call_vtable slot 0) MUST flip caller hash!
+    try std.testing.expect(rt.cross_tier.computeFnSemanticHash(&m1, 0) != rt.cross_tier.computeFnSemanticHash(&m2, 0));
+    // Adding Cat subclass with vtable slot 0 MUST flip caller hash!
+    try std.testing.expect(rt.cross_tier.computeFnSemanticHash(&m1, 0) != rt.cross_tier.computeFnSemanticHash(&m3, 0));
+}
