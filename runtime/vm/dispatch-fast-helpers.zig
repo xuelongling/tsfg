@@ -4438,6 +4438,25 @@ pub noinline fn handleStateDeoptCold(
     phys_ops_ptr: *u64,
     cur_pc: usize,
 ) ColdStateOutcome {
+    const meta_slice = fstate.cur_func.predecoded.cold.fused_meta;
+    const s16_slice = fstate.cur_func.predecoded.fused_stream;
+    if (cur_pc < meta_slice.len and cur_pc < s16_slice.len) {
+        const cur_s16 = s16_slice[cur_pc];
+        if (cur_s16.op != @intFromEnum(bc.Op.guard_fn_id) and cur_s16.op != @intFromEnum(bc.Op.guard_shape)) {
+            const is_br_deopt = predecode.isCondOrUncondBranchOp(cur_s16.op);
+            const same_callee = !is_br_deopt or
+                (fstate.deopt_tgt_pc < meta_slice.len and meta_slice[fstate.deopt_tgt_pc].orig_pc == meta_slice[cur_pc].orig_pc);
+            if (same_callee) {
+                const rsv = meta_slice[cur_pc].reserved;
+                if (rsv != 0) {
+                    if ((rsv & predecode.META_INLINE_FUEL_REFUND) != 0 and fstate.fuel_enabled) {
+                        fuel_rem_ptr.* += 1;
+                    }
+                    phys_ops_ptr.* -|= @as(u64, rsv & predecode.META_INLINE_PHYS_MASK);
+                }
+            }
+        }
+    }
     syncFuel(self, &fstate.fuel_snap, fuel_rem_ptr.*);
     self.phys_ops = phys_ops_ptr.*;
     const rv = execDeoptCold(

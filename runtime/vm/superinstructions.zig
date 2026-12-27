@@ -2083,9 +2083,13 @@ pub fn fuseFunctionStream(
                 ins.extra = preserved_bits | (fused_exit << 16);
             },
             .guard_fn_id, .guard_shape => {
-                const orig_fallback: u32 = ins.dst;
-                ins.extra = orig_fallback;
-                ins.dst = @intCast(orig_to_fused[orig_fallback]);
+                if (op_e == .guard_fn_id and ins.b == @intFromEnum(bc.GuardFnMode.direct_fn_unpatched) and ins.dst == 0xFFFF) {
+                    // Synthetic flattening guard: caller `orig_pc` is assigned to `extra` after fusion.
+                } else {
+                    const orig_fallback: u32 = ins.dst;
+                    ins.extra = orig_fallback;
+                    ins.dst = @intCast(orig_to_fused[orig_fallback]);
+                }
             },
             .macro_branch_loop => {
                 ins.dst = @intCast(orig_to_fused[ins.dst]);

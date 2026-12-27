@@ -1153,14 +1153,156 @@ test "Track C2: flattening + same-object field_get CSE folds Permute-style swap 
     defer mod.deinit();
 
     var saw_swap = false;
-    for (mod.functions[1].predecoded.inst8_stream) |i8i| {
+    var saw_synth_guard_dst_ffff = false;
+    for (mod.functions[1].predecoded.fused_stream, mod.functions[1].predecoded.inst8_stream) |s16i, i8i| {
         if (i8i.op == c2_regtypes.OP_ARRAY_SWAP_I32_IC) saw_swap = true;
+        if (s16i.op == @intFromEnum(bc.Op.guard_fn_id) and s16i.b == @intFromEnum(bc.GuardFnMode.direct_fn_unpatched)) {
+            try std.testing.expectEqual(@as(u16, 0xFFFF), s16i.dst);
+            try std.testing.expectEqual(@as(u8, 0), s16i.phys_cost);
+            saw_synth_guard_dst_ffff = true;
+        }
     }
     try std.testing.expect(saw_swap);
+    try std.testing.expect(saw_synth_guard_dst_ffff);
 
     const r = c2_vm_eval.eval_bytecode(rt, &mod, c2FnId(21), &.{}, &rt.capabilities, .{ .semantic_fuel = 10, .use_superinstructions = true });
     try std.testing.expectEqual(types.OutcomeStatus.ok, r.status);
     try std.testing.expectEqual(@as(i32, 22), r.value.asI32());
+}
+
+test "Track C2: flattened swap(-1, 0) mid-block deopt preserves r01-t-bounds, fuelConsumed, and phys_ops parity" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    const swap_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .field_get, .dst = 3, .a = 0, .b = 0 },
+        .{ .op = .array_get, .dst = 4, .a = 3, .b = 1 },
+        .{ .op = .field_get, .dst = 5, .a = 0, .b = 0 },
+        .{ .op = .field_get, .dst = 6, .a = 0, .b = 0 },
+        .{ .op = .array_get, .dst = 7, .a = 6, .b = 2 },
+        .{ .op = .array_set, .a = 5, .b = 1, .dst = 7 },
+        .{ .op = .field_get, .dst = 8, .a = 0, .b = 0 },
+        .{ .op = .array_set, .a = 8, .b = 2, .dst = 4 },
+        .{ .op = .ret, .a = 0xFFFF },
+    };
+    const caller_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .new_obj, .dst = 0, .a = 0, .b = 1, .imm32 = 1 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 11 },
+        .{ .op = .const_i32, .dst = 2, .imm32 = 22 },
+        .{ .op = .array_new, .dst = 3, .a = 1, .b = 2, .imm32 = 6 },
+        .{ .op = .field_set, .a = 0, .b = 0, .dst = 3 },
+        .{ .op = .const_i32, .dst = 4, .imm32 = -1 },
+        .{ .op = .const_i32, .dst = 5, .imm32 = 0 },
+        .{ .op = .mov, .dst = 6, .a = 0 },
+        .{ .op = .mov, .dst = 7, .a = 4 },
+        .{ .op = .mov, .dst = 8, .a = 5 },
+        .{ .op = .call_hot, .dst = 9, .a = 6, .b = 3, .imm32 = 0 },
+        .{ .op = .const_i32, .dst = 10, .imm32 = 0 },
+        .{ .op = .ret, .a = 10 },
+    };
+
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = @splat(0xCD),
+        .abi_hash = @splat(0xCE),
+        .static_schema_hash = @splat(0xCF),
+        .type_table = &.{
+            .{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 0, .ref_fields = 1, .vtable_fn_indices = &.{} },
+        },
+        .functions = &.{
+            .{ .function_id = c2FnId(22), .param_count = 3, .reg_count = 9, .ops = &swap_ops },
+            .{ .function_id = c2FnId(23), .param_count = 0, .reg_count = 11, .ops = &caller_ops },
+        },
+    });
+    defer alloc.free(bytes);
+
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xCE)));
+    defer mod.deinit();
+
+    var saw_swap = false;
+    var saw_refund_meta = false;
+    for (mod.functions[1].predecoded.inst8_stream, mod.functions[1].predecoded.cold.fused_meta) |i8i, m| {
+        if (i8i.op == c2_regtypes.OP_ARRAY_SWAP_I32_IC) {
+            saw_swap = true;
+            if ((m.reserved & predecode.META_INLINE_FUEL_REFUND) != 0) saw_refund_meta = true;
+        }
+    }
+    try std.testing.expect(saw_swap);
+    try std.testing.expect(saw_refund_meta);
+
+    const ru = c2_vm_eval.eval_bytecode(rt, &mod, c2FnId(23), &.{}, &rt.capabilities, .{ .semantic_fuel = 10, .use_superinstructions = false });
+    const rf = c2_vm_eval.eval_bytecode(rt, &mod, c2FnId(23), &.{}, &rt.capabilities, .{ .semantic_fuel = 10, .use_superinstructions = true });
+    try std.testing.expectEqual(types.OutcomeStatus.trap, ru.status);
+    try std.testing.expectEqual(types.OutcomeStatus.trap, rf.status);
+    try std.testing.expectEqualStrings("r01-t-bounds", ru.code);
+    try std.testing.expectEqualStrings("r01-t-bounds", rf.code);
+    try std.testing.expectEqual(ru.fuel_consumed, rf.fuel_consumed);
+    try std.testing.expectEqual(ru.instructions_executed, rf.instructions_executed);
+}
+
+test "Track C2: field_get CSE preserves taken-branch liveness and rewrites shl_i64 reads" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    // Small callee so flattening runs on caller (triggering `cseRedundantFieldGets`).
+    const leaf_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .ret, .a = 0 },
+    };
+    const caller_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .new_obj, .dst = 1, .a = 2, .b = 0, .imm32 = 1 },
+        .{ .op = .const_i32, .dst = 2, .imm32 = 42 },
+        .{ .op = .field_set, .a = 1, .b = 0, .dst = 2 },
+        .{ .op = .const_i64, .dst = 3, .imm32 = 0 },
+        .{ .op = .field_set, .a = 1, .b = 1, .dst = 3 },
+        .{ .op = .call_hot, .dst = 4, .a = 0, .b = 1, .imm32 = 0 },
+        // Same-object duplicate field_get: r6 is read on the taken branch of cond_br (pc 11 -> 13).
+        .{ .op = .field_get, .dst = 5, .a = 1, .b = 0 },
+        .{ .op = .field_get, .dst = 6, .a = 1, .b = 0 },
+        .{ .op = .const_bool, .dst = 7, .imm32 = 1 },
+        .{ .op = .cond_br, .a = 7, .imm32 = 13 },
+        .{ .op = .const_i32, .dst = 8, .imm32 = 0 },
+        .{ .op = .ret, .a = 8 },
+        // Taken branch reads r6 AND tests duplicate f1 read consumed by `shl_i64`.
+        .{ .op = .field_get, .dst = 9, .a = 1, .b = 1 },
+        .{ .op = .field_get, .dst = 10, .a = 1, .b = 1 },
+        .{ .op = .shl_i64, .dst = 11, .a = 10, .b = 9 },
+        .{ .op = .conv_scalar, .dst = 12, .a = 11, .imm32 = @intFromEnum(bc.ConvCode.checked_to_i32) },
+        .{ .op = .add_i32, .dst = 13, .a = 6, .b = 12 },
+        .{ .op = .ret, .a = 13 },
+    };
+
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = @splat(0xD0),
+        .abi_hash = @splat(0xD1),
+        .static_schema_hash = @splat(0xD2),
+        .const_pool_f64 = &.{@as(u64, 1)},
+        .type_table = &.{
+            .{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 2, .ref_fields = 0, .vtable_fn_indices = &.{} },
+        },
+        .functions = &.{
+            .{ .function_id = c2FnId(24), .param_count = 1, .reg_count = 1, .ops = &leaf_ops },
+            .{ .function_id = c2FnId(25), .param_count = 1, .reg_count = 14, .ops = &caller_ops },
+        },
+    });
+    defer alloc.free(bytes);
+
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xD1)));
+    defer mod.deinit();
+
+    const ru = c2_vm_eval.eval_bytecode(rt, &mod, c2FnId(25), &.{TypedVal.fromI32(0)}, &rt.capabilities, .{ .semantic_fuel = 10, .use_superinstructions = false });
+    const rf = c2_vm_eval.eval_bytecode(rt, &mod, c2FnId(25), &.{TypedVal.fromI32(0)}, &rt.capabilities, .{ .semantic_fuel = 10, .use_superinstructions = true });
+    try std.testing.expectEqual(types.OutcomeStatus.ok, ru.status);
+    try std.testing.expectEqual(types.OutcomeStatus.ok, rf.status);
+    try std.testing.expectEqual(@as(i32, 44), ru.value.asI32());
+    try std.testing.expectEqual(ru.value.asI32(), rf.value.asI32());
+    try std.testing.expectEqual(ru.instructions_executed, rf.instructions_executed);
 }
 
 test "Track C2: uniform GcObject super_field_* (mul_i32 imm, f32) and macro_field_ic parity" {

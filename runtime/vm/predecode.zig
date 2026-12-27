@@ -126,13 +126,42 @@ comptime {
 }
 
 /// Cold per-instruction diagnostic metadata for fused streams (never touched on non-trapping fast paths).
+pub const META_INLINE_FUEL_REFUND: u16 = 0x8000;
+pub const META_INLINE_PHYS_MASK: u16 = 0x7FFF;
+
 pub const ColdInstMeta = struct {
     orig_pc: u32 = 0,
     /// Original instruction count executed up to and including a mid-sequence trap (0 = use sub_offset + 1).
     trap_phys_cost: u8 = 0,
     sub_op_count: u8 = 1,
+    /// For post-guard inlined callee ops: bit 15 = refund `+1` entry `Op.fuel(1)` on deopt,
+    /// bits `0..14` = exact post-guard callee prefix `phys_cost` to roll back on deopt.
     reserved: u16 = 0,
 };
+
+pub inline fn isSyntheticGuardFnId(op: u8, b: u16, dst: u16, imm32: i32) bool {
+    return op == @intFromEnum(bc.Op.guard_fn_id) and
+        ((b == @intFromEnum(bc.GuardFnMode.val_tag) and imm32 == 0xFF) or
+            (b == @intFromEnum(bc.GuardFnMode.direct_fn_unpatched) and dst == 0xFFFF));
+}
+
+pub inline fn isCondOrUncondBranchOp(op: u8) bool {
+    return switch (op) {
+        @intFromEnum(bc.Op.br),
+        @intFromEnum(bc.Op.cond_br),
+        @intFromEnum(bc.Op.super_br_if_eq_imm),
+        @intFromEnum(bc.Op.super_br_if_lt_i32),
+        @intFromEnum(bc.Op.super_br_if_cmp_i32),
+        @intFromEnum(bc.Op.super_fuel_br_if_cmp),
+        @intFromEnum(bc.Op.super_for_inc_lt_backedge),
+        @intFromEnum(bc.Op.super_for_inc_imm_backedge),
+        regtypes.OP_SUPER_FOR_INC1_LT_I32_SS,
+        regtypes.OP_SUPER_FOR_INC_LT_BACKEDGE_SS,
+        regtypes.OP_SUPER_FOR_INC_IMM_BACKEDGE_SS,
+        => true,
+        else => false,
+    };
+}
 
 /// Cold diagnostic & source-map side table separated from the hot instruction streams.
 pub const ColdSideTable = struct {
@@ -641,7 +670,7 @@ pub fn buildFusedBlocks(
                 if (exit_pc < n) blocks[exit_pc].end_pc |= 0x8000;
             },
             @intFromEnum(bc.Op.guard_fn_id) => {
-                if (!(ins.b == @intFromEnum(bc.GuardFnMode.val_tag) and ins.imm32 == 0xFF)) {
+                if (!isSyntheticGuardFnId(ins.op, ins.b, ins.dst, ins.imm32)) {
                     if (ins.dst < n) blocks[ins.dst].end_pc |= 0x8000;
                 }
             },
@@ -1848,10 +1877,12 @@ pub fn isRegDeadAfter(
                 }
             },
             .guard_fn_id, .guard_shape, .macro_branch_loop => {
-                const tgt: usize = ins.dst;
-                if (!visited[tgt]) {
-                    visited[tgt] = true;
-                    work.append(allocator, tgt) catch return error.OutOfMemory;
+                if (!isSyntheticGuardFnId(ins.op, ins.b, ins.dst, ins.imm32)) {
+                    const tgt: usize = ins.dst;
+                    if (tgt < ops.len and !visited[tgt]) {
+                        visited[tgt] = true;
+                        work.append(allocator, tgt) catch return error.OutOfMemory;
+                    }
                 }
                 if (u + 1 < ops.len and !visited[u + 1]) {
                     visited[u + 1] = true;
@@ -4659,8 +4690,8 @@ fn remapStreamTargetsAfterCompaction(
                 }
             },
             @intFromEnum(bc.Op.guard_fn_id) => {
-                // Skip synthetic `val_tag == 0xFF` deopt anchors emitted by vec-chain fusion.
-                if (s16.b == @intFromEnum(bc.GuardFnMode.val_tag) and s16.imm32 == 0xFF and ins8.op == regtypes.OP_FASTCALL_BUILTIN) {
+                // Skip synthetic `val_tag == 0xFF` and `direct_fn_unpatched / 0xFFFF` deopt anchors.
+                if (isSyntheticGuardFnId(s16.op, s16.b, s16.dst, s16.imm32)) {
                     // Nothing to remap; `s16.extra` already holds exact `orig_pc`.
                 } else if (s16.dst <= n) {
                     s16.dst = @intCast(remap[s16.dst]);
@@ -4940,7 +4971,7 @@ fn isPureNoSideEffectOp(op_e: bc.Op) bool {
         .add_i64, .sub_i64, .mul_i64, .div_i64, .rem_i64, .lt_i64, .le_i64, .gt_i64, .ge_i64,
         .shl_i64, .shr_i64, .ushr_i64, .div_u64, .rem_u64, .lt_u64, .le_u64, .gt_u64, .ge_u64,
         .strict_eq, .bool_not, .int_wrap, .narrow_i32, .f32_round, .f16_round, .conv_scalar,
-        .field_get, .get_type_id, .array_len, .global_get, .env_get, .str_len, .typeof_op, .instanceof_op,
+        .field_get, .array_get, .scratch_span_get, .scratch_span_len, .get_type_id, .array_len, .global_get, .env_get, .str_len, .typeof_op, .instanceof_op,
         .math_unary, .math_binary,
         => true,
         else => false,
@@ -4973,7 +5004,7 @@ fn classifyInlineCallee(f: *const bc.VerifiedFunction) InlineEligibility {
                 if (pc + 1 < ops.len) has_branch = true;
             },
             .fuel => {
-                if (pc != 0) return .ineligible;
+                if (pc != 0 or ins.a > 1) return .ineligible;
             },
             else => {
                 if (!isPureNoSideEffectOp(op_e)) all_pure = false;
@@ -5040,7 +5071,32 @@ fn remapDecodedOpRegs(ins: *bc.DecodedOp, base: u16) void {
     }
 }
 
-fn replaceReadRegInOp(ins: *bc.DecodedOp, old_r: u16, new_r: u16) void {
+fn canRewriteReadsInOp(op_e: bc.Op) bool {
+    return switch (op_e) {
+        .array_get, .array_push, .scratch_span_get, .add_i32, .sub_i32, .mul_i32, .div_i32, .rem_i32,
+        .bit_and, .bit_or, .bit_xor, .shl_i32, .shr_i32, .ushr_i32, .lt_i32, .le_i32, .gt_i32, .ge_i32,
+        .add_f64, .sub_f64, .mul_f64, .div_f64, .lt_f64, .le_f64, .gt_f64, .ge_f64, .strict_eq,
+        .add_f32, .sub_f32, .mul_f32, .div_f32, .rem_f32, .lt_f32, .le_f32, .gt_f32, .ge_f32,
+        .add_i64, .sub_i64, .mul_i64, .div_i64, .rem_i64, .lt_i64, .le_i64, .gt_i64, .ge_i64,
+        .shl_i64, .shr_i64, .ushr_i64, .div_u64, .rem_u64, .lt_u64, .le_u64, .gt_u64, .ge_u64,
+        .div_u32, .rem_u32, .lt_u32, .le_u32, .gt_u32, .ge_u32,
+        .add_dyn, .sub_dyn, .mul_dyn, .div_dyn, .lt_dyn, .le_dyn, .gt_dyn, .ge_dyn,
+        .map_get, .map_has, .map_delete, .set_add, .set_has, .set_delete, .str_concat, .str_char_code_at,
+        .str_view_byte_at, .math_binary, .ecs_col_get,
+        .array_set, .span_set, .map_set, .ecs_col_set, .scratch_span_set, .array_resize,
+        .field_set, .env_set,
+        .mov, .assert_non_null, .field_get, .array_len, .get_type_id, .clone_obj, .neg_i32, .bit_not,
+        .neg_f64, .neg_f32, .neg_dyn, .bool_not, .narrow_i32, .f32_round, .f16_round, .int_wrap,
+        .conv_scalar, .math_unary, .str_len, .str_view, .str_view_len, .str_to_string, .str_to_case,
+        .typeof_op, .instanceof_op, .map_size, .set_size, .cond_br, .ret, .global_set, .span_release,
+        .mark_uninit, .mark_init, .check_init, .scratch_span_len, .array_pop, .env_get, .console_log,
+        .span_new, .span_mut_new, .str_slice, .byte_op,
+        => true,
+        else => false,
+    };
+}
+
+fn replaceReadRegInOp(ins: *bc.DecodedOp, old_r: u16, new_r: u16) bool {
     const op_e: bc.Op = @enumFromInt(ins.op);
     switch (op_e) {
         .array_get, .array_push, .scratch_span_get, .add_i32, .sub_i32, .mul_i32, .div_i32, .rem_i32,
@@ -5048,38 +5104,54 @@ fn replaceReadRegInOp(ins: *bc.DecodedOp, old_r: u16, new_r: u16) void {
         .add_f64, .sub_f64, .mul_f64, .div_f64, .lt_f64, .le_f64, .gt_f64, .ge_f64, .strict_eq,
         .add_f32, .sub_f32, .mul_f32, .div_f32, .rem_f32, .lt_f32, .le_f32, .gt_f32, .ge_f32,
         .add_i64, .sub_i64, .mul_i64, .div_i64, .rem_i64, .lt_i64, .le_i64, .gt_i64, .ge_i64,
+        .shl_i64, .shr_i64, .ushr_i64, .div_u64, .rem_u64, .lt_u64, .le_u64, .gt_u64, .ge_u64,
         .div_u32, .rem_u32, .lt_u32, .le_u32, .gt_u32, .ge_u32,
+        .add_dyn, .sub_dyn, .mul_dyn, .div_dyn, .lt_dyn, .le_dyn, .gt_dyn, .ge_dyn,
         .map_get, .map_has, .map_delete, .set_add, .set_has, .set_delete, .str_concat, .str_char_code_at,
         .str_view_byte_at, .math_binary, .ecs_col_get,
         => {
             if (ins.a == old_r) ins.a = new_r;
             if (ins.b == old_r) ins.b = new_r;
+            return true;
         },
         .array_set, .span_set, .map_set, .ecs_col_set, .scratch_span_set => {
             if (ins.dst == old_r) ins.dst = new_r;
             if (ins.a == old_r) ins.a = new_r;
             if (ins.b == old_r) ins.b = new_r;
+            return true;
+        },
+        .array_resize => {
+            if (ins.dst != 0xFFFF and ins.dst == old_r) ins.dst = new_r;
+            if (ins.a == old_r) ins.a = new_r;
+            if (ins.b == old_r) ins.b = new_r;
+            return true;
         },
         .field_set, .env_set => {
             if (ins.dst == old_r) ins.dst = new_r;
             if (ins.a == old_r) ins.a = new_r;
+            return true;
         },
         .mov, .assert_non_null, .field_get, .array_len, .get_type_id, .clone_obj, .neg_i32, .bit_not,
-        .neg_f64, .neg_f32, .bool_not, .narrow_i32, .int_wrap, .conv_scalar, .math_unary, .str_len,
-        .str_view, .str_view_len, .str_to_string, .str_to_case, .typeof_op, .instanceof_op, .map_size,
-        .set_size, .cond_br, .ret, .global_set, .span_release, .mark_uninit, .mark_init, .check_init,
-        .scratch_span_len, .array_pop,
-        => if (ins.a == old_r) { ins.a = new_r; },
+        .neg_f64, .neg_f32, .neg_dyn, .bool_not, .narrow_i32, .f32_round, .f16_round, .int_wrap,
+        .conv_scalar, .math_unary, .str_len, .str_view, .str_view_len, .str_to_string, .str_to_case,
+        .typeof_op, .instanceof_op, .map_size, .set_size, .cond_br, .ret, .global_set, .span_release,
+        .mark_uninit, .mark_init, .check_init, .scratch_span_len, .array_pop, .env_get, .console_log,
+        => {
+            if (ins.a == old_r) ins.a = new_r;
+            return true;
+        },
         .span_new, .span_mut_new, .str_slice => {
             if (ins.a == old_r) ins.a = new_r;
             if (ins.b == old_r) ins.b = new_r;
             if (ins.imm32 == old_r) ins.imm32 = new_r;
+            return true;
         },
         .byte_op => {
             if (ins.a == old_r) ins.a = new_r;
             if (ins.b == old_r) ins.b = new_r;
+            return true;
         },
-        else => {},
+        else => return false,
     }
 }
 
@@ -5117,6 +5189,30 @@ const FlatMetaLists = struct {
     src_pc: std.ArrayListUnmanaged(u32) = .empty,
     caller_orig_pc: std.ArrayListUnmanaged(u32) = .empty,
     guard_call_pc: std.ArrayListUnmanaged(u32) = .empty,
+    callee_span_id: std.ArrayListUnmanaged(u16) = .empty,
+    callee_flags: std.ArrayListUnmanaged(u8) = .empty, // bit 0 = has_fuel1, bit 1 = is_guard, bit 2 = is_entry_fuel
+
+    fn appendMeta(
+        self: *FlatMetaLists,
+        allocator: std.mem.Allocator,
+        op: bc.DecodedOp,
+        cost: u8,
+        sfn: u32,
+        spc: u32,
+        corig: u32,
+        gcall: u32,
+        span_id: u16,
+        cflags: u8,
+    ) bc.VerifyError!void {
+        self.ops.append(allocator, op) catch return error.OutOfMemory;
+        self.phys_cost.append(allocator, cost) catch return error.OutOfMemory;
+        self.src_fn.append(allocator, sfn) catch return error.OutOfMemory;
+        self.src_pc.append(allocator, spc) catch return error.OutOfMemory;
+        self.caller_orig_pc.append(allocator, corig) catch return error.OutOfMemory;
+        self.guard_call_pc.append(allocator, gcall) catch return error.OutOfMemory;
+        self.callee_span_id.append(allocator, span_id) catch return error.OutOfMemory;
+        self.callee_flags.append(allocator, cflags) catch return error.OutOfMemory;
+    }
 
     fn deinit(self: *FlatMetaLists, allocator: std.mem.Allocator) void {
         self.ops.deinit(allocator);
@@ -5125,8 +5221,33 @@ const FlatMetaLists = struct {
         self.src_pc.deinit(allocator);
         self.caller_orig_pc.deinit(allocator);
         self.guard_call_pc.deinit(allocator);
+        self.callee_span_id.deinit(allocator);
+        self.callee_flags.deinit(allocator);
     }
 };
+
+const CALLEE_FLAG_HAS_FUEL1: u8 = 1;
+const CALLEE_FLAG_IS_GUARD: u8 = 2;
+const CALLEE_FLAG_IS_ENTRY_FUEL: u8 = 4;
+
+fn fusedOpCanMidDeopt(s16: PredecodedInst) bool {
+    return switch (s16.op) {
+        @intFromEnum(bc.Op.array_set) => (s16.extra & super_mod.ARRAY_SET_EXTRA_SWAP) != 0,
+        @intFromEnum(bc.Op.scratch_span_get) => (s16.extra & (super_mod.SCRATCH_GET_EXTRA_CONST_IDX | super_mod.SCRATCH_GET_EXTRA_FUSED_IDX)) != 0,
+        @intFromEnum(bc.Op.scratch_span_set) => s16.extra != 0,
+        @intFromEnum(bc.Op.super_local_arith_mov),
+        regtypes.OP_SUPER_LOCAL_ARITH_MOV_SS,
+        => true,
+        @intFromEnum(bc.Op.super_add_i32_imm),
+        @intFromEnum(bc.Op.super_sub_mul_i32_imm),
+        @intFromEnum(bc.Op.super_arith2),
+        regtypes.OP_SUPER_ADD_I32_IMM_SS,
+        regtypes.OP_SUPER_SUB_MUL_I32_IMM_SS,
+        regtypes.OP_SUPER_ARITH2_SS,
+        => (s16.extra & super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT) != 0,
+        else => false,
+    };
+}
 
 fn canReplaceFieldGetSafely(
     allocator: std.mem.Allocator,
@@ -5145,8 +5266,8 @@ fn canReplaceFieldGetSafely(
         if (op_e == .br or op_e == .cond_br or op_e == .ret or op_e == .throw_exc or op_e == .unreachable_trap or
             op_e == .guard_fn_id or op_e == .guard_shape or op_e == .macro_branch_loop)
         {
-            // Only replace inside the current op if it's a straight-line read; must be dead after terminator.
-            return (try isRegDeadAfter(allocator, ops, &.{}, k + 1, old_r)) and !opReadsReg(ops[k], old_r);
+            // Check liveness starting at `k` inclusive so taken branch targets are never skipped.
+            return !opReadsReg(ops[k], old_r) and try isRegDeadAfter(allocator, ops, &.{}, k, old_r);
         }
         if (op_e == .array_new or op_e == .scratch_write or op_e == .call_direct or op_e == .call_method or
             op_e == .call_hot or op_e == .call_vtable or op_e == .call_indirect or op_e == .call_host or op_e == .host_call)
@@ -5154,6 +5275,7 @@ fn canReplaceFieldGetSafely(
             if (opReadsReg(ops[k], old_r)) return false;
             return isRegDeadAfter(allocator, ops, &.{}, k, old_r);
         }
+        if (opReadsReg(ops[k], old_r) and !canRewriteReadsInOp(op_e)) return false;
         const writes_old = opWritesDstReg(ops[k], old_r);
         const writes_prev = opWritesDstReg(ops[k], prev_r);
         if (writes_old) return true;
@@ -5204,6 +5326,7 @@ fn cseRedundantFieldGets(
             if (hit) |h| {
                 if (h.dst != ins.dst and h.dst != ins.a and ins.dst != ins.a and
                     pc + 1 < n and !is_target_in[pc + 1] and
+                    in_lists.callee_span_id.items[pc] == in_lists.callee_span_id.items[pc + 1] and
                     try canReplaceFieldGetSafely(allocator, ops, is_target_in, pc, ins.dst, h.dst))
                 {
                     var k = pc + 1;
@@ -5213,7 +5336,7 @@ fn cseRedundantFieldGets(
                             ko == .guard_fn_id or ko == .guard_shape or ko == .macro_branch_loop) break;
                         if (ko == .array_new or ko == .scratch_write or ko == .call_direct or ko == .call_method or
                             ko == .call_hot or ko == .call_vtable or ko == .call_indirect or ko == .call_host or ko == .host_call) break;
-                        replaceReadRegInOp(&ops[k], ins.dst, h.dst);
+                        _ = replaceReadRegInOp(&ops[k], ins.dst, h.dst);
                         if (opWritesDstReg(ops[k], ins.dst) or opWritesDstReg(ops[k], h.dst)) break;
                     }
                     drop[pc] = true;
@@ -5254,12 +5377,17 @@ fn cseRedundantFieldGets(
     for (0..n) |i| {
         remap[i] = @intCast(out.ops.items.len);
         if (drop[i]) continue;
-        out.ops.append(allocator, ops[i]) catch return error.OutOfMemory;
-        out.phys_cost.append(allocator, cost_mut[i]) catch return error.OutOfMemory;
-        out.src_fn.append(allocator, in_lists.src_fn.items[i]) catch return error.OutOfMemory;
-        out.src_pc.append(allocator, in_lists.src_pc.items[i]) catch return error.OutOfMemory;
-        out.caller_orig_pc.append(allocator, in_lists.caller_orig_pc.items[i]) catch return error.OutOfMemory;
-        out.guard_call_pc.append(allocator, in_lists.guard_call_pc.items[i]) catch return error.OutOfMemory;
+        try out.appendMeta(
+            allocator,
+            ops[i],
+            cost_mut[i],
+            in_lists.src_fn.items[i],
+            in_lists.src_pc.items[i],
+            in_lists.caller_orig_pc.items[i],
+            in_lists.guard_call_pc.items[i],
+            in_lists.callee_span_id.items[i],
+            in_lists.callee_flags.items[i],
+        );
     }
     remap[n] = @intCast(out.ops.items.len);
     for (out.ops.items) |*ins| {
@@ -5268,7 +5396,9 @@ fn cseRedundantFieldGets(
             if (ins.imm32 >= 0 and @as(usize, @intCast(ins.imm32)) <= n) {
                 ins.imm32 = @intCast(remap[@intCast(ins.imm32)]);
             }
-        } else if (op_e == .guard_fn_id or op_e == .guard_shape or op_e == .macro_branch_loop) {
+        } else if ((op_e == .guard_fn_id and !isSyntheticGuardFnId(ins.op, ins.b, ins.dst, ins.imm32)) or
+            op_e == .guard_shape or op_e == .macro_branch_loop)
+        {
             if (ins.dst <= n) {
                 ins.dst = @intCast(remap[ins.dst]);
             }
@@ -5286,7 +5416,9 @@ fn cseRedundantFieldGets(
             if (ins.imm32 >= 0 and @as(usize, @intCast(ins.imm32)) < new_targets.len) {
                 new_targets[@intCast(ins.imm32)] = true;
             }
-        } else if (op_e == .guard_fn_id or op_e == .guard_shape or op_e == .macro_branch_loop) {
+        } else if ((op_e == .guard_fn_id and !isSyntheticGuardFnId(ins.op, ins.b, ins.dst, ins.imm32)) or
+            op_e == .guard_shape or op_e == .macro_branch_loop)
+        {
             if (ins.dst < new_targets.len) {
                 new_targets[ins.dst] = true;
             }
@@ -5365,251 +5497,443 @@ fn flattenEligibleCalleesAndCse(functions: []bc.VerifiedFunction) bc.VerifyError
 
         const orig_ops = caller.unfused_ops;
         const max_ops_cap: usize = @min(@as(usize, 256), @max(@as(usize, 96), orig_ops.len * 3));
+        const skip_call = alloc.alloc(bool, orig_ops.len) catch return error.OutOfMemory;
+        defer alloc.free(skip_call);
+        @memset(skip_call, false);
 
-        var flat: FlatMetaLists = .{};
-        defer flat.deinit(alloc);
-        var caller_orig_to_flat = alloc.alloc(u32, orig_ops.len + 1) catch return error.OutOfMemory;
-        defer alloc.free(caller_orig_to_flat);
-        const TargetFixup = struct { flat_pc: usize, orig_tgt: u32, is_dst: bool };
-        var caller_fixups: std.ArrayListUnmanaged(TargetFixup) = .empty;
-        defer caller_fixups.deinit(alloc);
+        caller_retry: while (true) {
+            var flat: FlatMetaLists = .{};
+            defer flat.deinit(alloc);
+            const caller_orig_to_flat = alloc.alloc(u32, orig_ops.len + 1) catch return error.OutOfMemory;
+            defer alloc.free(caller_orig_to_flat);
+            const TargetFixup = struct { flat_pc: usize, orig_tgt: u32, is_dst: bool };
+            var caller_fixups: std.ArrayListUnmanaged(TargetFixup) = .empty;
+            defer caller_fixups.deinit(alloc);
+            var span_end_flat_pcs: std.ArrayListUnmanaged(u32) = .empty;
+            defer span_end_flat_pcs.deinit(alloc);
+            var span_call_pcs: std.ArrayListUnmanaged(u32) = .empty;
+            defer span_call_pcs.deinit(alloc);
 
-        var extra_ref_mask = RefBitSet.empty;
-        var extra_cr_mask = RefBitSet.empty;
-        var next_reg: u16 = caller.reg_count;
-        var flat_calls: u16 = 0;
+            var extra_ref_mask = RefBitSet.empty;
+            var extra_cr_mask = RefBitSet.empty;
+            var next_reg: u16 = caller.reg_count;
+            var flat_calls: u16 = 0;
 
-        for (orig_ops, 0..) |ins, pc| {
-            caller_orig_to_flat[pc] = @intCast(flat.ops.items.len);
-            const op_e: bc.Op = @enumFromInt(ins.op);
-            var did_inline = false;
-            if (op_e == .call_direct or op_e == .call_method or op_e == .call_hot) {
-                if (ins.imm32 >= 0 and @as(usize, @intCast(ins.imm32)) < functions.len) {
-                    const callee_idx: usize = @intCast(ins.imm32);
-                    const callee = &functions[callee_idx];
-                    if (callee_idx != caller_idx and
-                        elig[callee_idx] != .ineligible and
-                        !(caller.predecoded.is_pure_scalar_frame and !callee.predecoded.is_pure_scalar_frame) and
-                        !(op_e == .call_direct and callee.predecoded.is_pure_scalar_frame) and
-                        ins.b == callee.param_count and
-                        @as(u32, ins.a) + @as(u32, ins.b) <= caller.reg_count and
-                        (ins.dst == 0xFFFF or ins.dst < caller.reg_count) and
-                        @as(u32, next_reg) + @as(u32, callee.reg_count) <= 224 and
-                        flat.ops.items.len + callee.unfused_ops.len + @as(usize, callee.param_count) + 4 + (orig_ops.len - pc) <= max_ops_cap)
-                    {
-                        did_inline = true;
-                        flat_calls += 1;
-                        const reg_base = next_reg;
-                        next_reg += callee.reg_count;
+            for (orig_ops, 0..) |ins, pc| {
+                caller_orig_to_flat[pc] = @intCast(flat.ops.items.len);
+                const op_e: bc.Op = @enumFromInt(ins.op);
+                var did_inline = false;
+                if (!skip_call[pc] and (op_e == .call_direct or op_e == .call_method or op_e == .call_hot)) {
+                    if (ins.imm32 >= 0 and @as(usize, @intCast(ins.imm32)) < functions.len) {
+                        const callee_idx: usize = @intCast(ins.imm32);
+                        const callee = &functions[callee_idx];
+                        if (callee_idx != caller_idx and
+                            elig[callee_idx] != .ineligible and
+                            !(caller.predecoded.is_pure_scalar_frame and !callee.predecoded.is_pure_scalar_frame) and
+                            !(op_e == .call_direct and callee.predecoded.is_pure_scalar_frame) and
+                            ins.b == callee.param_count and
+                            @as(u32, ins.a) + @as(u32, ins.b) <= caller.reg_count and
+                            (ins.dst == 0xFFFF or ins.dst < caller.reg_count) and
+                            @as(u32, next_reg) + @as(u32, callee.reg_count) <= 224 and
+                            flat.ops.items.len + callee.unfused_ops.len + @as(usize, callee.param_count) + 4 + (orig_ops.len - pc) <= max_ops_cap)
+                        {
+                            did_inline = true;
+                            flat_calls += 1;
+                            const span_id: u16 = flat_calls;
+                            span_call_pcs.append(alloc, @intCast(pc)) catch return error.OutOfMemory;
+                            const reg_base = next_reg;
+                            next_reg += callee.reg_count;
 
-                        // Propagate callee's expanded ref masks into caller's mask bitsets.
-                        for (0..callee.reg_count) |r| {
-                            if (orig_ref_masks[callee_idx].isSet(r) and @as(usize, reg_base) + r < bc.MAX_REGS) {
-                                extra_ref_mask.set(@as(usize, reg_base) + r);
+                            // Propagate callee's expanded ref masks into caller's mask bitsets.
+                            for (0..callee.reg_count) |r| {
+                                if (orig_ref_masks[callee_idx].isSet(r) and @as(usize, reg_base) + r < bc.MAX_REGS) {
+                                    extra_ref_mask.set(@as(usize, reg_base) + r);
+                                }
+                                if (orig_cr_masks[callee_idx].isSet(r) and @as(usize, reg_base) + r < bc.MAX_REGS) {
+                                    extra_cr_mask.set(@as(usize, reg_base) + r);
+                                }
                             }
-                            if (orig_cr_masks[callee_idx].isSet(r) and @as(usize, reg_base) + r < bc.MAX_REGS) {
-                                extra_cr_mask.set(@as(usize, reg_base) + r);
+
+                            const c_ops = callee.unfused_ops;
+                            const void_last_ret = (ins.dst == 0xFFFF and c_ops[c_ops.len - 1].a == 0xFFFF);
+                            const call_phys_extra: u8 = if (void_last_ret) 2 else 1;
+                            const has_fuel1 = (c_ops[0].op == @intFromEnum(bc.Op.fuel) and c_ops[0].a == 1);
+                            const base_cflags: u8 = if (has_fuel1) CALLEE_FLAG_HAS_FUEL1 else 0;
+
+                            // 1. Leading hot-patch guard: `dst = 0xFFFF` avoids fake branch targets;
+                            //    `phys_cost = 0` avoids double-charging on guard miss (cost attaches to callee entry).
+                            try flat.appendMeta(
+                                alloc,
+                                .{
+                                    .op = @intFromEnum(bc.Op.guard_fn_id),
+                                    .dst = 0xFFFF,
+                                    .a = 0,
+                                    .b = @intFromEnum(bc.GuardFnMode.direct_fn_unpatched),
+                                    .imm32 = @intCast(callee_idx),
+                                },
+                                0,
+                                @intCast(caller_idx),
+                                @intCast(pc),
+                                @intCast(pc),
+                                @intCast(pc),
+                                span_id,
+                                base_cflags | CALLEE_FLAG_IS_GUARD,
+                            );
+
+                            // 2. Copy call arguments into fresh non-overlapping callee parameter slots (`cost = 0`).
+                            for (0..callee.param_count) |p| {
+                                try flat.appendMeta(
+                                    alloc,
+                                    .{
+                                        .op = @intFromEnum(bc.Op.mov),
+                                        .dst = reg_base + @as(u16, @intCast(p)),
+                                        .a = ins.a + @as(u16, @intCast(p)),
+                                    },
+                                    0,
+                                    @intCast(caller_idx),
+                                    @intCast(pc),
+                                    @intCast(pc),
+                                    0xFFFF_FFFF,
+                                    span_id,
+                                    base_cflags,
+                                );
                             }
-                        }
 
-                        // 1. Leading hot-patch guard: misses deopt straight to untouched `caller.unfused_ops[pc]`.
-                        const void_last_ret = (ins.dst == 0xFFFF and callee.unfused_ops[callee.unfused_ops.len - 1].a == 0xFFFF);
-                        flat.ops.append(alloc, .{
-                            .op = @intFromEnum(bc.Op.guard_fn_id),
-                            .dst = @intCast(pc),
-                            .a = 0,
-                            .b = @intFromEnum(bc.GuardFnMode.direct_fn_unpatched),
-                            .imm32 = @intCast(callee_idx),
-                        }) catch return error.OutOfMemory;
-                        // Charge replaced `call` (`1`) plus elided trailing void `ret` (`1`) when applicable.
-                        flat.phys_cost.append(alloc, if (void_last_ret) 2 else 1) catch return error.OutOfMemory;
-                        flat.src_fn.append(alloc, @intCast(caller_idx)) catch return error.OutOfMemory;
-                        flat.src_pc.append(alloc, @intCast(pc)) catch return error.OutOfMemory;
-                        flat.caller_orig_pc.append(alloc, @intCast(pc)) catch return error.OutOfMemory;
-                        flat.guard_call_pc.append(alloc, @intCast(pc)) catch return error.OutOfMemory;
+                            // 3. Emit remapped callee body, shifting replaced `call` (+ elided void `ret`) cost onto `c_ops[0]`.
+                            const c_base_flat: u32 = @intCast(flat.ops.items.len);
+                            var c_pc_map: [20]u32 = undefined;
+                            var ret_br_fixups: [18]usize = undefined;
+                            var ret_br_cnt: usize = 0;
 
-                        // 2. Copy call arguments into fresh non-overlapping callee parameter slots (`cost = 0`).
-                        for (0..callee.param_count) |p| {
-                            flat.ops.append(alloc, .{
-                                .op = @intFromEnum(bc.Op.mov),
-                                .dst = reg_base + @as(u16, @intCast(p)),
-                                .a = ins.a + @as(u16, @intCast(p)),
-                            }) catch return error.OutOfMemory;
-                            flat.phys_cost.append(alloc, 0) catch return error.OutOfMemory;
-                            flat.src_fn.append(alloc, @intCast(caller_idx)) catch return error.OutOfMemory;
-                            flat.src_pc.append(alloc, @intCast(pc)) catch return error.OutOfMemory;
-                            flat.caller_orig_pc.append(alloc, @intCast(pc)) catch return error.OutOfMemory;
-                            flat.guard_call_pc.append(alloc, 0xFFFF_FFFF) catch return error.OutOfMemory;
-                        }
-
-                        // 3. Emit remapped callee body keeping entry `fuel(1)` (`cost = 1`).
-                        const c_ops = callee.unfused_ops;
-                        const c_base_flat: u32 = @intCast(flat.ops.items.len);
-                        var c_pc_map: [20]u32 = undefined;
-                        var ret_br_fixups: [18]usize = undefined;
-                        var ret_br_cnt: usize = 0;
-
-                        for (c_ops, 0..) |cins, cpc| {
-                            c_pc_map[cpc] = @intCast(flat.ops.items.len);
-                            const cop_e: bc.Op = @enumFromInt(cins.op);
-                            if (cop_e == .ret) {
-                                const is_last = (cpc + 1 == c_ops.len);
-                                if (ins.dst != 0xFFFF) {
-                                    if (cins.a != 0xFFFF) {
-                                        flat.ops.append(alloc, .{
-                                            .op = @intFromEnum(bc.Op.mov),
-                                            .dst = ins.dst,
-                                            .a = reg_base + cins.a,
-                                        }) catch return error.OutOfMemory;
-                                    } else {
-                                        flat.ops.append(alloc, .{
-                                            .op = @intFromEnum(bc.Op.const_undef),
-                                            .dst = ins.dst,
-                                        }) catch return error.OutOfMemory;
+                            for (c_ops, 0..) |cins, cpc| {
+                                c_pc_map[cpc] = @intCast(flat.ops.items.len);
+                                const cop_e: bc.Op = @enumFromInt(cins.op);
+                                const entry_extra: u8 = if (cpc == 0) call_phys_extra else 0;
+                                const entry_fuel_flag: u8 = if (cpc == 0 and has_fuel1) CALLEE_FLAG_IS_ENTRY_FUEL else 0;
+                                if (cop_e == .ret) {
+                                    const is_last = (cpc + 1 == c_ops.len);
+                                    if (ins.dst != 0xFFFF) {
+                                        const ret_op: bc.DecodedOp = if (cins.a != 0xFFFF)
+                                            .{ .op = @intFromEnum(bc.Op.mov), .dst = ins.dst, .a = reg_base + cins.a }
+                                        else
+                                            .{ .op = @intFromEnum(bc.Op.const_undef), .dst = ins.dst };
+                                        try flat.appendMeta(alloc, ret_op, 1 + entry_extra, @intCast(callee_idx), @intCast(cpc), @intCast(pc), 0xFFFF_FFFF, span_id, base_cflags | entry_fuel_flag);
+                                    } else if (!is_last or !void_last_ret) {
+                                        try flat.appendMeta(alloc, .{ .op = @intFromEnum(bc.Op.nop) }, 1 + entry_extra, @intCast(callee_idx), @intCast(cpc), @intCast(pc), 0xFFFF_FFFF, span_id, base_cflags | entry_fuel_flag);
                                     }
-                                    flat.phys_cost.append(alloc, 1) catch return error.OutOfMemory;
-                                    flat.src_fn.append(alloc, @intCast(callee_idx)) catch return error.OutOfMemory;
-                                    flat.src_pc.append(alloc, @intCast(cpc)) catch return error.OutOfMemory;
-                                    flat.caller_orig_pc.append(alloc, @intCast(pc)) catch return error.OutOfMemory;
-                                    flat.guard_call_pc.append(alloc, 0xFFFF_FFFF) catch return error.OutOfMemory;
-                                } else if (!is_last or !void_last_ret) {
-                                    flat.ops.append(alloc, .{ .op = @intFromEnum(bc.Op.nop) }) catch return error.OutOfMemory;
-                                    flat.phys_cost.append(alloc, 1) catch return error.OutOfMemory;
-                                    flat.src_fn.append(alloc, @intCast(callee_idx)) catch return error.OutOfMemory;
-                                    flat.src_pc.append(alloc, @intCast(cpc)) catch return error.OutOfMemory;
-                                    flat.caller_orig_pc.append(alloc, @intCast(pc)) catch return error.OutOfMemory;
-                                    flat.guard_call_pc.append(alloc, 0xFFFF_FFFF) catch return error.OutOfMemory;
+                                    if (!is_last) {
+                                        ret_br_fixups[ret_br_cnt] = flat.ops.items.len;
+                                        ret_br_cnt += 1;
+                                        try flat.appendMeta(alloc, .{ .op = @intFromEnum(bc.Op.br), .imm32 = 0 }, 0, @intCast(callee_idx), @intCast(cpc), @intCast(pc), 0xFFFF_FFFF, span_id, base_cflags);
+                                    }
+                                } else {
+                                    var remapped = cins;
+                                    remapDecodedOpRegs(&remapped, reg_base);
+                                    if (cop_e == .br or cop_e == .cond_br) {
+                                        // Encode callee-relative placeholder in high bit until `c_pc_map` completes.
+                                        remapped.imm32 = @bitCast(@as(u32, 0x4000_0000) | @as(u32, @intCast(cins.imm32)));
+                                    }
+                                    try flat.appendMeta(alloc, remapped, 1 + entry_extra, @intCast(callee_idx), @intCast(cpc), @intCast(pc), 0xFFFF_FFFF, span_id, base_cflags | entry_fuel_flag);
                                 }
-                                if (!is_last) {
-                                    ret_br_fixups[ret_br_cnt] = flat.ops.items.len;
-                                    ret_br_cnt += 1;
-                                    flat.ops.append(alloc, .{ .op = @intFromEnum(bc.Op.br), .imm32 = 0 }) catch return error.OutOfMemory;
-                                    flat.phys_cost.append(alloc, 0) catch return error.OutOfMemory;
-                                    flat.src_fn.append(alloc, @intCast(callee_idx)) catch return error.OutOfMemory;
-                                    flat.src_pc.append(alloc, @intCast(cpc)) catch return error.OutOfMemory;
-                                    flat.caller_orig_pc.append(alloc, @intCast(pc)) catch return error.OutOfMemory;
-                                    flat.guard_call_pc.append(alloc, 0xFFFF_FFFF) catch return error.OutOfMemory;
+                            }
+                            const c_end_flat: u32 = @intCast(flat.ops.items.len);
+                            span_end_flat_pcs.append(alloc, c_end_flat) catch return error.OutOfMemory;
+                            for (c_base_flat..c_end_flat) |k| {
+                                const fop = flat.ops.items[k].op;
+                                if (fop == @intFromEnum(bc.Op.br) or fop == @intFromEnum(bc.Op.cond_br)) {
+                                    const raw: u32 = @bitCast(flat.ops.items[k].imm32);
+                                    if ((raw & 0x4000_0000) != 0) {
+                                        flat.ops.items[k].imm32 = @intCast(c_pc_map[raw & 0x3FFF_FFFF]);
+                                    }
                                 }
+                            }
+                            for (ret_br_fixups[0..ret_br_cnt]) |fix_pc| {
+                                flat.ops.items[fix_pc].imm32 = @intCast(c_end_flat);
+                            }
+                        }
+                    }
+                }
+                if (!did_inline) {
+                    const kept_flat_pc = flat.ops.items.len;
+                    var guard_orig_fb: u32 = 0xFFFF_FFFF;
+                    if (op_e == .br or op_e == .cond_br) {
+                        if (ins.imm32 >= 0 and @as(usize, @intCast(ins.imm32)) <= orig_ops.len) {
+                            caller_fixups.append(alloc, .{ .flat_pc = kept_flat_pc, .orig_tgt = @intCast(ins.imm32), .is_dst = false }) catch return error.OutOfMemory;
+                        }
+                    } else if (op_e == .macro_branch_loop or
+                        (op_e == .guard_fn_id and !isSyntheticGuardFnId(ins.op, ins.b, ins.dst, ins.imm32)) or
+                        op_e == .guard_shape)
+                    {
+                        if (ins.dst <= orig_ops.len) {
+                            caller_fixups.append(alloc, .{ .flat_pc = kept_flat_pc, .orig_tgt = ins.dst, .is_dst = true }) catch return error.OutOfMemory;
+                        }
+                        if (op_e == .guard_fn_id or op_e == .guard_shape) guard_orig_fb = ins.dst;
+                    }
+                    try flat.appendMeta(alloc, ins, 1, @intCast(caller_idx), @intCast(pc), @intCast(pc), guard_orig_fb, 0, 0);
+                }
+            }
+            if (flat_calls == 0) break;
+            caller_orig_to_flat[orig_ops.len] = @intCast(flat.ops.items.len);
+
+            // Remap caller branch targets (`br`/`cond_br` in `imm32`, `macro_branch_loop`/`guard_*` in `dst`).
+            for (caller_fixups.items) |fx| {
+                const nt = caller_orig_to_flat[fx.orig_tgt];
+                if (fx.is_dst) {
+                    flat.ops.items[fx.flat_pc].dst = @intCast(nt);
+                } else {
+                    flat.ops.items[fx.flat_pc].imm32 = @intCast(nt);
+                }
+            }
+
+            const is_target_pre = alloc.alloc(bool, flat.ops.items.len) catch return error.OutOfMemory;
+            defer alloc.free(is_target_pre);
+            @memset(is_target_pre, false);
+            if (is_target_pre.len > 0) is_target_pre[0] = true;
+            for (span_end_flat_pcs.items) |end_pc| {
+                if (end_pc < is_target_pre.len) is_target_pre[end_pc] = true;
+            }
+            for (flat.ops.items) |fins| {
+                const fop_e: bc.Op = @enumFromInt(fins.op);
+                if (fop_e == .br or fop_e == .cond_br) {
+                    if (fins.imm32 >= 0 and @as(usize, @intCast(fins.imm32)) < is_target_pre.len) {
+                        is_target_pre[@intCast(fins.imm32)] = true;
+                    }
+                } else if (fop_e == .macro_branch_loop or
+                    (fop_e == .guard_fn_id and !isSyntheticGuardFnId(fins.op, fins.b, fins.dst, fins.imm32)) or
+                    fop_e == .guard_shape)
+                {
+                    if (fins.dst < is_target_pre.len) {
+                        is_target_pre[fins.dst] = true;
+                    }
+                }
+            }
+
+            // Run safe straight-line same-object `field_get` CSE (folds `Permute#swap` -> `OP_ARRAY_SWAP_I32_IC`).
+            var cse_res = try cseRedundantFieldGets(alloc, &flat, is_target_pre);
+            defer cse_res.lists.deinit(alloc);
+            defer alloc.free(cse_res.is_target);
+
+            const fl_ops = cse_res.lists.ops.items;
+            const fl_targets = cse_res.is_target;
+            const fl_costs = cse_res.lists.phys_cost.items;
+            const fl_src_fn = cse_res.lists.src_fn.items;
+            const fl_src_pc = cse_res.lists.src_pc.items;
+            const fl_caller_orig = cse_res.lists.caller_orig_pc.items;
+            const fl_guard_call = cse_res.lists.guard_call_pc.items;
+            const fl_span_id = cse_res.lists.callee_span_id.items;
+            const fl_cflags = cse_res.lists.callee_flags.items;
+
+            // Rebuild caller's fused stream, ref masks, static regtypes, block metadata & Inst8 stream.
+            const fused_res = try super_mod.fuseFunctionStream(f_alloc, fl_ops, &.{}, fl_targets);
+            const cur_fused_stream = fused_res.fused_stream;
+            const cur_fused_handlers = fused_res.fused_handlers;
+            const cur_fused_meta = fused_res.fused_meta;
+            const cur_has_sentinel = fused_res.has_sentinel;
+            errdefer {
+                if (cur_fused_stream.len > 0) {
+                    if (cur_has_sentinel) f_alloc.free(cur_fused_stream.ptr[0 .. cur_fused_stream.len + 1]) else f_alloc.free(cur_fused_stream);
+                }
+                if (cur_fused_handlers.len > 0) f_alloc.free(cur_fused_handlers);
+                if (cur_fused_meta.len > 0) f_alloc.free(cur_fused_meta);
+            }
+
+            // Recompute exact `phys_cost` from per-op synthetic costs before building `fused_blocks`.
+            for (cur_fused_stream, 0..) |*s16, fi| {
+                const m = cur_fused_meta[fi];
+                const st: usize = m.orig_pc;
+                const en: usize = @min(st + m.sub_op_count, fl_costs.len);
+                var sum: u32 = 0;
+                for (st..en) |k| sum += fl_costs[k];
+                s16.phys_cost = @intCast(@min(sum, 255));
+            }
+
+            // Validate post-fusion callee spans for side-effect-before-deopt safety and compute
+            // exact `(META_INLINE_FUEL_REFUND | prefix_phys)` rollback metadata in `ColdInstMeta.reserved`.
+            var rejected_any = false;
+            {
+                const fn_len = cur_fused_stream.len;
+                const min_cost = alloc.alloc(u32, fn_len) catch return error.OutOfMemory;
+                defer alloc.free(min_cost);
+                const max_cost = alloc.alloc(u32, fn_len) catch return error.OutOfMemory;
+                defer alloc.free(max_cost);
+                const saw_side_in = alloc.alloc(bool, fn_len) catch return error.OutOfMemory;
+                defer alloc.free(saw_side_in);
+                const saw_fuel_in = alloc.alloc(bool, fn_len) catch return error.OutOfMemory;
+                defer alloc.free(saw_fuel_in);
+                const reached = alloc.alloc(bool, fn_len) catch return error.OutOfMemory;
+                defer alloc.free(reached);
+                @memset(reached, false);
+                @memset(saw_side_in, false);
+                @memset(saw_fuel_in, false);
+
+                var fi_scan: usize = 0;
+                while (fi_scan < fn_len) {
+                    const m0 = cur_fused_meta[fi_scan];
+                    const st0: usize = m0.orig_pc;
+                    const sid = if (st0 < fl_span_id.len) fl_span_id[st0] else 0;
+                    if (sid == 0) {
+                        fi_scan += 1;
+                        continue;
+                    }
+                    const sp_start = fi_scan;
+                    var sp_end = fi_scan;
+                    var bad_span = false;
+                    while (sp_end < fn_len) : (sp_end += 1) {
+                        const ms = cur_fused_meta[sp_end];
+                        const st: usize = ms.orig_pc;
+                        const en: usize = @min(st + ms.sub_op_count, fl_span_id.len);
+                        if (st >= fl_span_id.len or fl_span_id[st] != sid) break;
+                        for (st..en) |k| {
+                            if (fl_span_id[k] != sid) bad_span = true;
+                        }
+                    }
+                    fi_scan = sp_end;
+                    if (bad_span) {
+                        skip_call[span_call_pcs.items[sid - 1]] = true;
+                        rejected_any = true;
+                        continue;
+                    }
+
+                    // Acyclic forward DP over `[sp_start .. sp_end)`.
+                    reached[sp_start] = true;
+                    min_cost[sp_start] = 0;
+                    max_cost[sp_start] = 0;
+                    saw_side_in[sp_start] = false;
+                    saw_fuel_in[sp_start] = false;
+
+                    for (sp_start..sp_end) |fi| {
+                        if (!reached[fi]) continue;
+                        const s16 = cur_fused_stream[fi];
+                        const ms = cur_fused_meta[fi];
+                        const st: usize = ms.orig_pc;
+                        const en: usize = @min(st + ms.sub_op_count, fl_ops.len);
+
+                        var op_is_guard = false;
+                        var op_has_entry_fuel = false;
+                        var op_has_side_effect = false;
+                        for (st..en) |k| {
+                            if ((fl_cflags[k] & CALLEE_FLAG_IS_GUARD) != 0) op_is_guard = true;
+                            if ((fl_cflags[k] & CALLEE_FLAG_IS_ENTRY_FUEL) != 0) op_has_entry_fuel = true;
+                            if (!isPureNoSideEffectOp(@enumFromInt(fl_ops[k].op))) op_has_side_effect = true;
+                        }
+
+                        if (!op_is_guard) {
+                            const can_mid = fusedOpCanMidDeopt(s16);
+                            if (can_mid) {
+                                if (saw_side_in[fi] or min_cost[fi] != max_cost[fi] or min_cost[fi] > META_INLINE_PHYS_MASK) {
+                                    bad_span = true;
+                                    break;
+                                }
+                                @constCast(cur_fused_meta)[fi].reserved =
+                                    (if (saw_fuel_in[fi]) META_INLINE_FUEL_REFUND else 0) |
+                                    @as(u16, @intCast(min_cost[fi]));
+                            }
+                            if (isCondOrUncondBranchOp(s16.op)) {
+                                // Branch target deopt (`execStateDeoptTgt`) inspects `fused_meta[tgt].reserved`.
+                                const br_tgt_ok = (s16.imm32 >= 0 and @as(usize, @intCast(s16.imm32)) >= sp_start and @as(usize, @intCast(s16.imm32)) < sp_end);
+                                if (br_tgt_ok) {
+                                    const bt: usize = @intCast(s16.imm32);
+                                    if (saw_side_in[fi] or op_has_side_effect) {
+                                        bad_span = true;
+                                        break;
+                                    }
+                                    // Mark target checked (populated after DP completes below).
+                                    _ = bt;
+                                }
+                                if (s16.op != @intFromEnum(bc.Op.br) and fi + 1 < sp_end) {
+                                    if (saw_side_in[fi] or op_has_side_effect) {
+                                        bad_span = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        const out_min = min_cost[fi] + s16.phys_cost;
+                        const out_max = max_cost[fi] + s16.phys_cost;
+                        const out_side = saw_side_in[fi] or (!op_is_guard and op_has_side_effect);
+                        const out_fuel = saw_fuel_in[fi] or op_has_entry_fuel;
+
+                        const is_uncond_br = (s16.op == @intFromEnum(bc.Op.br));
+                        if (!is_uncond_br and fi + 1 < sp_end) {
+                            const nf = fi + 1;
+                            if (!reached[nf]) {
+                                reached[nf] = true;
+                                min_cost[nf] = out_min;
+                                max_cost[nf] = out_max;
+                                saw_side_in[nf] = out_side;
+                                saw_fuel_in[nf] = out_fuel;
                             } else {
-                                var remapped = cins;
-                                remapDecodedOpRegs(&remapped, reg_base);
-                                if (cop_e == .br or cop_e == .cond_br) {
-                                    // Encode callee-relative placeholder in high bit until `c_pc_map` completes.
-                                    remapped.imm32 = @bitCast(@as(u32, 0x4000_0000) | @as(u32, @intCast(cins.imm32)));
-                                }
-                                flat.ops.append(alloc, remapped) catch return error.OutOfMemory;
-                                flat.phys_cost.append(alloc, 1) catch return error.OutOfMemory;
-                                flat.src_fn.append(alloc, @intCast(callee_idx)) catch return error.OutOfMemory;
-                                flat.src_pc.append(alloc, @intCast(cpc)) catch return error.OutOfMemory;
-                                flat.caller_orig_pc.append(alloc, @intCast(pc)) catch return error.OutOfMemory;
-                                flat.guard_call_pc.append(alloc, 0xFFFF_FFFF) catch return error.OutOfMemory;
+                                min_cost[nf] = @min(min_cost[nf], out_min);
+                                max_cost[nf] = @max(max_cost[nf], out_max);
+                                saw_side_in[nf] = saw_side_in[nf] or out_side;
+                                saw_fuel_in[nf] = saw_fuel_in[nf] or out_fuel;
                             }
                         }
-                        const c_end_flat: u32 = @intCast(flat.ops.items.len);
-                        for (c_base_flat..c_end_flat) |k| {
-                            const fop = flat.ops.items[k].op;
-                            if (fop == @intFromEnum(bc.Op.br) or fop == @intFromEnum(bc.Op.cond_br)) {
-                                const raw: u32 = @bitCast(flat.ops.items[k].imm32);
-                                if ((raw & 0x4000_0000) != 0) {
-                                    flat.ops.items[k].imm32 = @intCast(c_pc_map[raw & 0x3FFF_FFFF]);
+                        if (isCondOrUncondBranchOp(s16.op) and s16.imm32 >= 0) {
+                            const bt: usize = @intCast(s16.imm32);
+                            if (bt >= sp_start and bt < sp_end) {
+                                if (!reached[bt]) {
+                                    reached[bt] = true;
+                                    min_cost[bt] = out_min;
+                                    max_cost[bt] = out_max;
+                                    saw_side_in[bt] = out_side;
+                                    saw_fuel_in[bt] = out_fuel;
+                                } else {
+                                    min_cost[bt] = @min(min_cost[bt], out_min);
+                                    max_cost[bt] = @max(max_cost[bt], out_max);
+                                    saw_side_in[bt] = saw_side_in[bt] or out_side;
+                                    saw_fuel_in[bt] = saw_fuel_in[bt] or out_fuel;
                                 }
                             }
                         }
-                        for (ret_br_fixups[0..ret_br_cnt]) |fix_pc| {
-                            flat.ops.items[fix_pc].imm32 = @intCast(c_end_flat);
+                    }
+
+                    if (!bad_span) {
+                        // Store exact rollback on each in-span branch site `fi` (for `execStateDeoptTgt`
+                        // when target stays inside the same callee): handles short-circuit `&&`/`||` merges.
+                        for (sp_start..sp_end) |fi| {
+                            if (!reached[fi]) continue;
+                            const s16 = cur_fused_stream[fi];
+                            if (!isCondOrUncondBranchOp(s16.op)) continue;
+                            const bt_in_span = (s16.imm32 >= 0 and @as(usize, @intCast(s16.imm32)) >= sp_start and @as(usize, @intCast(s16.imm32)) < sp_end);
+                            const fall_in_span = (s16.op != @intFromEnum(bc.Op.br) and fi + 1 < sp_end);
+                            if (!bt_in_span and !fall_in_span) continue;
+                            const out_min_br = min_cost[fi] + s16.phys_cost;
+                            const out_max_br = max_cost[fi] + s16.phys_cost;
+                            if (out_min_br != out_max_br or out_min_br > META_INLINE_PHYS_MASK) {
+                                bad_span = true;
+                                break;
+                            }
+                            var br_has_fuel = saw_fuel_in[fi];
+                            const ms_br = cur_fused_meta[fi];
+                            const st_br: usize = ms_br.orig_pc;
+                            const en_br: usize = @min(st_br + ms_br.sub_op_count, fl_cflags.len);
+                            for (st_br..en_br) |k| {
+                                if ((fl_cflags[k] & CALLEE_FLAG_IS_ENTRY_FUEL) != 0) br_has_fuel = true;
+                            }
+                            @constCast(cur_fused_meta)[fi].reserved =
+                                (if (br_has_fuel) META_INLINE_FUEL_REFUND else 0) |
+                                @as(u16, @intCast(out_min_br));
                         }
                     }
-                }
-            }
-            if (!did_inline) {
-                const kept_flat_pc = flat.ops.items.len;
-                var guard_orig_fb: u32 = 0xFFFF_FFFF;
-                if (op_e == .br or op_e == .cond_br) {
-                    if (ins.imm32 >= 0 and @as(usize, @intCast(ins.imm32)) <= orig_ops.len) {
-                        caller_fixups.append(alloc, .{ .flat_pc = kept_flat_pc, .orig_tgt = @intCast(ins.imm32), .is_dst = false }) catch return error.OutOfMemory;
+
+                    if (bad_span) {
+                        skip_call[span_call_pcs.items[sid - 1]] = true;
+                        rejected_any = true;
                     }
-                } else if (op_e == .macro_branch_loop or op_e == .guard_fn_id or op_e == .guard_shape) {
-                    if (ins.dst <= orig_ops.len) {
-                        caller_fixups.append(alloc, .{ .flat_pc = kept_flat_pc, .orig_tgt = ins.dst, .is_dst = true }) catch return error.OutOfMemory;
-                    }
-                    if (op_e == .guard_fn_id or op_e == .guard_shape) guard_orig_fb = ins.dst;
-                }
-                flat.ops.append(alloc, ins) catch return error.OutOfMemory;
-                flat.phys_cost.append(alloc, 1) catch return error.OutOfMemory;
-                flat.src_fn.append(alloc, @intCast(caller_idx)) catch return error.OutOfMemory;
-                flat.src_pc.append(alloc, @intCast(pc)) catch return error.OutOfMemory;
-                flat.caller_orig_pc.append(alloc, @intCast(pc)) catch return error.OutOfMemory;
-                flat.guard_call_pc.append(alloc, guard_orig_fb) catch return error.OutOfMemory;
-            }
-        }
-        if (flat_calls == 0) continue;
-        caller_orig_to_flat[orig_ops.len] = @intCast(flat.ops.items.len);
-
-        // Remap caller branch targets (`br`/`cond_br` in `imm32`, `macro_branch_loop`/`guard_*` in `dst`).
-        for (caller_fixups.items) |fx| {
-            const nt = caller_orig_to_flat[fx.orig_tgt];
-            if (fx.is_dst) {
-                flat.ops.items[fx.flat_pc].dst = @intCast(nt);
-            } else {
-                flat.ops.items[fx.flat_pc].imm32 = @intCast(nt);
-            }
-        }
-
-        const is_target_pre = alloc.alloc(bool, flat.ops.items.len) catch return error.OutOfMemory;
-        defer alloc.free(is_target_pre);
-        @memset(is_target_pre, false);
-        if (is_target_pre.len > 0) is_target_pre[0] = true;
-        for (flat.ops.items) |fins| {
-            const fop_e: bc.Op = @enumFromInt(fins.op);
-            if (fop_e == .br or fop_e == .cond_br) {
-                if (fins.imm32 >= 0 and @as(usize, @intCast(fins.imm32)) < is_target_pre.len) {
-                    is_target_pre[@intCast(fins.imm32)] = true;
-                }
-            } else if (fop_e == .macro_branch_loop or fop_e == .guard_fn_id or fop_e == .guard_shape) {
-                if (fins.dst < is_target_pre.len) {
-                    is_target_pre[fins.dst] = true;
                 }
             }
-        }
-
-        // Run safe straight-line same-object `field_get` CSE (folds `Permute#swap` -> `OP_ARRAY_SWAP_I32_IC`).
-        var cse_res = try cseRedundantFieldGets(alloc, &flat, is_target_pre);
-        defer cse_res.lists.deinit(alloc);
-        defer alloc.free(cse_res.is_target);
-
-        const fl_ops = cse_res.lists.ops.items;
-        const fl_targets = cse_res.is_target;
-        const fl_costs = cse_res.lists.phys_cost.items;
-        const fl_src_fn = cse_res.lists.src_fn.items;
-        const fl_src_pc = cse_res.lists.src_pc.items;
-        const fl_caller_orig = cse_res.lists.caller_orig_pc.items;
-        const fl_guard_call = cse_res.lists.guard_call_pc.items;
-
-        // Rebuild caller's fused stream, ref masks, static regtypes, block metadata & Inst8 stream.
-        const fused_res = try super_mod.fuseFunctionStream(f_alloc, fl_ops, &.{}, fl_targets);
-        const cur_fused_stream = fused_res.fused_stream;
-        const cur_fused_handlers = fused_res.fused_handlers;
-        const cur_fused_meta = fused_res.fused_meta;
-        const cur_has_sentinel = fused_res.has_sentinel;
-        errdefer {
-            if (cur_fused_stream.len > 0) {
-                if (cur_has_sentinel) f_alloc.free(cur_fused_stream.ptr[0 .. cur_fused_stream.len + 1]) else f_alloc.free(cur_fused_stream);
+            if (rejected_any) {
+                if (cur_fused_stream.len > 0) {
+                    if (cur_has_sentinel) f_alloc.free(cur_fused_stream.ptr[0 .. cur_fused_stream.len + 1]) else f_alloc.free(cur_fused_stream);
+                }
+                if (cur_fused_handlers.len > 0) f_alloc.free(cur_fused_handlers);
+                if (cur_fused_meta.len > 0) f_alloc.free(cur_fused_meta);
+                continue :caller_retry;
             }
-            if (cur_fused_handlers.len > 0) f_alloc.free(cur_fused_handlers);
-            if (cur_fused_meta.len > 0) f_alloc.free(cur_fused_meta);
-        }
 
-        // Recompute exact `phys_cost` from per-op synthetic costs before building `fused_blocks`.
-        for (cur_fused_stream, 0..) |*s16, fi| {
-            const m = cur_fused_meta[fi];
-            const st: usize = m.orig_pc;
-            const en: usize = @min(st + m.sub_op_count, fl_costs.len);
-            var sum: u32 = 0;
-            for (st..en) |k| sum += fl_costs[k];
-            s16.phys_cost = @intCast(@min(sum, 255));
-        }
-
-        const fused_blocks = try buildFusedBlocks(f_alloc, cur_fused_stream, cur_fused_handlers);
+            const fused_blocks = try buildFusedBlocks(f_alloc, cur_fused_stream, cur_fused_handlers);
         errdefer if (fused_blocks.len > 0) {
             if (cur_has_sentinel) f_alloc.free(fused_blocks.ptr[0 .. fused_blocks.len + 1]) else f_alloc.free(fused_blocks);
         };
@@ -5633,14 +5957,22 @@ fn flattenEligibleCalleesAndCse(functions: []bc.VerifiedFunction) bc.VerifyError
         ref_info.max_ref_reg = max_r;
         ref_info.is_pure_scalar_frame = (ref_count == 0);
 
-        var reg_types = try regtypes.analyzeStaticRegTypesWithParams(f_alloc, fl_ops, &.{}, &ref_info.mask, caller.param_count);
+        const reg_ops = alloc.dupe(bc.DecodedOp, fl_ops) catch return error.OutOfMemory;
+        defer alloc.free(reg_ops);
+        for (reg_ops) |*ro| {
+            if (isSyntheticGuardFnId(ro.op, ro.b, ro.dst, ro.imm32)) {
+                ro.* = .{ .op = @intFromEnum(bc.Op.nop) };
+            }
+        }
+
+        var reg_types = try regtypes.analyzeStaticRegTypesWithParams(f_alloc, reg_ops, &.{}, &ref_info.mask, caller.param_count);
         errdefer if (reg_types.entry_tags.len > 0) f_alloc.free(reg_types.entry_tags);
 
         try regtypes.specializeFusedStream(
             f_alloc,
             cur_fused_stream,
             cur_fused_meta,
-            fl_ops,
+            reg_ops,
             &.{},
             &ref_info.mask,
             &.{},
@@ -5690,7 +6022,7 @@ fn flattenEligibleCalleesAndCse(functions: []bc.VerifiedFunction) bc.VerifyError
             }
             if (cur_fused_handlers.len > 0) f_alloc.free(cur_fused_handlers);
             if (cur_fused_meta.len > 0) f_alloc.free(cur_fused_meta);
-            continue;
+            break :caller_retry;
         }
 
         const local_arr_kinds = inferLocalArrayKinds(fl_ops, caller.param_count);
@@ -5899,6 +6231,8 @@ fn flattenEligibleCalleesAndCse(functions: []bc.VerifiedFunction) bc.VerifyError
             },
         };
         caller.reg_count = next_reg;
+        break :caller_retry;
+        }
     }
 }
 
