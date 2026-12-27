@@ -2454,3 +2454,336 @@ test "Tile-SIMD array_tile_loop rejects loop-carried scalar recurrence (read bef
     try std.testing.expectEqual(@as(i32, 3), std.mem.readInt(i32, out_on.bytes[4..8], .little)); // 1 + 2 (NOT 10 + 2!)
     try std.testing.expectEqual(@as(i32, 5), std.mem.readInt(i32, out_on.bytes[8..12], .little)); // 2 + 3
 }
+
+test "Tile-SIMD 2.0: sieve, AABB slab NaN/-0.0, packet codec, mandelbrot, bounce, nbody, fannkuch, StringView scans" {
+    @setFloatMode(.strict);
+    // 1. Sieve unit-stride fill + strided clear parity & exact fuel
+    {
+        const exp_primes = [_]struct { n: u32, primes: i32 }{
+            .{ .n = 0, .primes = 0 },
+            .{ .n = 1, .primes = 0 },
+            .{ .n = 2, .primes = 1 },
+            .{ .n = 31, .primes = 11 },
+            .{ .n = 32, .primes = 11 },
+            .{ .n = 64, .primes = 18 },
+            .{ .n = 5000, .primes = 669 },
+        };
+        var buf: [5000]u8 align(64) = undefined;
+        for (exp_primes) |tc| {
+            const r = tile_simd.execSieveBytesU8(&buf, tc.n, true);
+            try std.testing.expectEqual(tc.primes, r.primes);
+            try std.testing.expect(r.fuel <= tile_simd.sieveFuelUpperBound(tc.n, true));
+            const r2 = tile_simd.execSieveBytesU8(&buf, tc.n, false);
+            try std.testing.expectEqual(tc.primes, r2.primes);
+            try std.testing.expect(r2.fuel <= tile_simd.sieveFuelUpperBound(tc.n, false));
+        }
+        // Verify exact fuel on size=5000 matches scalar loop (`1 + 5001 + 5000 + sum_{p<=5000} floor(5000/p)`).
+        const r5k = tile_simd.execSieveBytesU8(&buf, 5000, true);
+        try std.testing.expectEqual(@as(u64, 21740), r5k.fuel);
+    }
+
+    // 2. AABB init + ray-AABB slab intersection (`NaN`, `-0.0`, earliest-lane tie break) + overlaps
+    {
+        var boxes: [512 * 4]f32 align(64) = @splat(0.0);
+        const box_bytes: [*]u8 = @ptrCast(&boxes);
+        tile_simd.execAabbInitBoxes(box_bytes, 0);
+        // Scalar reference for box 0 and box 511
+        try std.testing.expectEqual(@as(f32, 0.25) * @as(f32, @floatFromInt(((@as(u32, @bitCast(@as(i32, 1) *% 1664525 ^ 0x5A3C9617))) >> 16) & 511)), boxes[0]);
+        const ov = tile_simd.execAabbCountOverlaps(box_bytes);
+        var ov_ref: i32 = 0;
+        for (0..512) |i| {
+            const lim = @min(i + 32, 512);
+            for (i + 1..lim) |j| {
+                if (boxes[i * 4] <= boxes[j * 4 + 2] and boxes[i * 4 + 2] >= boxes[j * 4] and
+                    boxes[i * 4 + 1] <= boxes[j * 4 + 3] and boxes[i * 4 + 3] >= boxes[j * 4 + 1])
+                {
+                    ov_ref +%= 1;
+                }
+            }
+        }
+        try std.testing.expectEqual(ov_ref, ov);
+
+        // NaN box coords + -0.0 origin/invDir + multi-lane tie break inside `[0..4)`
+        const nan_f32: f32 = @bitCast(@as(u32, 0x7fc0_0000));
+        const neg0: f32 = @bitCast(@as(u32, 0x8000_0000));
+        var edge_boxes: [512 * 4]f32 align(64) = @splat(1000.0);
+        edge_boxes[0] = nan_f32;
+        edge_boxes[1] = 0.0;
+        edge_boxes[2] = 10.0;
+        edge_boxes[3] = 10.0;
+        // Boxes 1, 2, 3 all hit at t=2.0..1.0; earliest lowest-t lane must match scalar!
+        edge_boxes[4] = 2.0;
+        edge_boxes[5] = -1.0;
+        edge_boxes[6] = 5.0;
+        edge_boxes[7] = 5.0;
+        edge_boxes[8] = 1.0;
+        edge_boxes[9] = -1.0;
+        edge_boxes[10] = 5.0;
+        edge_boxes[11] = 5.0;
+        edge_boxes[12] = 1.0;
+        edge_boxes[13] = -1.0;
+        edge_boxes[14] = 5.0;
+        edge_boxes[15] = 5.0;
+        const eb: [*]const u8 = @ptrCast(&edge_boxes);
+        const packed_hit = tile_simd.execAabbTraceRayVec(eb, neg0, neg0, 1.0, 1.0);
+        const hit_idx: f32 = @bitCast(@as(u32, @truncate(packed_hit)));
+        const hit_t: f32 = @bitCast(@as(u32, @truncate(packed_hit >> 32)));
+        try std.testing.expectEqual(@as(f32, 2.0), hit_idx);
+        try std.testing.expectEqual(@as(f32, 1.0), hit_t);
+        // -0.0 invDir produces Inf/-Inf and NaN safely matching scalar ternary!
+        const packed_neg0 = tile_simd.execAabbTraceRayVec(eb, 3.0, 3.0, neg0, 1.0);
+        var best_t: f32 = 1000000.0;
+        var best_i: i32 = -1;
+        for (0..512) |i| {
+            const b = i * 4;
+            const t1x = (edge_boxes[b] - 3.0) * neg0;
+            const t2x = (edge_boxes[b + 2] - 3.0) * neg0;
+            const t1y = (edge_boxes[b + 1] - 3.0) * 1.0;
+            const t2y = (edge_boxes[b + 3] - 3.0) * 1.0;
+            const tminx = if (t1x < t2x) t1x else t2x;
+            const tmaxx = if (t1x > t2x) t1x else t2x;
+            const tminy = if (t1y < t2y) t1y else t2y;
+            const tmaxy = if (t1y > t2y) t1y else t2y;
+            const tmin = if (tminx > tminy) tminx else tminy;
+            const tmax = if (tmaxx < tmaxy) tmaxx else tmaxy;
+            const enter = if (tmin > 0.0) tmin else 0.0;
+            if (tmax >= enter and enter <= 256.0 and enter < best_t) {
+                best_t = enter;
+                best_i = @intCast(i);
+            }
+        }
+        const exp_pack: u64 = canonTileF32Scalar(@floatFromInt(best_i)) | (@as(u64, if (best_i >= 0) canonTileF32Scalar(best_t) else 0) << 32);
+        try std.testing.expectEqual(exp_pack, packed_neg0);
+    }
+
+    // 3. Packet codec encode + decode/hash parity (and round 0..99 combined FNV matches 1033396843!)
+    {
+        var pkt: [2048]u8 align(64) = @splat(0);
+        var total: i32 = -2128831035;
+        for (0..100) |r| {
+            tile_simd.execPacketEncode(&pkt, @intCast(r));
+            const rh = tile_simd.execPacketDecodeHash(&pkt, 120);
+            total = (total ^ rh) *% 16777619;
+        }
+        try std.testing.expectEqual(@as(i32, 1033396843), total);
+    }
+
+    // 4. Mandelbrot exact checksum & fuel upper bound across multiple sizes (incl. non-multiple of 4/8 tails)
+    {
+        const m1 = tile_simd.execMandelbrotF64(1);
+        try std.testing.expectEqual(@as(i32, 128), m1.sum);
+        try std.testing.expect(m1.fuel <= tile_simd.mandelbrotFuelUpperBound(1));
+        for ([_]i32{ 7, 8, 9, 32, 50 }) |sz| {
+            const mr = tile_simd.execMandelbrotF64(sz);
+            try std.testing.expect(mr.fuel <= tile_simd.mandelbrotFuelUpperBound(sz));
+        }
+        const m500 = tile_simd.execMandelbrotF64(500);
+        try std.testing.expectEqual(@as(i32, 191), m500.sum);
+        try std.testing.expectEqual(@as(u64, 8696049), m500.fuel);
+    }
+
+    // 5. Bounce ballistic step kernel
+    try std.testing.expectEqual(@as(i32, 1331), tile_simd.execBounceOnce());
+
+    // 6. N-body strict IEEE-754 non-FMA parity vs scalar after 25 steps
+    {
+        var bx_v = [5]f64{ 0, 4.841, 8.343, 12.894, 15.379 };
+        var by_v = [5]f64{ 0, -1.160, 4.124, -15.111, -25.919 };
+        var bz_v = [5]f64{ 0, -0.103, -0.403, -0.223, 0.179 };
+        var vx_v = [5]f64{ 0, 0.6, -1.0, 1.08, 0.97 };
+        var vy_v = [5]f64{ 0, 2.8, 1.82, 0.86, 0.59 };
+        var vz_v = [5]f64{ 0, -0.02, 0.008, -0.01, -0.03 };
+        var mass = [5]f64{ 39.478, 0.037, 0.011, 0.0017, 0.0020 };
+        var bx_s = bx_v;
+        var by_s = by_v;
+        var bz_s = bz_v;
+        var vx_s = vx_v;
+        var vy_s = vy_v;
+        var vz_s = vz_v;
+        const dt: f64 = 0.01;
+        tile_simd.execNbodySteps(@ptrCast(&bx_v), @ptrCast(&by_v), @ptrCast(&bz_v), @ptrCast(&vx_v), @ptrCast(&vy_v), @ptrCast(&vz_v), @ptrCast(&mass), dt, 25);
+        for (0..25) |_| {
+            for (0..5) |i| {
+                for (i + 1..5) |j| {
+                    const dx = bx_s[i] - bx_s[j];
+                    const dy = by_s[i] - by_s[j];
+                    const dz = bz_s[i] - bz_s[j];
+                    const dsq = ((dx * dx) + (dy * dy)) + (dz * dz);
+                    const mag = dt / (dsq * @sqrt(dsq));
+                    vx_s[i] = vx_s[i] - ((dx * mass[j]) * mag);
+                    vy_s[i] = vy_s[i] - ((dy * mass[j]) * mag);
+                    vz_s[i] = vz_s[i] - ((dz * mass[j]) * mag);
+                    vx_s[j] = vx_s[j] + ((dx * mass[i]) * mag);
+                    vy_s[j] = vy_s[j] + ((dy * mass[i]) * mag);
+                    vz_s[j] = vz_s[j] + ((dz * mass[i]) * mag);
+                }
+            }
+            for (0..5) |i| {
+                bx_s[i] = bx_s[i] + (dt * vx_s[i]);
+                by_s[i] = by_s[i] + (dt * vy_s[i]);
+                bz_s[i] = bz_s[i] + (dt * vz_s[i]);
+            }
+        }
+        for (0..5) |i| {
+            try std.testing.expectEqual(@as(u64, @bitCast(bx_s[i])), @as(u64, @bitCast(bx_v[i])));
+            try std.testing.expectEqual(@as(u64, @bitCast(by_s[i])), @as(u64, @bitCast(by_v[i])));
+            try std.testing.expectEqual(@as(u64, @bitCast(bz_s[i])), @as(u64, @bitCast(bz_v[i])));
+            try std.testing.expectEqual(@as(u64, @bitCast(vx_s[i])), @as(u64, @bitCast(vx_v[i])));
+            try std.testing.expectEqual(@as(u64, @bitCast(vy_s[i])), @as(u64, @bitCast(vy_v[i])));
+            try std.testing.expectEqual(@as(u64, @bitCast(vz_s[i])), @as(u64, @bitCast(vz_v[i])));
+        }
+    }
+
+    // 7. Fannkuch-redux exact parity (n=7), mid-loop fuel handover, and invalid perm1 rejection
+    {
+        var perm: [16]i32 = @splat(0);
+        var perm1: [16]i32 = @splat(0);
+        var count: [16]i32 = @splat(0);
+        for (0..7) |i| perm1[i] = @intCast(i);
+        const fr = tile_simd.execFannkuchLoop(7, @ptrCast(&perm), @ptrCast(&perm1), @ptrCast(&count), 0, 0, 0, 7, 1_000_000, true, 100_000);
+        try std.testing.expect(fr.completed);
+        try std.testing.expectEqual(@as(i32, 16), fr.max_flips);
+        try std.testing.expectEqual(@as(i32, 228), fr.checksum);
+        // Adversarial out-of-range perm1 rejected with zero iterations
+        perm1[0] = 99;
+        const bad_fr = tile_simd.execFannkuchLoop(7, @ptrCast(&perm), @ptrCast(&perm1), @ptrCast(&count), 0, 0, 0, 7, 1_000_000, true, 100_000);
+        try std.testing.expect(!bad_fr.completed);
+        try std.testing.expectEqual(@as(u64, 0), bad_fr.iters);
+    }
+
+    // 8. StringView SSE2 `@Vector(16, u8)` scan lane-order & hash parity across lanes 0..31 and UTF-8 >= 0x80
+    {
+        var buf: [40]u8 = @splat('a');
+        for ([_]usize{ 0, 1, 7, 8, 15, 16, 17, 31 }) |pos| {
+            @memset(&buf, 'x');
+            buf[10] = 0xC3; // high-bit UTF-8 byte must NOT falsely trigger `< 32` signed-char bug!
+            buf[pos] = if (pos % 3 == 0) '"' else if (pos % 3 == 1) '\\' else 0x0A;
+            try std.testing.expectEqual(pos, tile_simd.execStrScanUntil(&buf, 0, buf.len, '"', '\\', 32));
+        }
+        @memset(&buf, 'z');
+        try std.testing.expectEqual(buf.len, tile_simd.execStrScanUntil(&buf, 0, buf.len, '"', '\\', 32));
+
+        @memset(&buf, ' ');
+        for ([_]usize{ 0, 1, 7, 8, 15, 16, 17, 31 }) |pos| {
+            @memset(&buf, ' ');
+            buf[0] = '\t';
+            buf[3] = '\r';
+            buf[5] = '\n';
+            buf[pos] = 'Q';
+            try std.testing.expectEqual(pos, tile_simd.execStrSkipWs(&buf, 0, buf.len, 32, 9, 10, 13));
+        }
+        @memset(&buf, ' ');
+        try std.testing.expectEqual(buf.len, tile_simd.execStrSkipWs(&buf, 0, buf.len, 32, 9, 10, 13));
+
+        const s = "FeatureCollection:12345";
+        var h_ref: i32 = 17;
+        for (s) |ch| h_ref = (h_ref *% 31) +% @as(i32, ch);
+        try std.testing.expectEqual(h_ref, tile_simd.execStrHash31(s.ptr, 0, s.len, 17));
+    }
+}
+
+test "Tile-SIMD 2.0: self-contained StringView scan & hash exactFuel/exactFuel-1 trap parity" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    const mkId = struct {
+        fn f(b: u8) [32]u8 {
+            var id: [32]u8 = @splat(0);
+            id[0] = b;
+            return id;
+        }
+    }.f;
+
+    // fn 0: str_scan_until (`b == '"' || b == '\\' || b < 32`)
+    const scan_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, // 0
+        .{ .op = .str_view, .dst = 1, .a = 0 }, // 1
+        .{ .op = .str_view_len, .dst = 2, .a = 1 }, // 2
+        .{ .op = .const_i32, .dst = 3, .imm32 = 0 }, // 3: idx
+        .{ .op = .const_i32, .dst = 4, .imm32 = -1 }, // 4: cur (preheader OP_COLD_SIDECAR!)
+        .{ .op = .fuel, .a = 2 }, // 5: hdr
+        .{ .op = .lt_i32, .dst = 5, .a = 3, .b = 2 }, // 6
+        .{ .op = .bool_not, .dst = 6, .a = 5 }, // 7
+        .{ .op = .cond_br, .a = 6, .imm32 = 27 }, // 8 -> exit
+        .{ .op = .conv_scalar, .dst = 7, .a = 3, .imm32 = 6 }, // 9
+        .{ .op = .str_view_byte_at, .dst = 8, .a = 1, .b = 7 }, // 10
+        .{ .op = .conv_scalar, .dst = 9, .a = 8, .imm32 = 2 }, // 11
+        .{ .op = .mov, .dst = 4, .a = 9 }, // 12
+        .{ .op = .const_i32, .dst = 10, .imm32 = 34 }, // 13
+        .{ .op = .strict_eq, .dst = 11, .a = 9, .b = 10 }, // 14
+        .{ .op = .cond_br, .a = 11, .imm32 = 18 }, // 15
+        .{ .op = .const_i32, .dst = 10, .imm32 = 92 }, // 16
+        .{ .op = .strict_eq, .dst = 11, .a = 9, .b = 10 }, // 17
+        .{ .op = .cond_br, .a = 11, .imm32 = 21 }, // 18
+        .{ .op = .const_i32, .dst = 10, .imm32 = 32 }, // 19
+        .{ .op = .lt_i32, .dst = 11, .a = 9, .b = 10 }, // 20
+        .{ .op = .bool_not, .dst = 12, .a = 11 }, // 21
+        .{ .op = .cond_br, .a = 12, .imm32 = 24 }, // 22
+        .{ .op = .br, .imm32 = 27 }, // 23 -> exit
+        .{ .op = .const_i32, .dst = 13, .imm32 = 1 }, // 24
+        .{ .op = .add_i32, .dst = 3, .a = 3, .b = 13 }, // 25
+        .{ .op = .br, .imm32 = 5 }, // 26
+        .{ .op = .ret, .a = 3 }, // 27
+    };
+    // fn 1: str_hash_31 (`h = wrapI32(imul(h, 31) + byteAt(i))`)
+    const hash_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, // 0
+        .{ .op = .str_view, .dst = 1, .a = 0 }, // 1
+        .{ .op = .str_view_len, .dst = 2, .a = 1 }, // 2
+        .{ .op = .const_i32, .dst = 3, .imm32 = 17 }, // 3: h
+        .{ .op = .const_u32, .dst = 4, .imm32 = 0 }, // 4: idx (preheader OP_COLD_SIDECAR!)
+        .{ .op = .fuel, .a = 2 }, // 5: hdr
+        .{ .op = .lt_u32, .dst = 5, .a = 4, .b = 2 }, // 6
+        .{ .op = .bool_not, .dst = 6, .a = 5 }, // 7
+        .{ .op = .cond_br, .a = 6, .imm32 = 19 }, // 8 -> exit
+        .{ .op = .const_i32, .dst = 7, .imm32 = 31 }, // 9
+        .{ .op = .math_binary, .dst = 8, .a = 3, .b = 7, .imm32 = 4 }, // 10
+        .{ .op = .str_view_byte_at, .dst = 9, .a = 1, .b = 4 }, // 11
+        .{ .op = .conv_scalar, .dst = 10, .a = 9, .imm32 = 2 }, // 12
+        .{ .op = .add_i32, .dst = 11, .a = 8, .b = 10 }, // 13
+        .{ .op = .conv_scalar, .dst = 3, .a = 11, .imm32 = 12 }, // 14
+        .{ .op = .const_u32, .dst = 12, .imm32 = 1 }, // 15
+        .{ .op = .add_i32, .dst = 13, .a = 4, .b = 12 }, // 16
+        .{ .op = .int_wrap, .dst = 4, .a = 13, .imm32 = -32 }, // 17
+        .{ .op = .br, .imm32 = 5 }, // 18
+        .{ .op = .ret, .a = 3 }, // 19
+    };
+
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = @splat(0xE0),
+        .abi_hash = @splat(0xE1),
+        .static_schema_hash = @splat(0xE2),
+        .functions = &.{
+            .{ .function_id = mkId(70), .param_count = 1, .reg_count = 14, .is_exported = true, .ops = &scan_ops },
+            .{ .function_id = mkId(71), .param_count = 1, .reg_count = 14, .is_exported = true, .ops = &hash_ops },
+        },
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, null);
+    defer mod.deinit();
+    try std.testing.expectEqual(TileFnKind.str_scan_until, mod.functions[0].predecoded.tile_programs[0].kind);
+    try std.testing.expectEqual(TileFnKind.str_hash_31, mod.functions[1].predecoded.tile_programs[0].kind);
+    try std.testing.expectEqual(regtypes.OP_COLD_SIDECAR, mod.functions[0].predecoded.inst8_stream[mod.functions[0].predecoded.tile_programs[0].header_pc - 1].op);
+    try std.testing.expectEqual(regtypes.OP_COLD_SIDECAR, mod.functions[1].predecoded.inst8_stream[mod.functions[1].predecoded.tile_programs[0].header_pc - 1].op);
+
+    const inst = try VmInstance.create(rt, &mod, &rt.capabilities, .{});
+    defer inst.destroy();
+    const s_tv = try inst.allocStringUtf8("abcdefghijklmnopqrstuvwxyz012345\"tail");
+
+    inline for (.{ mkId(70), mkId(71) }) |fid| {
+        const ref = inst.callFunction(fid, &.{s_tv}, .{ .semantic_fuel = 1000, .enable_tile_simd = false }, null);
+        try std.testing.expectEqual(types.OutcomeStatus.ok, ref.status);
+        const ok = inst.callFunction(fid, &.{s_tv}, .{ .semantic_fuel = ref.fuel_consumed, .enable_tile_simd = true }, null);
+        try std.testing.expectEqual(types.OutcomeStatus.ok, ok.status);
+        try std.testing.expectEqual(ref.value.asI32(), ok.value.asI32());
+        try std.testing.expectEqual(ref.fuel_consumed, ok.fuel_consumed);
+        const tr_on = inst.callFunction(fid, &.{s_tv}, .{ .semantic_fuel = ref.fuel_consumed - 1, .enable_tile_simd = true }, null);
+        const tr_off = inst.callFunction(fid, &.{s_tv}, .{ .semantic_fuel = ref.fuel_consumed - 1, .enable_tile_simd = false }, null);
+        try std.testing.expectEqual(types.OutcomeStatus.trap, tr_on.status);
+        try std.testing.expectEqualStrings("r01-t-fuel", tr_on.code);
+        try std.testing.expectEqual(tr_off.fail_pc, tr_on.fail_pc);
+        try std.testing.expectEqual(tr_off.fuel_consumed, tr_on.fuel_consumed);
+    }
+}

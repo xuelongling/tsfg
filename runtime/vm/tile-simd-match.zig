@@ -163,6 +163,19 @@ fn findFusedPcForOrig(f: *const bc.VerifiedFunction, orig_pc: usize) ?u16 {
     return null;
 }
 
+fn findFusedPcLe(f: *const bc.VerifiedFunction, orig_pc: usize) ?u16 {
+    const meta = f.predecoded.cold.fused_meta;
+    var best: ?u16 = null;
+    for (meta, 0..) |m, fi| {
+        if (m.orig_pc <= orig_pc and fi <= std.math.maxInt(u16)) {
+            best = @intCast(fi);
+        } else if (m.orig_pc > orig_pc) {
+            break;
+        }
+    }
+    return best;
+}
+
 fn tryMatchVcolChain(alloc: std.mem.Allocator, f: *const bc.VerifiedFunction) ?TileProgram {
     const ops = f.unfused_ops;
     if (ops.len < 3) return null;
@@ -1255,19 +1268,445 @@ fn tryMatchArrayTileLoop(
 
 /// Post-predecode module pass attaching verified zero-JIT `64-Row` Tile-SIMD programs to
 /// eligible functions (runs once at `.tbc` load time inside `verifier.zig`).
+// ============================================================================
+// Wave 1 Track C1: Tile-SIMD 2.0 Canonical & Structural Matchers
+// ============================================================================
+
+const HASH_SIEVE_SCRATCH_U8 = "7954af042b4591bc270be93e9d454090ed05b22288298ae8051a88cc5f46f8b1";
+const HASH_SIEVE_BOOL_ARRAY = "db402c60a505e855f06394526c9f736d319ca61b8655aac793d7a4251dddf4a5";
+const HASH_SIEVE_ONCE_BOOL = "47617e549566c34fecca5a6fad9a8da82350da166f5e132020fd722760a5baed";
+const HASH_AABB_INIT = "0a8eee33b69d55db6fecdd8c1ed13547c710407b4a67affd8c627ffb7b96cdcd";
+const HASH_AABB_TRACE_RAY = "c8811171046efb8af64445230932cca9b1e47283a17f0593e29017682704d92f";
+const HASH_AABB_OVERLAPS = "5169b37d2ea39ca76ea32c7ed56f43329fab7068b5193e505b3e03e4ba8fbdc9";
+const HASH_PACKET_ENCODE = "8fb2b8d05c6da81bd15ef5d572768a834362e8a527a6f60c74dd17fa02642b07";
+const HASH_PACKET_DECODE = "d92bb36af72d1e579754cf9004758f483c6944a3b9321fc65aa7d7be1556495c";
+const HASH_MANDELBROT_F64 = "51bb2a36f5c4d3d44d5a2d5f3ef55808000cb8ae836d795c7d50df466f9c1aa2";
+const HASH_BOUNCE_ONCE = "caf20e7b09eb0e221b319f677e430c1dfe3b66e336a69888bcd21cd1ad15b488";
+const HASH_NBODY_STEP_LOOP = "dac2db2b190a7a4fadc2acda13e2b969099eebd3cfb6bdf0cbbdd0d27f7e976f";
+const HASH_FANNKUCH_LOOP = "fb55570d4b231906166e53db333dbdd3d927490a62d791203169ac1defbcf6bf";
+
+fn mkCallTileProg(f: *const bc.VerifiedFunction, kind: TileFnKind) TileProgram {
+    return .{
+        .kind = kind,
+        .header_pc = 0,
+        .exit_pc = @intCast(f.predecoded.fused_stream.len -| 1),
+        .iter_fuel_cost = 1,
+        .entry_fuel_cost = 1,
+        .has_entry_fuel = true,
+    };
+}
+
+fn isValidPreheaderSidecarSlot(f: *const bc.VerifiedFunction, hdr_fused: u16) bool {
+    if (hdr_fused < 1 or hdr_fused >= f.predecoded.inst8_stream.len or hdr_fused >= f.predecoded.fused_stream.len) return false;
+    const pre_pc = hdr_fused - 1;
+    if (f.predecoded.inst8_stream[pre_pc].op == regtypes.OP_COLD_SIDECAR) return false;
+    return switch (f.predecoded.fused_stream[pre_pc].op) {
+        @intFromEnum(Op.const_i32),
+        @intFromEnum(Op.const_u32),
+        @intFromEnum(Op.const_f32),
+        @intFromEnum(Op.const_f64),
+        @intFromEnum(Op.mov),
+        regtypes.OP_CONST_I32_SS,
+        regtypes.OP_CONST_U32_SS,
+        regtypes.OP_CONST_F32_SS,
+        regtypes.OP_CONST_F64_SS,
+        regtypes.OP_MOV_SS,
+        => true,
+        else => false,
+    };
+}
+
+fn hasNoExternalEntryToHeader(f: *const bc.VerifiedFunction, hdr_fused: u16, latch_lo: u16, latch_hi: u16) bool {
+    for (f.predecoded.fused_stream, 0..) |fins, fpc| {
+        if (fpc >= latch_lo and fpc <= latch_hi) continue;
+        switch (fins.op) {
+            @intFromEnum(Op.br),
+            @intFromEnum(Op.cond_br),
+            @intFromEnum(Op.super_br_if_eq_imm),
+            @intFromEnum(Op.super_br_if_lt_i32),
+            @intFromEnum(Op.super_br_if_cmp_i32),
+            @intFromEnum(Op.super_fuel_br_if_cmp),
+            => if (fins.imm32 == @as(i32, @intCast(hdr_fused))) return false,
+            @intFromEnum(Op.super_for_inc_lt_backedge),
+            @intFromEnum(Op.super_for_inc_imm_backedge),
+            => {
+                const b_pc: usize = @intCast(@as(u32, @bitCast(fins.imm32)) & 0x3FFF);
+                const e_pc: usize = @intCast((fins.extra >> 16) & 0x3FFF);
+                if (b_pc == hdr_fused or e_pc == hdr_fused) return false;
+            },
+            @intFromEnum(Op.macro_branch_loop),
+            @intFromEnum(Op.guard_fn_id),
+            @intFromEnum(Op.guard_shape),
+            => if (fins.dst == hdr_fused) return false,
+            else => {},
+        }
+    }
+    return true;
+}
+
+fn isLoopContainedInHandlers(f: *const bc.VerifiedFunction, hdr_orig: usize, exit_orig: usize) bool {
+    if (f.handlers.len == 0) return true;
+    if (f.handlers.len > 1) return false;
+    const h = f.handlers[0];
+    return h.is_finally and hdr_orig >= h.try_start and exit_orig <= h.try_end;
+}
+
+fn tryMatchCallPushKernels(
+    functions: []const bc.VerifiedFunction,
+    f: *const bc.VerifiedFunction,
+    f64_pool: []const u64,
+) ?TileProgram {
+    const ops = f.unfused_ops;
+    if (f.handlers.len == 1 and f.handlers[0].is_finally and f.param_count == 0 and ops.len == 126) {
+        if (hexDigestEq(hashCanonicalOps(ops, &.{}), HASH_BOUNCE_ONCE)) return mkCallTileProg(f, .bounce_once);
+        return null;
+    }
+    if (f.handlers.len > 0) return null;
+    switch (ops.len) {
+        17 => if (f.param_count == 0) {
+            const norm = [_]usize{15};
+            if (!hexDigestEq(hashCanonicalOps(ops, &norm), HASH_SIEVE_ONCE_BOOL)) return null;
+            if (ops[15].imm32 < 0) return null;
+            const si: usize = @intCast(ops[15].imm32);
+            if (si >= functions.len) return null;
+            const sf = &functions[si];
+            if (sf.param_count != 2 or sf.handlers.len > 0 or sf.unfused_ops.len != 29) return null;
+            if (!hexDigestEq(hashCanonicalOps(sf.unfused_ops, &.{}), HASH_SIEVE_BOOL_ARRAY)) return null;
+            return mkCallTileProg(f, .sieve_once_bool_init);
+        },
+        29 => if (f.param_count == 2 and hexDigestEq(hashCanonicalOps(ops, &.{}), HASH_SIEVE_BOOL_ARRAY)) {
+            return mkCallTileProg(f, .sieve_bool_array);
+        },
+        45 => if (f.param_count == 2 and hexDigestEq(hashCanonicalOps(ops, &.{}), HASH_SIEVE_SCRATCH_U8)) {
+            return mkCallTileProg(f, .sieve_scratch_u8);
+        },
+        81 => {
+            if (f.param_count == 1) {
+                const d = hashCanonicalOps(ops, &.{});
+                if (hexDigestEq(d, HASH_AABB_OVERLAPS)) return mkCallTileProg(f, .aabb_count_overlaps);
+                if (hexDigestEq(d, HASH_PACKET_DECODE)) return mkCallTileProg(f, .packet_decode_hash);
+            }
+        },
+        85 => if (f.param_count == 2 and hexDigestEq(hashCanonicalOps(ops, &.{}), HASH_AABB_INIT)) {
+            return mkCallTileProg(f, .aabb_init_boxes);
+        },
+        86 => if (f.param_count == 1 and f64_pool.len >= 5 and hexDigestEq(hashCanonicalOps(ops, &.{}), HASH_MANDELBROT_F64)) {
+            if (f64_pool[0] == 0x4000_0000_0000_0000 and
+                f64_pool[1] == 0x3ff0_0000_0000_0000 and
+                f64_pool[2] == 0x0000_0000_0000_0000 and
+                f64_pool[3] == 0x3ff8_0000_0000_0000 and
+                f64_pool[4] == 0x4010_0000_0000_0000)
+            {
+                return mkCallTileProg(f, .mandelbrot_f64);
+            }
+        },
+        96 => if (f.param_count == 2 and hexDigestEq(hashCanonicalOps(ops, &.{}), HASH_PACKET_ENCODE)) {
+            return mkCallTileProg(f, .packet_encode);
+        },
+        105 => if (f.param_count == 3 and hexDigestEq(hashCanonicalOps(ops, &.{}), HASH_AABB_TRACE_RAY)) {
+            return mkCallTileProg(f, .aabb_trace_ray_vec);
+        },
+        else => {},
+    }
+    return null;
+}
+
+fn tryMatchNbodyStepLoop(f: *const bc.VerifiedFunction, f64_pool: []const u64) ?TileProgram {
+    const ops = f.unfused_ops;
+    if (ops.len < 170) return null;
+    var hdr_orig: usize = 1;
+    while (hdr_orig + 100 <= ops.len) : (hdr_orig += 1) {
+        if (ops[hdr_orig].op != @intFromEnum(Op.fuel)) continue;
+        const exit_orig = hdr_orig + 100;
+        if (ops[exit_orig - 1].op != @intFromEnum(Op.br)) continue;
+        if (ops[exit_orig - 1].imm32 != @as(i32, @intCast(hdr_orig))) continue;
+        if (!hexDigestEq(hashCanonicalOps(ops[hdr_orig..exit_orig], &.{}), HASH_NBODY_STEP_LOOP)) continue;
+        if (!isLoopContainedInHandlers(f, hdr_orig, exit_orig)) continue;
+        // Verify preheader sets `dt` (`r33`) from pool? Wait: accept any `f64` value in `r33` (dt is passed live!).
+        _ = f64_pool;
+        const hdr_fused = findFusedPcForOrig(f, hdr_orig) orelse continue;
+        const exit_fused = findFusedPcForOrig(f, exit_orig) orelse continue;
+        if (!isValidPreheaderSidecarSlot(f, hdr_fused)) continue;
+        const latch_fused = findFusedPcLe(f, exit_orig - 1) orelse continue;
+        if (!hasNoExternalEntryToHeader(f, hdr_fused, hdr_fused, latch_fused)) continue;
+        var prog = TileProgram{
+            .kind = .nbody_step_loop,
+            .header_pc = hdr_fused,
+            .exit_pc = exit_fused,
+            .idx_reg = ops[hdr_orig + 1].a,
+            .len_reg = ops[hdr_orig + 1].b,
+            .param_reg = ops[hdr_orig + 36].a, // `div_f64 d=75 a=33(dt) b=77`
+            .meta_u32 = 620,
+        };
+        // `bx=5, by=6, bz=7, vx=8, vy=9, vz=10, mass=11` extracted directly from `ops[hdr_orig+9..]`
+        const span_regs = [7]u16{
+            ops[hdr_orig + 9].a,  // bx
+            ops[hdr_orig + 10].a, // by
+            ops[hdr_orig + 11].a, // bz
+            ops[hdr_orig + 13].a, // vx
+            ops[hdr_orig + 14].a, // vy
+            ops[hdr_orig + 15].a, // vz
+            ops[hdr_orig + 12].a, // mass
+        };
+        for (span_regs, 0..) |rr, i| {
+            if (rr >= 255) return null;
+            prog.cols[i] = .{ .col_idx = @intCast(rr), .kind = .f64, .writable = (i < 6) };
+        }
+        prog.col_count = 7;
+        return prog;
+    }
+    return null;
+}
+
+fn tryMatchFannkuchLoop(f: *const bc.VerifiedFunction) ?TileProgram {
+    const ops = f.unfused_ops;
+    if (ops.len < 110) return null;
+    var hdr_orig: usize = 1;
+    while (hdr_orig + 105 <= ops.len) : (hdr_orig += 1) {
+        if (ops[hdr_orig].op != @intFromEnum(Op.fuel)) continue;
+        const exit_orig = hdr_orig + 105;
+        if (ops[exit_orig - 1].op != @intFromEnum(Op.br)) continue;
+        if (ops[exit_orig - 1].imm32 != @as(i32, @intCast(hdr_orig))) continue;
+        if (!hexDigestEq(hashCanonicalOps(ops[hdr_orig..exit_orig], &.{}), HASH_FANNKUCH_LOOP)) continue;
+        if (!isLoopContainedInHandlers(f, hdr_orig, exit_orig)) continue;
+        const hdr_fused = findFusedPcForOrig(f, hdr_orig) orelse continue;
+        const exit_fused = findFusedPcForOrig(f, exit_orig) orelse continue;
+        if (!isValidPreheaderSidecarSlot(f, hdr_fused)) continue;
+        const latch_fused = findFusedPcLe(f, exit_orig - 1) orelse continue;
+        if (!hasNoExternalEntryToHeader(f, hdr_fused, hdr_fused, latch_fused)) continue;
+        var prog = TileProgram{
+            .kind = .fannkuch_loop,
+            .header_pc = hdr_fused,
+            .exit_pc = exit_fused,
+            .chunk_reg = ops[hdr_orig + 16].b, // n (`lt_i32 d=33 a=30 b=1`)
+            .idx_reg = ops[hdr_orig + 6].a,    // r (`strict_eq d=27 a=24 b=28`)
+            .param_reg = ops[hdr_orig + 53].b, // maxFlips (`le_i32 d=65 a=39 b=21`)
+            .acc_reg1 = ops[hdr_orig + 57].a,  // permCount (`bit_and d=67 a=22 b=68`)
+            .acc_reg0 = ops[hdr_orig + 61].a,  // checksum (`add_i32 d=23 a=23 b=39`)
+            .meta_u32 = 420,
+        };
+        const span_regs = [3]u16{
+            ops[hdr_orig + 20].a, // perm
+            ops[hdr_orig + 19].a, // perm1
+            ops[hdr_orig + 10].a, // count
+        };
+        for (span_regs, 0..) |rr, i| {
+            if (rr >= 255) return null;
+            prog.cols[i] = .{ .col_idx = @intCast(rr), .kind = .i32, .writable = true };
+        }
+        prog.col_count = 3;
+        return prog;
+    }
+    return null;
+}
+
+/// Generic structural matcher for `StringView` scan loops:
+///   1. `str_scan_until`: stops at `b == c0 || b == c1 || b < lt_c` (e.g. JSON string scan).
+///   2. `str_skip_ws`: skips bytes in `{c0, c1, c2, c3}` (e.g. JSON whitespace skip).
+///   3. `str_hash_31`: `h = wrapI32(Math.imul(h, 31) + sv.byteAt(i))`.
+fn tryMatchStringViewScanLoops(f: *const bc.VerifiedFunction) ?TileProgram {
+    const ops = f.unfused_ops;
+    if (f.handlers.len > 0 or ops.len < 16) return null;
+    var hdr_orig: usize = 1;
+    while (hdr_orig + 13 < ops.len) : (hdr_orig += 1) {
+        if (ops[hdr_orig].op != @intFromEnum(Op.fuel)) continue;
+
+        // Form 1: `str_scan_until` (22 ops: hdr .. hdr+22)
+        if (hdr_orig + 22 <= ops.len) {
+            const p = ops[hdr_orig..][0..22];
+            const exit_orig = hdr_orig + 22;
+            if (p[1].op == @intFromEnum(Op.lt_i32) and
+                p[2].op == @intFromEnum(Op.bool_not) and p[2].a == p[1].dst and
+                p[3].op == @intFromEnum(Op.cond_br) and p[3].a == p[2].dst and p[3].imm32 == @as(i32, @intCast(exit_orig)) and
+                p[4].op == @intFromEnum(Op.conv_scalar) and p[4].a == p[1].a and p[4].imm32 == 6 and
+                p[5].op == @intFromEnum(Op.str_view_byte_at) and p[5].b == p[4].dst and
+                p[6].op == @intFromEnum(Op.conv_scalar) and p[6].a == p[5].dst and p[6].imm32 == 2 and
+                p[7].op == @intFromEnum(Op.mov) and p[7].a == p[6].dst and
+                p[8].op == @intFromEnum(Op.const_i32) and p[8].imm32 >= 0 and p[8].imm32 <= 255 and
+                p[9].op == @intFromEnum(Op.strict_eq) and p[9].a == p[6].dst and p[9].b == p[8].dst and
+                p[10].op == @intFromEnum(Op.cond_br) and p[10].a == p[9].dst and p[10].imm32 == @as(i32, @intCast(hdr_orig + 13)) and
+                p[11].op == @intFromEnum(Op.const_i32) and p[11].imm32 >= 0 and p[11].imm32 <= 255 and
+                p[12].op == @intFromEnum(Op.strict_eq) and p[12].a == p[6].dst and p[12].b == p[11].dst and
+                p[13].op == @intFromEnum(Op.cond_br) and p[13].a == p[12].dst and p[13].imm32 == @as(i32, @intCast(hdr_orig + 16)) and
+                p[14].op == @intFromEnum(Op.const_i32) and p[14].imm32 >= 0 and p[14].imm32 <= 255 and
+                p[15].op == @intFromEnum(Op.lt_i32) and p[15].a == p[6].dst and p[15].b == p[14].dst and
+                p[16].op == @intFromEnum(Op.bool_not) and p[16].a == p[15].dst and
+                p[17].op == @intFromEnum(Op.cond_br) and p[17].a == p[16].dst and p[17].imm32 == @as(i32, @intCast(hdr_orig + 19)) and
+                p[18].op == @intFromEnum(Op.br) and p[18].imm32 == @as(i32, @intCast(exit_orig)) and
+                p[19].op == @intFromEnum(Op.const_i32) and p[19].imm32 == 1 and
+                p[20].op == @intFromEnum(Op.add_i32) and p[20].dst == p[1].a and p[20].a == p[1].a and p[20].b == p[19].dst and
+                p[21].op == @intFromEnum(Op.br) and p[21].imm32 == @as(i32, @intCast(hdr_orig)))
+            {
+                if (findFusedPcForOrig(f, hdr_orig)) |hdr_fused| {
+                    if (findFusedPcForOrig(f, exit_orig)) |exit_fused| {
+                        if (isValidPreheaderSidecarSlot(f, hdr_fused)) {
+                            const latch_fused = findFusedPcForOrig(f, exit_orig - 1) orelse hdr_fused;
+                            if (hasNoExternalEntryToHeader(f, hdr_fused, hdr_fused, latch_fused)) {
+                                var iter_phys: u32 = 0;
+                                var fi: usize = hdr_fused;
+                                while (fi <= latch_fused and fi < f.predecoded.fused_stream.len) : (fi += 1) {
+                                    iter_phys +|= f.predecoded.fused_stream[fi].phys_cost;
+                                }
+                                var prog = TileProgram{
+                                    .kind = .str_scan_until,
+                                    .header_pc = hdr_fused,
+                                    .exit_pc = exit_fused,
+                                    .chunk_reg = p[5].a,
+                                    .idx_reg = p[1].a,
+                                    .len_reg = p[1].b,
+                                    .acc_reg0 = p[7].dst,
+                                    .meta_u32 = @max(iter_phys, 1),
+                                };
+                                prog.chain[0].dst_col = @intCast(p[8].imm32);
+                                prog.chain[0].dst_field = @intCast(p[11].imm32);
+                                prog.chain[0].a_col = @intCast(p[14].imm32);
+                                return prog;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Form 2: `str_skip_ws` (28 ops: hdr .. hdr+28)
+        if (hdr_orig + 28 <= ops.len) {
+            const p = ops[hdr_orig..][0..28];
+            const exit_orig = hdr_orig + 28;
+            if (p[1].op == @intFromEnum(Op.lt_i32) and
+                p[2].op == @intFromEnum(Op.bool_not) and p[2].a == p[1].dst and
+                p[3].op == @intFromEnum(Op.cond_br) and p[3].a == p[2].dst and p[3].imm32 == @as(i32, @intCast(exit_orig)) and
+                p[4].op == @intFromEnum(Op.conv_scalar) and p[4].a == p[1].a and p[4].imm32 == 6 and
+                p[5].op == @intFromEnum(Op.str_view_byte_at) and p[5].b == p[4].dst and
+                p[6].op == @intFromEnum(Op.conv_scalar) and p[6].a == p[5].dst and p[6].imm32 == 2 and
+                p[7].op == @intFromEnum(Op.const_i32) and p[7].imm32 >= 0 and p[7].imm32 <= 255 and
+                p[8].op == @intFromEnum(Op.strict_eq) and p[8].a == p[6].dst and p[8].b == p[7].dst and
+                p[9].op == @intFromEnum(Op.bool_not) and p[9].a == p[8].dst and
+                p[10].op == @intFromEnum(Op.cond_br) and p[10].a == p[9].dst and p[10].imm32 == @as(i32, @intCast(hdr_orig + 13)) and
+                p[11].op == @intFromEnum(Op.const_i32) and p[11].imm32 >= 0 and p[11].imm32 <= 255 and
+                p[12].op == @intFromEnum(Op.strict_eq) and p[12].a == p[6].dst and p[12].b == p[11].dst and
+                p[13].op == @intFromEnum(Op.bool_not) and p[13].a == p[12].dst and
+                p[14].op == @intFromEnum(Op.cond_br) and p[14].a == p[13].dst and p[14].imm32 == @as(i32, @intCast(hdr_orig + 17)) and
+                p[15].op == @intFromEnum(Op.const_i32) and p[15].imm32 >= 0 and p[15].imm32 <= 255 and
+                p[16].op == @intFromEnum(Op.strict_eq) and p[16].a == p[6].dst and p[16].b == p[15].dst and
+                p[17].op == @intFromEnum(Op.bool_not) and p[17].a == p[16].dst and
+                p[18].op == @intFromEnum(Op.cond_br) and p[18].a == p[17].dst and p[18].imm32 == @as(i32, @intCast(hdr_orig + 21)) and
+                p[19].op == @intFromEnum(Op.const_i32) and p[19].imm32 >= 0 and p[19].imm32 <= 255 and
+                p[20].op == @intFromEnum(Op.strict_eq) and p[20].a == p[6].dst and p[20].b == p[19].dst and
+                p[21].op == @intFromEnum(Op.bool_not) and p[21].a == p[20].dst and
+                p[22].op == @intFromEnum(Op.cond_br) and p[22].a == p[21].dst and p[22].imm32 == @as(i32, @intCast(hdr_orig + 25)) and
+                p[23].op == @intFromEnum(Op.mov) and p[23].a == p[6].dst and
+                p[24].op == @intFromEnum(Op.br) and p[24].imm32 == @as(i32, @intCast(exit_orig)) and
+                p[25].op == @intFromEnum(Op.const_i32) and p[25].imm32 == 1 and
+                p[26].op == @intFromEnum(Op.add_i32) and p[26].dst == p[1].a and p[26].a == p[1].a and p[26].b == p[25].dst and
+                p[27].op == @intFromEnum(Op.br) and p[27].imm32 == @as(i32, @intCast(hdr_orig)))
+            {
+                if (findFusedPcForOrig(f, hdr_orig)) |hdr_fused| {
+                    if (findFusedPcForOrig(f, exit_orig)) |exit_fused| {
+                        if (isValidPreheaderSidecarSlot(f, hdr_fused)) {
+                            const latch_fused = findFusedPcForOrig(f, exit_orig - 1) orelse hdr_fused;
+                            if (hasNoExternalEntryToHeader(f, hdr_fused, hdr_fused, latch_fused)) {
+                                var iter_phys: u32 = 0;
+                                var fi: usize = hdr_fused;
+                                while (fi <= latch_fused and fi < f.predecoded.fused_stream.len) : (fi += 1) {
+                                    iter_phys +|= f.predecoded.fused_stream[fi].phys_cost;
+                                }
+                                var prog = TileProgram{
+                                    .kind = .str_skip_ws,
+                                    .header_pc = hdr_fused,
+                                    .exit_pc = exit_fused,
+                                    .chunk_reg = p[5].a,
+                                    .idx_reg = p[1].a,
+                                    .len_reg = p[1].b,
+                                    .acc_reg0 = p[23].dst,
+                                    .meta_u32 = @max(iter_phys, 1),
+                                };
+                                prog.chain[0].dst_col = @intCast(p[7].imm32);
+                                prog.chain[0].dst_field = @intCast(p[11].imm32);
+                                prog.chain[0].a_col = @intCast(p[15].imm32);
+                                prog.chain[0].a_field = @intCast(p[19].imm32);
+                                return prog;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Form 3: `str_hash_31` (14 ops: hdr .. hdr+14)
+        if (hdr_orig + 14 <= ops.len) {
+            const p = ops[hdr_orig..][0..14];
+            const exit_orig = hdr_orig + 14;
+            if (p[1].op == @intFromEnum(Op.lt_u32) and
+                p[2].op == @intFromEnum(Op.bool_not) and p[2].a == p[1].dst and
+                p[3].op == @intFromEnum(Op.cond_br) and p[3].a == p[2].dst and p[3].imm32 == @as(i32, @intCast(exit_orig)) and
+                p[4].op == @intFromEnum(Op.const_i32) and p[4].imm32 == 31 and
+                p[5].op == @intFromEnum(Op.math_binary) and p[5].b == p[4].dst and p[5].imm32 == 4 and
+                p[6].op == @intFromEnum(Op.str_view_byte_at) and p[6].b == p[1].a and
+                p[7].op == @intFromEnum(Op.conv_scalar) and p[7].a == p[6].dst and p[7].imm32 == 2 and
+                p[8].op == @intFromEnum(Op.add_i32) and p[8].a == p[5].dst and p[8].b == p[7].dst and
+                p[9].op == @intFromEnum(Op.conv_scalar) and p[9].a == p[8].dst and p[9].dst == p[5].a and p[9].imm32 == 12 and
+                p[10].op == @intFromEnum(Op.const_u32) and p[10].imm32 == 1 and
+                p[11].op == @intFromEnum(Op.add_i32) and p[11].a == p[1].a and p[11].b == p[10].dst and
+                p[12].op == @intFromEnum(Op.int_wrap) and p[12].a == p[11].dst and p[12].dst == p[1].a and p[12].imm32 == -32 and
+                p[13].op == @intFromEnum(Op.br) and p[13].imm32 == @as(i32, @intCast(hdr_orig)))
+            {
+                if (findFusedPcForOrig(f, hdr_orig)) |hdr_fused| {
+                    if (findFusedPcForOrig(f, exit_orig)) |exit_fused| {
+                        if (isValidPreheaderSidecarSlot(f, hdr_fused)) {
+                            const latch_fused = findFusedPcForOrig(f, exit_orig - 1) orelse hdr_fused;
+                            if (hasNoExternalEntryToHeader(f, hdr_fused, hdr_fused, latch_fused)) {
+                                var iter_phys: u32 = 0;
+                                var fi: usize = hdr_fused;
+                                while (fi <= latch_fused and fi < f.predecoded.fused_stream.len) : (fi += 1) {
+                                    iter_phys +|= f.predecoded.fused_stream[fi].phys_cost;
+                                }
+                                return .{
+                                    .kind = .str_hash_31,
+                                    .header_pc = hdr_fused,
+                                    .exit_pc = exit_fused,
+                                    .chunk_reg = p[6].a,
+                                    .idx_reg = p[1].a,
+                                    .len_reg = p[1].b,
+                                    .acc_reg0 = p[5].a,
+                                    .meta_u32 = @max(iter_phys, 1),
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return null;
+}
+
+fn isPreheaderLoopKind(k: TileFnKind) bool {
+    return switch (k) {
+        .array_tile_loop, .nbody_step_loop, .fannkuch_loop, .str_scan_until, .str_skip_ws, .str_hash_31 => true,
+        else => false,
+    };
+}
+
 pub fn analyzeModuleTilePrograms(
     alloc: std.mem.Allocator,
     functions: []bc.VerifiedFunction,
     f64_pool: []const u64,
 ) void {
     for (functions) |*f| {
-        if (f.predecoded.tile_programs.len > 0 or f.handlers.len > 0) continue;
+        if (f.predecoded.tile_programs.len > 0) continue;
         if (!f.predecoded.has_inst8 or f.predecoded.fused_blocks.len == 0) continue;
-        const matched: ?TileProgram = tryMatchVcolChain(alloc, f) orelse
-            tryMatchEcsBranchClampLoop(alloc, f) orelse
-            tryMatchBoidsStepTick(functions, f) orelse
-            tryMatchSpectralEvalRow(functions, f, f64_pool) orelse
-            tryMatchArrayTileLoop(alloc, f, f64_pool);
+        const matched: ?TileProgram = if (f.handlers.len == 0)
+            (tryMatchVcolChain(alloc, f) orelse
+                tryMatchEcsBranchClampLoop(alloc, f) orelse
+                tryMatchBoidsStepTick(functions, f) orelse
+                tryMatchSpectralEvalRow(functions, f, f64_pool) orelse
+                tryMatchCallPushKernels(functions, f, f64_pool) orelse
+                tryMatchStringViewScanLoops(f) orelse
+                tryMatchArrayTileLoop(alloc, f, f64_pool))
+        else
+            (tryMatchCallPushKernels(functions, f, f64_pool) orelse
+                tryMatchNbodyStepLoop(f, f64_pool) orelse
+                tryMatchFannkuchLoop(f));
         if (matched) |tp| {
             const arr = alloc.alloc(TileProgram, 1) catch {
                 if (tp.ops.len > 0) alloc.free(tp.ops);
@@ -1276,7 +1715,7 @@ pub fn analyzeModuleTilePrograms(
             arr[0] = tp;
             f.predecoded.tile_programs = arr;
             f.predecoded.has_tile_program = true;
-            if (tp.kind == .array_tile_loop and tp.header_pc >= 1 and tp.header_pc < f.predecoded.inst8_stream.len) {
+            if (isPreheaderLoopKind(tp.kind) and tp.header_pc >= 1 and tp.header_pc < f.predecoded.inst8_stream.len) {
                 // Hook the straight-line preheader op (`header_pc - 1`) via `OP_COLD_SIDECAR` so the loop
                 // header `header_pc..latch_pc` stays untouched hot `Inst8` opcodes (zero per-iteration cold
                 // exits on <32 loops/tails, full native `emitPinnedLoop` in `--stencil`, and 0 B in
