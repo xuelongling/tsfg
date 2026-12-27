@@ -166,15 +166,15 @@ pub const TileColBinding = extern struct {
 };
 
 pub const TileFnKind = enum(u8) {
-    none = 0,
-    vcol_chain = 1,
-    ecs_tile_loop = 2,
-    array_tile_loop = 3,
-    boids_step_tick = 4,
-    spectral_eval_row = 5,
-    spectral_dot_norm = 6,
-    boids_step_tick_scratch = 7,
-    spectral_eval_row_scratch = 8,
+    none = 0, vcol_chain = 1, ecs_tile_loop = 2, array_tile_loop = 3,
+    boids_step_tick = 4, spectral_eval_row = 5, spectral_dot_norm = 6,
+    boids_step_tick_scratch = 7, spectral_eval_row_scratch = 8,
+    sieve_scratch_u8 = 9, sieve_bool_array = 10, array_push_bool_fill = 11,
+    aabb_ray_slab_loop = 12, aabb_window_overlap_loop = 13,
+    byte_reader_fnv_loop = 14, byte_fnv1a_u8_loop = 15,
+    bounce_step_loop = 16, mandelbrot_f64 = 17,
+    nbody_step_loop = 18, fannkuch_loop = 19,
+    str_scan_until = 20, str_skip_ws = 21, str_hash_31 = 22, byte_writer_record_loop = 23,
 };
 
 pub const VcolChainStep = extern struct {
@@ -1387,29 +1387,18 @@ pub fn TileKernels(comptime W32: comptime_int, comptime W64: comptime_int) type 
                 const ii: i32 = @intCast(i);
                 var sum: f64 = 0.0;
                 var j: usize = 0;
-                while (j + TILE_LEN <= n) : (j += TILE_LEN) {
-                    var contrib: [TILE_LEN]f64 align(64) = undefined;
-                    var k: usize = 0;
-                    while (k + W64 <= TILE_LEN) : (k += W64) {
-                        var denom_arr: [W64]f64 = undefined;
-                        inline for (0..W64) |lane| {
-                            const jj: i32 = @intCast(j + k + lane);
-                            const row_i = if (is_transpose) jj else ii;
-                            const col_j = if (is_transpose) ii else jj;
-                            const ij = row_i +% col_j;
-                            const denom: i32 = ((ij *% (ij +% 1)) >> 1) +% row_i +% 1;
-                            denom_arr[lane] = @floatFromInt(denom);
-                        }
-                        const denom_v: VF64 = denom_arr;
-                        const a_v: VF64 = one_fv / denom_v;
-                        const v_v: VF64 = loadVecU(f64, W64, v_ptr, j + k);
-                        const vr: VF64 = a_v * v_v;
-                        contrib[k..][0..W64].* = @as([W64]f64, vr);
+                while (j + W64 <= n) : (j += W64) {
+                    var denom_arr: [W64]f64 = undefined;
+                    inline for (0..W64) |lane| {
+                        const jj: i32 = @intCast(j + lane);
+                        const row_i = if (is_transpose) jj else ii;
+                        const col_j = if (is_transpose) ii else jj;
+                        const ij = row_i +% col_j;
+                        const denom: i32 = ((ij *% (ij +% 1)) >> 1) +% row_i +% 1;
+                        denom_arr[lane] = @floatFromInt(denom);
                     }
-                    // Strict sequential left-to-right IEEE-754 accumulation!
-                    for (0..TILE_LEN) |lane| {
-                        sum = sum + contrib[lane];
-                    }
+                    const vr: [W64]f64 = (one_fv / @as(VF64, denom_arr)) * loadVecU(f64, W64, v_ptr, j);
+                    inline for (0..W64) |lane| sum = sum + vr[lane];
                 }
                 while (j < n) : (j += 1) {
                     const jj: i32 = @intCast(j);
@@ -2154,7 +2143,7 @@ pub noinline fn tryExecTileFromCallPush(
             out_tag.* = .@"undefined";
             return true;
         },
-        else => return false,
+        else => return match_mod.tryExecC1CallPush(self, prog, arg_vals, arg_tags, argc, fuel_rem_ptr, phys_ops_ptr, phys_limit, fuel_enabled, out_raw, out_tag),
     }
 }
 
@@ -2252,7 +2241,7 @@ pub noinline fn tryExecArrayTileAtLoopHeader(
 
     for (func.predecoded.tile_programs) |*prog| {
         if (prog.header_pc != cur_pc) continue;
-        if (prog.kind != .array_tile_loop) continue;
+        if (prog.kind != .array_tile_loop) return match_mod.tryExecC1LoopHeader(self, func, prog, vals, tags, fuel_rem_ptr, phys_ops_ptr, phys_limit, entry_blk_cost, fuel_enabled);
         if (prog.ops.len == 0 or prog.col_count == 0) return null;
         if (tags[prog.idx_reg] != .i32 or tags[prog.len_reg] != .i32) return null;
         const start_i: i32 = @bitCast(@as(u32, @truncate(vals[prog.idx_reg])));
