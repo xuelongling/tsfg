@@ -362,9 +362,54 @@ pub const TsfgEngine = struct {
         eng.hot.setAotCurDepthPtr(&eng.aot.cur_depth);
         try eng.cross_tier.attachGcHooks(&eng.rt.gc);
         try eng.rt.gc.registerHandleHook(.{ .ctx = &eng.aot, .visit_fn = &AotExecState.visitRoots });
+        errdefer eng.rt.gc.unregisterHandleHook(&eng.aot);
+        eng.rt.gc.setVecMarkTarget(.{
+            .ctx = &eng.rt.vec_store,
+            .begin_fn = &vecStoreBeginMark,
+            .mark_val_fn = &vecStoreMarkVal,
+            .sweep_fn = &vecStoreSweep,
+        });
+        try eng.rt.gc.registerVecRootHook(.{
+            .ctx = eng,
+            .trace_fn = &traceEngineVecRoots,
+        });
         eng.aot.hook_attached = true;
         eng.refreshFastHeader();
         return eng;
+    }
+
+    fn vecStoreBeginMark(ctx: *anyopaque) bool {
+        const vs: *core_rt.vec_math.VecStore = @ptrCast(@alignCast(ctx));
+        return vs.beginGcMark();
+    }
+
+    fn vecStoreMarkVal(ctx: *anyopaque, tag: u16, payload: u64) void {
+        const vs: *core_rt.vec_math.VecStore = @ptrCast(@alignCast(ctx));
+        vs.markVal(tag, payload);
+    }
+
+    fn vecStoreSweep(ctx: *anyopaque) void {
+        const vs: *core_rt.vec_math.VecStore = @ptrCast(@alignCast(ctx));
+        vs.sweepUnmarkedPinned();
+    }
+
+    fn traceEngineVecRoots(ctx: *anyopaque, mark: gc.VecMarkHooks) void {
+        const self: *TsfgEngine = @ptrCast(@alignCast(ctx));
+        var it = self.cross_tier.globals.blocks.valueIterator();
+        while (it.next()) |bp| {
+            const blk = bp.*;
+            if (!blk.active) continue;
+            for (blk.slots.items, 0..) |slot_val, i| {
+                if (i < blk.init_flags.items.len and !blk.init_flags.items[i]) continue;
+                mark.mark_val_fn(mark.ctx, slot_val.tag, slot_val.payload);
+            }
+        }
+        if (self.aot.has_exc) {
+            mark.mark_val_fn(mark.ctx, self.aot.exc_val.tag, self.aot.exc_val.payload);
+        }
+        for (self.hot.roots.static_typed.items) |sv| {
+            mark.mark_val_fn(mark.ctx, sv.tag, sv.payload);
+        }
     }
 
     pub fn refreshFastHeader(self: *TsfgEngine) void {
@@ -450,6 +495,7 @@ pub const TsfgEngine = struct {
         self.compartments = .empty;
         self.compartment_destroy_fn = null;
         if (self.aot.hook_attached) {
+            self.rt.gc.unregisterVecRootHook(self);
             self.rt.gc.unregisterHandleHook(&self.aot);
             self.aot.hook_attached = false;
         }

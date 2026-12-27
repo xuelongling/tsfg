@@ -1958,6 +1958,12 @@ void emitExpandedCtorToFieldVars(
   }
 
   if (!plan.ctorFn) return;
+  if (plan.td && plan.td->kind == "class") {
+    HirStmt ft;
+    ft.kind = "fuel_tick";
+    ft.span = plan.ctorFn->span;
+    outStmts.push_back(std::move(ft));
+  }
 
   auto rewriteThisFieldReads = [&](const auto &self, std::unique_ptr<HirExpr> &ex) -> void {
     if (!ex) return;

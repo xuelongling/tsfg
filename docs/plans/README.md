@@ -28,6 +28,7 @@ docs/plans/
 | 专项 | 周期 | 当前阶段 | 入口 |
 | :--- | :--- | :--- | :--- |
 | tsfg `v1.0.0` 生产化收口与零拷贝 FFI（P2 + P3） | 2026-12 | Linux x64 全量验收与 Review & Fix 已同步 `origin/dev`（待异构补验归档） | [plan.md](active/2026-12-v1-p2-p3-roadmap/plan.md) / [progress.md](active/2026-12-v1-p2-p3-roadmap/progress.md) |
+| `tsfg-vm` daScript 级性能追平专项（Wave V8–V10） | 2026-12 | Wave 0（卫生收口与模块化拆分）执行中 | [plan.md](active/2026-12-vm-dascript-parity/plan.md) / [progress.md](active/2026-12-vm-dascript-parity/progress.md) |
 
 ## 已归档专项（Archive）
 

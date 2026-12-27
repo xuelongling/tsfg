@@ -4354,3 +4354,157 @@ test "RF Stencil: u32-out super arith and per-BB live_in run with 0 mid-block de
     try std.testing.expectEqual(r_un.value.asI32(), r_st.value.asI32());
     try std.testing.expectEqual(@as(u64, 0), inst.mid_block_deopts);
 }
+
+test "VecStore Major-GC mark-sweep reclaims >64k escaped Vec4f+Mat4f across 16 cycles with bit-exact live roots" {
+    const alloc = std.testing.allocator;
+    const vec_math = rt_mod.vec_math;
+    const rt = try rt_mod.R06Runtime.create(alloc, 16 * 1024 * 1024, 8192);
+    defer rt.destroy();
+
+    // Minimal module so a VmInstance owns live frames + globals + objects + boxed arrays + HandleTable.
+    const body_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 0, .imm32 = 0 },
+        .{ .op = .ret, .a = 0 },
+    };
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = @splat(0xE1),
+        .abi_hash = @splat(0xE2),
+        .static_schema_hash = @splat(0xE3),
+        .global_count = 2,
+        .type_table = &.{.{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 2, .ref_fields = 0 }},
+        .functions = &.{.{ .function_id = makeFnId(110), .param_count = 0, .reg_count = 4, .ops = &body_ops }},
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xE2)));
+    defer mod.deinit();
+
+    const inst = try VmInstance.create(rt, &mod, &rt.capabilities, .{ .semantic_fuel = 10_000 });
+    defer inst.destroy();
+
+    // Live Vec4f & Mat4f anchored across all 4 root classes: global, object field, boxed array (via HandleTable), and active VmRegFile frame.
+    const v_global = vec_math.Vec4f{ .x = 1.25, .y = -2.5, .z = 3.75, .w = 4.5 };
+    const m_global = vec_math.Mat4f{
+        .c0 = .{ .x = 1.0, .y = 2.0, .z = 3.0, .w = 4.0 },
+        .c1 = .{ .x = 5.0, .y = 6.0, .z = 7.0, .w = 8.0 },
+        .c2 = .{ .x = 9.0, .y = 10.0, .z = 11.0, .w = 12.0 },
+        .c3 = .{ .x = 13.0, .y = 14.0, .z = 15.0, .w = 16.0 },
+    };
+    const v_obj = vec_math.Vec4f{ .x = -11.0, .y = 22.0, .z = -33.0, .w = 44.0 };
+    const m_arr = vec_math.Mat4f{
+        .c0 = .{ .x = -1.0, .y = 0.5, .z = 0.25, .w = 0.125 },
+        .c1 = .{ .x = 2.0, .y = -3.0, .z = 4.0, .w = -5.0 },
+        .c2 = .{ .x = 6.0, .y = 7.0, .z = -8.0, .w = 9.0 },
+        .c3 = .{ .x = 10.0, .y = -11.0, .z = 12.0, .w = 1.0 },
+    };
+    const v_frame = vec_math.Vec4f{ .x = 7.0, .y = 8.0, .z = 9.0, .w = 10.0 };
+
+    const id_v_global = try rt.vec_store.storeVec4Pinned(v_global);
+    const id_m_global = try rt.vec_store.storeMat4Pinned(m_global);
+    const id_v_obj = try rt.vec_store.storeVec4Pinned(v_obj);
+    const id_m_arr = try rt.vec_store.storeMat4Pinned(m_arr);
+    const id_v_frame = try rt.vec_store.storeVec4Pinned(v_frame);
+
+    inst.globals[0] = .{ .tag = .vec4f, .payload = id_v_global };
+    inst.global_init[0] = true;
+    inst.globals[1] = .{ .tag = .mat4f, .payload = id_m_global };
+    inst.global_init[1] = true;
+
+    const holder = try rt.gc.alloc(1, .class_instance, 3, 1);
+    holder.scalars[1] = @intFromEnum(types.ValTag.vec4f);
+    holder.scalars[2] = id_v_obj;
+    const holder_h = try rt.handles.create(holder);
+    defer rt.handles.release(holder_h) catch {};
+
+    const arr = try rt.allocArray(1, 1);
+    arr.scalars[0] = rt_mod.values.packMeta(rt_mod.values.TAG_MAT4F, 0, 0);
+    arr.scalars[1] = id_m_arr;
+    const arr_h = try rt.handles.create(arr);
+    defer rt.handles.release(arr_h) catch {};
+
+    // Simulate an active VmRegFile frame holding `id_v_frame`.
+    const frame_mask = RefBitSet.empty;
+    inst.reg_file.scalars[0] = id_v_frame;
+    inst.reg_file.tags[0] = .vec4f;
+    try inst.reg_file.frames.append(alloc, .{
+        .base = 0,
+        .may_hold_ref = &frame_mask,
+        .reg_count = 4,
+        .is_pure_scalar_frame = true,
+    });
+    defer _ = inst.reg_file.frames.pop();
+
+    var max_v4_pinned: usize = 0;
+    var max_m4_pinned: usize = 0;
+    var total_allocated: usize = 0;
+    var cycle: usize = 0;
+    while (cycle < 16) : (cycle += 1) {
+        // Allocate 2,048 dead Vec4f + 2,048 dead Mat4f per cycle (total = 65,536 > 64,000).
+        var k: usize = 0;
+        while (k < 2048) : (k += 1) {
+            const f: f32 = @floatFromInt(cycle * 2048 + k);
+            _ = try rt.vec_store.storeVec4Pinned(.{ .x = f, .y = f + 1.0, .z = f + 2.0, .w = f + 3.0 });
+            _ = try rt.vec_store.storeMat4Pinned(.{
+                .c0 = .{ .x = f, .y = 0.0, .z = 0.0, .w = 0.0 },
+                .c1 = .{ .x = 0.0, .y = f, .z = 0.0, .w = 0.0 },
+                .c2 = .{ .x = 0.0, .y = 0.0, .z = f, .w = 0.0 },
+                .c3 = .{ .x = 0.0, .y = 0.0, .z = 0.0, .w = 1.0 },
+            });
+            total_allocated += 2;
+        }
+        try rt.gc.collectMajorFull();
+        const wm = rt.vec_store.pinnedWatermarks();
+        max_v4_pinned = @max(max_v4_pinned, wm.vec4_len);
+        max_m4_pinned = @max(max_m4_pinned, wm.mat4_len);
+
+        // Surviving live vectors must remain bit-exact after every cycle.
+        const expectVec4Bits = struct {
+            fn eq(a: vec_math.Vec4f, b: vec_math.Vec4f) !void {
+                try std.testing.expectEqual(@as(u32, @bitCast(a.x)), @as(u32, @bitCast(b.x)));
+                try std.testing.expectEqual(@as(u32, @bitCast(a.y)), @as(u32, @bitCast(b.y)));
+                try std.testing.expectEqual(@as(u32, @bitCast(a.z)), @as(u32, @bitCast(b.z)));
+                try std.testing.expectEqual(@as(u32, @bitCast(a.w)), @as(u32, @bitCast(b.w)));
+            }
+        }.eq;
+        const expectMat4Bits = struct {
+            fn eq(a: vec_math.Mat4f, b: vec_math.Mat4f) !void {
+                try expectVec4Bits(a.c0, b.c0);
+                try expectVec4Bits(a.c1, b.c1);
+                try expectVec4Bits(a.c2, b.c2);
+                try expectVec4Bits(a.c3, b.c3);
+            }
+        }.eq;
+        const g_v = try rt.vec_store.loadVec4(id_v_global);
+        try expectVec4Bits(v_global, g_v);
+        const g_m = try rt.vec_store.loadMat4(id_m_global);
+        try expectMat4Bits(m_global, g_m);
+        const o_v = try rt.vec_store.loadVec4(id_v_obj);
+        try expectVec4Bits(v_obj, o_v);
+        const a_m = try rt.vec_store.loadMat4(id_m_arr);
+        try expectMat4Bits(m_arr, a_m);
+        const f_v = try rt.vec_store.loadVec4(id_v_frame);
+        try expectVec4Bits(v_frame, f_v);
+    }
+
+    try std.testing.expect(total_allocated > 64_000);
+    // Bounded slot reuse across 16 cycles (never grows linearly to 32,768 each!).
+    try std.testing.expect(max_v4_pinned <= 2048 + 16);
+    try std.testing.expect(max_m4_pinned <= 2048 + 16);
+    try std.testing.expect(rt.vec_store.vec4_slabs.items.len <= 3);
+    try std.testing.expect(rt.vec_store.mat4_slabs.items.len <= 9);
+
+    // Clear all roots (resolving handles since GC relocated young objects to old) and run one final Major GC: slabs must shrink all the way back to 0!
+    inst.global_init[0] = false;
+    inst.global_init[1] = false;
+    inst.reg_file.tags[0] = .@"undefined";
+    const holder_live = try rt.handles.resolve(holder_h, null);
+    holder_live.scalars[1] = @intFromEnum(types.ValTag.@"undefined");
+    const arr_live = try rt.handles.resolve(arr_h, null);
+    arr_live.scalars[0] = rt_mod.values.packMeta(rt_mod.values.TAG_UNDEFINED, 0, 0);
+    try rt.gc.collectMajorFull();
+    try std.testing.expectEqual(@as(usize, 0), rt.vec_store.pinned_vec4_len);
+    try std.testing.expectEqual(@as(usize, 0), rt.vec_store.pinned_mat4_len);
+    try std.testing.expectEqual(@as(usize, 0), rt.vec_store.vec4_slabs.items.len);
+    try std.testing.expectEqual(@as(usize, 0), rt.vec_store.mat4_slabs.items.len);
+}

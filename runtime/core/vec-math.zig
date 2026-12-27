@@ -579,8 +579,12 @@ const SpinMutex = struct {
 
 const VEC4_SLAB_LEN: usize = 1024;
 const MAT4_SLAB_LEN: usize = 256;
+const VEC4_MARK_WORDS: usize = VEC4_SLAB_LEN / 64;
+const MAT4_MARK_WORDS: usize = MAT4_SLAB_LEN / 64;
 const Vec4Slab = [VEC4_SLAB_LEN]Vec4f;
 const Mat4Slab = [MAT4_SLAB_LEN]Mat4f;
+const Vec4BitSlab = [VEC4_MARK_WORDS]u64;
+const Mat4BitSlab = [MAT4_MARK_WORDS]u64;
 
 pub const VecStoreWatermark = struct {
     vec4_len: usize = 0,
@@ -591,11 +595,18 @@ pub const VecStore = struct {
     allocator: std.mem.Allocator,
     mu: SpinMutex = .{},
     vec4_slabs: std.ArrayList(*Vec4Slab) = .empty,
+    vec4_marks: std.ArrayList(*Vec4BitSlab) = .empty,
+    vec4_free_bits: std.ArrayList(*Vec4BitSlab) = .empty,
+    free_vec4_ids: std.ArrayList(u32) = .empty,
     vec4_len: usize = 0,
     pinned_vec4_len: usize = 0,
     mat4_slabs: std.ArrayList(*Mat4Slab) = .empty,
+    mat4_marks: std.ArrayList(*Mat4BitSlab) = .empty,
+    mat4_free_bits: std.ArrayList(*Mat4BitSlab) = .empty,
+    free_mat4_ids: std.ArrayList(u32) = .empty,
     mat4_len: usize = 0,
     pinned_mat4_len: usize = 0,
+    gc_marking: bool = false,
     alloc_count: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator) VecStore {
@@ -605,8 +616,87 @@ pub const VecStore = struct {
     pub fn deinit(self: *VecStore) void {
         for (self.vec4_slabs.items) |slab| self.allocator.destroy(slab);
         self.vec4_slabs.deinit(self.allocator);
+        for (self.vec4_marks.items) |slab| self.allocator.destroy(slab);
+        self.vec4_marks.deinit(self.allocator);
+        for (self.vec4_free_bits.items) |slab| self.allocator.destroy(slab);
+        self.vec4_free_bits.deinit(self.allocator);
+        self.free_vec4_ids.deinit(self.allocator);
         for (self.mat4_slabs.items) |slab| self.allocator.destroy(slab);
         self.mat4_slabs.deinit(self.allocator);
+        for (self.mat4_marks.items) |slab| self.allocator.destroy(slab);
+        self.mat4_marks.deinit(self.allocator);
+        for (self.mat4_free_bits.items) |slab| self.allocator.destroy(slab);
+        self.mat4_free_bits.deinit(self.allocator);
+        self.free_mat4_ids.deinit(self.allocator);
+    }
+
+    inline fn slabsForLen(len: usize, comptime slab_len: usize) usize {
+        return if (len == 0) 0 else ((len - 1) / slab_len) + 1;
+    }
+
+    fn ensureBitSlabs(
+        allocator: std.mem.Allocator,
+        comptime BitSlab: type,
+        list: *std.ArrayList(*BitSlab),
+        needed: usize,
+    ) bool {
+        while (list.items.len < needed) {
+            const slab = allocator.create(BitSlab) catch return false;
+            slab.* = @splat(0);
+            list.append(allocator, slab) catch {
+                allocator.destroy(slab);
+                return false;
+            };
+        }
+        return true;
+    }
+
+    fn trimTailSlabs(
+        allocator: std.mem.Allocator,
+        comptime Slab: type,
+        list: *std.ArrayList(*Slab),
+        keep: usize,
+    ) void {
+        while (list.items.len > keep) {
+            if (list.pop()) |slab| allocator.destroy(slab);
+        }
+    }
+
+    fn clearBitsFrom(
+        comptime BitSlab: type,
+        comptime slab_len: usize,
+        list: *std.ArrayList(*BitSlab),
+        start_id: usize,
+    ) void {
+        if (list.items.len == 0) return;
+        const slab_idx = start_id / slab_len;
+        if (slab_idx >= list.items.len) return;
+        const slot_in_slab = start_id % slab_len;
+        const word_idx = slot_in_slab / 64;
+        const bit_idx: u6 = @intCast(slot_in_slab % 64);
+        if (bit_idx != 0) {
+            const keep_mask: u64 = (@as(u64, 1) << bit_idx) - 1;
+            list.items[slab_idx][word_idx] &= keep_mask;
+            for (word_idx + 1..list.items[slab_idx].len) |wi| list.items[slab_idx][wi] = 0;
+        } else {
+            for (word_idx..list.items[slab_idx].len) |wi| list.items[slab_idx][wi] = 0;
+        }
+        for (slab_idx + 1..list.items.len) |si| list.items[si].* = @splat(0);
+    }
+
+    fn filterFreeIdsBelow(list: *std.ArrayList(u32), limit: usize) void {
+        if (limit == 0) {
+            list.clearRetainingCapacity();
+            return;
+        }
+        var w: usize = 0;
+        for (list.items) |id| {
+            if (id < limit) {
+                list.items[w] = id;
+                w += 1;
+            }
+        }
+        list.shrinkRetainingCapacity(w);
     }
 
     pub fn mark(self: *VecStore) VecStoreWatermark {
@@ -638,18 +728,173 @@ pub const VecStore = struct {
         const new_v4 = @min(max_live_vec4_len, self.vec4_len);
         self.pinned_vec4_len = @min(self.pinned_vec4_len, new_v4);
         self.vec4_len = new_v4;
-        const keep_v4_slabs = if (new_v4 == 0) 0 else ((new_v4 - 1) / VEC4_SLAB_LEN) + 1;
-        while (self.vec4_slabs.items.len > keep_v4_slabs) {
-            if (self.vec4_slabs.pop()) |slab| self.allocator.destroy(slab);
-        }
+        filterFreeIdsBelow(&self.free_vec4_ids, self.pinned_vec4_len);
+        clearBitsFrom(Vec4BitSlab, VEC4_SLAB_LEN, &self.vec4_free_bits, self.pinned_vec4_len);
+        const keep_v4_slabs = slabsForLen(new_v4, VEC4_SLAB_LEN);
+        trimTailSlabs(self.allocator, Vec4Slab, &self.vec4_slabs, keep_v4_slabs);
+        trimTailSlabs(self.allocator, Vec4BitSlab, &self.vec4_marks, keep_v4_slabs);
+        trimTailSlabs(self.allocator, Vec4BitSlab, &self.vec4_free_bits, keep_v4_slabs);
 
         const new_m4 = @min(max_live_mat4_len, self.mat4_len);
         self.pinned_mat4_len = @min(self.pinned_mat4_len, new_m4);
         self.mat4_len = new_m4;
-        const keep_m4_slabs = if (new_m4 == 0) 0 else ((new_m4 - 1) / MAT4_SLAB_LEN) + 1;
-        while (self.mat4_slabs.items.len > keep_m4_slabs) {
-            if (self.mat4_slabs.pop()) |slab| self.allocator.destroy(slab);
+        filterFreeIdsBelow(&self.free_mat4_ids, self.pinned_mat4_len);
+        clearBitsFrom(Mat4BitSlab, MAT4_SLAB_LEN, &self.mat4_free_bits, self.pinned_mat4_len);
+        const keep_m4_slabs = slabsForLen(new_m4, MAT4_SLAB_LEN);
+        trimTailSlabs(self.allocator, Mat4Slab, &self.mat4_slabs, keep_m4_slabs);
+        trimTailSlabs(self.allocator, Mat4BitSlab, &self.mat4_marks, keep_m4_slabs);
+        trimTailSlabs(self.allocator, Mat4BitSlab, &self.mat4_free_bits, keep_m4_slabs);
+    }
+
+    /// Starts a Major-GC mark cycle for pinned/escaped `VecStore` slots.
+    /// Zero-cost no-op returning `false` when no pinned slots exist.
+    pub fn beginGcMark(self: *VecStore) bool {
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.pinned_vec4_len == 0 and self.pinned_mat4_len == 0) {
+            self.gc_marking = false;
+            return false;
         }
+        const need_v4_slabs = slabsForLen(self.pinned_vec4_len, VEC4_SLAB_LEN);
+        const need_m4_slabs = slabsForLen(self.pinned_mat4_len, MAT4_SLAB_LEN);
+        if (!ensureBitSlabs(self.allocator, Vec4BitSlab, &self.vec4_marks, need_v4_slabs) or
+            !ensureBitSlabs(self.allocator, Mat4BitSlab, &self.mat4_marks, need_m4_slabs) or
+            !ensureBitSlabs(self.allocator, Vec4BitSlab, &self.vec4_free_bits, need_v4_slabs) or
+            !ensureBitSlabs(self.allocator, Mat4BitSlab, &self.mat4_free_bits, need_m4_slabs))
+        {
+            self.gc_marking = false;
+            return false;
+        }
+        for (self.vec4_marks.items[0..need_v4_slabs]) |m| m.* = @splat(0);
+        for (self.mat4_marks.items[0..need_m4_slabs]) |m| m.* = @splat(0);
+        self.gc_marking = true;
+        return true;
+    }
+
+    pub fn markVec4(self: *VecStore, id: u64) void {
+        if ((id & (@as(u64, 1) << 63)) != 0) return;
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (!self.gc_marking or id >= self.pinned_vec4_len) return;
+        const idx: usize = @intCast(id);
+        const slab_idx = idx / VEC4_SLAB_LEN;
+        if (slab_idx >= self.vec4_marks.items.len) return;
+        const slot = idx % VEC4_SLAB_LEN;
+        self.vec4_marks.items[slab_idx][slot / 64] |= (@as(u64, 1) << @intCast(slot % 64));
+    }
+
+    pub fn markMat4(self: *VecStore, id: u64) void {
+        if ((id & (@as(u64, 1) << 63)) != 0) return;
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (!self.gc_marking or id >= self.pinned_mat4_len) return;
+        const idx: usize = @intCast(id);
+        const slab_idx = idx / MAT4_SLAB_LEN;
+        if (slab_idx >= self.mat4_marks.items.len) return;
+        const slot = idx % MAT4_SLAB_LEN;
+        self.mat4_marks.items[slab_idx][slot / 64] |= (@as(u64, 1) << @intCast(slot % 64));
+    }
+
+    pub fn markVal(self: *VecStore, tag: u16, payload: u64) void {
+        if ((payload & (@as(u64, 1) << 63)) != 0) return;
+        switch (tag) {
+            values.TAG_VEC3F, values.TAG_VEC4F, values.TAG_QUATF => self.markVec4(payload),
+            values.TAG_MAT4F => self.markMat4(payload),
+            else => {},
+        }
+    }
+
+    fn sweepPool(
+        self: *VecStore,
+        comptime Slab: type,
+        comptime BitSlab: type,
+        comptime slab_len: usize,
+        slabs: *std.ArrayList(*Slab),
+        marks: *std.ArrayList(*BitSlab),
+        free_bits: *std.ArrayList(*BitSlab),
+        free_ids: *std.ArrayList(u32),
+        len: *usize,
+        pinned_len: *usize,
+    ) void {
+        const old_pinned = pinned_len.*;
+        if (old_pinned == 0) return;
+        const need_slabs = slabsForLen(old_pinned, slab_len);
+        if (marks.items.len < need_slabs or free_bits.items.len < need_slabs) return;
+
+        var new_pinned = old_pinned;
+        while (new_pinned > 0) {
+            const idx = new_pinned - 1;
+            const slot = idx % slab_len;
+            const w = marks.items[idx / slab_len][slot / 64];
+            if ((w & (@as(u64, 1) << @intCast(slot % 64))) != 0) break;
+            new_pinned = idx;
+        }
+
+        const can_shrink_tail = (len.* == old_pinned);
+        const sweep_limit = if (can_shrink_tail) new_pinned else old_pinned;
+        if (can_shrink_tail) {
+            pinned_len.* = new_pinned;
+            len.* = new_pinned;
+            filterFreeIdsBelow(free_ids, new_pinned);
+            clearBitsFrom(BitSlab, slab_len, free_bits, new_pinned);
+            const keep_slabs = slabsForLen(new_pinned, slab_len);
+            trimTailSlabs(self.allocator, Slab, slabs, keep_slabs);
+            trimTailSlabs(self.allocator, BitSlab, marks, keep_slabs);
+            trimTailSlabs(self.allocator, BitSlab, free_bits, keep_slabs);
+        }
+
+        var id: usize = 0;
+        while (id < sweep_limit) {
+            const slab_idx = id / slab_len;
+            const slot = id % slab_len;
+            const word_idx = slot / 64;
+            const rem_in_word = @min(@as(usize, 64), sweep_limit - id);
+            const word_mask: u64 = if (rem_in_word == 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(rem_in_word)) - 1;
+            var dead_bits = (~marks.items[slab_idx][word_idx]) & (~free_bits.items[slab_idx][word_idx]) & word_mask;
+            while (dead_bits != 0) {
+                const bit: usize = @ctz(dead_bits);
+                dead_bits &= dead_bits - 1;
+                const dead_id = id + bit;
+                if (dead_id > std.math.maxInt(u32)) return;
+                free_ids.append(self.allocator, @intCast(dead_id)) catch return;
+                free_bits.items[slab_idx][word_idx] |= (@as(u64, 1) << @intCast(bit));
+            }
+            id += rem_in_word;
+        }
+    }
+
+    /// Reclaims all unmarked pinned/escaped slots (`< pinned_*_len`), pushes reusable IDs
+    /// onto `free_*_ids`, trims trailing free slots when no transient unpinned slots sit above
+    /// `pinned_*_len`, and releases completely unused trailing slabs.
+    pub fn sweepUnmarkedPinned(self: *VecStore) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (!self.gc_marking) return;
+        self.gc_marking = false;
+        if (self.pinned_vec4_len == 0 and self.pinned_mat4_len == 0) return;
+
+        self.sweepPool(
+            Vec4Slab,
+            Vec4BitSlab,
+            VEC4_SLAB_LEN,
+            &self.vec4_slabs,
+            &self.vec4_marks,
+            &self.vec4_free_bits,
+            &self.free_vec4_ids,
+            &self.vec4_len,
+            &self.pinned_vec4_len,
+        );
+        self.sweepPool(
+            Mat4Slab,
+            Mat4BitSlab,
+            MAT4_SLAB_LEN,
+            &self.mat4_slabs,
+            &self.mat4_marks,
+            &self.mat4_free_bits,
+            &self.free_mat4_ids,
+            &self.mat4_len,
+            &self.pinned_mat4_len,
+        );
     }
 
     /// Copies 1 slot (`Vec3f`/`Vec4f`/`Quatf`) or 4 column slots (`Mat4f`) out of `VecStore`
@@ -709,6 +954,19 @@ pub const VecStore = struct {
     fn storeVec4Inner(self: *VecStore, v: Vec4f, pin: bool) RuntimeError!u64 {
         self.mu.lock();
         defer self.mu.unlock();
+        if (pin) {
+            while (self.free_vec4_ids.pop()) |fid| {
+                if (fid >= self.pinned_vec4_len) continue;
+                const slab_idx = fid / VEC4_SLAB_LEN;
+                const slot_idx = fid % VEC4_SLAB_LEN;
+                if (slab_idx < self.vec4_free_bits.items.len) {
+                    self.vec4_free_bits.items[slab_idx][slot_idx / 64] &= ~(@as(u64, 1) << @intCast(slot_idx % 64));
+                }
+                self.vec4_slabs.items[slab_idx][slot_idx] = v;
+                self.alloc_count +%= 1;
+                return fid;
+            }
+        }
         const id = self.vec4_len;
         const slab_idx = id / VEC4_SLAB_LEN;
         const slot_idx = id % VEC4_SLAB_LEN;
@@ -761,6 +1019,19 @@ pub const VecStore = struct {
     fn storeMat4Inner(self: *VecStore, m: Mat4f, pin: bool) RuntimeError!u64 {
         self.mu.lock();
         defer self.mu.unlock();
+        if (pin) {
+            while (self.free_mat4_ids.pop()) |fid| {
+                if (fid >= self.pinned_mat4_len) continue;
+                const slab_idx = fid / MAT4_SLAB_LEN;
+                const slot_idx = fid % MAT4_SLAB_LEN;
+                if (slab_idx < self.mat4_free_bits.items.len) {
+                    self.mat4_free_bits.items[slab_idx][slot_idx / 64] &= ~(@as(u64, 1) << @intCast(slot_idx % 64));
+                }
+                self.mat4_slabs.items[slab_idx][slot_idx] = m;
+                self.alloc_count +%= 1;
+                return fid;
+            }
+        }
         const id = self.mat4_len;
         const slab_idx = id / MAT4_SLAB_LEN;
         const slot_idx = id % MAT4_SLAB_LEN;
