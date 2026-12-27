@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "aot-loop-simd.h"
 #include "aot-module-ctx.h"
+#include "aot-vec-scratch.h"
 #include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
 #include "mlir/Conversion/ControlFlowToLLVM/ControlFlowToLLVM.h"
 #include "mlir/Conversion/FuncToLLVM/ConvertFuncToLLVM.h"
@@ -7558,6 +7559,16 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
       if (error.empty()) error = "[unified-mlir-build] failed lowering function '" + hf.name + "'";
       return false;
     }
+    const auto ubMeta = classifyFnUnboxedBridge(prog, fidx, fnExpectsEnvParam(fidx), opts.staticModulePrefix);
+    if (ubMeta.eligible && (!opts.isHotHostModule || !fnNeedsMat4BoxInHotHost(hf))) {
+      FnLowerer ubFl(*this, hf, fidx);
+      if (!ubFl.build(/*asDirectUnboxedVmBridge=*/true, ubMeta.unboxedSymbol) || !error.empty()) {
+        if (error.empty()) {
+          error = "[unified-mlir-build] failed lowering unboxed VM bridge for '" + hf.name + "'";
+        }
+        return false;
+      }
+    }
   }
   MlirModuleBuilder::emitBootstrapAndExportWrappers();
 
@@ -7638,6 +7649,8 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
     auto sit = fnSymById.find(initId);
     if (sit != fnSymById.end()) initFnSyms.push_back(sit->second);
   }
+  llvm::json::Array functionHashesArr =
+      buildFunctionHashesJson(prog, fnNeedsEnvParam, P);
   llvm::json::Object metaRoot{
       {"family", "tsfg.unified-aot-meta"},
       {"targetTriple", opts.targetTriple},
@@ -7656,6 +7669,9 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
       {"interpretedFnIds", std::move(interpretedFnIds)},
       {"initFnSyms", std::move(initFnSyms)},
       {"exports", std::move(exportsObj)},
+      {"functionHashes", std::move(functionHashesArr)},
+      {"fnMetaTableSym", isStaticMod ? (P + "fn_meta_table") : std::string("tsfg_aot_fn_meta_table")},
+      {"fnMetaCountSym", isStaticMod ? (P + "fn_meta_count") : std::string("tsfg_aot_fn_meta_count")},
   };
   if (isStaticMod) {
     metaRoot["staticModule"] = true;
@@ -7845,6 +7861,9 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
     if (auto it = fnSymById.find(hf.id); it != fnSymById.end()) fastMathFnSyms.insert(it->second);
     std::string ubs = getUnboxedSym(static_cast<uint32_t>(i));
     if (!ubs.empty()) fastMathFnSyms.insert(ubs);
+    auto bridgeMeta = classifyFnUnboxedBridge(prog, static_cast<uint32_t>(i),
+                                              fnExpectsEnvParam(static_cast<uint32_t>(i)), P);
+    if (bridgeMeta.eligible) fastMathFnSyms.insert(bridgeMeta.unboxedSymbol);
   }
   for (const auto &[expName, targetId] : prog.exports) {
     auto fit = prog.fnIndexById.find(targetId);
@@ -8111,6 +8130,123 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
   }
   if (!runStrictLoopSimdOptPipeline(*llvmMod, tm.get(), opts, loopReport, error, std::move(postInlineExpandFn))) {
     return false;
+  }
+
+  // Emit exported `__tsfg_ub_<exportName>` tail-call aliases (non-static-module mode) and
+  // the static `tsfg_aot_fn_meta_table` + `tsfg_aot_fn_meta_count` lookup descriptors for `--hybrid-aot`.
+  {
+    auto *i8TyL = llvm::Type::getInt8Ty(llvmCtx);
+    auto *i16TyL = llvm::Type::getInt16Ty(llvmCtx);
+    auto *i32TyL = llvm::Type::getInt32Ty(llvmCtx);
+    auto *i64TyL = llvm::Type::getInt64Ty(llvmCtx);
+    auto *ptrTyL = llvm::PointerType::getUnqual(llvmCtx);
+    auto *ubBridgeFnTy = llvm::FunctionType::get(i32TyL, {ptrTyL, ptrTyL, ptrTyL, ptrTyL, ptrTyL}, false);
+    const llvm::Align ptrAlign(isWasm32 ? 4u : 8u);
+
+    auto markMetaExport = [&](llvm::GlobalValue *gv) {
+      if (isWin64 && !isStaticMod) {
+        gv->setDLLStorageClass(llvm::GlobalValue::DLLExportStorageClass);
+      } else {
+        gv->setVisibility(llvm::GlobalValue::DefaultVisibility);
+      }
+    };
+
+    // Export every emitted `__tsfg_ub_fn_<i>` bridge entrypoint + optional `__tsfg_ub_<safeExportName>` aliases.
+    std::set<uint32_t> exportedFnIndices;
+    for (const auto &[expName, targetId] : prog.exports) {
+      auto fit = prog.fnIndexById.find(targetId);
+      if (fit == prog.fnIndexById.end()) continue;
+      const uint32_t fidx = static_cast<uint32_t>(fit->second);
+      exportedFnIndices.insert(fidx);
+      if (isStaticMod) continue;
+      const auto ubMeta = classifyFnUnboxedBridge(prog, fidx, fnExpectsEnvParam(fidx), P);
+      if (!ubMeta.eligible) continue;
+      llvm::Function *primaryFn = llvmMod->getFunction(ubMeta.unboxedSymbol);
+      if (!primaryFn || primaryFn->isDeclaration()) continue;
+      std::string aliasSym = "__tsfg_ub_" + sanitizeSym(expName);
+      if (aliasSym != ubMeta.unboxedSymbol && !llvmMod->getFunction(aliasSym) &&
+          aliasSym.rfind("__tsfg_ub_tsfg_hot_fn_", 0) != 0) {
+        auto *aliasFn = llvm::Function::Create(ubBridgeFnTy, llvm::GlobalValue::ExternalLinkage,
+                                               aliasSym, llvmMod.get());
+        aliasFn->addFnAttr("target-cpu", targetCpu);
+        aliasFn->addFnAttr("target-features", defaultFeatures);
+        aliasFn->addFnAttr("no-trapping-math", "true");
+        aliasFn->addFnAttr("fp-contract", "off");
+        aliasFn->addFnAttr(llvm::Attribute::NoUnwind);
+        markMetaExport(aliasFn);
+        llvm::IRBuilder<> irb(llvm::BasicBlock::Create(llvmCtx, "entry", aliasFn));
+        auto *call = irb.CreateCall(primaryFn, {aliasFn->getArg(0), aliasFn->getArg(1),
+                                                aliasFn->getArg(2), aliasFn->getArg(3),
+                                                aliasFn->getArg(4)});
+        call->setTailCall(true);
+        irb.CreateRet(call);
+      }
+    }
+
+    // Build `TsfgAotFnMetaEntry` (48 B on 64-bit, 40 B on wasm32; explicit reserved2 keeps ptr offset = 24):
+    //   { i64 semantic_hash, i32 fn_index, i16 scalar_arg_count, i16 vreg_arg_count,
+    //     i8 vreg_ret_slots, i8 flags, i16 reserved, i32 reserved2,
+    //     ptr name, ptr boxed_fn, ptr unboxed_fn }
+    auto *metaEntryTy = llvm::StructType::create(
+        llvmCtx,
+        {i64TyL, i32TyL, i16TyL, i16TyL, i8TyL, i8TyL, i16TyL, i32TyL, ptrTyL, ptrTyL, ptrTyL},
+        "TsfgAotFnMetaEntry");
+    std::vector<llvm::Constant *> metaRows;
+    metaRows.reserve(prog.functions.size());
+    for (size_t i = 0; i < prog.functions.size(); ++i) {
+      const uint32_t fidx = static_cast<uint32_t>(i);
+      const auto &hf = prog.functions[i];
+      const std::string semHex =
+          (hf.semanticHash.size() == 16) ? hf.semanticHash : computeFnSemanticHash(prog, hf);
+      const uint64_t semU64 = fnSemanticHashHexToU64(semHex);
+      const auto ubMeta = classifyFnUnboxedBridge(prog, fidx, fnExpectsEnvParam(fidx), P);
+      const std::string boxedSym = fnSymPrefix + std::to_string(i);
+      llvm::Function *boxedFn = llvmMod->getFunction(boxedSym);
+      if (boxedFn && boxedFn->isDeclaration()) boxedFn = nullptr;
+      llvm::Function *unboxedFn = ubMeta.eligible ? llvmMod->getFunction(ubMeta.unboxedSymbol) : nullptr;
+      if (unboxedFn && unboxedFn->isDeclaration()) unboxedFn = nullptr;
+      if (unboxedFn) markMetaExport(unboxedFn);
+      const uint8_t flags = (unboxedFn ? 1u : 0u) | (exportedFnIndices.count(fidx) ? 2u : 0u);
+      const std::string entryName = !hf.name.empty() ? hf.name : ("fn_" + std::to_string(i));
+      auto *nameArr = llvm::ConstantDataArray::getString(llvmCtx, entryName, /*AddNull=*/true);
+      auto *nameGv = new llvm::GlobalVariable(
+          *llvmMod, nameArr->getType(), /*isConstant=*/true, llvm::GlobalValue::PrivateLinkage,
+          nameArr, ".tsfg_fn_meta_name_" + std::to_string(i));
+      nameGv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+      metaRows.push_back(llvm::ConstantStruct::get(
+          metaEntryTy,
+          {llvm::ConstantInt::get(i64TyL, semU64),
+           llvm::ConstantInt::get(i32TyL, fidx),
+           llvm::ConstantInt::get(i16TyL, static_cast<uint16_t>(ubMeta.scalarArgCount)),
+           llvm::ConstantInt::get(i16TyL, static_cast<uint16_t>(ubMeta.vregArgCount)),
+           llvm::ConstantInt::get(i8TyL, static_cast<uint8_t>(ubMeta.vregRetSlots)),
+           llvm::ConstantInt::get(i8TyL, flags),
+           llvm::ConstantInt::get(i16TyL, 0),
+           llvm::ConstantInt::get(i32TyL, 0),
+           nameGv,
+           boxedFn ? static_cast<llvm::Constant *>(boxedFn)
+                   : static_cast<llvm::Constant *>(llvm::ConstantPointerNull::get(ptrTyL)),
+           unboxedFn ? static_cast<llvm::Constant *>(unboxedFn)
+                     : static_cast<llvm::Constant *>(llvm::ConstantPointerNull::get(ptrTyL))}));
+    }
+
+    auto *tableArrTy = llvm::ArrayType::get(metaEntryTy, metaRows.size());
+    llvm::Constant *tableInit = metaRows.empty()
+                                    ? llvm::ConstantAggregateZero::get(tableArrTy)
+                                    : static_cast<llvm::Constant *>(llvm::ConstantArray::get(tableArrTy, metaRows));
+    const std::string tableSym = isStaticMod ? (P + "fn_meta_table") : std::string("tsfg_aot_fn_meta_table");
+    const std::string countSym = isStaticMod ? (P + "fn_meta_count") : std::string("tsfg_aot_fn_meta_count");
+    auto *tableGv = new llvm::GlobalVariable(
+        *llvmMod, tableArrTy, /*isConstant=*/true, llvm::GlobalValue::ExternalLinkage,
+        tableInit, tableSym);
+    tableGv->setAlignment(llvm::Align(8));
+    markMetaExport(tableGv);
+    auto *countGv = new llvm::GlobalVariable(
+        *llvmMod, i32TyL, /*isConstant=*/true, llvm::GlobalValue::ExternalLinkage,
+        llvm::ConstantInt::get(i32TyL, static_cast<uint32_t>(metaRows.size())), countSym);
+    countGv->setAlignment(llvm::Align(4));
+    markMetaExport(countGv);
+    (void)ptrAlign;
   }
 
   // Belt-and-suspenders symbol isolation pass for static-module objects:

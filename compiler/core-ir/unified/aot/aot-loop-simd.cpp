@@ -6142,7 +6142,7 @@ bool isSelfCallStatusCheck(llvm::CallInst *selfCall, llvm::BranchInst *br) {
 }
 
 bool eliminateSelfTailRecursionInFn(llvm::Function &F) {
-  if (F.isDeclaration() || F.empty() || F.hasFnAttribute(llvm::Attribute::OptimizeNone)) return false;
+  if (F.isDeclaration() || F.empty() || !F.hasLocalLinkage() || F.hasFnAttribute(llvm::Attribute::OptimizeNone)) return false;
   if (!F.getName().starts_with("__tsfg_ub_") || F.arg_size() < 2) return false;
   for (const llvm::Argument &arg : F.args()) {
     if (arg.hasByValAttr() || arg.hasStructRetAttr() || arg.hasInAllocaAttr()) {
@@ -7455,7 +7455,7 @@ bool matchTrailingFuelStepBranch(llvm::BasicBlock &BB,
 // the recursion so moving Cheney Minor GC updates `sharedFrameMem` in-place while eliminating
 // `O(2^N)` shadow-frame pushes, memsets, and pops!
 llvm::Function *hoistInvariantSelfRecShadowFrameToWrapperInFn(llvm::Function &F) {
-  if (F.isDeclaration() || F.empty() || F.hasFnAttribute(llvm::Attribute::OptimizeNone)) return nullptr;
+  if (F.isDeclaration() || F.empty() || !F.hasLocalLinkage() || F.hasFnAttribute(llvm::Attribute::OptimizeNone)) return nullptr;
   if (!F.getName().starts_with("__tsfg_ub_") || F.getName().ends_with("_sfr") || F.arg_size() < 2) return nullptr;
   if (!F.getArg(0)->getType()->isPointerTy()) return nullptr;
 
@@ -7951,7 +7951,7 @@ llvm::Function *hoistInvariantSelfRecShadowFrameToWrapperInFn(llvm::Function &F)
 }
 
 void hoistInvariantSelfRecFieldPackedArraysInFn(llvm::Function &F, bool useFastAotHdr) {
-  if (!useFastAotHdr || F.isDeclaration() || F.empty() || F.hasFnAttribute(llvm::Attribute::OptimizeNone)) return;
+  if (!useFastAotHdr || F.isDeclaration() || F.empty() || !F.hasLocalLinkage() || F.hasFnAttribute(llvm::Attribute::OptimizeNone)) return;
   if (!F.getName().starts_with("__tsfg_ub_") || F.getName().ends_with(".rec")) return;
   if (F.arg_size() < 3 || !F.getArg(0)->getType()->isPointerTy()) return;
 
@@ -8341,7 +8341,7 @@ void hoistInvariantSelfRecFieldPackedArraysInFn(llvm::Function &F, bool useFastA
 }
 
 llvm::Function *specializeSelfRecursiveInvariantPrologueInFn(llvm::Function &F) {
-  if (F.isDeclaration() || F.empty() || F.hasFnAttribute(llvm::Attribute::OptimizeNone)) return nullptr;
+  if (F.isDeclaration() || F.empty() || !F.hasLocalLinkage() || F.hasFnAttribute(llvm::Attribute::OptimizeNone)) return nullptr;
   if (!F.getName().starts_with("__tsfg_ub_") || F.getName().ends_with(".rec") || F.arg_size() < 2) return nullptr;
   if (!F.getArg(0)->getType()->isPointerTy()) return nullptr;
 
@@ -12257,7 +12257,7 @@ void collapseConditionalRefFieldChainsInFn(llvm::Function &F, bool useFastAotHdr
 void optimizeSelfRecursiveFuelInFn(llvm::Function &F,
                                    bool useFastAotHdr,
                                    llvm::SmallVectorImpl<llvm::Function *> &createdFnsOut) {
-  if (!useFastAotHdr || F.isDeclaration() || F.empty() || F.hasFnAttribute(llvm::Attribute::OptimizeNone)) return;
+  if (!useFastAotHdr || F.isDeclaration() || F.empty() || !F.hasLocalLinkage() || F.hasFnAttribute(llvm::Attribute::OptimizeNone)) return;
   if (!F.getName().starts_with("__tsfg_ub_") || F.getName().ends_with(".rf") || F.getName().ends_with(".nofuel")) return;
   if (F.arg_size() < 2 || !F.getArg(0)->getType()->isPointerTy()) return;
 

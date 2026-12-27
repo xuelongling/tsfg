@@ -680,10 +680,12 @@ void MlirModuleBuilder::declareRuntimeSymbols() {
         MlirModuleBuilder::declareExtern("tsfg_rt_set_has_ref", i32Ty, {ptrTy, ptrTy, i32Ty, ptrTy});
       }
     }
-    MlirModuleBuilder::declareExtern("tsfg_rt_vec4_pack", i64Ty, {ptrTy, f32Ty, f32Ty, f32Ty, f32Ty});
-    MlirModuleBuilder::declareExtern("tsfg_rt_vec4_unpack", i32Ty, {ptrTy, i32Ty, i32Ty, i64Ty, ptrTy});
-    MlirModuleBuilder::declareExtern("tsfg_rt_mat4_pack", i64Ty, {ptrTy, ptrTy});
-    MlirModuleBuilder::declareExtern("tsfg_rt_mat4_unpack", i32Ty, {ptrTy, i32Ty, i64Ty, ptrTy});
+    if (!opts.isHotHostModule) {
+      MlirModuleBuilder::declareExtern("tsfg_rt_vec4_pack", i64Ty, {ptrTy, f32Ty, f32Ty, f32Ty, f32Ty});
+      MlirModuleBuilder::declareExtern("tsfg_rt_vec4_unpack", i32Ty, {ptrTy, i32Ty, i32Ty, i64Ty, ptrTy});
+      MlirModuleBuilder::declareExtern("tsfg_rt_mat4_pack", i64Ty, {ptrTy, ptrTy});
+      MlirModuleBuilder::declareExtern("tsfg_rt_mat4_unpack", i32Ty, {ptrTy, i32Ty, i64Ty, ptrTy});
+    }
     if (useLinuxX64FastIntrinsics()) {
       MlirModuleBuilder::declareExtern("__tsfg_rt_str_strict_check", voidTy, {ptrTy, ptrTy});
       MlirModuleBuilder::declareExtern("__tsfg_noalias_view_ptr", ptrTy, {ptrTy, i32Ty, i32Ty});

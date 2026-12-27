@@ -245,14 +245,21 @@ struct FnLowerer {
   mlir::Block *exitBlk = nullptr;
   mlir::Block *trapExitBlk = nullptr;
   bool buildingUnboxedBody = false;
+  bool directUnboxedVmBridge = false;
+  uint32_t directVregRetSlots = 0;
   bool suppressDebugLocStores = false;
   bool emittedAnySafepoint = false;
   bool noGcFastFrameActive = false;
   llvm::StringRef pendingArrayLitTargetType;
 
   mlir::Value engArg;
-  mlir::Value envArg;        // ptr (TsfgRt)
-  mlir::Value outValPtr;     // ptr to TsfgVal (TsfgRt)
+  mlir::Value envArg;                 // ptr (TsfgRt)
+  mlir::Value outValPtr;              // ptr to TsfgVal (TsfgRt)
+  mlir::Value directScalarsBasePtr;   // const uint64_t* scalars_base (directUnboxedVmBridge)
+  mlir::Value directVregsBasePtr;     // const float* vregs_base (align 16, directUnboxedVmBridge)
+  mlir::Value directOutScalarPtr;     // uint64_t* out_scalar (directUnboxedVmBridge)
+  mlir::Value directOutVregPtr;       // float* out_vreg (align 16, directUnboxedVmBridge)
+  mlir::Value directOutVregAlloca;    // entry <4 x float> or [4 x <4 x float>] (directUnboxedVmBridge)
   mlir::Value curLineAlloca; // ptr to i32 (1-based source line for trap diagnostics)
   mlir::Value curColAlloca;  // ptr to i32 (1-based source column for trap diagnostics)
   LocalSlot envArgLocal;     // GC-rooted frame_mem slot (when expectsEnv || fn.needsEnv)
@@ -506,7 +513,7 @@ struct FnLowerer {
   std::vector<std::string> takeLoopLabels(const std::string &ownLabel);
   void lowerStmt(const HirStmt &s);
   void lowerStmts(const std::vector<HirStmt> &stmts);
-  bool build();
+  bool build(bool asDirectUnboxedVmBridge = false, llvm::StringRef overrideSymbol = "");
 };
 
 bool emitUnifiedMlirOrAotImpl(const HirProgram &prog, const VerifiedEffects &effects,

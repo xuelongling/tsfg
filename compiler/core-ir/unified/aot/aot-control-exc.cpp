@@ -223,6 +223,20 @@ void FnLowerer::lowerStmt(const HirStmt &s) {
     return;
   }
   if (s.kind == "return") {
+    if (directUnboxedVmBridge && directVregRetSlots > 0) {
+      if (s.expr) {
+        evalAndStoreDirectUnboxedVecReturn(*this, s.expr.get(), directOutVregAlloca,
+                                           directVregRetSlots, fn.returnType);
+      }
+      if (isTerminated()) return;
+      if (!tryStack.empty() || hasSpansAbove(0)) {
+        FnLowerer::runFinallyDownTo(0);
+        if (isTerminated()) return;
+        emitSpanReleases();
+      }
+      mlir::cf::BranchOp::create(mb.b, loc(), normalExitBlk ? normalExitBlk : exitBlk);
+      return;
+    }
     BoxedVal rv = s.expr ? emitObjCloneIfValue(lowerExpr(s.expr.get()), fn.returnType, s.expr.get())
                          : BoxedVal{mb.cI16(TAG_UNDEF), mb.cI64(0)};
     if (isTerminated()) return;
@@ -905,24 +919,44 @@ bool vecLocalMayEscapeBoxedExpr(const HirExpr *e, llvm::StringRef varName) {
   return false;
 }
 
-bool vecLocalMayEscapeBoxedStmt(const HirStmt &s, llvm::StringRef varName) {
+bool vecLocalMayEscapeBoxedStmt(const HirStmt &s, llvm::StringRef varName, bool allowDirectReturn = false) {
+  if (s.kind == "return" && allowDirectReturn && s.expr && s.expr->kind == "local" && s.expr->name == varName) {
+    return false;
+  }
+  if (s.kind == "return" && allowDirectReturn && s.expr && s.expr->kind == "vec_op") {
+    return vecLocalMayEscapeBoxedExpr(s.expr.get(), varName);
+  }
   if (vecLocalMayEscapeBoxedExpr(s.expr.get(), varName)) return true;
   if (vecLocalMayEscapeBoxedExpr(s.cond.get(), varName)) return true;
   if (vecLocalMayEscapeBoxedExpr(s.update.get(), varName)) return true;
-  if (s.init && vecLocalMayEscapeBoxedStmt(*s.init, varName)) return true;
-  for (const auto &x : s.thenStmts) if (vecLocalMayEscapeBoxedStmt(x, varName)) return true;
-  for (const auto &x : s.elseStmts) if (vecLocalMayEscapeBoxedStmt(x, varName)) return true;
-  for (const auto &x : s.body) if (vecLocalMayEscapeBoxedStmt(x, varName)) return true;
-  for (const auto &x : s.catchBody) if (vecLocalMayEscapeBoxedStmt(x, varName)) return true;
-  for (const auto &x : s.finallyBody) if (vecLocalMayEscapeBoxedStmt(x, varName)) return true;
+  if (s.init && vecLocalMayEscapeBoxedStmt(*s.init, varName, allowDirectReturn)) return true;
+  for (const auto &x : s.thenStmts) if (vecLocalMayEscapeBoxedStmt(x, varName, allowDirectReturn)) return true;
+  for (const auto &x : s.elseStmts) if (vecLocalMayEscapeBoxedStmt(x, varName, allowDirectReturn)) return true;
+  for (const auto &x : s.body) if (vecLocalMayEscapeBoxedStmt(x, varName, allowDirectReturn)) return true;
+  for (const auto &x : s.catchBody) if (vecLocalMayEscapeBoxedStmt(x, varName, allowDirectReturn)) return true;
+  for (const auto &x : s.finallyBody) if (vecLocalMayEscapeBoxedStmt(x, varName, allowDirectReturn)) return true;
   for (const auto &cs : s.cases) {
     if (vecLocalMayEscapeBoxedExpr(cs.test.get(), varName)) return true;
-    for (const auto &x : cs.body) if (vecLocalMayEscapeBoxedStmt(x, varName)) return true;
+    for (const auto &x : cs.body) if (vecLocalMayEscapeBoxedStmt(x, varName, allowDirectReturn)) return true;
   }
   return false;
 }
 
 } // namespace
+
+bool fnNeedsMat4BoxInHotHost(const HirFunction &fn) {
+  const bool allowDirectReturn = (wideVecVregSlotsForType(fn.returnType) > 0u);
+  for (const auto &pm : fn.params) {
+    if (wideVecVregSlotsForType(pm.type) != 4u) continue;
+    if (pm.captured || pm.envSlot >= 0 || isVarAssignedOrCapturedInStmts(pm.name, fn.body)) {
+      return true;
+    }
+    for (const auto &st : fn.body) {
+      if (vecLocalMayEscapeBoxedStmt(st, pm.name, allowDirectReturn)) return true;
+    }
+  }
+  return false;
+}
 
 void FnLowerer::lowerStmts(const std::vector<HirStmt> &stmts) {
   struct PendingScratchBind {
@@ -997,9 +1031,10 @@ void FnLowerer::lowerStmts(const std::vector<HirStmt> &stmts) {
     // (b) Immutable `const v: Vec2f | Vec3f | Vec4f | Quatf | Mat4f = ...` -> Unboxed SIMD SSA!
     if (s.kind == "var" && !s.mutableVar && !s.captured && s.envSlot < 0 && !s.name.empty() &&
         isVecMathType(s.type) && s.expr) {
+      bool allowDirectRet = (directUnboxedVmBridge && directVregRetSlots > 0);
       bool mayEsc = false;
       for (size_t j = i + 1; !mayEsc && j < stmts.size(); ++j) {
-        if (vecLocalMayEscapeBoxedStmt(stmts[j], s.name)) mayEsc = true;
+        if (vecLocalMayEscapeBoxedStmt(stmts[j], s.name, allowDirectRet)) mayEsc = true;
       }
       setCurrentDebugLoc(s.span);
       if (tryBindUnboxedVecConstStmt(*this, s, mayEsc)) {
@@ -1115,18 +1150,26 @@ void FnLowerer::lowerStmts(const std::vector<HirStmt> &stmts) {
   }
 }
 
-bool FnLowerer::build() {
-  std::string sym = mb.fnSymById[fn.id];
-  const bool emitUnboxed = mb.canUseUnboxedAbi(fnIdx);
-  const bool expectsEnv = mb.fnExpectsEnvParam(fnIdx);
+bool FnLowerer::build(bool asDirectUnboxedVmBridge, llvm::StringRef overrideSymbol) {
+  std::string sym = overrideSymbol.empty() ? mb.fnSymById[fn.id] : overrideSymbol.str();
+  const bool emitUnboxed = !asDirectUnboxedVmBridge && mb.canUseUnboxedAbi(fnIdx);
+  const bool expectsEnv = !asDirectUnboxedVmBridge && mb.fnExpectsEnvParam(fnIdx);
   const size_t nParams = fn.params.size();
   const size_t nTagWords = (nParams + 3) / 4;
   buildingUnboxedBody = emitUnboxed;
+  directUnboxedVmBridge = asDirectUnboxedVmBridge;
+  directVregRetSlots = asDirectUnboxedVmBridge ? wideVecVregSlotsForType(fn.returnType) : 0u;
 
   mlir::OpBuilder::InsertionGuard g(mb.b);
   mb.b.setInsertionPointToEnd(mb.module->getBody());
 
-  if (emitUnboxed) {
+  if (asDirectUnboxedVmBridge) {
+    // Public C-ABI unboxed VM-bridge signature:
+    //   int32_t __tsfg_ub_<symbol>(void* eng, const uint64_t* scalars_base,
+    //                              const float* vregs_base, uint64_t* out_scalar, float* out_vreg);
+    auto bridgeFnTy = mb.b.getFunctionType({mb.ptrTy, mb.ptrTy, mb.ptrTy, mb.ptrTy, mb.ptrTy}, {mb.i32Ty});
+    funcOp = mlir::func::FuncOp::create(mb.b, loc(), sym, bridgeFnTy);
+  } else if (emitUnboxed) {
     llvm::SmallVector<mlir::Type, 24> ubParamTys;
     ubParamTys.push_back(mb.ptrTy); // eng
     if (expectsEnv) ubParamTys.push_back(mb.ptrTy); // env
@@ -1154,7 +1197,31 @@ bool FnLowerer::build() {
   llvm::SmallVector<mlir::Value, 4> ubTagWords;
   llvm::SmallVector<mlir::Value, 16> ubPays;
 
-  if (emitUnboxed) {
+  if (asDirectUnboxedVmBridge) {
+    engArg = entryBlk->getArgument(0);
+    envArg = mb.cNullPtr();
+    directScalarsBasePtr = entryBlk->getArgument(1);
+    directVregsBasePtr = entryBlk->getArgument(2);
+    directOutScalarPtr = entryBlk->getArgument(3);
+    directOutVregPtr = entryBlk->getArgument(4);
+    outValPtr = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, mb.cI32(1), 16);
+    if (directVregRetSlots > 0u) {
+      mlir::Type v4Ty = mlir::VectorType::get({4}, mb.f32Ty);
+      directOutVregAlloca = mlir::LLVM::AllocaOp::create(
+          mb.b, loc(), mb.ptrTy, v4Ty, mb.cI32(static_cast<int32_t>(directVregRetSlots)), 16);
+      mlir::Value zeroF = mlir::arith::ConstantFloatOp::create(
+          mb.b, loc(), llvm::cast<mlir::FloatType>(mb.f32Ty), llvm::APFloat(0.0f));
+      mlir::Value zeroV4 = mlir::LLVM::UndefOp::create(mb.b, loc(), v4Ty);
+      for (int ln = 0; ln < 4; ++ln) {
+        zeroV4 = mlir::LLVM::InsertElementOp::create(mb.b, loc(), zeroV4, zeroF, mb.cI32(ln));
+      }
+      for (uint32_t c = 0; c < directVregRetSlots; ++c) {
+        auto cp = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, v4Ty, directOutVregAlloca,
+                                            llvm::ArrayRef<mlir::LLVM::GEPArg>{static_cast<int32_t>(c)});
+        mlir::LLVM::StoreOp::create(mb.b, loc(), zeroV4, cp, /*alignment=*/16);
+      }
+    }
+  } else if (emitUnboxed) {
     unsigned ai = 0;
     engArg = entryBlk->getArgument(ai++);
     envArg = expectsEnv ? entryBlk->getArgument(ai++) : mb.cNullPtr();
@@ -1272,7 +1339,61 @@ bool FnLowerer::build() {
   }
 
   // Bind parameters into local slots!
+  uint32_t bridgeScalarIdx = 0;
+  uint32_t bridgeVregIdx = 0;
   for (size_t i = 0; i < nParams; ++i) {
+    bool paramImm = !fn.params[i].captured && fn.params[i].envSlot < 0 &&
+                    !isVarAssignedOrCapturedInStmts(fn.params[i].name, fn.body);
+    if (asDirectUnboxedVmBridge) {
+      uint32_t vSlots = wideVecVregSlotsForType(fn.params[i].type);
+      if (vSlots > 0u) {
+        LocalSlot fallbackSlot;
+        if (!paramImm) fallbackSlot = allocLocalSlot(fn.params[i].type);
+        recordLocalBinding(fn.params[i].name, fn.params[i].type, paramImm, false, nullptr);
+        const auto *vb = lookupBinding(fn.params[i].name);
+        bindDirectUnboxedVecParam(*this, vb ? vb->bindingId : kInvalidBindingId,
+                                  directVregsBasePtr, bridgeVregIdx, vSlots,
+                                  fn.params[i].type, paramImm, fallbackSlot);
+        if (!paramImm) scopes.back()[fn.params[i].name] = fallbackSlot;
+        bridgeVregIdx += vSlots;
+        continue;
+      }
+      auto slot = allocLocalSlot(fn.params[i].type);
+      auto hasScalars = mlir::arith::CmpIOp::create(
+          mb.b, loc(), mlir::arith::CmpIPredicate::ne,
+          mb.ptrToPay(directScalarsBasePtr), mb.cI64(0));
+      auto *ldB = createBlock();
+      auto *zB = createBlock();
+      auto *mgB = createBlock();
+      mgB->addArgument(mb.i64Ty, loc());
+      mlir::cf::CondBranchOp::create(mb.b, loc(), hasScalars, ldB, zB);
+      mb.b.setInsertionPointToStart(ldB);
+      auto sp = mlir::LLVM::GEPOp::create(
+          mb.b, loc(), mb.ptrTy, mb.i64Ty, directScalarsBasePtr,
+          llvm::ArrayRef<mlir::LLVM::GEPArg>{static_cast<int32_t>(bridgeScalarIdx)});
+      mlir::Value lv = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i64Ty, sp, /*alignment=*/8);
+      mlir::cf::BranchOp::create(mb.b, loc(), mgB, mlir::ValueRange{lv});
+      mb.b.setInsertionPointToStart(zB);
+      mlir::cf::BranchOp::create(mb.b, loc(), mgB, mlir::ValueRange{mb.cI64(0)});
+      mb.b.setInsertionPointToStart(mgB);
+      mlir::Value rawPay = mgB->getArgument(0);
+      llvm::StringRef pty = llvm::StringRef(fn.params[i].type).trim();
+      mlir::Value pTag;
+      if (isUnionType(pty)) {
+        std::string nonNull = stripNullish(pty);
+        uint16_t nnTag = defaultTagForType(nonNull);
+        auto isNullPay = mlir::arith::CmpIOp::create(
+            mb.b, loc(), mlir::arith::CmpIPredicate::eq, rawPay, mb.cI64(0));
+        pTag = mlir::arith::SelectOp::create(mb.b, loc(), isNullPay, mb.cI16(TAG_NULL), mb.cI16(nnTag));
+      } else {
+        pTag = mb.cI16(defaultTagForType(pty));
+      }
+      storeSlot(slot, {pTag, rawPay});
+      scopes.back()[fn.params[i].name] = slot;
+      recordLocalBinding(fn.params[i].name, fn.params[i].type, paramImm, false, nullptr);
+      bridgeScalarIdx += 1u;
+      continue;
+    }
     auto slot = allocLocalSlot(fn.params[i].type);
     if (emitUnboxed) {
       const size_t w = i / 4;
@@ -1298,8 +1419,6 @@ bool FnLowerer::build() {
       mb.b.setInsertionPointToStart(afterB);
     }
     scopes.back()[fn.params[i].name] = slot;
-    bool paramImm = !fn.params[i].captured && fn.params[i].envSlot < 0 &&
-                    !isVarAssignedOrCapturedInStmts(fn.params[i].name, fn.body);
     recordLocalBinding(fn.params[i].name, fn.params[i].type, paramImm,
                        fn.params[i].captured || fn.params[i].envSlot >= 0, nullptr);
   }
@@ -1420,7 +1539,44 @@ bool FnLowerer::build() {
     if (shadowFramePtr) {
       mb.callVoid("tsfg_rt_pop_shadow_frame", {engArg, shadowFramePtr});
     }
-    if (emitUnboxed) {
+    if (asDirectUnboxedVmBridge) {
+      if (directVregRetSlots > 0u) {
+        auto hasOutV = mlir::arith::CmpIOp::create(
+            mb.b, loc(), mlir::arith::CmpIPredicate::ne,
+            mb.ptrToPay(directOutVregPtr), mb.cI64(0));
+        auto *wrB = createBlock();
+        auto *doneB = createBlock();
+        mlir::cf::CondBranchOp::create(mb.b, loc(), hasOutV, wrB, doneB);
+        mb.b.setInsertionPointToStart(wrB);
+        mlir::Type v4Ty = mlir::VectorType::get({4}, mb.f32Ty);
+        for (uint32_t c = 0; c < directVregRetSlots; ++c) {
+          auto srcP = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, v4Ty, directOutVregAlloca,
+                                                llvm::ArrayRef<mlir::LLVM::GEPArg>{static_cast<int32_t>(c)});
+          auto dstP = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, v4Ty, directOutVregPtr,
+                                                llvm::ArrayRef<mlir::LLVM::GEPArg>{static_cast<int32_t>(c)});
+          mlir::Value vv = mlir::LLVM::LoadOp::create(mb.b, loc(), v4Ty, srcP, /*alignment=*/16);
+          mlir::LLVM::StoreOp::create(mb.b, loc(), vv, dstP, /*alignment=*/16);
+        }
+        mlir::cf::BranchOp::create(mb.b, loc(), doneB);
+        mb.b.setInsertionPointToStart(doneB);
+      } else {
+        auto hasOutS = mlir::arith::CmpIOp::create(
+            mb.b, loc(), mlir::arith::CmpIPredicate::ne,
+            mb.ptrToPay(directOutScalarPtr), mb.cI64(0));
+        auto *wrB = createBlock();
+        auto *doneB = createBlock();
+        mlir::cf::CondBranchOp::create(mb.b, loc(), hasOutS, wrB, doneB);
+        mb.b.setInsertionPointToStart(wrB);
+        llvm::StringRef rty = llvm::StringRef(fn.returnType).trim();
+        mlir::Value payVal = (rty == "void" || rty == "undefined")
+                                 ? mb.cI64(0)
+                                 : mb.loadTsfgVal(outValPtr).pay;
+        mlir::LLVM::StoreOp::create(mb.b, loc(), payVal, directOutScalarPtr, /*alignment=*/8);
+        mlir::cf::BranchOp::create(mb.b, loc(), doneB);
+        mb.b.setInsertionPointToStart(doneB);
+      }
+      mlir::func::ReturnOp::create(mb.b, loc(), mlir::ValueRange{mb.cI32(0)});
+    } else if (emitUnboxed) {
       BoxedVal rv = mb.loadTsfgVal(outValPtr);
       mlir::Value lo = mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i64Ty, rv.tag);
       mlir::Value agg = mlir::LLVM::UndefOp::create(mb.b, loc(), mb.sysvPairTy);
