@@ -150,6 +150,12 @@ pub const LoopFrameState = struct {
     prepend_env: bool = false,
     ret_raw: u64 = 0,
     ret_tag: ValTag = .@"undefined",
+    stencil_ret_addr: u64 = 0,
+    stencil_save_r9: u64 = 0,
+    stencil_hoist1_ptr: u64 = 0,
+    stencil_hoist1_len: u64 = 0,
+    stencil_hoist2_ptr: u64 = 0,
+    stencil_hoist2_len: u64 = 0,
 };
 
 pub const TailDispatchFn = *const fn (
