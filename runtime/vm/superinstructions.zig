@@ -1136,10 +1136,11 @@ pub fn fuseFunctionStream(
             if (c1_imm.op == @intFromEnum(Op.const_i32) and c1_imm.imm32 >= -32768 and c1_imm.imm32 <= 32767 and c1_imm.dst != c0.dst and c1_imm.dst != c0.a) {
                 const is_add_imm = (c2_ar.op == @intFromEnum(Op.add_i32));
                 const is_sub_imm = (c2_ar.op == @intFromEnum(Op.sub_i32));
+                const is_mul_imm = (c2_ar.op == @intFromEnum(Op.mul_i32));
                 const lhs_f = (c2_ar.a == c0.dst and c2_ar.b == c1_imm.dst);
-                const rhs_f = is_add_imm and (c2_ar.b == c0.dst and c2_ar.a == c1_imm.dst);
-                if ((is_add_imm or is_sub_imm) and (lhs_f or rhs_f)) {
-                    const ak_imm: ArithKind = if (is_sub_imm) .sub_i32 else .add_i32;
+                const rhs_f = (is_add_imm or is_mul_imm) and (c2_ar.b == c0.dst and c2_ar.a == c1_imm.dst);
+                if ((is_add_imm or is_sub_imm or is_mul_imm) and (lhs_f or rhs_f)) {
+                    const ak_imm: ArithKind = if (is_sub_imm) .sub_i32 else if (is_mul_imm) .mul_i32 else .add_i32;
                     const imm16_u: u16 = @bitCast(@as(i16, @intCast(c1_imm.imm32)));
                     // Pattern 4A: `field_get(old, obj, fidx) + const_i32(c, imm16) + (add|sub)_i32(res, old, c) + field_set(res, obj, fidx)`
                     if (pc + 4 <= n and !is_target[pc + 3] and unfused[pc + 3].op == @intFromEnum(Op.field_set)) {
@@ -2082,9 +2083,13 @@ pub fn fuseFunctionStream(
                 ins.extra = preserved_bits | (fused_exit << 16);
             },
             .guard_fn_id, .guard_shape => {
-                const orig_fallback: u32 = ins.dst;
-                ins.extra = orig_fallback;
-                ins.dst = @intCast(orig_to_fused[orig_fallback]);
+                if (op_e == .guard_fn_id and ins.b == @intFromEnum(bc.GuardFnMode.direct_fn_unpatched) and ins.dst == 0xFFFF) {
+                    // Synthetic flattening guard: caller `orig_pc` is assigned to `extra` after fusion.
+                } else {
+                    const orig_fallback: u32 = ins.dst;
+                    ins.extra = orig_fallback;
+                    ins.dst = @intCast(orig_to_fused[orig_fallback]);
+                }
             },
             .macro_branch_loop => {
                 ins.dst = @intCast(orig_to_fused[ins.dst]);
