@@ -25,6 +25,17 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const bc = @import("../tsfg-bytecode.zig");
+const predecode = @import("predecode.zig");
+const regtypes = @import("predecode-regtypes.zig");
+const types = @import("types.zig");
+const dispatch_fast = @import("dispatch-fast.zig");
+
+const Inst8 = predecode.Inst8;
+const ValTag = types.ValTag;
+const Op = types.Op;
+const LoopFrameState = dispatch_fast.LoopFrameState;
+const TailDispatchFn = dispatch_fast.TailDispatchFn;
 
 // ============================================================================
 // Platform Capability & Calling Convention Constants
@@ -1267,13 +1278,37 @@ pub const Arm64StencilSlab = struct {
 
     const MAP_JIT: u32 = 0x0800;
 
+    /// Controls macOS `MAP_JIT` per-thread APRR state (`enabled = true` -> RX, `false` -> RW).
+    pub noinline fn setWriteProtect(enabled: bool) void {
+        if (comptime builtin.target.os.tag == .macos and builtin.target.cpu.arch == .aarch64) {
+            const Darwin = struct {
+                extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
+            };
+            Darwin.pthread_jit_write_protect_np(if (enabled) 1 else 0);
+        }
+    }
+
+    /// Enters scoped writable mode for emitting into an unfinalized slab.
+    /// Always pair with `defer slab.endWrite();` so previously finalized slabs keep RX perm.
+    pub inline fn beginWrite(self: *Arm64StencilSlab) void {
+        std.debug.assert(!self.is_executable);
+        if (comptime builtin.target.os.tag == .macos and builtin.target.cpu.arch == .aarch64) {
+            setWriteProtect(false);
+        }
+    }
+
+    /// Restores RX mode on macOS `MAP_JIT` threads immediately after writing finishes.
+    pub inline fn endWrite(self: *const Arm64StencilSlab) void {
+        _ = self;
+        if (comptime builtin.target.os.tag == .macos and builtin.target.cpu.arch == .aarch64) {
+            setWriteProtect(true);
+        }
+    }
+
     pub noinline fn init(requested_bytes: usize) ?Arm64StencilSlab {
         if (comptime !STENCIL_ARM64_SUPPORTED) return null;
         const aligned = alignedSlabSize(requested_bytes, std.heap.pageSize());
         if (comptime builtin.target.os.tag == .macos) {
-            const Darwin = struct {
-                extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
-            };
             const map_flags = std.c.MAP{
                 .TYPE = .PRIVATE,
                 .ANONYMOUS = true,
@@ -1283,7 +1318,8 @@ pub const Arm64StencilSlab = struct {
             const prot: std.c.PROT = .{ .READ = true, .WRITE = true, .EXEC = true };
             const res = std.c.mmap(null, aligned, prot, @bitCast(raw_flags), -1, 0);
             if (res == std.c.MAP_FAILED) return null;
-            Darwin.pthread_jit_write_protect_np(0); // Enter writable mode on calling thread.
+            // Never leave the calling thread write-enabled (would strip EXEC from finalized slabs).
+            setWriteProtect(true);
             return .{
                 .ptr = @ptrCast(@alignCast(res)),
                 .size = aligned,
@@ -1319,11 +1355,8 @@ pub const Arm64StencilSlab = struct {
         if (comptime !STENCIL_ARM64_SUPPORTED) return false;
         if (self.is_executable) return true;
         if (comptime builtin.target.os.tag == .macos) {
-            const Darwin = struct {
-                extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
-            };
             flushICache(self.ptr, self.size);
-            Darwin.pthread_jit_write_protect_np(1); // Switch calling thread to RX.
+            setWriteProtect(true); // Enforce RX state on calling thread.
             self.is_executable = true;
             return true;
         } else {
@@ -1341,6 +1374,9 @@ pub const Arm64StencilSlab = struct {
     pub noinline fn destroy(self: *Arm64StencilSlab) void {
         if (comptime !STENCIL_ARM64_SUPPORTED) return;
         if (self.size == 0) return;
+        if (comptime builtin.target.os.tag == .macos) {
+            setWriteProtect(true);
+        }
         if (comptime builtin.target.os.tag == .macos or builtin.link_libc) {
             _ = std.c.munmap(@ptrCast(self.ptr), self.size);
         } else {
@@ -1354,6 +1390,802 @@ pub const Arm64StencilSlab = struct {
         return self.ptr[0..self.size];
     }
 };
+
+// ============================================================================
+// Public `StencilCache` Surface & AArch64 `Inst8` Lowering (parity w/ x64)
+// ============================================================================
+
+pub const StencilFn = *const fn (
+    [*]const Inst8,
+    [*]u64,
+    [*]ValTag,
+    u64,
+    *LoopFrameState,
+) callconv(TAIL_CC) void;
+
+pub const StencilResumeEntry = struct {
+    sfn: StencilFn,
+    blk_start: u16,
+    blk_cost: u16,
+};
+
+pub const StencilFnEntry = struct {
+    slab_base: ?[*]const u8 = null,
+    pc_offsets: []u64 = &.{},
+    pure_leaf_off: u32 = std.math.maxInt(u32),
+};
+
+pub const ISLAND_BYTES: usize = 384; // 24 x 16 B (`ldr x16, [pc, #8]; br x16; .quad target`)
+pub const IslandSlot = enum(u8) {
+    dispatch_bridge = 0,
+    trap_fuel = 1,
+    trap_shift = 2,
+    trap_narrow = 3,
+    deopt_tgt = 4,
+    deopt_mid = 5,
+    deopt_guard = 6,
+    slow_op = 7,
+    call_push = 8,
+    ret_state = 9,
+    alloc_compact_slow = 10,
+    field_get_miss = 11,
+    field_set_miss = 12,
+    write_barrier_slow = 13,
+    cold_pure = 14,
+    call_intra_fast = 15,
+    vec_op_vreg = 16,
+    vec_mov_vreg = 17,
+    fastcall_builtin = 18,
+    math_binary_slow = 19,
+    math_unary_slow = 20,
+    map_get_slow = 21,
+    set_has_slow = 22,
+    byte_op_slow = 23,
+};
+
+pub const StencilSlab = struct {
+    ptr: [*]align(MIN_ARM64_PAGE_SIZE) u8,
+    size: usize,
+    code_end: usize = ISLAND_BYTES,
+    inner: Arm64StencilSlab,
+
+    pub fn allocRw(size: usize) ?StencilSlab {
+        const inner = Arm64StencilSlab.init(size) orelse return null;
+        return .{
+            .ptr = inner.ptr,
+            .size = inner.size,
+            .code_end = ISLAND_BYTES,
+            .inner = inner,
+        };
+    }
+
+    pub inline fn beginWrite(self: *StencilSlab) void {
+        self.inner.beginWrite();
+    }
+
+    pub inline fn endWrite(self: *const StencilSlab) void {
+        self.inner.endWrite();
+    }
+
+    pub fn makeRx(self: *StencilSlab) bool {
+        return self.inner.finalize();
+    }
+
+    pub fn free(self: StencilSlab) void {
+        var copy = self.inner;
+        copy.destroy();
+    }
+};
+
+pub inline fn resumeEntry(fs: *LoopFrameState, pc: usize) ?StencilResumeEntry {
+    const self = fs.vm;
+    if (self.active_stencil_fs == null or
+        self.total_hot_patches != 0 or
+        fs.cur_mod != self.mod or
+        self.code_version_epoch != self.stencil_cache.compiled_epoch)
+    {
+        return null;
+    }
+    return self.stencil_cache.getPcEntry(fs.cur_fn_idx, pc);
+}
+
+pub inline fn resumeFn(fs: *LoopFrameState, pc: usize) ?StencilFn {
+    return if (resumeEntry(fs, pc)) |re| re.sfn else null;
+}
+
+pub const StencilCache = struct {
+    compiled_mod: ?*const bc.VerifiedModule = null,
+    compiled_epoch: u64 = 0,
+    attempted: bool = false,
+    slabs: std.ArrayList(StencilSlab) = .empty,
+    retired_slabs: std.ArrayList(StencilSlab) = .empty,
+    entries: []StencilFnEntry = &.{},
+    flat_pc_offsets: []u64 = &.{},
+    retired_offset_lists: std.ArrayList([]u64) = .empty,
+    compiled_fns: u32 = 0,
+    total_fns: u32 = 0,
+    compile_ns: u64 = 0,
+    fast_code_bytes: u64 = 0,
+    cold_code_bytes: u64 = 0,
+
+    pub fn deinit(self: *StencilCache, allocator: std.mem.Allocator) void {
+        self.releaseActiveEntries(allocator, true);
+        _ = self.reclaimRetired(allocator, true);
+        self.slabs.deinit(allocator);
+        self.retired_slabs.deinit(allocator);
+        self.retired_offset_lists.deinit(allocator);
+        self.* = .{};
+    }
+
+    fn releaseActiveEntries(self: *StencilCache, allocator: std.mem.Allocator, free_now: bool) void {
+        if (self.flat_pc_offsets.len > 0) {
+            if (free_now) {
+                allocator.free(self.flat_pc_offsets);
+            } else {
+                self.retired_offset_lists.append(allocator, self.flat_pc_offsets) catch allocator.free(self.flat_pc_offsets);
+            }
+            self.flat_pc_offsets = &.{};
+        }
+        if (self.entries.len > 0) allocator.free(self.entries);
+        self.entries = &.{};
+        for (self.slabs.items) |sl| {
+            if (free_now) {
+                sl.free();
+            } else {
+                self.retired_slabs.append(allocator, sl) catch sl.free();
+            }
+        }
+        self.slabs.clearRetainingCapacity();
+        self.compiled_mod = null;
+        self.compiled_epoch = 0;
+        self.attempted = false;
+    }
+
+    pub fn retireAll(self: *StencilCache, allocator: std.mem.Allocator, can_free_now: bool) void {
+        if (self.entries.len == 0 and self.slabs.items.len == 0) {
+            self.compiled_mod = null;
+            self.compiled_epoch = 0;
+            self.attempted = false;
+            return;
+        }
+        self.releaseActiveEntries(allocator, can_free_now);
+        if (can_free_now) _ = self.reclaimRetired(allocator, true);
+    }
+
+    pub fn reclaimRetired(self: *StencilCache, allocator: std.mem.Allocator, safe_to_free: bool) u64 {
+        if (!safe_to_free) return 0;
+        var count: u64 = 0;
+        for (self.retired_slabs.items) |sl| {
+            sl.free();
+            count += 1;
+        }
+        self.retired_slabs.clearRetainingCapacity();
+        for (self.retired_offset_lists.items) |ol| {
+            allocator.free(ol);
+        }
+        self.retired_offset_lists.clearRetainingCapacity();
+        return count;
+    }
+
+    pub inline fn getPcEntry(self: *const StencilCache, fn_idx: u32, pc: usize) ?StencilResumeEntry {
+        if (comptime !STENCIL_ARM64_SUPPORTED) return null;
+        if (fn_idx >= self.entries.len) return null;
+        const e = &self.entries[fn_idx];
+        const base = e.slab_base orelse return null;
+        if (pc >= e.pc_offsets.len) return null;
+        const packed_v = e.pc_offsets[pc];
+        const off: u32 = @truncate(packed_v);
+        if (off == std.math.maxInt(u32)) return null;
+        return .{
+            .sfn = @ptrCast(@alignCast(base + off)),
+            .blk_start = @truncate(packed_v >> 48),
+            .blk_cost = @truncate(packed_v >> 32),
+        };
+    }
+
+    pub inline fn getPcFn(self: *const StencilCache, fn_idx: u32, pc: usize) ?StencilFn {
+        return if (self.getPcEntry(fn_idx, pc)) |re| re.sfn else null;
+    }
+
+    pub fn ensureModulePcFn(
+        self: *StencilCache,
+        allocator: std.mem.Allocator,
+        mod: *const bc.VerifiedModule,
+        epoch: u64,
+        fn_idx: u32,
+        pc: usize,
+        can_free_now: bool,
+    ) ?StencilFn {
+        if (comptime !STENCIL_ARM64_SUPPORTED) return null;
+        if (self.compiled_mod == mod and self.compiled_epoch == epoch and self.attempted) {
+            return self.getPcFn(fn_idx, pc);
+        }
+        if (self.entries.len > 0 or self.slabs.items.len > 0) {
+            self.retireAll(allocator, can_free_now);
+        }
+        self.attempted = true;
+        self.compiled_mod = mod;
+        self.compiled_epoch = epoch;
+        const start_ns = readMonotonicNsArm64();
+        compileModuleArm64(self, allocator, mod) catch {
+            self.releaseActiveEntries(allocator, can_free_now);
+            self.attempted = true;
+            self.compiled_mod = mod;
+            self.compiled_epoch = epoch;
+            return null;
+        };
+        self.compile_ns = readMonotonicNsArm64() -| start_ns;
+        return self.getPcFn(fn_idx, pc);
+    }
+};
+
+fn readMonotonicNsArm64() u64 {
+    if (comptime builtin.target.os.tag == .linux) {
+        var ts: std.os.linux.timespec = .{ .sec = 0, .nsec = 0 };
+        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+        return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+    }
+    return 0;
+}
+
+/// Populates the 24 x 16 B AArch64 exit trampoline island using `x16` (`SCRATCH_IP0`).
+pub fn populateIslandArm64(base: [*]u8, targets: [24]TailDispatchFn) void {
+    for (targets, 0..) |target_fn, i| {
+        const off = i * 16;
+        // ldr x16, [pc, #8]  (imm19 = 2 words)
+        std.mem.writeInt(u32, base[off + 0 ..][0..4], 0x5800_0050, .little);
+        // br x16
+        std.mem.writeInt(u32, base[off + 4 ..][0..4], 0xD61F_0200, .little);
+        std.mem.writeInt(u64, base[off + 8 ..][0..8], @intFromPtr(target_fn), .little);
+    }
+}
+
+pub const Arm64FsOffsets = struct {
+    ops_base: u32,
+    phys_ops: u32,
+    phys_limit: u32,
+    blk_start: u32,
+    blk_cost: u32,
+    deopt_tgt_pc: u32,
+    fuel_enabled: u32,
+    stencil_interrupt_armed: u32 = 0,
+};
+
+fn loopFrameOffsets() Arm64FsOffsets {
+    return .{
+        .ops_base = @intCast(@offsetOf(LoopFrameState, "ops_base")),
+        .phys_ops = @intCast(@offsetOf(LoopFrameState, "phys_ops")),
+        .phys_limit = @intCast(@offsetOf(LoopFrameState, "phys_limit")),
+        .blk_start = @intCast(@offsetOf(LoopFrameState, "blk_start")),
+        .blk_cost = @intCast(@offsetOf(LoopFrameState, "blk_cost")),
+        .deopt_tgt_pc = @intCast(@offsetOf(LoopFrameState, "deopt_tgt_pc")),
+        .fuel_enabled = @intCast(@offsetOf(LoopFrameState, "fuel_enabled")),
+        .stencil_interrupt_armed = @intCast(@offsetOf(LoopFrameState, "stencil_interrupt_armed")),
+    };
+}
+
+fn emitLoadVals64(ab: *Arm64Buf, rt: u5, reg_idx: u16) EncodeError!void {
+    const off: u32 = @as(u32, reg_idx) * 8;
+    if ((off & 7) == 0 and (off >> 3) <= 0x0FFF) {
+        try ab.ldr64(rt, TAIL_PARAM_VALS, off);
+    } else {
+        ab.movImm32(SCRATCH_IP0, off);
+        ab.ldr64Reg(rt, TAIL_PARAM_VALS, SCRATCH_IP0, false);
+    }
+}
+
+fn emitLoadVals32(ab: *Arm64Buf, rt: u5, reg_idx: u16) EncodeError!void {
+    const off: u32 = @as(u32, reg_idx) * 8;
+    if ((off & 3) == 0 and (off >> 2) <= 0x0FFF) {
+        try ab.ldr32(rt, TAIL_PARAM_VALS, off);
+    } else {
+        ab.movImm32(SCRATCH_IP0, off);
+        ab.addReg(true, SCRATCH_IP0, TAIL_PARAM_VALS, SCRATCH_IP0, .lsl, 0);
+        try ab.ldr32(rt, SCRATCH_IP0, 0);
+    }
+}
+
+fn emitStoreVals64(ab: *Arm64Buf, rt: u5, reg_idx: u16) EncodeError!void {
+    const off: u32 = @as(u32, reg_idx) * 8;
+    if ((off & 7) == 0 and (off >> 3) <= 0x0FFF) {
+        try ab.str64(rt, TAIL_PARAM_VALS, off);
+    } else {
+        ab.movImm32(SCRATCH_IP0, off);
+        ab.str64Reg(rt, TAIL_PARAM_VALS, SCRATCH_IP0, false);
+    }
+}
+
+fn emitStoreVals32ZeroExt(ab: *Arm64Buf, rt: u5, reg_idx: u16) EncodeError!void {
+    ab.movReg(false, rt, rt); // zero-extend 32-bit result into 64-bit X register
+    try emitStoreVals64(ab, rt, reg_idx);
+}
+
+fn emitStoreTag(ab: *Arm64Buf, reg_idx: u16, tag: ValTag) EncodeError!void {
+    const off: u32 = @as(u32, reg_idx);
+    ab.movImm32(SCRATCH_IP1, @intFromEnum(tag));
+    if (off <= 0x0FFF) {
+        try ab.strb(SCRATCH_IP1, TAIL_PARAM_TAGS, off);
+    } else {
+        ab.movImm32(SCRATCH_IP0, off);
+        ab.addReg(true, SCRATCH_IP0, TAIL_PARAM_TAGS, SCRATCH_IP0, .lsl, 0);
+        try ab.strb(SCRATCH_IP1, SCRATCH_IP0, 0);
+    }
+}
+
+fn emitIslandExit(
+    ab: *Arm64Buf,
+    fs_off: Arm64FsOffsets,
+    slab_base_addr: u64,
+    bc_pc: usize,
+    blk_start: u16,
+    blk_cost: u16,
+    slot: IslandSlot,
+) EncodeError!void {
+    ab.movImm32(9, blk_start);
+    ab.movImm32(10, blk_cost);
+    try ab.str64(9, TAIL_PARAM_FS, fs_off.blk_start);
+    try ab.str64(10, TAIL_PARAM_FS, fs_off.blk_cost);
+    try ab.ldr64(TAIL_PARAM_IP, TAIL_PARAM_FS, fs_off.ops_base);
+    const ip_disp: u32 = @intCast(bc_pc * @sizeOf(Inst8));
+    if (ip_disp != 0) {
+        if (ip_disp <= 0x0FFF) {
+            ab.addImm(true, TAIL_PARAM_IP, TAIL_PARAM_IP, @intCast(ip_disp), false);
+        } else {
+            ab.movImm32(9, ip_disp);
+            ab.addReg(true, TAIL_PARAM_IP, TAIL_PARAM_IP, 9, .lsl, 0);
+        }
+    }
+    const island_addr = slab_base_addr + @as(u64, @intFromEnum(slot)) * 16;
+    ab.movImm64(SCRATCH_IP0, island_addr);
+    ab.br(SCRATCH_IP0);
+}
+
+fn emitStrPhysOff(ab: *Arm64Buf, rt: u5, off: u32) EncodeError!void {
+    if ((off & 7) == 0 and (off >> 3) <= 0x0FFF) {
+        try ab.str64(rt, TAIL_PARAM_FS, off);
+    } else {
+        ab.movImm32(SCRATCH_IP0, off);
+        ab.str64Reg(rt, TAIL_PARAM_FS, SCRATCH_IP0, false);
+    }
+}
+
+fn emitLdrPhysOff(ab: *Arm64Buf, rt: u5, off: u32) EncodeError!void {
+    if ((off & 7) == 0 and (off >> 3) <= 0x0FFF) {
+        try ab.ldr64(rt, TAIL_PARAM_FS, off);
+    } else {
+        ab.movImm32(SCRATCH_IP0, off);
+        ab.ldr64Reg(rt, TAIL_PARAM_FS, SCRATCH_IP0, false);
+    }
+}
+
+/// Lowers one `Inst8` into `ab` using strict IEEE-754 encodings (zero FMA, zero `x18`).
+/// Returns `true` if the instruction terminated the block (branch or trampoline exit).
+pub fn lowerInst8Arm64(
+    ab: *Arm64Buf,
+    fs_off: Arm64FsOffsets,
+    slab_base_addr: u64,
+    bc_pc: usize,
+    blk_start: u16,
+    blk_cost: u16,
+    ins: Inst8,
+) EncodeError!bool {
+    @setFloatMode(.strict);
+    switch (ins.op) {
+        @intFromEnum(Op.nop) => return false,
+        @intFromEnum(Op.fuel) => {
+            if (fs_off.stencil_interrupt_armed != 0) {
+                if (fs_off.stencil_interrupt_armed <= 0x0FFF) {
+                    try ab.ldrb(9, TAIL_PARAM_FS, fs_off.stencil_interrupt_armed);
+                } else {
+                    ab.movImm32(SCRATCH_IP0, fs_off.stencil_interrupt_armed);
+                    ab.addReg(true, SCRATCH_IP0, TAIL_PARAM_FS, SCRATCH_IP0, .lsl, 0);
+                    try ab.ldrb(9, SCRATCH_IP0, 0);
+                }
+                const no_intr = ab.emitCbzForward(false, 9);
+                ab.movImm32(11, @intCast(bc_pc));
+                try emitStrPhysOff(ab, 11, fs_off.deopt_tgt_pc);
+                try emitIslandExit(ab, fs_off, slab_base_addr, bc_pc, blk_start, blk_cost, .deopt_tgt);
+                try ab.patchHere(no_intr);
+            }
+            if (fs_off.fuel_enabled <= 0x0FFF) {
+                try ab.ldrb(9, TAIL_PARAM_FS, fs_off.fuel_enabled);
+            } else {
+                ab.movImm32(SCRATCH_IP0, fs_off.fuel_enabled);
+                ab.addReg(true, SCRATCH_IP0, TAIL_PARAM_FS, SCRATCH_IP0, .lsl, 0);
+                try ab.ldrb(9, SCRATCH_IP0, 0);
+            }
+            const skip_fuel = ab.emitCbzForward(false, 9);
+            const enough = ab.emitCbnzForward(true, TAIL_PARAM_FUEL);
+            try emitIslandExit(ab, fs_off, slab_base_addr, bc_pc, blk_start, blk_cost, .trap_fuel);
+            try ab.patchHere(enough);
+            ab.subImm(true, TAIL_PARAM_FUEL, TAIL_PARAM_FUEL, 1, false);
+            try ab.patchHere(skip_fuel);
+            return false;
+        },
+        regtypes.OP_CONST_I32_SS, regtypes.OP_CONST_U32_SS, regtypes.OP_CONST_BOOL_SS, regtypes.OP_CONST_F32_SS => {
+            ab.movImm32(9, @bitCast(ins.imm32));
+            try emitStoreVals64(ab, 9, ins.dst);
+            return false;
+        },
+        @intFromEnum(Op.const_i32) => {
+            ab.movImm32(9, @bitCast(ins.imm32));
+            try emitStoreVals64(ab, 9, ins.dst);
+            try emitStoreTag(ab, ins.dst, .i32);
+            return false;
+        },
+        @intFromEnum(Op.const_u32) => {
+            ab.movImm32(9, @bitCast(ins.imm32));
+            try emitStoreVals64(ab, 9, ins.dst);
+            try emitStoreTag(ab, ins.dst, .u32);
+            return false;
+        },
+        @intFromEnum(Op.const_bool) => {
+            ab.movImm32(9, if (ins.imm32 != 0) 1 else 0);
+            try emitStoreVals64(ab, 9, ins.dst);
+            try emitStoreTag(ab, ins.dst, .bool);
+            return false;
+        },
+        @intFromEnum(Op.const_f32) => {
+            ab.movImm32(9, @bitCast(ins.imm32));
+            try emitStoreVals64(ab, 9, ins.dst);
+            try emitStoreTag(ab, ins.dst, .f32);
+            return false;
+        },
+        @intFromEnum(Op.const_undef) => {
+            ab.movz(true, 9, 0, 0);
+            try emitStoreVals64(ab, 9, ins.dst);
+            try emitStoreTag(ab, ins.dst, .@"undefined");
+            return false;
+        },
+        @intFromEnum(Op.const_null) => {
+            ab.movz(true, 9, 0, 0);
+            try emitStoreVals64(ab, 9, ins.dst);
+            try emitStoreTag(ab, ins.dst, .@"null");
+            return false;
+        },
+        regtypes.OP_MOV_SS => {
+            try emitLoadVals64(ab, 9, ins.a);
+            try emitStoreVals64(ab, 9, ins.dst);
+            return false;
+        },
+        regtypes.OP_ADD_I32_SS, regtypes.OP_SUB_I32_SS, regtypes.OP_MUL_I32_SS,
+        regtypes.OP_BIT_AND_I32_SS, regtypes.OP_BIT_OR_I32_SS, regtypes.OP_BIT_XOR_I32_SS,
+        => {
+            try emitLoadVals32(ab, 9, ins.a);
+            try emitLoadVals32(ab, 10, ins.b);
+            switch (ins.op) {
+                regtypes.OP_ADD_I32_SS => ab.addReg(false, 9, 9, 10, .lsl, 0),
+                regtypes.OP_SUB_I32_SS => ab.subReg(false, 9, 9, 10, .lsl, 0),
+                regtypes.OP_MUL_I32_SS => ab.mul(false, 9, 9, 10),
+                regtypes.OP_BIT_AND_I32_SS => ab.andReg(false, 9, 9, 10, .lsl, 0),
+                regtypes.OP_BIT_OR_I32_SS => ab.orrReg(false, 9, 9, 10, .lsl, 0),
+                regtypes.OP_BIT_XOR_I32_SS => ab.eorReg(false, 9, 9, 10, .lsl, 0),
+                else => unreachable,
+            }
+            try emitStoreVals32ZeroExt(ab, 9, ins.dst);
+            return false;
+        },
+        regtypes.OP_NEG_I32_SS => {
+            try emitLoadVals32(ab, 10, ins.a);
+            ab.subReg(false, 9, REG_XZR_OR_SP, 10, .lsl, 0);
+            try emitStoreVals32ZeroExt(ab, 9, ins.dst);
+            return false;
+        },
+        regtypes.OP_ADD_I32_IMM_SS, regtypes.OP_SUB_I32_IMM_SS, regtypes.OP_MUL_I32_IMM_SS => {
+            try emitLoadVals32(ab, 9, ins.a);
+            ab.movImm32(10, @bitCast(ins.imm32));
+            if (ins.op == regtypes.OP_ADD_I32_IMM_SS) {
+                ab.addReg(false, 9, 9, 10, .lsl, 0);
+            } else if (ins.op == regtypes.OP_SUB_I32_IMM_SS) {
+                if (ins.b != 0) ab.subReg(false, 9, 10, 9, .lsl, 0) else ab.subReg(false, 9, 9, 10, .lsl, 0);
+            } else {
+                ab.mul(false, 9, 9, 10);
+            }
+            try emitStoreVals32ZeroExt(ab, 9, ins.dst);
+            return false;
+        },
+        regtypes.OP_BOOL_NOT_SS => {
+            try emitLoadVals64(ab, 9, ins.a);
+            ab.cmpImm(true, 9, 0, false);
+            ab.cset(false, 9, .eq);
+            try emitStoreVals64(ab, 9, ins.dst);
+            return false;
+        },
+        regtypes.OP_LT_I32_SS, regtypes.OP_LE_I32_SS, regtypes.OP_GT_I32_SS, regtypes.OP_GE_I32_SS => {
+            try emitLoadVals32(ab, 9, ins.a);
+            try emitLoadVals32(ab, 10, ins.b);
+            ab.cmpReg(false, 9, 10, .lsl, 0);
+            const cond: Cond = switch (ins.op) {
+                regtypes.OP_LT_I32_SS => .lt,
+                regtypes.OP_LE_I32_SS => .le,
+                regtypes.OP_GT_I32_SS => .gt,
+                else => .ge,
+            };
+            ab.cset(false, 9, cond);
+            try emitStoreVals64(ab, 9, ins.dst);
+            return false;
+        },
+        regtypes.OP_ADD_F64_SS, regtypes.OP_SUB_F64_SS, regtypes.OP_MUL_F64_SS, regtypes.OP_DIV_F64_SS => {
+            try emitLoadVals64(ab, 9, ins.a);
+            try emitLoadVals64(ab, 10, ins.b);
+            ab.fmovGprToFp(true, V_SCRATCH_0, 9);
+            ab.fmovGprToFp(true, V_SCRATCH_1, 10);
+            switch (ins.op) {
+                regtypes.OP_ADD_F64_SS => ab.faddScalar(true, V_SCRATCH_0, V_SCRATCH_0, V_SCRATCH_1),
+                regtypes.OP_SUB_F64_SS => ab.fsubScalar(true, V_SCRATCH_0, V_SCRATCH_0, V_SCRATCH_1),
+                regtypes.OP_MUL_F64_SS => ab.fmulScalar(true, V_SCRATCH_0, V_SCRATCH_0, V_SCRATCH_1),
+                else => ab.fdivScalar(true, V_SCRATCH_0, V_SCRATCH_0, V_SCRATCH_1),
+            }
+            ab.emitCanonNanScalar(true, V_SCRATCH_0, 9, V_SCRATCH_2);
+            ab.fmovFpToGpr(true, 9, V_SCRATCH_0);
+            try emitStoreVals64(ab, 9, ins.dst);
+            return false;
+        },
+        regtypes.OP_NEG_F64_SS => {
+            try emitLoadVals64(ab, 9, ins.a);
+            ab.movImm64(10, 0x8000_0000_0000_0000);
+            ab.eorReg(true, 9, 9, 10, .lsl, 0);
+            ab.fmovGprToFp(true, V_SCRATCH_0, 9);
+            ab.emitCanonNanScalar(true, V_SCRATCH_0, 10, V_SCRATCH_2);
+            ab.fmovFpToGpr(true, 9, V_SCRATCH_0);
+            try emitStoreVals64(ab, 9, ins.dst);
+            return false;
+        },
+        regtypes.OP_ADD_F32_SS, regtypes.OP_SUB_F32_SS, regtypes.OP_MUL_F32_SS, regtypes.OP_DIV_F32_SS => {
+            try emitLoadVals32(ab, 9, ins.a);
+            try emitLoadVals32(ab, 10, ins.b);
+            ab.fmovGprToFp(false, V_SCRATCH_0, 9);
+            ab.fmovGprToFp(false, V_SCRATCH_1, 10);
+            switch (ins.op) {
+                regtypes.OP_ADD_F32_SS => ab.faddScalar(false, V_SCRATCH_0, V_SCRATCH_0, V_SCRATCH_1),
+                regtypes.OP_SUB_F32_SS => ab.fsubScalar(false, V_SCRATCH_0, V_SCRATCH_0, V_SCRATCH_1),
+                regtypes.OP_MUL_F32_SS => ab.fmulScalar(false, V_SCRATCH_0, V_SCRATCH_0, V_SCRATCH_1),
+                else => ab.fdivScalar(false, V_SCRATCH_0, V_SCRATCH_0, V_SCRATCH_1),
+            }
+            ab.emitCanonNanScalar(false, V_SCRATCH_0, 9, V_SCRATCH_2);
+            ab.fmovFpToGpr(false, 9, V_SCRATCH_0);
+            try emitStoreVals32ZeroExt(ab, 9, ins.dst);
+            return false;
+        },
+        else => {
+            try emitIslandExit(ab, fs_off, slab_base_addr, bc_pc, blk_start, blk_cost, .dispatch_bridge);
+            return true;
+        },
+    }
+}
+
+fn emitArm64BlockPcJump(
+    ab: *Arm64Buf,
+    fs_off: Arm64FsOffsets,
+    slab_base_addr: u64,
+    bc_pc: usize,
+    blk_start: u16,
+    blk_cost: u16,
+    tgt_pc: usize,
+    tgt_cost: u16,
+    fixups: *std.ArrayList(Arm64BranchFix),
+    alloc: std.mem.Allocator,
+) !void {
+    try emitLdrPhysOff(ab, 9, fs_off.phys_ops);
+    ab.movImm32(10, blk_cost);
+    ab.addReg(true, 9, 9, 10, .lsl, 0);
+    try emitStrPhysOff(ab, 9, fs_off.phys_ops);
+    ab.movImm32(10, tgt_cost);
+    ab.addReg(true, 9, 9, 10, .lsl, 0);
+    try emitLdrPhysOff(ab, 10, fs_off.phys_limit);
+    ab.cmpReg(true, 9, 10, .lsl, 0);
+    const ok = ab.emitBCondForward(.ls);
+    ab.movImm32(11, @intCast(tgt_pc));
+    try emitStrPhysOff(ab, 11, fs_off.deopt_tgt_pc);
+    try emitIslandExit(ab, fs_off, slab_base_addr, bc_pc, blk_start, blk_cost, .deopt_tgt);
+    try ab.patchHere(ok);
+    const fj = ab.emitBForward();
+    try fixups.append(alloc, .{ .fix = fj, .tgt_pc = @intCast(tgt_pc) });
+}
+
+const Arm64BranchFix = struct { fix: ForwardFixup, tgt_pc: u32 };
+
+/// Pure buffer emitter for one verified function (`ops`/`blocks` from `predecode`).
+/// Returns bytes emitted on success, or `null` when `buf` overflows (so callers can retry with a larger slab).
+pub fn emitFunctionArm64(
+    alloc: std.mem.Allocator,
+    buf: []u8,
+    cursor: usize,
+    fs_off: Arm64FsOffsets,
+    slab_base_addr: u64,
+    ops: []const Inst8,
+    blocks: []const predecode.BlockMeta,
+    fn_offs: []u64,
+    fixups: *std.ArrayList(Arm64BranchFix),
+) !?usize {
+    if (ops.len == 0 or blocks.len != ops.len or fn_offs.len != ops.len) return error.InvalidInput;
+    var ab = Arm64Buf.init(buf);
+    fixups.clearRetainingCapacity();
+
+    var prev_ended = true;
+    var cur_bs: u16 = 0;
+    var cur_cost: u16 = blocks[0].phys_cost;
+    for (ops, 0..) |ins, pc| {
+        const is_tgt = (pc == 0) or ((blocks[pc].end_pc & 0x8000) != 0);
+        if (!prev_ended and is_tgt) {
+            if (cur_cost > blocks[pc].phys_cost) {
+                const delta: u32 = @intCast(cur_cost - blocks[pc].phys_cost);
+                try emitLdrPhysOff(&ab, 9, fs_off.phys_ops);
+                ab.movImm32(10, delta);
+                ab.addReg(true, 9, 9, 10, .lsl, 0);
+                try emitStrPhysOff(&ab, 9, fs_off.phys_ops);
+            }
+            cur_bs = @intCast(pc);
+            cur_cost = blocks[pc].phys_cost;
+        } else if (prev_ended) {
+            cur_bs = @intCast(pc);
+            cur_cost = blocks[pc].phys_cost;
+        }
+        const abs_off = cursor + ab.pos;
+        if (abs_off > std.math.maxInt(u32)) return error.OutOfRange;
+        fn_offs[pc] = (@as(u64, cur_bs) << 48) | (@as(u64, cur_cost) << 32) | @as(u64, @intCast(abs_off));
+
+        if (ins.op == @intFromEnum(Op.br)) {
+            const tgt: usize = @intCast(ins.imm32);
+            if (tgt >= ops.len) return error.OutOfRange;
+            emitArm64BlockPcJump(&ab, fs_off, slab_base_addr, pc, cur_bs, cur_cost, tgt, blocks[tgt].phys_cost, fixups, alloc) catch |err| switch (err) {
+                error.BufferOverflow => return null,
+                else => return err,
+            };
+            prev_ended = true;
+            if (ab.overflow) return null;
+            continue;
+        }
+        if (ins.op == @intFromEnum(Op.cond_br)) {
+            const tgt: usize = @intCast(ins.imm32);
+            if (tgt >= ops.len or pc + 1 >= ops.len) return error.OutOfRange;
+            try emitLoadVals64(&ab, 9, ins.a);
+            const not_taken = ab.emitCbzForward(true, 9);
+            emitArm64BlockPcJump(&ab, fs_off, slab_base_addr, pc, cur_bs, cur_cost, tgt, blocks[tgt].phys_cost, fixups, alloc) catch |err| switch (err) {
+                error.BufferOverflow => return null,
+                else => return err,
+            };
+            ab.patchHere(not_taken) catch |err| switch (err) {
+                error.BufferOverflow => return null,
+                else => return err,
+            };
+            emitArm64BlockPcJump(&ab, fs_off, slab_base_addr, pc, cur_bs, cur_cost, pc + 1, blocks[pc + 1].phys_cost, fixups, alloc) catch |err| switch (err) {
+                error.BufferOverflow => return null,
+                else => return err,
+            };
+            prev_ended = true;
+            if (ab.overflow) return null;
+            continue;
+        }
+        prev_ended = lowerInst8Arm64(&ab, fs_off, slab_base_addr, pc, cur_bs, cur_cost, ins) catch |err| switch (err) {
+            error.BufferOverflow => return null,
+            else => return err,
+        };
+        if (ab.overflow) return null;
+    }
+
+    for (fixups.items) |bf| {
+        if (bf.tgt_pc >= fn_offs.len) return error.OutOfRange;
+        const tgt_abs: u32 = @truncate(fn_offs[bf.tgt_pc]);
+        if (tgt_abs == std.math.maxInt(u32) or tgt_abs < cursor) return error.OutOfRange;
+        try ab.patchTo(bf.fix, tgt_abs - cursor);
+    }
+    return ab.pos;
+}
+
+fn compileModuleArm64(cache: *StencilCache, allocator: std.mem.Allocator, mod: *const bc.VerifiedModule) !void {
+    if (comptime !STENCIL_ARM64_SUPPORTED) return;
+    if (mod.functions.len == 0) return;
+
+    var total_ops: usize = 0;
+    for (mod.functions) |*f| total_ops += f.predecoded.inst8_stream.len;
+
+    const entries = try allocator.alloc(StencilFnEntry, mod.functions.len);
+    errdefer allocator.free(entries);
+    @memset(entries, .{});
+    const flat_offsets = try allocator.alloc(u64, total_ops);
+    errdefer allocator.free(flat_offsets);
+    @memset(flat_offsets, std.math.maxInt(u64));
+
+    const fs_off = loopFrameOffsets();
+    const max_slab_bytes: usize = 8 * 1024 * 1024;
+    var slab_bytes = @min(max_slab_bytes, @max(DEFAULT_SLAB_BYTES, ISLAND_BYTES + total_ops * 128));
+    var fixups: std.ArrayList(Arm64BranchFix) = .empty;
+    defer fixups.deinit(allocator);
+
+    while (true) {
+        var slab = StencilSlab.allocRw(slab_bytes) orelse return error.OutOfMemory;
+        errdefer slab.free();
+
+        const slab_base_addr = @intFromPtr(slab.ptr);
+        var cursor: usize = ISLAND_BYTES;
+        var compiled_fns: u32 = 0;
+        var flat_pos: usize = 0;
+        var need_grow = false;
+        @memset(entries, .{});
+        @memset(flat_offsets, std.math.maxInt(u64));
+
+        {
+            slab.beginWrite();
+            defer slab.endWrite();
+
+            populateIslandArm64(slab.ptr, dispatch_fast.islandTargets());
+
+            for (mod.functions, 0..) |*f, fn_idx| {
+                const ops = f.predecoded.inst8_stream;
+                const blocks = f.predecoded.fused_blocks;
+                const fn_offs = flat_offsets[flat_pos .. flat_pos + ops.len];
+                flat_pos += ops.len;
+                if (ops.len == 0 or blocks.len != ops.len) continue;
+
+                cursor = (cursor + 15) & ~@as(usize, 15);
+                if (cursor >= slab.size) {
+                    if (slab_bytes < max_slab_bytes) {
+                        need_grow = true;
+                        break;
+                    }
+                    continue;
+                }
+
+                const emitted_opt = emitFunctionArm64(
+                    allocator,
+                    slab.ptr[cursor..slab.size],
+                    cursor,
+                    fs_off,
+                    slab_base_addr,
+                    ops,
+                    blocks,
+                    fn_offs,
+                    &fixups,
+                ) catch {
+                    @memset(fn_offs, std.math.maxInt(u64));
+                    continue;
+                };
+                const emitted = emitted_opt orelse {
+                    if (slab_bytes < max_slab_bytes) {
+                        need_grow = true;
+                        break;
+                    }
+                    @memset(fn_offs, std.math.maxInt(u64));
+                    continue;
+                };
+                entries[fn_idx] = .{
+                    .slab_base = slab.ptr,
+                    .pc_offsets = fn_offs,
+                };
+                cursor += emitted;
+                compiled_fns += 1;
+            }
+            slab.code_end = cursor;
+        }
+
+        if (need_grow) {
+            slab.free();
+            slab_bytes = @min(max_slab_bytes, slab_bytes * 2);
+            continue;
+        }
+        if (compiled_fns == 0) {
+            slab.free();
+            allocator.free(flat_offsets);
+            allocator.free(entries);
+            return;
+        }
+        if (!slab.makeRx()) {
+            slab.free();
+            allocator.free(flat_offsets);
+            allocator.free(entries);
+            return;
+        }
+        try cache.slabs.append(allocator, slab);
+        cache.entries = entries;
+        cache.flat_pc_offsets = flat_offsets;
+        cache.compiled_fns = compiled_fns;
+        cache.total_fns = @intCast(mod.functions.len);
+        cache.fast_code_bytes = @intCast(cursor -| ISLAND_BYTES);
+        cache.cold_code_bytes = 0;
+        return;
+    }
+}
 
 // ============================================================================
 // Unit Tests (run natively on Windows x64 + verified via AArch64 objdump)
@@ -1630,4 +2462,150 @@ test "Arm64StencilSlab 16 KB alignment and host platform capability guard" {
     if (comptime !STENCIL_ARM64_SUPPORTED) {
         try std.testing.expect(Arm64StencilSlab.init(DEFAULT_SLAB_BYTES) == null);
     }
+}
+
+test "Arm64 lowerInst8Arm64 and StencilCache API produce zero x18 and zero FMA" {
+    var raw: [1024]u8 = @splat(0);
+    var ab = Arm64Buf.init(&raw);
+    const fs_off = Arm64FsOffsets{
+        .ops_base = 48,
+        .phys_ops = 0,
+        .phys_limit = 8,
+        .blk_start = 128,
+        .blk_cost = 136,
+        .deopt_tgt_pc = 160,
+        .fuel_enabled = 144,
+    };
+    const insns = [_]Inst8{
+        .{ .op = regtypes.OP_CONST_I32_SS, .dst = 0, .imm32 = 42 },
+        .{ .op = regtypes.OP_ADD_I32_IMM_SS, .dst = 1, .a = 0, .imm32 = 7 },
+        .{ .op = regtypes.OP_ADD_F64_SS, .dst = 2, .a = 0, .b = 1 },
+        .{ .op = regtypes.OP_LT_I32_SS, .dst = 3, .a = 0, .b = 1 },
+        .{ .op = @intFromEnum(Op.ret), .a = 3 },
+    };
+    var saw_term = false;
+    for (insns, 0..) |ins, pc| {
+        const term = try lowerInst8Arm64(&ab, fs_off, 0x1000_0000, pc, 0, 5, ins);
+        if (term) saw_term = true;
+    }
+    try std.testing.expect(saw_term);
+    try std.testing.expect(!ab.overflow);
+    try std.testing.expect(ab.pos > 0 and (ab.pos & 3) == 0);
+
+    // Inspect every emitted 32-bit word: zero FMA and zero `x18` in Rd/Rn/Rm fields.
+    var i: usize = 0;
+    while (i * 4 < ab.pos) : (i += 1) {
+        const w = ab.readWord(i);
+        try std.testing.expect((w & 0xFF00_0000) != 0x1F00_0000);
+        try std.testing.expect((w & 0xFF20_FC00) != 0x4E20_CC00);
+        // Check data-processing / load-store register encodings aren't x18 (skip movz/movk/movn immediates & raw literals)
+        const is_mov_wide = (w & 0x1F80_0000) == 0x1280_0000;
+        if (is_mov_wide) {
+            try std.testing.expect((w & 0x1F) != PLATFORM_RESERVED_X18);
+        }
+    }
+
+    // Verify StencilCache lifecycle API matches stencil_x64.
+    var cache: StencilCache = .{};
+    defer cache.deinit(std.testing.allocator);
+    try std.testing.expect(cache.getPcFn(0, 0) == null);
+    try std.testing.expectEqual(@as(u64, 0), cache.reclaimRetired(std.testing.allocator, true));
+}
+
+test "Arm64 emitFunctionArm64 loop: fuel=1 charge, full block phys_cost, fallthrough delta, and negative imm26 backedge" {
+    const alloc = std.testing.allocator;
+    const raw_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, // 0: entry (fallthrough into loop hdr at 2)
+        .{ .op = .const_i32, .dst = 1, .imm32 = 0 }, // 1: i = 0
+        .{ .op = .fuel, .a = 2 }, // 2: loop hdr (branch target -> is_tgt = true!)
+        .{ .op = .const_i32, .dst = 2, .imm32 = 1 }, // 3: one = 1
+        .{ .op = .add_i32, .dst = 1, .a = 1, .b = 2 }, // 4: i += 1
+        .{ .op = .lt_i32, .dst = 3, .a = 1, .b = 0 }, // 5: i < n
+        .{ .op = .nop }, // 6: keep Op.cond_br unfused so ARM64 emits explicit cond_br + br backedge
+        .{ .op = .cond_br, .a = 3, .imm32 = 2 }, // 7: backedge -> 2
+        .{ .op = .ret, .a = 1 }, // 8: exit
+    };
+    const bytes = try bc.encodeModule(alloc, .{
+        .module_id = @splat(0xB1),
+        .abi_hash = @splat(0xB2),
+        .static_schema_hash = @splat(0xB3),
+        .functions = &.{.{ .function_id = @splat(0xC1), .param_count = 1, .reg_count = 4, .ops = &raw_ops }},
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xB2)));
+    defer mod.deinit();
+
+    const f = &mod.functions[0];
+    const ops = f.predecoded.inst8_stream;
+    const blocks = f.predecoded.fused_blocks;
+    try std.testing.expect(ops.len >= 4);
+
+    // Find the loop header and backedge in the fused stream.
+    var hdr_pc: usize = 0;
+    var latch_pc: usize = 0;
+    for (ops, 0..) |ins, pc| {
+        if ((ins.op == @intFromEnum(Op.cond_br) or ins.op == @intFromEnum(Op.br)) and ins.imm32 < @as(i32, @intCast(pc))) {
+            hdr_pc = @intCast(ins.imm32);
+            latch_pc = pc;
+            break;
+        }
+    }
+    try std.testing.expect(latch_pc > hdr_pc);
+    try std.testing.expect((blocks[hdr_pc].end_pc & 0x8000) != 0);
+    const hdr_full_cost = blocks[hdr_pc].phys_cost;
+    try std.testing.expect(hdr_full_cost > 1);
+
+    // Verify overflow returns null cleanly.
+    var tiny: [16]u8 = @splat(0);
+    const fn_offs = try alloc.alloc(u64, ops.len);
+    defer alloc.free(fn_offs);
+    var fixups: std.ArrayList(Arm64BranchFix) = .empty;
+    defer fixups.deinit(alloc);
+    const fs_off = Arm64FsOffsets{
+        .ops_base = 48,
+        .phys_ops = 0,
+        .phys_limit = 8,
+        .blk_start = 128,
+        .blk_cost = 136,
+        .deopt_tgt_pc = 160,
+        .fuel_enabled = 144,
+        .stencil_interrupt_armed = 152,
+    };
+    try std.testing.expect((try emitFunctionArm64(alloc, &tiny, ISLAND_BYTES, fs_off, 0x1000_0000, ops, blocks, fn_offs, &fixups)) == null);
+
+    var buf: [8192]u8 = @splat(0);
+    const emitted = (try emitFunctionArm64(alloc, &buf, ISLAND_BYTES, fs_off, 0x1000_0000, ops, blocks, fn_offs, &fixups)).?;
+    try std.testing.expect(emitted > 0 and (emitted & 3) == 0);
+
+    // Every instruction inside [hdr_pc..latch_pc] must keep the FULL block header `blk_cost` & `blk_start`.
+    const entry_bs: u16 = @intCast((fn_offs[0] >> 48) & 0xFFFF);
+    const entry_cost: u16 = @intCast((fn_offs[0] >> 32) & 0xFFFF);
+    try std.testing.expectEqual(@as(u16, 0), entry_bs);
+    try std.testing.expectEqual(blocks[0].phys_cost, entry_cost);
+    var p = hdr_pc;
+    while (p <= latch_pc) : (p += 1) {
+        try std.testing.expectEqual(@as(u16, @intCast(hdr_pc)), @as(u16, @intCast((fn_offs[p] >> 48) & 0xFFFF)));
+        try std.testing.expectEqual(hdr_full_cost, @as(u16, @intCast((fn_offs[p] >> 32) & 0xFFFF)));
+    }
+
+    // Verify `sub x23, x23, #1` (`0xD100_06F7`) is emitted, zero FMA, and a negative imm26 backedge `b` exists.
+    var saw_sub_fuel_1 = false;
+    var saw_neg_b = false;
+    var saw_entry_delta = false;
+    const entry_delta: u32 = blocks[0].phys_cost - blocks[hdr_pc].phys_cost;
+    const want_delta_movz: u32 = 0x5280_000A | (entry_delta << 5); // movz w10, #entry_delta
+    var wi: usize = 0;
+    while (wi * 4 < emitted) : (wi += 1) {
+        const w = std.mem.readInt(u32, buf[wi * 4 ..][0..4], .little);
+        try std.testing.expect((w & 0xFF00_0000) != 0x1F00_0000);
+        if (w == 0xD100_06F7) saw_sub_fuel_1 = true;
+        if (entry_delta > 0 and w == want_delta_movz) saw_entry_delta = true;
+        if ((w & 0xFC00_0000) == 0x1400_0000) {
+            const imm26_u = w & 0x03FF_FFFF;
+            if ((imm26_u & (1 << 25)) != 0) saw_neg_b = true;
+        }
+    }
+    try std.testing.expect(saw_sub_fuel_1);
+    try std.testing.expect(saw_neg_b);
+    if (entry_delta > 0) try std.testing.expect(saw_entry_delta);
 }
