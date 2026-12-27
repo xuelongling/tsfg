@@ -653,6 +653,9 @@ pub const TsfgEngine = struct {
         if (fn_idx >= inst.mod.functions.len) {
             return .{ .status = .invalid_request, .code = "r05-request-function", .fuel_remaining = limits.semantic_fuel };
         }
+        if (args.len != inst.mod.functions[fn_idx].param_count) {
+            return .{ .status = .invalid_request, .code = "r05-request-arity", .fuel_remaining = limits.semantic_fuel };
+        }
         if (self.cross_tier.lookupPtr(cell_base + fn_idx)) |cell| {
             if (cell.tier == .aot and cell.active) {
                 inst.limits = limits;
@@ -663,7 +666,7 @@ pub const TsfgEngine = struct {
                 inst.exc_active = false;
                 inst.exc_val = vm.TypedVal.undef();
                 const use_unboxed = cell.unboxed_fn != null and !cell.env_param_shift and
-                    (cell.ret_tag != null or cell.vreg_ret_slots == 4 or cell.aot_fn_ptr == null);
+                    (cell.ret_tag != null or cell.vreg_ret_slots == 4);
                 const hr = if (use_unboxed)
                     cross_tier_thunks.callAotUnboxedFromTypedArgs(self, inst, cell, args)
                 else if (cell.aot_fn_ptr != null)

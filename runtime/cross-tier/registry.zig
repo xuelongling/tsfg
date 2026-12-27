@@ -107,6 +107,24 @@ fn computeLocalFnSemanticHash(mod: *const bc.VerifiedModule, fn_idx: u32) u64 {
                     }
                 }
             },
+            .call_vtable => {
+                hashInt(&h, u8, 4);
+                hashInt(&h, i32, ins.imm32);
+                if (ins.imm32 >= 0) {
+                    const slot: usize = @intCast(ins.imm32);
+                    var match_cnt: u32 = 0;
+                    for (mod.type_table) |te| {
+                        if (slot < te.vtable_fn_indices.len) match_cnt += 1;
+                    }
+                    hashInt(&h, u32, match_cnt);
+                    for (mod.type_table) |te| {
+                        if (slot < te.vtable_fn_indices.len) {
+                            hashInt(&h, u32, te.numeric_type_id);
+                            hashInt(&h, u32, te.vtable_fn_indices[slot]);
+                        }
+                    }
+                }
+            },
             else => {
                 hashInt(&h, u8, 0);
                 hashInt(&h, i32, ins.imm32);
@@ -136,6 +154,22 @@ fn directCalleeIdx(mod: *const bc.VerifiedModule, ins: bc.DecodedOp) ?u32 {
         },
         else => null,
     };
+}
+
+fn isVtableCallOp(ins: bc.DecodedOp) ?usize {
+    const op_e: bc.Op = std.enums.fromInt(bc.Op, ins.op) orelse return null;
+    if (op_e == .call_vtable and ins.imm32 >= 0) return @intCast(ins.imm32);
+    return null;
+}
+
+fn opHasAnyCallee(mod: *const bc.VerifiedModule, ins: bc.DecodedOp) bool {
+    if (directCalleeIdx(mod, ins) != null) return true;
+    if (isVtableCallOp(ins)) |slot| {
+        for (mod.type_table) |te| {
+            if (slot < te.vtable_fn_indices.len and te.vtable_fn_indices[slot] < mod.functions.len) return true;
+        }
+    }
+    return false;
 }
 
 fn computeFnSemanticHashWithAlloc(mod: *const bc.VerifiedModule, fn_idx: u32, alloc: std.mem.Allocator) !u64 {
@@ -168,7 +202,7 @@ fn computeFnSemanticHashWithAlloc(mod: *const bc.VerifiedModule, fn_idx: u32, al
     var scc_bounds: std.ArrayList([2]usize) = .empty;
     defer scc_bounds.deinit(alloc);
 
-    const Frame = struct { u: u32, op_i: usize };
+    const Frame = struct { u: u32, op_i: usize, vt_i: usize };
     var dfs: std.ArrayList(Frame) = .empty;
     defer dfs.deinit(alloc);
     var next_idx: i32 = 0;
@@ -181,7 +215,7 @@ fn computeFnSemanticHashWithAlloc(mod: *const bc.VerifiedModule, fn_idx: u32, al
     on_stack[fn_idx] = true;
     visited[fn_idx] = true;
     local_hashes[fn_idx] = computeLocalFnSemanticHash(mod, fn_idx);
-    try dfs.append(alloc, .{ .u = fn_idx, .op_i = 0 });
+    try dfs.append(alloc, .{ .u = fn_idx, .op_i = 0, .vt_i = 0 });
 
     while (dfs.items.len > 0) {
         const top = &dfs.items[dfs.items.len - 1];
@@ -190,8 +224,27 @@ fn computeFnSemanticHashWithAlloc(mod: *const bc.VerifiedModule, fn_idx: u32, al
         var descended = false;
         while (top.op_i < ops.len) {
             const oi = top.op_i;
-            top.op_i += 1;
-            const w = directCalleeIdx(mod, ops[oi]) orelse continue;
+            var w_opt: ?u32 = null;
+            if (isVtableCallOp(ops[oi])) |slot| {
+                while (top.vt_i < mod.type_table.len) {
+                    const te = mod.type_table[top.vt_i];
+                    top.vt_i += 1;
+                    if (slot < te.vtable_fn_indices.len and te.vtable_fn_indices[slot] < n) {
+                        w_opt = te.vtable_fn_indices[slot];
+                        break;
+                    }
+                }
+                if (w_opt == null) {
+                    top.op_i += 1;
+                    top.vt_i = 0;
+                    continue;
+                }
+            } else {
+                top.op_i += 1;
+                top.vt_i = 0;
+                w_opt = directCalleeIdx(mod, ops[oi]);
+            }
+            const w = w_opt orelse continue;
             if (index_arr[w] == -1) {
                 index_arr[w] = next_idx;
                 low_arr[w] = next_idx;
@@ -200,7 +253,7 @@ fn computeFnSemanticHashWithAlloc(mod: *const bc.VerifiedModule, fn_idx: u32, al
                 on_stack[w] = true;
                 visited[w] = true;
                 local_hashes[w] = computeLocalFnSemanticHash(mod, w);
-                try dfs.append(alloc, .{ .u = w, .op_i = 0 });
+                try dfs.append(alloc, .{ .u = w, .op_i = 0, .vt_i = 0 });
                 descended = true;
                 break;
             } else if (on_stack[w]) {
@@ -239,6 +292,15 @@ fn computeFnSemanticHashWithAlloc(mod: *const bc.VerifiedModule, fn_idx: u32, al
         ext_deps.clearRetainingCapacity();
         for (comp) |u| {
             for (mod.functions[u].unfused_ops) |ins| {
+                if (isVtableCallOp(ins)) |slot| {
+                    for (mod.type_table) |te| {
+                        if (slot < te.vtable_fn_indices.len and te.vtable_fn_indices[slot] < n) {
+                            const w = te.vtable_fn_indices[slot];
+                            if (scc_id[w] != ci) try ext_deps.append(alloc, final_hashes[w]);
+                        }
+                    }
+                    continue;
+                }
                 const w = directCalleeIdx(mod, ins) orelse continue;
                 if (scc_id[w] != ci) try ext_deps.append(alloc, final_hashes[w]);
             }
@@ -304,7 +366,7 @@ pub fn computeFnSemanticHash(mod: *const bc.VerifiedModule, fn_idx: u32) u64 {
     // Fast path: leaf function with zero internal callees avoids any scratch arena setup.
     var has_callee = false;
     for (mod.functions[fn_idx].unfused_ops) |ins| {
-        if (directCalleeIdx(mod, ins) != null) {
+        if (opHasAnyCallee(mod, ins)) {
             has_callee = true;
             break;
         }

@@ -634,8 +634,8 @@ pub fn callAotUnboxedFromTypedArgs(
     cell: *const CrossTierFnCell,
     args: []const vm.TypedVal,
 ) vm.HotDispatchResult {
-    var scalars_buf: [64]u64 = undefined;
-    var vregs_buf: [64][4]f32 align(16) = undefined;
+    var scalars_buf: [64]u64 = @splat(0);
+    var vregs_buf: [64][4]f32 align(16) = @splat(.{ 0, 0, 0, 0 });
     var sc_idx: usize = 0;
     var vr_idx: usize = 0;
     for (args) |a| {
@@ -664,6 +664,12 @@ pub fn callAotUnboxedFromTypedArgs(
                 a.payload;
             sc_idx += 1;
         }
+    }
+    if (sc_idx != cell.scalar_arg_count or vr_idx != cell.vreg_arg_count) {
+        if (cell.aot_fn_ptr != null) {
+            return vmToAotThunk(eng, vm_inst, cell.*, null, args);
+        }
+        return .{ .handled = true, .trapped = true, .trap_code = "r01-t-invalid-handle" };
     }
     var out_scalar: u64 = 0;
     var out_vregs: [4][4]f32 align(16) = undefined;

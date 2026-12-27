@@ -1377,13 +1377,17 @@ fn findTmetaEntry(
     fn_name: []const u8,
 ) ?proto.TmetaFunctionHash {
     const list = tmeta_hashes orelse return null;
-    for (list) |e| {
-        if (e.fnIndex == fn_idx) return e;
-    }
     if (fn_name.len > 0) {
+        for (list) |e| {
+            if (e.fnIndex == fn_idx and std.mem.eql(u8, e.name, fn_name)) return e;
+        }
         for (list) |e| {
             if (std.mem.eql(u8, e.name, fn_name)) return e;
         }
+        return null;
+    }
+    for (list) |e| {
+        if (e.fnIndex == fn_idx and e.name.len == 0) return e;
     }
     return null;
 }
