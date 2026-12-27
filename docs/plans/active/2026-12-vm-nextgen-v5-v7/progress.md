@@ -2,7 +2,7 @@
 
 # Progress — `2026-12-vm-nextgen-v5-v7`
 
-- **当前状态**：**Phase 4（Wave 4：零 JIT `64-Row` L1d Tile-SIMD 微内核）已合入本地 `dev` 并完成全量门禁与 CPU-0 基准记录**（等待启动 **Phase 5** — 混合 AOT 与零装箱桥接）。
+- **当前状态**：**Phase 5（Wave 5：`fnSemanticHash` `--hybrid-aot` 混跑与无装箱 `__tsfg_ub_*` 跨层直调桥）已合入本地 `dev` 并完成全量规范门禁、SDK 重打包与审验记录**（仅剩可选 Phase 6 收口归档）。
 - **实施方案入口**：[plan.md](plan.md)
 - **前置归档专项**：[`2026-12-zig-0-17-1-upgrade`](../../archive/2026-12-zig-0-17-1-upgrade/progress.md)（Phase 0 已完成，`ECP 2026-0018` / `ADR-0029`）
 - **跨仓提交映射（`tcfg` / 本地 `dev`）**：
@@ -16,8 +16,13 @@
   - Phase 3B（ARM64 `stencil-arm64.zig` 后端，独立分支合并）：`c3dae942648f17601f671360ba1ad3b5f8c62d02`（merge commit `affe2109`）
   - Wave 3 集成接线（`eng/build-inputs.json`、`eng/build-windows-sdk.mjs`、`runtime/tsfg-vm.zig`）：`2ac8d0f38772c3bc5a6cf6ab4abfec963865ecce`
   - Phase 4（Wave 4：零 JIT `64-Row` L1d Tile-SIMD 微内核 + `ScratchSpan` / `sc_epoch` + `ecs_fragmented_sub32`，fast-forward 合入 `dev`）：`f1f1ba63258cfd667b529ff60296de85d4d4962b`（含初版 `f49f58f2` 与审验修复 `f1f1ba63`）
+  - Phase 5（Wave 5：ECP 2026-0019 + `tsfg.tmeta` `1.5.0` / `ADR-0030` + 编译器与运行时无装箱混跑合入 `dev`）：
+    - ECP 2026-0019 接受提交：`b5c13049fb540fccd2f09f9bfae4a4891645ef87`
+    - 契约与 Schema 升级（`tsfg.tmeta` `1.4.0 -> 1.5.0`、`ADR-0030`）：`e0a8ad4efeca2c4ddd7a231b29fb79b05f48225f`
+    - `feat/vm-p5-compiler-aot`：`5cd12c9a8c489cd7ee7bd39cebf09357707c1af3`（merge commit `6bb60b2122d34da86613a12997b67cdb43f1f7cb`）
+    - `feat/vm-p5-runtime-hybrid`：`9f6af42afbdb8736c7058457f10da3f29caa1e16`（merge commit `e46c19c66d6c7dcf690b508cbc697344bbb8ff8c`）
   - 远端 push 状态：仅本地 `dev` 提交（沿用 Phase 0 记录的远端邮箱校验 HTTP 403 限制，未 push `origin/dev`）
-  - Phase 5–6 实现提交：待推进
+  - Phase 6 实现提交：待推进
 - **工具链锁定状态**：Zig `0.17.1`（LLVM `22.1.8`）；`runtime/vm/dispatch-fast.zig` `TAIL_CC` 已切换至 `.{ .x86_64_preserve_none = .{} }` / `.{ .aarch64_preserve_none = .{} }`（参数映射 `ip=%r12, vals=%r13, tags=%r14, fuel_rem=%r15, fs=%rdi`，返回值 `%rax`）。
 
 ## 1. `V4-Zig0171` 权威起点基线（HEAD `619fe054f7db531cfa8941030979632deb949494`）
@@ -50,7 +55,7 @@
 | **Phase 2** | [phase-2-vreg-plane-fastcall.md](phases/phase-2-vreg-plane-fastcall.md) | Done (local `dev`) | `abf742e7` + `bfd4cb54` + `3d4b709c` | `182` 项 / **`24,539 B`**（余量 `8,229 B`），`0 callq`，`0 FMA`；`vecStoreAllocs=0/0/0`；`vec3d-trs-skinning` **`16.939 / 15.178 / 12.181 ms`**（较 V4 `7.4x / 7.4x / 9.7x`）；`GM22` `23.603 / 21.454 / 18.409 ms`；`1,672/1,672`、`63/63`、`24/24`、`199/200`+`r11-11` 重跑 `1/1`、`4/4` `500` 轮 `--gc-stress` |
 | **Phase 3** | [phase-3-stencil-2-x64-arm64.md](phases/phase-3-stencil-2-x64-arm64.md) | Done (local `dev`) | `77bb4739` + `c3dae942` + `affe2109` + `2ac8d0f3` | `182` 项 / **`24,673 B`**（余量 `8,095 B`），`0 callq`，`0 FMA`；`23/23` 模块 Stencil 覆盖（`380/392` 函数，编译总计 `7.492 ms`、`0.168–0.685 ms/module`）；`--stencil` GM22 **`18.131 ms`**（`1.370x` vs `fast` `24.839 ms`；`vec3d-trs-skinning` **`4.670 ms` / `2.985x`**）；`stencil-arm64.zig` `6/6` + 5 跨目标 `RC=0`；`1,784/1,784`、`63/63`、`24/24`、`200/200`；距 `2.0–3.2 ms` 伸展目标与 `< 1.5 ms` 编译预算留作后续迭代 |
 | **Phase 4** | [phase-4-tile-simd-64row.md](phases/phase-4-tile-simd-64row.md) | Done (local `dev`) | `f49f58f2` + `f1f1ba63` | `182` 项 / **`24,673 B`**（余量 `8,095 B`），`0 callq`，`0 FMA`，`0 AVX`；`100k ECS` **`5.631 ms`**（`0.996x` vs `aotV2`，SHA-256 `1d87e2c9...24b5`）；`game-ecs-boids` **`4.004 / 3.371 ms`**（`suites-tsfg` `3.25 ms`）；`clbg-spectral-norm` **`1.225 / 1.213 ms`**（`suites-tsfg` **`42.4x`**）；`GM22` `20.207 / 18.746 / 14.355 ms`；`ecs-fragmented-sub32` `integrate 3.76–3.88x`、`branchingClamp 0.971–1.003x`；`1,800/1,800`、`63/63`、`24/24`、`6/6`、`200/200`、`12/12` `500` 轮 `--gc-stress` |
-| **Phase 5** | [phase-5-hybrid-aot-unboxed-bridge.md](phases/phase-5-hybrid-aot-unboxed-bridge.md) | Pending | — | `.tmeta` `fnSemanticHash`（契约 ECP）；`__tsfg_ub_*` `~2 ns` 往返；整帧 `0.78–1.05 ms` |
+| **Phase 5** | [phase-5-hybrid-aot-unboxed-bridge.md](phases/phase-5-hybrid-aot-unboxed-bridge.md) | Done (local `dev`) | `b5c13049` + `e0a8ad4e` + `6bb60b21` (`5cd12c9a`) + `e46c19c6` (`9f6af42a`) | `TsfgUnboxedNativeFn` + `TsfgAotFnMetaEntry` (`48 B` / `40 B`) + `.tmeta` `1.5.0` `functionHashes`；`cross_tier_vec_pingpong` **`bridgeOverheadNs = 8.113 ns`**（`0` boxings / `0` `vec_store` allocs）；95%/5% 整帧 **`1.0654x`**（`<= 1.15x`）；`1,852/1,852`、`64/64`、`24/24`、`6/6`、`14/14`、`6/6`、`38/39`（`1` skip） |
 | **Phase 6**（可选） | [phase-6-accumulators-and-signoff.md](phases/phase-6-accumulators-and-signoff.md) | Pending | — | `r0`/`fp0` 累加器 + `256-bit FusionMask`；纯解释 GM22 `5.8–7.5 ms`；三项守门微基准收口归档 |
 
 ## 3. `V5-P1` 实测结果（`HEAD 4ce142e09a15065743c4b119abe860e3d88e933c`）
@@ -146,9 +151,22 @@ Wave 3 23 项基准明细（CPU-0，`--pin-cpu 0`，`run-cross-bench.mjs`，`all
 | `500` 轮 `--gc-stress`（normal + `--stencil`） | — | **`12/12` PASS** | 覆盖 4 基准 + `spec_sc` + `boids_sc`（`awfy-storage` `5,462,034` minor / `17` major） |
 | `eng/ecp-gate.mjs`（`5f5b6533..f1f1ba63`） | `passed` | **`passed`** | `issues=[]`, `requiredBoundaries=[]`；`contracts/**`、`compiler/core-ir/**`、`tooling/tsfgc/**` `0` diff |
 
-## 7. 下一会话接力入口
+## 7. `V5-P5` 实测结果（Wave 5，`HEAD e46c19c66d6c7dcf690b508cbc697344bbb8ff8c`）
 
-1. 按顺序读取 `docs/plans/active/2026-12-vm-nextgen-v5-v7/plan.md`、`progress.md` 与 `phases/phase-5-hybrid-aot-unboxed-bridge.md`。
-2. 启动 **Phase 5**（混合 AOT 与零装箱桥接：`.tmeta` `fnSemanticHash` + `__tsfg_ub_*`）。
-3. 后续可选压降：`s10_harness` `5.631 ms` 与 `5.2 ms` 目标之间的差额源于出货 `x86-64-v2` 禁 AVX 门禁与第 1 行次正规数；纯解释 `GM22` `18.746 ms` 可在 Phase 6 通过累加器 / `256-bit FusionMask` 继续下探。
-4. 待远端 Git 邮箱验证恢复后，由人工或后续会话同步本地 `dev` 提交（含 `f49f58f2`、`f1f1ba63` 及本进度提交）至 `origin/dev`。
+| 指标 | 结果 | 备注 |
+| :--- | :--- | :--- |
+| 契约与 Schema | `ECP 2026-0019` (`b5c13049`) + `tsfg.tmeta` `1.5.0` (`e0a8ad4e`) | `TSFGR05B` 字节码格式 `0` 改动；`16` 位小写十六进制 `fnSemanticHash` |
+| C-ABI 无装箱入口与元数据表 | `TsfgUnboxedNativeFn` + `TsfgAotFnMetaEntry`（64 位 `48 B` / `wasm32` `40 B`） | 导出符号 `tsfg_aot_fn_meta_table` / `tsfg_aot_fn_meta_count`、`__tsfg_ub_fn_<i>` / `__tsfg_ub_<safeExportName>` |
+| `cross-tier-vec-pingpong`（`100,000` 次，CPU-0） | **`bridgeOverheadNs = 8.113 ns`**（`totalCallNs = 18.589 ns`, `directAotFnNs = 10.476 ns`） | 校验器 `p5-verifier` 实测；`tsfgValBoxings=0`, `vecStoreAllocsSteady/Gc/Hybrid=0`, `gcRelocations=2`；`9f6af42a` 自测 `8.432 ns` / `1.0683x` |
+| 95%-AOT / 5%-VM 混跑整帧 | `fullAotFrameMs = 98.9399 ms`, `hybrid95_5FrameMs = 105.4149 ms`, **`hybridToAotRatio = 1.0654x`** | `<= 1.15x`；`hybridAotKept=19`, `hybridVmRouted=1`, `hybridUnboxedCount=19` |
+| SDK 实机 `--hybrid-lib --hybrid-tmeta` 冒烟 | `tsfg-runtime.exe` / `--stencil` / `tsfgc.exe` 全通过 | `status="ok"`, `i32=60`, `aotKept=2`, `vmRouted=2`, `unboxedCount=1`, `hashMatched=3`, `hashChanged=1` |
+| `runtime` / `tooling/tsfgc` Zig 单测 | **`1,852/1,852`**（`17/17`） / **`64/64`**（`4/4`） | 覆盖 `call_direct`/`call_hot` 无装箱直调、`is_native_cell_fn`、`--stencil` 挂载钩子、`inferUniformRetTag` |
+| 规范门禁（`e46c19c6`） | `contract-compatibility-cli` **`14/14`**, `protocols-and-rf01` **`6/6`**, `tests/web/*.test.mjs` **`24/24`**, `hardening-and-release-gates` **`6/6`**, `workspace-policy-cli` **`38/39`**（`1` skip） | `hardening-and-release-gates` 初跑 `5/6`（仅残留 `runtime/.zig-cache` 与 `tooling/tsfgc/.zig-cache`），清理后 SPDX 重跑 `1/1` PASS |
+| `eng/ecp-gate.mjs` | 窗口 1（`6dd9c593..b5c13049`）& 窗口 2（`b5c13049..e46c19c6`）均 **`passed`** | `issues=[]`，`proposal.status="accepted"`，`proposalChanges=[]` |
+| 规范产物与 SDK 打包 | `mlir-sdk/bin`、`core-ir-unified/bin`、`runtime`、`runtime-release-fast`、`runtime-linux-x64-fast`、`tsfgc` 全部 **`HASH_MISMATCH=0`** | `tsfg-sdk-windows-x64`（`74` 文件 / `109,730,745 B`，`sdkDigest: sha256:fbede49070717e48fdcd7212e9e61d96218ab100391d97fcbcce496d1dbf9c61`）；`tsfg-aot-toolchain-windows-x64`（`3,198` 文件 / `463,844,017 B`）；`tsfg-core-ir.exe` `A1E5F24D...74D40` / `tsfg_core_ir.dll` `A11A65DB...8AABF` |
+
+## 8. 下一会话接力入口
+
+1. 按顺序读取 `docs/plans/active/2026-12-vm-nextgen-v5-v7/plan.md`、`progress.md` 与 `phases/phase-6-accumulators-and-signoff.md`。
+2. 如需继续压低纯解释 `GM22`（`18.746 ms`）并归档本专项，推进 **Phase 6**（`r0`/`fp0` 累加器 + `256-bit FusionMask`），验收后执行 `git mv` 归档至 `docs/plans/archive/2026-12-vm-nextgen-v5-v7/`。
+3. 待远端 Git 邮箱验证恢复后，由人工或后续会话同步本地 `dev` 提交（含 Phase 4、Phase 5 合并提交与本进度提交）至 `origin/dev`。

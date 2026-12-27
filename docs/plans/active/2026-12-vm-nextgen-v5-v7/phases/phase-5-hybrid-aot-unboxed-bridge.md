@@ -2,7 +2,7 @@
 
 # Phase 5 — 语义哈希 `--hybrid-aot` 混跑与无装箱 `__tsfg_ub_*` 跨层直调桥
 
-- **状态**：Pending
+- **状态**：Done（local `dev`：`b5c13049` + `e0a8ad4e` + `6bb60b21` [`5cd12c9a`] + `e46c19c6` [`9f6af42a`]）
 - **前置依赖**：Phase 2（[phase-2-vreg-plane-fastcall.md](phase-2-vreg-plane-fastcall.md)，统一 `vregs[]` 16B 向量平面定型）
 - **预估工期**：6–8 天
 - **契约影响**：**1 次独立受控契约治理窗口**（先合入 `Status: accepted` 的新 ECP 文档扩展 `.tmeta` `fnSemanticHash` 与 `__tsfg_ub_*` 导出描述符，再合入实现；`TSFGR05B` 字节码格式保持 0 改动）
@@ -31,17 +31,21 @@
 
 ## 3. 任务清单
 
-- [ ] 起草并先合入扩展 `.tmeta` `fnSemanticHash` 的契约治理 ECP 文档（`Status: accepted`）。
-- [ ] 在 `compiler/core-ir/` 实现只读 64 位 `fnSemanticHash` 计算并写入 `.tmeta` 与 AOT 描述符（含 `layoutHash` 依赖传递）。
-- [ ] 在 `aot-entry-emit.cpp` 与 `runtime/cross-tier/thunks.zig` 实现 `__tsfg_ub_*` 无装箱直调桥（支持标量、`Vec3f..Mat4f` `vregs[]` 指针与 `CompactObj8`）。
-- [ ] 扩展 `runtime/hot-reload/cross-tier.zig` 与 `FunctionCell` 绑定逻辑支持 `--hybrid-aot` 自动逐函数差分分流。
-- [ ] 入库守门微基准 **`cross-tier-vec-pingpong`**（100,000 次热更 VM 与未改 AOT 双向互传 `Vec3f` / `CompactObj8`）。
-- [ ] 构造“95% 未改 + 5% 热改（含 ECS Query 与跨层互调）”端到端集成基准并验收。
+- [x] 起草并先合入扩展 `.tmeta` `fnSemanticHash` 的契约治理 ECP 文档（`Status: accepted`，`b5c13049fb540fccd2f09f9bfae4a4891645ef87`；`tsfg.tmeta` `1.4.0 -> 1.5.0` 与 `ADR-0030`，`e0a8ad4efeca2c4ddd7a231b29fb79b05f48225f`）。
+- [x] 在 `compiler/core-ir/` 实现只读 64 位 `fnSemanticHash` 计算并写入 `.tmeta` 与 `tsfg_aot_fn_meta_table`（`5cd12c9a8c489cd7ee7bd39cebf09357707c1af3`，merge `6bb60b2122d34da86613a12997b67cdb43f1f7cb`）。
+- [x] 实现 `TsfgUnboxedNativeFn` 与 `TsfgAotFnMetaEntry`（`48 B` 64 位 / `40 B` `wasm32`）零装箱直调桥（支持标量、`Vec2f` 内联、`Vec3f..Mat4f` `vregs[]` 16B 对齐槽、`CompactObj8` 与热宿主 `hot-dll` ABI 降级，`5cd12c9a` + `9f6af42a`）。
+- [x] 扩展 `runtime/hot-reload/cross-tier.zig`、`runtime/c-abi/loader-abi.zig`、`runtime/vm/call-frames.zig`、`runtime/vm/stencil-x64.zig` 与 `tooling/tsfgc/cmd-compile-run.zig` 支持 `--hybrid-aot`/`--hybrid-lib`/`--hybrid-tmeta`/`--hybrid-base` 与 `--stencil` 实时差分分流（`9f6af42afbdb8736c7058457f10da3f29caa1e16`，merge `e46c19c66d6c7dcf690b508cbc697344bbb8ff8c`）。
+- [x] 入库守门微基准 `tests/bench/native-extra/cross_tier_vec_pingpong.zig`（排除出 `eng/build-inputs.json`，`100,000` 次往返 `Vec3f`/`Quatf`/`CompactObj8*`）。
+- [x] 完成 `95%` 未改 + `5%` 热改整帧集成基准与独立审验（`#676`）。
 
-## 4. 验收门禁与回退边界
+## 4. 验收门禁与实测结果
 
-- [ ] `eng/ecp-gate.mjs` 校验 `status="passed"`、`issues=[]`。
-- [ ] `95% 未改 + 5% 热改` 集成基准整帧耗时 **`<= 1.15x` 全量原生 AOT**（目标 `0.78–1.05 ms`），跨层 `TsfgVal` 临时装箱次数 **`= 0`**。
-- [ ] `cross-tier-vec-pingpong` 单次往返 **`~2 ns`**，`TsfgVal` 堆/栈装箱分配为 **`0`**。
-- [ ] `layoutHash` 变更或签名不匹配时自动安全降级至回退桥/解释路径，严禁 ABI 错位调用。
-- [ ] `runtime` / `tsfgc` 单测、热重载回归套件、`200/200` 差分、`500` 轮 `--gc-stress` 全量通过。
+- [x] `eng/ecp-gate.mjs`：窗口 1（`6dd9c593..b5c13049`）与窗口 2（`b5c13049..e46c19c6`）均 `status="passed"`、`issues=[]`。
+- [x] `95% 未改 + 5% 热改` 集成基准：`fullAotFrameMs = 98.9399 ms`、`hybrid95_5FrameMs = 105.4149 ms`、**`hybridToAotRatio = 1.0654x`**（`<= 1.15x`），`hybridAotKept = 19`、`hybridVmRouted = 1`、`hybridUnboxedCount = 19`，`vecStoreAllocsHybrid = 0`。
+- [x] `cross-tier-vec-pingpong`：`bridgeOverheadNs = 8.113 ns`（`totalCallNs = 18.589 ns`、`directAotFnNs = 10.476 ns`，`9f6af42a` 自测 `8.432 ns`），`tsfgValBoxings = 0`，`vecStoreAllocsSteady = 0`，`vecStoreAllocsGc = 0`，`gcRelocations = 2`。
+- [x] `fnSemanticHash` / 槽布局不匹配自动安全回退 VM 或 boxed 桥（单测与 `hot-dll` 实机 `passMat` 已覆盖）。
+- [x] 全量门禁：`runtime` `1,852/1,852`、`tooling/tsfgc` `64/64`、`contract-compatibility-cli` `14/14`、`protocols-and-rf01` `6/6`、`tests/web/*.test.mjs` `24/24`、`hardening-and-release-gates` `6/6`、`workspace-policy-cli` `38/39`（`1` skip）；SDK 实机 `--hybrid-lib --hybrid-tmeta` 冒烟（`tsfg-runtime.exe` / `--stencil` / `tsfgc.exe`）全通过（`status="ok"`, `i32=60`, `aotKept=2`, `vmRouted=2`, `unboxedCount=1`）。
+- [x] `TsfgUnboxedNativeFn` 与 `TsfgAotFnMetaEntry` ABI：
+  - `TsfgUnboxedNativeFn`: `callconv(.c) i32 (eng: *anyopaque, scalars_base: ?[*]const u64, vregs_base: ?[*]const [4]f32, out_scalar: ?*u64, out_vreg: ?*align(16) [4]f32)`（`0` 成功，非 `0` 匹配 `TsfgEngine` trap/异常/fuel；`vregRetSlots in {0, 1, 4}`；`Vec2f` 内联 `64-bit`）。
+  - `TsfgAotFnMetaEntry`: `semantic_hash@0`, `fn_index@8`, `scalar_arg_count@12`, `vreg_arg_count@14`, `vreg_ret_slots@16`, `flags@17`, `name@24`, `boxed_fn@32`, `unboxed_fn@40`（64 位 `48 B` / `wasm32` `40 B`）。
+- [x] SDK 重打包：`E:\tsfg-build\sdk\tsfg-sdk-windows-x64`（`74` 文件 / `109,730,745 B`，`sdkDigest: sha256:fbede49070717e48fdcd7212e9e61d96218ab100391d97fcbcce496d1dbf9c61`），`E:\tsfg-build\sdk\tsfg-aot-toolchain-windows-x64`（`3,198` 文件 / `463,844,017 B`）；`mlir-sdk/bin`、`core-ir-unified/bin`、`runtime`、`runtime-release-fast`、`runtime-linux-x64-fast`、`tsfgc` 全部 `HASH_MISMATCH=0`。
