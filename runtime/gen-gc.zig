@@ -509,6 +509,7 @@ pub const VecRootHook = struct {
     ctx: *anyopaque,
     trace_fn: *const fn (ctx: *anyopaque, mark: VecMarkHooks) void,
     trace_compact_fn: ?*const fn (ctx: *anyopaque, obj: *const GcObject, mark: VecMarkHooks) void = null,
+    has_compact_fn: ?*const fn (ctx: *anyopaque) bool = null,
 };
 
 pub const GcStats = struct {
@@ -701,13 +702,20 @@ pub const GenGc = struct {
                 i += 1;
             }
         }
-        if (self.vec_root_hooks.items.len == 0) {
-            self.vec_mark_target = null;
-        }
     }
 
     fn traceObjVecHandles(self: *const GenGc, obj: *const GcObject, mark: VecMarkHooks, has_compact_hook: bool) void {
         if (obj.isCompact()) {
+            if (obj.isCompact16()) {
+                const c16 = obj.asCompactConst();
+                if (c16.num_scalars >= 3 and (c16.num_scalars & 1) == 1) {
+                    const sc = c16.getScalarsConst();
+                    var i: usize = 0;
+                    while (1 + 2 * i + 1 < sc.len) : (i += 1) {
+                        mark.mark_val_fn(mark.ctx, @truncate(sc[1 + 2 * i]), sc[1 + 2 * i + 1]);
+                    }
+                }
+            }
             if (!has_compact_hook) return;
             for (self.vec_root_hooks.items) |hook| {
                 if (hook.trace_compact_fn) |cfn| cfn(hook.ctx, obj, mark);
@@ -756,24 +764,53 @@ pub const GenGc = struct {
         }
     }
 
+    fn traceMappedShadowFrameVecs(
+        self: *const GenGc,
+        code_id: u64,
+        pc_offset: u32,
+        frame_bytes: []const u8,
+        mark: VecMarkHooks,
+    ) void {
+        const sp = stackmap_roots.lookupSafepoint(self, code_id, pc_offset) catch return;
+        for (sp.roots) |r| {
+            if (r.kind != .union_active_ref or r.tag_offset < 0 or r.slot_offset < 0) continue;
+            const toff: usize = @intCast(r.tag_offset);
+            const off: usize = @intCast(r.slot_offset);
+            if (toff + 2 > frame_bytes.len or off + @sizeOf(usize) > frame_bytes.len) continue;
+            const tag_val = std.mem.readInt(u16, frame_bytes[toff..][0..2], .little);
+            const payload: u64 = std.mem.readInt(usize, frame_bytes[off..][0..@sizeOf(usize)], .little);
+            mark.mark_val_fn(mark.ctx, tag_val, payload);
+        }
+    }
+
     pub fn sweepVecStoreAfterMajorGc(self: *GenGc) void {
         const mark = self.vec_mark_target orelse return;
-        if (self.vec_root_hooks.items.len == 0) return;
         if (!mark.begin_fn(mark.ctx)) return;
 
         var has_compact_hook = false;
         for (self.vec_root_hooks.items) |hook| {
-            if (hook.trace_compact_fn != null) has_compact_hook = true;
+            if (hook.trace_compact_fn != null) {
+                if (hook.has_compact_fn) |hfn| {
+                    if (hfn(hook.ctx)) has_compact_hook = true;
+                } else {
+                    has_compact_hook = true;
+                }
+            }
             hook.trace_fn(hook.ctx, mark);
         }
 
-        // Unmapped C-ABI shadow frames (`code_id == 0`) hold packed 16B `TsfgVal` slots.
+        // Mapped AOT shadow frames may hold escaped VM vectors in `union_active_ref` roots.
+        var asf = self.aot_shadow_top;
+        while (asf) |sf| : (asf = sf.prev) {
+            self.traceMappedShadowFrameVecs(sf.code_id, sf.pc_offset, sf.frame_mem, mark);
+        }
+        // C-ABI shadow frames: mapped frames scan `union_active_ref`; unmapped `code_id == 0` hold packed 16B `TsfgVal` slots.
         var csf = self.c_aot_shadow_top;
         while (csf) |sf| : (csf = sf.prev) {
-            if (sf.code_id == 0 and sf.frame_mem != null and sf.frame_len >= 16 and
-                self.aot_stackmaps.get(sf.code_id) == null)
-            {
-                const fm = sf.frame_mem.?;
+            const fm = sf.frame_mem orelse continue;
+            if (self.aot_stackmaps.contains(sf.code_id)) {
+                self.traceMappedShadowFrameVecs(sf.code_id, sf.pc_offset, fm[0..sf.frame_len], mark);
+            } else if (sf.code_id == 0 and sf.frame_len >= 16) {
                 const count = sf.frame_len / 16;
                 for (0..count) |i| {
                     const slot_bytes = fm + i * 16;
@@ -1033,16 +1070,11 @@ pub const GenGc = struct {
     }
 
     pub fn incrementalMarkStep(self: *GenGc, work_budget: usize) GcError!bool {
-        const done = try major_mark.incrementalMarkStep(self, work_budget);
-        if (done) self.sweepVecStoreAfterMajorGc();
-        return done;
+        return major_mark.incrementalMarkStep(self, work_budget);
     }
 
     pub fn collectMajorFull(self: *GenGc) GcError!void {
-        try self.collectMinor();
-        try beginMajorMark(self);
-        while (!(try major_mark.incrementalMarkStep(self, 64))) {}
-        self.sweepVecStoreAfterMajorGc();
+        return major_mark.collectMajorFull(self);
     }
 
     pub fn collectAtAotSafepoint(self: *GenGc, code_id: u64, pc_offset: u32, frame_mem: []align(8) u8) GcError!void {

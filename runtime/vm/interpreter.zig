@@ -232,7 +232,8 @@ pub const VmInstance = struct {
         try self.rt.gc.registerVecRootHook(.{
             .ctx = self,
             .trace_fn = &traceVmVecRoots,
-            .trace_compact_fn = if (modHasWideVecCompactDesc(self.mod)) &traceVmCompactVecHandles else null,
+            .trace_compact_fn = &traceVmCompactVecHandles,
+            .has_compact_fn = &vmHasWideVecCompactDesc,
         });
         self.hook_attached = true;
     }
@@ -242,6 +243,18 @@ pub const VmInstance = struct {
             for (d.fields) |fm| {
                 if (fm.is_edge == 0 and reg_file_mod.isWideVecTag(fm.static_tag)) return true;
             }
+        }
+        return false;
+    }
+
+    fn vmHasWideVecCompactDesc(ctx: *anyopaque) bool {
+        const self: *VmInstance = @ptrCast(@alignCast(ctx));
+        if (modHasWideVecCompactDesc(self.mod)) return true;
+        for (self.owned_patch_mods.items) |opm| {
+            if (modHasWideVecCompactDesc(opm.mod_ptr)) return true;
+        }
+        for (self.migrated_prev_mods.items) |mm| {
+            if (modHasWideVecCompactDesc(mm)) return true;
         }
         return false;
     }

@@ -158,6 +158,7 @@ pub fn finishMajorSweep(self: *GenGc) GcError!void {
     self.stats.old_count = self.old.items.len;
     self.stats.major_collections += 1;
     if (self.trace_recorder) |tr| tr.endScope(t0, "gc", "gc_major_sweep", @intCast(swept_count));
+    self.sweepVecStoreAfterMajorGc();
 }
 
 pub fn collectMajorFull(self: *GenGc) GcError!void {

@@ -12,7 +12,7 @@
 
 | 阶段 | 执行单 | 状态 | 分支 / 提交 OID | 核心验收摘要 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Phase 0（Wave 0）** | [phase-0-hygiene-and-modular-split.md](phases/phase-0-hygiene-and-modular-split.md) | In Progress | `feat/v8-p0-hygiene`（Track 0 待复审） / `feat/v8-p0-modular`（base `f9e70396`） | Track 0 已验证：`runtime` `17/17`（`1,952/1,952` 执行 + `41` 缓存 = `1,993/1,993`）、`VecStore` 16 轮 GC 归零、`type-09` 四 Profile `fuelConsumed=3`、`run-aot-diff` **`200/200 MATCH`**、`0 libLLVMipo`；Track D 进行中 |
+| **Phase 0（Wave 0）** | [phase-0-hygiene-and-modular-split.md](phases/phase-0-hygiene-and-modular-split.md) | In Progress | `feat/v8-p0-hygiene`（Track 0 待复审） / `feat/v8-p0-modular`（base `f9e70396`） | Track 0 已验证：`runtime` `17/17`（**`2,007/2,007`**）、`VecStore` 4 项 GC 安全加固与回归全绿、`type-09` 四 Profile `fuelConsumed=3`、`run-aot-diff` **`200/200 MATCH`**、`0 libLLVMipo`；Track D 已通过 `v8-verifier` 复审 |
 | **Phase 1（Wave V8）** | [phase-1-wave-v8-four-track-core.md](phases/phase-1-wave-v8-four-track-core.md) | Planned | 待 Wave 0 收口 | 四轨并行核心性能突破 |
 | **Phase 2（Wave V9）** | [phase-2-wave-v9-longtail-sniper.md](phases/phase-2-wave-v9-longtail-sniper.md) | Planned | 待 Wave V8 收口 | 长尾热点定点狙击 |
 | **Phase 3（Wave V10）** | [phase-3-wave-v10-convergence-and-signoff.md](phases/phase-3-wave-v10-convergence-and-signoff.md) | Planned | 待 Wave V9 收口 | 全量验收、文档刷新、归档 |

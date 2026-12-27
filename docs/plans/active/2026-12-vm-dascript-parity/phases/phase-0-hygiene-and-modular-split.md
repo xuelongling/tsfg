@@ -29,7 +29,7 @@
 
 ## 验收记录（Track 0 — 已完成，待独立复审）
 
-- **全量 `runtime` 单测**（`zig build test --summary all`）：**`17/17` 步骤通过、`1,952/1,952` 执行测试通过**（含新增 16 轮 Major-GC `> 64,000` 逃逸 `Vec4f`/`Mat4f` 压力测试与 `pinned_*_len`/`slabs` 归零断言，`test-core-runtime` 41/41 缓存复用，合计 `1,993/1,993`、`0` 失败、`0` 泄漏）。
+- **全量 `runtime` 单测**（`zig build test --summary all`）：**`17/17` 步骤通过、`2,007/2,007` 测试通过**（`test-core-runtime 41` + `test-vm 308` + `test-vm-predecode-super 156` + `test-ecs 296` + `test-gpu 296` + `test-hot-reload 296` + `test-cross-tier 318` + `test-runtime 296`，`0` 失败、`0` 泄漏），覆盖 16 轮 Major-GC `> 64,000` 逃逸 `Vec4f`/`Mat4f` 压力测试、`vec4_pinned_bits`/`mat4_pinned_bits` 非 pinned 槽位保活、映射 `union_active_ref` 栈帧追踪、`VmInstance` 销毁后 `HandleTable` 追踪、以及 `nursery.ensureBudget` 自动 Major-GC 回收（经 `major-mark.zig:finishMajorSweep` 统一调用）。
 - **Core-IR 重建与审计**：`tsfg-core-ir.exe`（`57,262,592 B`）与 `tsfg_core_ir.dll`（`57,204,736 B`）Release 构建 exit `0`；`ctest` exit `0`（无注册用例）；`compiler/core-ir/` 源码、`build.ninja`/`CMakeCache.txt`/`*.rsp` 链接参数与双产物体内 `LLVMipo` / `libLLVMipo` 命中数均为 **`0`**。
 - **`type-09` 四 Profile 语义一致性**（`run-aot-diff.mjs --id type-09 --profile <p>`）：`dev-hotreload`、`release-patchable`、`release`、`release-lto` 全部 **`MATCH fuelConsumed=3`**（`i32=7`，exit `0`）。
 - **全量精选 `run-aot-diff.mjs`**（`profile=release`, `jobs=6`）：**`MATCH 200 / DIFF 0 / AOT_ERR 0 / VM_ERR 0 / SKIP_REJECT 0`**（耗时 `97.6s`，exit `0`）。
