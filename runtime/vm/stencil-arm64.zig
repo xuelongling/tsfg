@@ -1648,6 +1648,7 @@ pub const Arm64FsOffsets = struct {
     blk_cost: u32,
     deopt_tgt_pc: u32,
     fuel_enabled: u32,
+    stencil_interrupt_armed: u32 = 0,
 };
 
 fn loopFrameOffsets() Arm64FsOffsets {
@@ -1659,6 +1660,7 @@ fn loopFrameOffsets() Arm64FsOffsets {
         .blk_cost = @intCast(@offsetOf(LoopFrameState, "blk_cost")),
         .deopt_tgt_pc = @intCast(@offsetOf(LoopFrameState, "deopt_tgt_pc")),
         .fuel_enabled = @intCast(@offsetOf(LoopFrameState, "fuel_enabled")),
+        .stencil_interrupt_armed = @intCast(@offsetOf(LoopFrameState, "stencil_interrupt_armed")),
     };
 }
 
@@ -1771,6 +1773,20 @@ pub fn lowerInst8Arm64(
     switch (ins.op) {
         @intFromEnum(Op.nop) => return false,
         @intFromEnum(Op.fuel) => {
+            if (fs_off.stencil_interrupt_armed != 0) {
+                if (fs_off.stencil_interrupt_armed <= 0x0FFF) {
+                    try ab.ldrb(9, TAIL_PARAM_FS, fs_off.stencil_interrupt_armed);
+                } else {
+                    ab.movImm32(SCRATCH_IP0, fs_off.stencil_interrupt_armed);
+                    ab.addReg(true, SCRATCH_IP0, TAIL_PARAM_FS, SCRATCH_IP0, .lsl, 0);
+                    try ab.ldrb(9, SCRATCH_IP0, 0);
+                }
+                const no_intr = ab.emitCbzForward(false, 9);
+                ab.movImm32(11, @intCast(bc_pc));
+                try emitStrPhysOff(ab, 11, fs_off.deopt_tgt_pc);
+                try emitIslandExit(ab, fs_off, slab_base_addr, bc_pc, blk_start, blk_cost, .deopt_tgt);
+                try ab.patchHere(no_intr);
+            }
             if (fs_off.fuel_enabled <= 0x0FFF) {
                 try ab.ldrb(9, TAIL_PARAM_FS, fs_off.fuel_enabled);
             } else {
@@ -1779,13 +1795,10 @@ pub fn lowerInst8Arm64(
                 try ab.ldrb(9, SCRATCH_IP0, 0);
             }
             const skip_fuel = ab.emitCbzForward(false, 9);
-            const cost: u64 = ins.a;
-            ab.movImm64(10, cost);
-            ab.cmpReg(true, TAIL_PARAM_FUEL, 10, .lsl, 0);
-            const enough = ab.emitBCondForward(.cs);
+            const enough = ab.emitCbnzForward(true, TAIL_PARAM_FUEL);
             try emitIslandExit(ab, fs_off, slab_base_addr, bc_pc, blk_start, blk_cost, .trap_fuel);
             try ab.patchHere(enough);
-            ab.subReg(true, TAIL_PARAM_FUEL, TAIL_PARAM_FUEL, 10, .lsl, 0);
+            ab.subImm(true, TAIL_PARAM_FUEL, TAIL_PARAM_FUEL, 1, false);
             try ab.patchHere(skip_fuel);
             return false;
         },
@@ -1950,7 +1963,7 @@ fn emitArm64BlockPcJump(
     blk_cost: u16,
     tgt_pc: usize,
     tgt_cost: u16,
-    fixups: *std.ArrayList(struct { fix: ForwardFixup, tgt_pc: u32 }),
+    fixups: *std.ArrayList(Arm64BranchFix),
     alloc: std.mem.Allocator,
 ) !void {
     try emitLdrPhysOff(ab, 9, fs_off.phys_ops);
@@ -1970,6 +1983,96 @@ fn emitArm64BlockPcJump(
     try fixups.append(alloc, .{ .fix = fj, .tgt_pc = @intCast(tgt_pc) });
 }
 
+const Arm64BranchFix = struct { fix: ForwardFixup, tgt_pc: u32 };
+
+/// Pure buffer emitter for one verified function (`ops`/`blocks` from `predecode`).
+/// Returns bytes emitted on success, or `null` when `buf` overflows (so callers can retry with a larger slab).
+pub fn emitFunctionArm64(
+    alloc: std.mem.Allocator,
+    buf: []u8,
+    cursor: usize,
+    fs_off: Arm64FsOffsets,
+    slab_base_addr: u64,
+    ops: []const Inst8,
+    blocks: []const predecode.BlockMeta,
+    fn_offs: []u64,
+    fixups: *std.ArrayList(Arm64BranchFix),
+) !?usize {
+    if (ops.len == 0 or blocks.len != ops.len or fn_offs.len != ops.len) return error.InvalidInput;
+    var ab = Arm64Buf.init(buf);
+    fixups.clearRetainingCapacity();
+
+    var prev_ended = true;
+    var cur_bs: u16 = 0;
+    var cur_cost: u16 = blocks[0].phys_cost;
+    for (ops, 0..) |ins, pc| {
+        const is_tgt = (pc == 0) or ((blocks[pc].end_pc & 0x8000) != 0);
+        if (!prev_ended and is_tgt) {
+            if (cur_cost > blocks[pc].phys_cost) {
+                const delta: u32 = @intCast(cur_cost - blocks[pc].phys_cost);
+                try emitLdrPhysOff(&ab, 9, fs_off.phys_ops);
+                ab.movImm32(10, delta);
+                ab.addReg(true, 9, 9, 10, .lsl, 0);
+                try emitStrPhysOff(&ab, 9, fs_off.phys_ops);
+            }
+            cur_bs = @intCast(pc);
+            cur_cost = blocks[pc].phys_cost;
+        } else if (prev_ended) {
+            cur_bs = @intCast(pc);
+            cur_cost = blocks[pc].phys_cost;
+        }
+        const abs_off = cursor + ab.pos;
+        if (abs_off > std.math.maxInt(u32)) return error.OutOfRange;
+        fn_offs[pc] = (@as(u64, cur_bs) << 48) | (@as(u64, cur_cost) << 32) | @as(u64, @intCast(abs_off));
+
+        if (ins.op == @intFromEnum(Op.br)) {
+            const tgt: usize = @intCast(ins.imm32);
+            if (tgt >= ops.len) return error.OutOfRange;
+            emitArm64BlockPcJump(&ab, fs_off, slab_base_addr, pc, cur_bs, cur_cost, tgt, blocks[tgt].phys_cost, fixups, alloc) catch |err| switch (err) {
+                error.BufferOverflow => return null,
+                else => return err,
+            };
+            prev_ended = true;
+            if (ab.overflow) return null;
+            continue;
+        }
+        if (ins.op == @intFromEnum(Op.cond_br)) {
+            const tgt: usize = @intCast(ins.imm32);
+            if (tgt >= ops.len or pc + 1 >= ops.len) return error.OutOfRange;
+            try emitLoadVals64(&ab, 9, ins.a);
+            const not_taken = ab.emitCbzForward(true, 9);
+            emitArm64BlockPcJump(&ab, fs_off, slab_base_addr, pc, cur_bs, cur_cost, tgt, blocks[tgt].phys_cost, fixups, alloc) catch |err| switch (err) {
+                error.BufferOverflow => return null,
+                else => return err,
+            };
+            ab.patchHere(not_taken) catch |err| switch (err) {
+                error.BufferOverflow => return null,
+                else => return err,
+            };
+            emitArm64BlockPcJump(&ab, fs_off, slab_base_addr, pc, cur_bs, cur_cost, pc + 1, blocks[pc + 1].phys_cost, fixups, alloc) catch |err| switch (err) {
+                error.BufferOverflow => return null,
+                else => return err,
+            };
+            prev_ended = true;
+            if (ab.overflow) return null;
+            continue;
+        }
+        prev_ended = lowerInst8Arm64(&ab, fs_off, slab_base_addr, pc, cur_bs, cur_cost, ins) catch |err| switch (err) {
+            error.BufferOverflow => return null,
+            else => return err,
+        };
+        if (ab.overflow) return null;
+    }
+
+    for (fixups.items) |bf| {
+        if (bf.tgt_pc >= fn_offs.len) return error.OutOfRange;
+        const tgt_abs: u32 = @truncate(fn_offs[bf.tgt_pc]);
+        if (tgt_abs == std.math.maxInt(u32) or tgt_abs < cursor) return error.OutOfRange;
+        try ab.patchTo(bf.fix, tgt_abs - cursor);
+    }
+    return ab.pos;
+}
+
 fn compileModuleArm64(cache: *StencilCache, allocator: std.mem.Allocator, mod: *const bc.VerifiedModule) !void {
     if (comptime !STENCIL_ARM64_SUPPORTED) return;
     if (mod.functions.len == 0) return;
@@ -1985,152 +2088,103 @@ fn compileModuleArm64(cache: *StencilCache, allocator: std.mem.Allocator, mod: *
     @memset(flat_offsets, std.math.maxInt(u64));
 
     const fs_off = loopFrameOffsets();
-    const slab_bytes = @max(DEFAULT_SLAB_BYTES, ISLAND_BYTES + total_ops * 64);
-    var slab = StencilSlab.allocRw(slab_bytes) orelse return error.OutOfMemory;
-    errdefer slab.free();
+    const max_slab_bytes: usize = 8 * 1024 * 1024;
+    var slab_bytes = @min(max_slab_bytes, @max(DEFAULT_SLAB_BYTES, ISLAND_BYTES + total_ops * 128));
+    var fixups: std.ArrayList(Arm64BranchFix) = .empty;
+    defer fixups.deinit(allocator);
 
-    const slab_base_addr = @intFromPtr(slab.ptr);
-    var cursor: usize = ISLAND_BYTES;
-    var compiled_fns: u32 = 0;
-    var flat_pos: usize = 0;
+    while (true) {
+        var slab = StencilSlab.allocRw(slab_bytes) orelse return error.OutOfMemory;
+        errdefer slab.free();
 
-    {
-        slab.beginWrite();
-        defer slab.endWrite();
+        const slab_base_addr = @intFromPtr(slab.ptr);
+        var cursor: usize = ISLAND_BYTES;
+        var compiled_fns: u32 = 0;
+        var flat_pos: usize = 0;
+        var need_grow = false;
+        @memset(entries, .{});
+        @memset(flat_offsets, std.math.maxInt(u64));
 
-        populateIslandArm64(slab.ptr, dispatch_fast.islandTargets());
+        {
+            slab.beginWrite();
+            defer slab.endWrite();
 
-        const BranchFix = struct { fix: ForwardFixup, tgt_pc: u32 };
-        var fixups: std.ArrayList(BranchFix) = .empty;
-        defer fixups.deinit(allocator);
+            populateIslandArm64(slab.ptr, dispatch_fast.islandTargets());
 
-        for (mod.functions, 0..) |*f, fn_idx| {
-            const ops = f.predecoded.inst8_stream;
-            const blocks = f.predecoded.fused_blocks;
-            const fn_offs = flat_offsets[flat_pos .. flat_pos + ops.len];
-            flat_pos += ops.len;
-            if (ops.len == 0 or blocks.len != ops.len) continue;
+            for (mod.functions, 0..) |*f, fn_idx| {
+                const ops = f.predecoded.inst8_stream;
+                const blocks = f.predecoded.fused_blocks;
+                const fn_offs = flat_offsets[flat_pos .. flat_pos + ops.len];
+                flat_pos += ops.len;
+                if (ops.len == 0 or blocks.len != ops.len) continue;
 
-            cursor = (cursor + 15) & ~@as(usize, 15);
-            if (cursor >= slab.size) break;
-
-            var ab = Arm64Buf.init(slab.ptr[cursor..slab.size]);
-            fixups.clearRetainingCapacity();
-
-            var ok = true;
-            var cur_bs: u16 = 0;
-            var cur_cost: u16 = blocks[0].phys_cost;
-            for (ops, 0..) |ins, pc| {
-                if (blocks[pc].phys_cost != 0) {
-                    cur_bs = @intCast(pc);
-                    cur_cost = blocks[pc].phys_cost;
-                }
-                const abs_off = cursor + ab.pos;
-                if (abs_off > std.math.maxInt(u32)) {
-                    ok = false;
-                    break;
-                }
-                const packed_entry: u64 = (@as(u64, cur_bs) << 48) | (@as(u64, cur_cost) << 32) | @as(u64, @intCast(abs_off));
-                fn_offs[pc] = packed_entry;
-
-                if (ins.op == @intFromEnum(Op.br)) {
-                    const tgt: usize = @intCast(ins.imm32);
-                    if (tgt >= ops.len) {
-                        ok = false;
+                cursor = (cursor + 15) & ~@as(usize, 15);
+                if (cursor >= slab.size) {
+                    if (slab_bytes < max_slab_bytes) {
+                        need_grow = true;
                         break;
                     }
-                    emitArm64BlockPcJump(&ab, fs_off, slab_base_addr, pc, cur_bs, cur_cost, tgt, blocks[tgt].phys_cost, &fixups, allocator) catch {
-                        ok = false;
-                        break;
-                    };
                     continue;
                 }
-                if (ins.op == @intFromEnum(Op.cond_br)) {
-                    const tgt: usize = @intCast(ins.imm32);
-                    if (tgt >= ops.len or pc + 1 >= ops.len) {
-                        ok = false;
-                        break;
-                    }
-                    emitLoadVals64(&ab, 9, ins.a) catch {
-                        ok = false;
-                        break;
-                    };
-                    const not_taken = ab.emitCbzForward(true, 9);
-                    emitArm64BlockPcJump(&ab, fs_off, slab_base_addr, pc, cur_bs, cur_cost, tgt, blocks[tgt].phys_cost, &fixups, allocator) catch {
-                        ok = false;
-                        break;
-                    };
-                    ab.patchHere(not_taken) catch {
-                        ok = false;
-                        break;
-                    };
-                    emitArm64BlockPcJump(&ab, fs_off, slab_base_addr, pc, cur_bs, cur_cost, pc + 1, blocks[pc + 1].phys_cost, &fixups, allocator) catch {
-                        ok = false;
-                        break;
-                    };
+
+                const emitted_opt = emitFunctionArm64(
+                    allocator,
+                    slab.ptr[cursor..slab.size],
+                    cursor,
+                    fs_off,
+                    slab_base_addr,
+                    ops,
+                    blocks,
+                    fn_offs,
+                    &fixups,
+                ) catch {
+                    @memset(fn_offs, std.math.maxInt(u64));
                     continue;
-                }
-                _ = lowerInst8Arm64(&ab, fs_off, slab_base_addr, pc, cur_bs, cur_cost, ins) catch {
-                    ok = false;
-                    break;
                 };
-                if (ab.overflow) {
-                    ok = false;
-                    break;
-                }
-            }
-
-            if (ok and !ab.overflow) {
-                for (fixups.items) |bf| {
-                    if (bf.tgt_pc >= fn_offs.len) {
-                        ok = false;
+                const emitted = emitted_opt orelse {
+                    if (slab_bytes < max_slab_bytes) {
+                        need_grow = true;
                         break;
                     }
-                    const tgt_abs: u32 = @truncate(fn_offs[bf.tgt_pc]);
-                    if (tgt_abs == std.math.maxInt(u32) or tgt_abs < cursor) {
-                        ok = false;
-                        break;
-                    }
-                    ab.patchTo(bf.fix, tgt_abs - cursor) catch {
-                        ok = false;
-                        break;
-                    };
-                }
+                    @memset(fn_offs, std.math.maxInt(u64));
+                    continue;
+                };
+                entries[fn_idx] = .{
+                    .slab_base = slab.ptr,
+                    .pc_offsets = fn_offs,
+                };
+                cursor += emitted;
+                compiled_fns += 1;
             }
-
-            if (!ok or ab.overflow) {
-                @memset(fn_offs, std.math.maxInt(u64));
-                continue;
-            }
-            entries[fn_idx] = .{
-                .slab_base = slab.ptr,
-                .pc_offsets = fn_offs,
-            };
-            cursor += ab.pos;
-            compiled_fns += 1;
+            slab.code_end = cursor;
         }
-        slab.code_end = cursor;
-    }
 
-    if (compiled_fns == 0) {
-        slab.free();
-        allocator.free(flat_offsets);
-        allocator.free(entries);
+        if (need_grow) {
+            slab.free();
+            slab_bytes = @min(max_slab_bytes, slab_bytes * 2);
+            continue;
+        }
+        if (compiled_fns == 0) {
+            slab.free();
+            allocator.free(flat_offsets);
+            allocator.free(entries);
+            return;
+        }
+        if (!slab.makeRx()) {
+            slab.free();
+            allocator.free(flat_offsets);
+            allocator.free(entries);
+            return;
+        }
+        try cache.slabs.append(allocator, slab);
+        cache.entries = entries;
+        cache.flat_pc_offsets = flat_offsets;
+        cache.compiled_fns = compiled_fns;
+        cache.total_fns = @intCast(mod.functions.len);
+        cache.fast_code_bytes = @intCast(cursor -| ISLAND_BYTES);
+        cache.cold_code_bytes = 0;
         return;
     }
-    if (!slab.makeRx()) {
-        slab.free();
-        allocator.free(flat_offsets);
-        allocator.free(entries);
-        return;
-    }
-    try cache.slabs.append(allocator, slab);
-    cache.entries = entries;
-    cache.flat_pc_offsets = flat_offsets;
-    cache.compiled_fns = compiled_fns;
-    cache.total_fns = @intCast(mod.functions.len);
-    cache.fast_code_bytes = @intCast(cursor -| ISLAND_BYTES);
-    cache.cold_code_bytes = 0;
 }
 
 // ============================================================================
@@ -2456,4 +2510,102 @@ test "Arm64 lowerInst8Arm64 and StencilCache API produce zero x18 and zero FMA" 
     defer cache.deinit(std.testing.allocator);
     try std.testing.expect(cache.getPcFn(0, 0) == null);
     try std.testing.expectEqual(@as(u64, 0), cache.reclaimRetired(std.testing.allocator, true));
+}
+
+test "Arm64 emitFunctionArm64 loop: fuel=1 charge, full block phys_cost, fallthrough delta, and negative imm26 backedge" {
+    const alloc = std.testing.allocator;
+    const raw_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, // 0: entry (fallthrough into loop hdr at 2)
+        .{ .op = .const_i32, .dst = 1, .imm32 = 0 }, // 1: i = 0
+        .{ .op = .fuel, .a = 2 }, // 2: loop hdr (branch target -> is_tgt = true!)
+        .{ .op = .const_i32, .dst = 2, .imm32 = 1 }, // 3: one = 1
+        .{ .op = .add_i32, .dst = 1, .a = 1, .b = 2 }, // 4: i += 1
+        .{ .op = .lt_i32, .dst = 3, .a = 1, .b = 0 }, // 5: i < n
+        .{ .op = .nop }, // 6: keep Op.cond_br unfused so ARM64 emits explicit cond_br + br backedge
+        .{ .op = .cond_br, .a = 3, .imm32 = 2 }, // 7: backedge -> 2
+        .{ .op = .ret, .a = 1 }, // 8: exit
+    };
+    const bytes = try bc.encodeModule(alloc, .{
+        .module_id = @splat(0xB1),
+        .abi_hash = @splat(0xB2),
+        .static_schema_hash = @splat(0xB3),
+        .functions = &.{.{ .function_id = @splat(0xC1), .param_count = 1, .reg_count = 4, .ops = &raw_ops }},
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xB2)));
+    defer mod.deinit();
+
+    const f = &mod.functions[0];
+    const ops = f.predecoded.inst8_stream;
+    const blocks = f.predecoded.fused_blocks;
+    try std.testing.expect(ops.len >= 4);
+
+    // Find the loop header and backedge in the fused stream.
+    var hdr_pc: usize = 0;
+    var latch_pc: usize = 0;
+    for (ops, 0..) |ins, pc| {
+        if ((ins.op == @intFromEnum(Op.cond_br) or ins.op == @intFromEnum(Op.br)) and ins.imm32 < @as(i32, @intCast(pc))) {
+            hdr_pc = @intCast(ins.imm32);
+            latch_pc = pc;
+            break;
+        }
+    }
+    try std.testing.expect(latch_pc > hdr_pc);
+    try std.testing.expect((blocks[hdr_pc].end_pc & 0x8000) != 0);
+    const hdr_full_cost = blocks[hdr_pc].phys_cost;
+    try std.testing.expect(hdr_full_cost > 1);
+
+    // Verify overflow returns null cleanly.
+    var tiny: [16]u8 = @splat(0);
+    const fn_offs = try alloc.alloc(u64, ops.len);
+    defer alloc.free(fn_offs);
+    var fixups: std.ArrayList(Arm64BranchFix) = .empty;
+    defer fixups.deinit(alloc);
+    const fs_off = Arm64FsOffsets{
+        .ops_base = 48,
+        .phys_ops = 0,
+        .phys_limit = 8,
+        .blk_start = 128,
+        .blk_cost = 136,
+        .deopt_tgt_pc = 160,
+        .fuel_enabled = 144,
+        .stencil_interrupt_armed = 152,
+    };
+    try std.testing.expect((try emitFunctionArm64(alloc, &tiny, ISLAND_BYTES, fs_off, 0x1000_0000, ops, blocks, fn_offs, &fixups)) == null);
+
+    var buf: [8192]u8 = @splat(0);
+    const emitted = (try emitFunctionArm64(alloc, &buf, ISLAND_BYTES, fs_off, 0x1000_0000, ops, blocks, fn_offs, &fixups)).?;
+    try std.testing.expect(emitted > 0 and (emitted & 3) == 0);
+
+    // Every instruction inside [hdr_pc..latch_pc] must keep the FULL block header `blk_cost` & `blk_start`.
+    const entry_bs: u16 = @intCast((fn_offs[0] >> 48) & 0xFFFF);
+    const entry_cost: u16 = @intCast((fn_offs[0] >> 32) & 0xFFFF);
+    try std.testing.expectEqual(@as(u16, 0), entry_bs);
+    try std.testing.expectEqual(blocks[0].phys_cost, entry_cost);
+    var p = hdr_pc;
+    while (p <= latch_pc) : (p += 1) {
+        try std.testing.expectEqual(@as(u16, @intCast(hdr_pc)), @as(u16, @intCast((fn_offs[p] >> 48) & 0xFFFF)));
+        try std.testing.expectEqual(hdr_full_cost, @as(u16, @intCast((fn_offs[p] >> 32) & 0xFFFF)));
+    }
+
+    // Verify `sub x23, x23, #1` (`0xD100_06F7`) is emitted, zero FMA, and a negative imm26 backedge `b` exists.
+    var saw_sub_fuel_1 = false;
+    var saw_neg_b = false;
+    var saw_entry_delta = false;
+    const entry_delta: u32 = blocks[0].phys_cost - blocks[hdr_pc].phys_cost;
+    const want_delta_movz: u32 = 0x5280_000A | (entry_delta << 5); // movz w10, #entry_delta
+    var wi: usize = 0;
+    while (wi * 4 < emitted) : (wi += 1) {
+        const w = std.mem.readInt(u32, buf[wi * 4 ..][0..4], .little);
+        try std.testing.expect((w & 0xFF00_0000) != 0x1F00_0000);
+        if (w == 0xD100_06F7) saw_sub_fuel_1 = true;
+        if (entry_delta > 0 and w == want_delta_movz) saw_entry_delta = true;
+        if ((w & 0xFC00_0000) == 0x1400_0000) {
+            const imm26_u = w & 0x03FF_FFFF;
+            if ((imm26_u & (1 << 25)) != 0) saw_neg_b = true;
+        }
+    }
+    try std.testing.expect(saw_sub_fuel_1);
+    try std.testing.expect(saw_neg_b);
+    if (entry_delta > 0) try std.testing.expect(saw_entry_delta);
 }
