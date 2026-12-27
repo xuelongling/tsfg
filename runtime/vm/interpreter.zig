@@ -565,9 +565,14 @@ pub const VmInstance = struct {
         const func = &active_mod.functions[fn_idx];
         if (func.predecoded.has_tile_program and self.depth == 0 and self.limits.use_superinstructions and self.limits.enable_tile_simd and self.limits.debug_hook == null and self.limits.pgo_profiler == null and self.hot_dispatch_hook == null and self.total_hot_patches == 0) {
             if (call_args == .typed) {
-                var tile_ret = TypedVal.undef();
-                if (dispatch_tile_simd.tryExecTileFunctionEntry(self, func, &func.predecoded.tile_programs[0], call_args.typed, &tile_ret)) {
-                    return tile_ret;
+                const prog0 = &func.predecoded.tile_programs[0];
+                if (dispatch_tile_simd.resolveTileEntryChunk(self, prog0, call_args.typed)) |chunk| {
+                    if (prog0.is_integrate_2d_f32 or chunk.rowCount() >= dispatch_tile_simd.SHORT_CHUNK_THRESHOLD) {
+                        var tile_ret = TypedVal.undef();
+                        if (dispatch_tile_simd.tryExecTileFunctionEntry(self, func, prog0, call_args.typed, &tile_ret)) {
+                            return tile_ret;
+                        }
+                    }
                 }
             }
         }

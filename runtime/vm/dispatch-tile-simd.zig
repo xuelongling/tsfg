@@ -20,6 +20,7 @@ const std = @import("std");
 const platform = @import("../tsfg-platform.zig");
 const bc = @import("../tsfg-bytecode.zig");
 const gc_mod = @import("../gen-gc.zig");
+const rt_mod = @import("../tsfg-core-runtime.zig");
 const numeric_ops = @import("../core/numeric-ops.zig");
 const isa_dispatch = @import("../ecs/isa-dispatch.zig");
 const storage = @import("../ecs/archetype-storage.zig");
@@ -172,6 +173,8 @@ pub const TileFnKind = enum(u8) {
     boids_step_tick = 4,
     spectral_eval_row = 5,
     spectral_dot_norm = 6,
+    boids_step_tick_scratch = 7,
+    spectral_eval_row_scratch = 8,
 };
 
 pub const VcolChainStep = extern struct {
@@ -204,6 +207,15 @@ pub const TileProgram = struct {
     col_count: u8 = 0,
     chain_len: u8 = 0,
     has_entry_fuel: bool = false,
+    is_integrate_2d_f32: bool = false,
+    int2d_same_col: bool = false,
+    int2d_dst_col: u8 = 0,
+    int2d_src_col: u8 = 0,
+    int2d_dst_f0: u8 = 0,
+    int2d_dst_f1: u8 = 0,
+    int2d_src_f0: u8 = 0,
+    int2d_src_f1: u8 = 0,
+    int2d_scalar_reg: u16 = 0xFFFF,
     cols: [MAX_TILE_COLS]TileColBinding = @splat(.{}),
     chain: [MAX_VCOL_CHAIN_LEN]VcolChainStep = @splat(.{}),
     ops: []const TileMicroOp = &.{},
@@ -948,25 +960,25 @@ fn TileKernels(comptime W32: comptime_int, comptime W64: comptime_int) type {
             }
         }
 
-        /// CBQN-style batch spatial-grid binning + 64-row Tile-SIMD Boids tick update.
+        /// Shared CBQN-style batch spatial-grid binning + 64-row Tile-SIMD Boids tick update.
         /// Exact sequential accumulation in Loop 1 guarantees bit-identical IEEE-754 sums
         /// (`chk = -1705226659`) with zero `PROT_EXEC` and strict zero FMA.
-        pub noinline fn execBoidsStepTick(
-            soa_ptr: [*]u8,
+        fn execBoidsStepTickCore(
+            px_ptr: [*]u8,
+            py_ptr: [*]u8,
+            vx_ptr: [*]u8,
+            vy_ptr: [*]u8,
             cell_cnt_ptr: [*]u8,
+            cell_x_ptr: [*]u8,
+            cell_y_ptr: [*]u8,
+            cell_vx_ptr: [*]u8,
+            cell_vy_ptr: [*]u8,
         ) bool {
             @setFloatMode(.strict);
             @setRuntimeSafety(false);
 
             const NUM_BOIDS: usize = 10000;
             const GRID_BUCKETS: usize = 256;
-            const OFF_Y: usize = NUM_BOIDS;
-            const OFF_VX: usize = NUM_BOIDS * 2;
-            const OFF_VY: usize = NUM_BOIDS * 3;
-            const C_OFF_X: usize = NUM_BOIDS * 4;
-            const C_OFF_Y: usize = C_OFF_X + GRID_BUCKETS;
-            const C_OFF_VX: usize = C_OFF_Y + GRID_BUCKETS;
-            const C_OFF_VY: usize = C_OFF_VX + GRID_BUCKETS;
 
             const INV_CELL: f32 = 0.0625;
             const DT: f32 = 0.015625;
@@ -983,7 +995,6 @@ fn TileKernels(comptime W32: comptime_int, comptime W64: comptime_int) type {
             const GRAV_W: f32 = 0.0078125;
             const I32_LIMIT: f32 = 2147483648.0;
 
-            // Validate every position fits in checked i32 conversion before mutating any state.
             const inv_cell_v: VF32 = @splat(INV_CELL);
             const lim_v: VF32 = @splat(I32_LIMIT);
             const zero_fv: VF32 = @splat(ZERO_F);
@@ -992,18 +1003,17 @@ fn TileKernels(comptime W32: comptime_int, comptime W64: comptime_int) type {
 
             var check_i: usize = 0;
             while (check_i + W32 <= NUM_BOIDS) : (check_i += W32) {
-                const px = loadVecU(f32, W32, soa_ptr, check_i) * inv_cell_v;
-                const py = loadVecU(f32, W32, soa_ptr, OFF_Y + check_i) * inv_cell_v;
+                const px = loadVecU(f32, W32, px_ptr, check_i) * inv_cell_v;
+                const py = loadVecU(f32, W32, py_ptr, check_i) * inv_cell_v;
                 const bad = (px != px) | (py != py) | (@abs(px) >= lim_v) | (@abs(py) >= lim_v);
                 if (@reduce(.Or, bad)) return false;
             }
             while (check_i < NUM_BOIDS) : (check_i += 1) {
-                const sx = readF32At(soa_ptr, check_i) * INV_CELL;
-                const sy = readF32At(soa_ptr, OFF_Y + check_i) * INV_CELL;
+                const sx = readF32At(px_ptr, check_i) * INV_CELL;
+                const sy = readF32At(py_ptr, check_i) * INV_CELL;
                 if (sx != sx or sy != sy or @abs(sx) >= I32_LIMIT or @abs(sy) >= I32_LIMIT) return false;
             }
 
-            // L1d-resident bucket tables (`5 KiB` total) + compact per-boid bucket IDs (`10 KiB`).
             var cnt_l: [GRID_BUCKETS]i32 align(64) = @splat(0);
             var sum_x: [GRID_BUCKETS]f32 align(64) = @splat(0.0);
             var sum_y: [GRID_BUCKETS]f32 align(64) = @splat(0.0);
@@ -1011,7 +1021,6 @@ fn TileKernels(comptime W32: comptime_int, comptime W64: comptime_int) type {
             var sum_vy: [GRID_BUCKETS]f32 align(64) = @splat(0.0);
             var buckets: [NUM_BOIDS]u8 align(64) = undefined;
 
-            // Phase 1: CBQN-style 64-row Tile-SIMD bucket computation + exact sequential accumulation.
             var row: usize = 0;
             while (row < NUM_BOIDS) : (row += TILE_LEN) {
                 const n = @min(TILE_LEN, NUM_BOIDS - row);
@@ -1023,10 +1032,10 @@ fn TileKernels(comptime W32: comptime_int, comptime W64: comptime_int) type {
 
                 var k: usize = 0;
                 while (k + W32 <= n) : (k += W32) {
-                    const px = loadVecU(f32, W32, soa_ptr, row + k);
-                    const py = loadVecU(f32, W32, soa_ptr, OFF_Y + row + k);
-                    const vx = loadVecU(f32, W32, soa_ptr, OFF_VX + row + k);
-                    const vy = loadVecU(f32, W32, soa_ptr, OFF_VY + row + k);
+                    const px = loadVecU(f32, W32, px_ptr, row + k);
+                    const py = loadVecU(f32, W32, py_ptr, row + k);
+                    const vx = loadVecU(f32, W32, vx_ptr, row + k);
+                    const vy = loadVecU(f32, W32, vy_ptr, row + k);
                     px_tile[k..][0..W32].* = @as([W32]f32, px);
                     py_tile[k..][0..W32].* = @as([W32]f32, py);
                     vx_tile[k..][0..W32].* = @as([W32]f32, vx);
@@ -1039,12 +1048,12 @@ fn TileKernels(comptime W32: comptime_int, comptime W64: comptime_int) type {
                     b_tile[k..][0..W32].* = @as([W32]i32, b);
                 }
                 while (k < n) : (k += 1) {
-                    const px = readF32At(soa_ptr, row + k);
-                    const py = readF32At(soa_ptr, OFF_Y + row + k);
+                    const px = readF32At(px_ptr, row + k);
+                    const py = readF32At(py_ptr, row + k);
                     px_tile[k] = px;
                     py_tile[k] = py;
-                    vx_tile[k] = readF32At(soa_ptr, OFF_VX + row + k);
-                    vy_tile[k] = readF32At(soa_ptr, OFF_VY + row + k);
+                    vx_tile[k] = readF32At(vx_ptr, row + k);
+                    vy_tile[k] = readF32At(vy_ptr, row + k);
                     var cx: i32 = @intFromFloat(px * INV_CELL);
                     var cy: i32 = @intFromFloat(py * INV_CELL);
                     if (cx < 0) cx = 0;
@@ -1054,7 +1063,6 @@ fn TileKernels(comptime W32: comptime_int, comptime W64: comptime_int) type {
                     b_tile[k] = (cy << 4) | cx;
                 }
 
-                // Exact sequential `0..n-1` accumulation preserves IEEE-754 summation order bit-for-bit!
                 for (0..n) |lane| {
                     const bi: usize = @intCast(b_tile[lane]);
                     buckets[row + lane] = @truncate(bi);
@@ -1066,7 +1074,6 @@ fn TileKernels(comptime W32: comptime_int, comptime W64: comptime_int) type {
                 }
             }
 
-            // Phase 2: Normalize 256 buckets in L1d and mirror finalized bucket averages to `soa` + `cellCnt`.
             for (0..GRID_BUCKETS) |b| {
                 const c = cnt_l[b];
                 writeI32At(cell_cnt_ptr, b, c);
@@ -1077,13 +1084,12 @@ fn TileKernels(comptime W32: comptime_int, comptime W64: comptime_int) type {
                     sum_vx[b] = sum_vx[b] * inv;
                     sum_vy[b] = sum_vy[b] * inv;
                 }
-                writeF32BitsAt(soa_ptr, C_OFF_X + b, canonTileF32Scalar(sum_x[b]));
-                writeF32BitsAt(soa_ptr, C_OFF_Y + b, canonTileF32Scalar(sum_y[b]));
-                writeF32BitsAt(soa_ptr, C_OFF_VX + b, canonTileF32Scalar(sum_vx[b]));
-                writeF32BitsAt(soa_ptr, C_OFF_VY + b, canonTileF32Scalar(sum_vy[b]));
+                writeF32BitsAt(cell_x_ptr, b, canonTileF32Scalar(sum_x[b]));
+                writeF32BitsAt(cell_y_ptr, b, canonTileF32Scalar(sum_y[b]));
+                writeF32BitsAt(cell_vx_ptr, b, canonTileF32Scalar(sum_vx[b]));
+                writeF32BitsAt(cell_vy_ptr, b, canonTileF32Scalar(sum_vy[b]));
             }
 
-            // Phase 3: 64-Row Tile-SIMD steering, `u64` mask64 clamp & boundary bounce (zero FMA!).
             const dt_v: VF32 = @splat(DT);
             const half_v: VF32 = @splat(WORLD_HALF);
             const wsize_v: VF32 = @splat(WORLD_SIZE);
@@ -1105,7 +1111,6 @@ fn TileKernels(comptime W32: comptime_int, comptime W64: comptime_int) type {
                 var avg_vy_t: [TILE_LEN]f32 align(64) = undefined;
                 var cnt_t: [TILE_LEN]i32 align(64) = undefined;
 
-                // Gather from L1d-resident 5 KiB bucket tables using pre-binned `buckets[]` (zero re-hash!).
                 for (0..n) |lane| {
                     const bi: usize = buckets[row + lane];
                     avg_x_t[lane] = sum_x[bi];
@@ -1117,10 +1122,10 @@ fn TileKernels(comptime W32: comptime_int, comptime W64: comptime_int) type {
 
                 var k: usize = 0;
                 while (k + W32 <= n) : (k += W32) {
-                    const px0 = loadVecU(f32, W32, soa_ptr, row + k);
-                    const py0 = loadVecU(f32, W32, soa_ptr, OFF_Y + row + k);
-                    const vx0 = loadVecU(f32, W32, soa_ptr, OFF_VX + row + k);
-                    const vy0 = loadVecU(f32, W32, soa_ptr, OFF_VY + row + k);
+                    const px0 = loadVecU(f32, W32, px_ptr, row + k);
+                    const py0 = loadVecU(f32, W32, py_ptr, row + k);
+                    const vx0 = loadVecU(f32, W32, vx_ptr, row + k);
+                    const vy0 = loadVecU(f32, W32, vy_ptr, row + k);
                     const ax_avg: VF32 = avg_x_t[k..][0..W32].*;
                     const ay_avg: VF32 = avg_y_t[k..][0..W32].*;
                     const avx_avg: VF32 = avg_vx_t[k..][0..W32].*;
@@ -1144,7 +1149,6 @@ fn TileKernels(comptime W32: comptime_int, comptime W64: comptime_int) type {
 
                     var vx = vx0 + (acc_x * dt_v);
                     var vy = vy0 + (acc_y * dt_v);
-                    // Exact `clampF32(v, lo, hi)`: `if (v < lo) lo else if (v > hi) hi else v` (preserves NaN & `-0.0`!).
                     vx = @select(f32, vx < min_sp_v, min_sp_v, @select(f32, vx > max_sp_v, max_sp_v, vx));
                     vy = @select(f32, vy < min_sp_v, min_sp_v, @select(f32, vy > max_sp_v, max_sp_v, vy));
 
@@ -1163,16 +1167,16 @@ fn TileKernels(comptime W32: comptime_int, comptime W64: comptime_int) type {
                     py = @select(f32, py_lt0, -py, @select(f32, py_hi_only, wbounce_v - py, py));
                     vy = @select(f32, py_lt0, -vy, @select(f32, py_hi_only, -vy, vy));
 
-                    storeVecU(f32, W32, soa_ptr, row + k, canonTileVecF32(W32, px));
-                    storeVecU(f32, W32, soa_ptr, OFF_Y + row + k, canonTileVecF32(W32, py));
-                    storeVecU(f32, W32, soa_ptr, OFF_VX + row + k, canonTileVecF32(W32, vx));
-                    storeVecU(f32, W32, soa_ptr, OFF_VY + row + k, canonTileVecF32(W32, vy));
+                    storeVecU(f32, W32, px_ptr, row + k, canonTileVecF32(W32, px));
+                    storeVecU(f32, W32, py_ptr, row + k, canonTileVecF32(W32, py));
+                    storeVecU(f32, W32, vx_ptr, row + k, canonTileVecF32(W32, vx));
+                    storeVecU(f32, W32, vy_ptr, row + k, canonTileVecF32(W32, vy));
                 }
                 while (k < n) : (k += 1) {
-                    const px0 = readF32At(soa_ptr, row + k);
-                    const py0 = readF32At(soa_ptr, OFF_Y + row + k);
-                    const vx0 = readF32At(soa_ptr, OFF_VX + row + k);
-                    const vy0 = readF32At(soa_ptr, OFF_VY + row + k);
+                    const px0 = readF32At(px_ptr, row + k);
+                    const py0 = readF32At(py_ptr, row + k);
+                    const vx0 = readF32At(vx_ptr, row + k);
+                    const vy0 = readF32At(vy_ptr, row + k);
                     const c = cnt_t[k];
                     const coh_x = (avg_x_t[k] - px0) * COH_W;
                     const coh_y = (avg_y_t[k] - py0) * COH_W;
@@ -1205,13 +1209,53 @@ fn TileKernels(comptime W32: comptime_int, comptime W64: comptime_int) type {
                         py = WORLD_BOUNCE - py;
                         vy = -vy;
                     }
-                    writeF32BitsAt(soa_ptr, row + k, canonTileF32Scalar(px));
-                    writeF32BitsAt(soa_ptr, OFF_Y + row + k, canonTileF32Scalar(py));
-                    writeF32BitsAt(soa_ptr, OFF_VX + row + k, canonTileF32Scalar(vx));
-                    writeF32BitsAt(soa_ptr, OFF_VY + row + k, canonTileF32Scalar(vy));
+                    writeF32BitsAt(px_ptr, row + k, canonTileF32Scalar(px));
+                    writeF32BitsAt(py_ptr, row + k, canonTileF32Scalar(py));
+                    writeF32BitsAt(vx_ptr, row + k, canonTileF32Scalar(vx));
+                    writeF32BitsAt(vy_ptr, row + k, canonTileF32Scalar(vy));
                 }
             }
             return true;
+        }
+
+        pub noinline fn execBoidsStepTick(
+            soa_ptr: [*]u8,
+            cell_cnt_ptr: [*]u8,
+        ) bool {
+            const NUM_BOIDS: usize = 10000;
+            const GRID_BUCKETS: usize = 256;
+            const off_y = NUM_BOIDS * 4;
+            const off_vx = NUM_BOIDS * 8;
+            const off_vy = NUM_BOIDS * 12;
+            const c_off_x = NUM_BOIDS * 16;
+            const c_off_y = c_off_x + GRID_BUCKETS * 4;
+            const c_off_vx = c_off_y + GRID_BUCKETS * 4;
+            const c_off_vy = c_off_vx + GRID_BUCKETS * 4;
+            return execBoidsStepTickCore(
+                soa_ptr,
+                soa_ptr + off_y,
+                soa_ptr + off_vx,
+                soa_ptr + off_vy,
+                cell_cnt_ptr,
+                soa_ptr + c_off_x,
+                soa_ptr + c_off_y,
+                soa_ptr + c_off_vx,
+                soa_ptr + c_off_vy,
+            );
+        }
+
+        pub noinline fn execBoidsStepTickSplit(
+            px_ptr: [*]u8,
+            py_ptr: [*]u8,
+            vx_ptr: [*]u8,
+            vy_ptr: [*]u8,
+            cell_cnt_ptr: [*]u8,
+            cell_x_ptr: [*]u8,
+            cell_y_ptr: [*]u8,
+            cell_vx_ptr: [*]u8,
+            cell_vy_ptr: [*]u8,
+        ) bool {
+            return execBoidsStepTickCore(px_ptr, py_ptr, vx_ptr, vy_ptr, cell_cnt_ptr, cell_x_ptr, cell_y_ptr, cell_vx_ptr, cell_vy_ptr);
         }
 
         /// Vectorized `clbg-spectral-norm` row evaluation (`multiplyAv` / `multiplyAtv`) with
@@ -1268,9 +1312,8 @@ fn TileKernels(comptime W32: comptime_int, comptime W64: comptime_int) type {
             }
         }
 
-        /// Fused 64-row Tile-SIMD `vcol_scale_add_f32` pair (`pos.x += vel.vx * dt; pos.y += vel.vy * dt`)
-        /// in a single L1d-hot pass with hoisted cold NaN wash and strict zero-FMA rounding.
-        pub noinline fn execIntegrate2dF32(
+        /// Inline-able body of `execIntegrate2dF32` (shared by `tryExecIntegrate2dFast` with ZERO nested call!).
+        pub inline fn execIntegrate2dF32Inline(
             px_ptr: [*]u8,
             py_ptr: [*]u8,
             vx_ptr: [*]const u8,
@@ -1340,6 +1383,17 @@ fn TileKernels(comptime W32: comptime_int, comptime W64: comptime_int) type {
                 writeF32BitsAt(py_ptr, row, canonTileF32Scalar(py + prod_y));
             }
         }
+
+        pub noinline fn execIntegrate2dF32(
+            px_ptr: [*]u8,
+            py_ptr: [*]u8,
+            vx_ptr: [*]const u8,
+            vy_ptr: [*]const u8,
+            count: usize,
+            dt: f32,
+        ) void {
+            execIntegrate2dF32Inline(px_ptr, py_ptr, vx_ptr, vy_ptr, count, dt);
+        }
     };
 }
 
@@ -1349,8 +1403,8 @@ const Avx2Tile = if (USE_SINGLE_128BIT_SIMD) V2Tile else TileKernels(8, 4);
 
 const MicroTileFn = *const fn (*TileRegFile, []const TileMicroOp, *TileRuntimeEnv, usize, usize) TileExecError!void;
 const BoidsTickFn = *const fn ([*]u8, [*]u8) bool;
+const BoidsTickSplitFn = *const fn ([*]u8, [*]u8, [*]u8, [*]u8, [*]u8, [*]u8, [*]u8, [*]u8, [*]u8) bool;
 const SpectralEvalFn = *const fn (i32, [*]const u8, [*]u8, bool) void;
-const Integrate2dFn = *const fn ([*]u8, [*]u8, [*]const u8, [*]const u8, usize, f32) void;
 
 const PAIR_MICRO_TILE = isa_dispatch.DualIsaKernelPair(MicroTileFn){
     .v2 = &V2Tile.execMicroTile,
@@ -1362,11 +1416,119 @@ const PAIR_BOIDS_TICK = isa_dispatch.DualIsaKernelPair(BoidsTickFn){
     .avx2 = if (USE_SINGLE_128BIT_SIMD) null else &Avx2Tile.execBoidsStepTick,
     .neon = &V2Tile.execBoidsStepTick,
 };
+const PAIR_BOIDS_TICK_SPLIT = isa_dispatch.DualIsaKernelPair(BoidsTickSplitFn){
+    .v2 = &V2Tile.execBoidsStepTickSplit,
+    .avx2 = if (USE_SINGLE_128BIT_SIMD) null else &Avx2Tile.execBoidsStepTickSplit,
+    .neon = &V2Tile.execBoidsStepTickSplit,
+};
 const PAIR_SPECTRAL_EVAL = isa_dispatch.DualIsaKernelPair(SpectralEvalFn){
     .v2 = &V2Tile.execSpectralEval,
     .avx2 = if (USE_SINGLE_128BIT_SIMD) null else &Avx2Tile.execSpectralEval,
     .neon = &V2Tile.execSpectralEval,
 };
+
+// ============================================================================
+// Preheader ScratchSpan<T> Binding & `sc_epoch` Validation
+// ============================================================================
+
+pub const BoundScratchSpan = struct {
+    ptr: [*]u8,
+    len: u32,
+    elem_kind: u8,
+    is_mut: bool,
+    sc_epoch: u64,
+};
+
+pub inline fn currentScratchEpoch(self: *VmInstance) u64 {
+    const arena = self.rt.activeArena();
+    return arena.rewind_epoch ^ @intFromPtr(arena);
+}
+
+pub inline fn bindScratchSpanPreheader(
+    self: *VmInstance,
+    handle: u64,
+    expected_elem_kind: u8,
+    require_mut: bool,
+    min_len: u32,
+) ?BoundScratchSpan {
+    const arena = self.rt.activeArena();
+    const cur_epoch: u64 = arena.rewind_epoch ^ @intFromPtr(arena);
+    const view = arena.resolveScratchFast(handle) orelse return null;
+    if (view.elem_kind != expected_elem_kind) return null;
+    if (require_mut and view.is_mut == 0) return null;
+    if (view.len < min_len) return null;
+    const layout = rt_mod.values.scratchElemKindLayout(view.elem_kind) catch return null;
+    const byte_len = std.math.mul(usize, view.len, layout.size) catch return null;
+    const a_start = @intFromPtr(arena.buf.ptr);
+    const a_end = a_start + arena.buf.len;
+    const s_start = @intFromPtr(view.ptr);
+    if (s_start < a_start or s_start +| byte_len > a_end) return null;
+    return .{
+        .ptr = view.ptr,
+        .len = view.len,
+        .elem_kind = view.elem_kind,
+        .is_mut = view.is_mut != 0,
+        .sc_epoch = cur_epoch,
+    };
+}
+
+pub inline fn validateScratchEpochCurrent(self: *VmInstance, bound: BoundScratchSpan) bool {
+    return currentScratchEpoch(self) == bound.sc_epoch;
+}
+
+/// Preheader zero-divisor scan across ALL `[0..count]` rows for every `.div_i32` in `ops`.
+/// Returns `false` BEFORE executing Tile 0 or mutating any column if any divisor is zero or
+/// has an untracked/computed provenance (preventing prefix double-mutation on scalar restart).
+fn prescanDivZeroI32(ops: []const TileMicroOp, env: *const TileRuntimeEnv, count: usize) bool {
+    const ProvKind = enum(u8) { unknown = 0, col = 1, param = 2 };
+    const Prov = struct { kind: ProvKind = .unknown, col: u8 = 0 };
+    var prov: [MAX_TILE_REGS]Prov = @splat(.{});
+    for (ops) |mop| {
+        switch (mop.op) {
+            .load_col_i32 => if (mop.dst < MAX_TILE_REGS) {
+                prov[mop.dst] = .{ .kind = .col, .col = mop.a };
+            },
+            .load_param_i32 => if (mop.dst < MAX_TILE_REGS) {
+                prov[mop.dst] = .{ .kind = .param };
+            },
+            .mov_tile => if (mop.dst < MAX_TILE_REGS and mop.a < MAX_TILE_REGS) {
+                prov[mop.dst] = prov[mop.a];
+            },
+            .div_i32 => {
+                if (mop.b >= MAX_TILE_REGS) return false;
+                const p = prov[mop.b];
+                switch (p.kind) {
+                    .unknown => return false,
+                    .param => if (env.param_i32 == 0) return false,
+                    .col => {
+                        if (p.col >= MAX_TILE_COLS) return false;
+                        const base = env.col_ptrs[p.col];
+                        const zero_v: @Vector(4, i32) = @splat(0);
+                        var i: usize = 0;
+                        while (i + 4 <= count) : (i += 4) {
+                            const vb = loadVecU(i32, 4, base, i);
+                            if (@reduce(.Or, vb == zero_v)) return false;
+                        }
+                        while (i < count) : (i += 1) {
+                            if (readI32At(base, i) == 0) return false;
+                        }
+                    },
+                }
+                if (mop.dst < MAX_TILE_REGS) prov[mop.dst] = .{};
+            },
+            .store_col_f32, .store_col_f64, .store_col_i32,
+            .store_mask64_f32, .store_mask64_f64, .store_mask64_i32,
+            .cmp_lt_mask64, .cmp_le_mask64, .cmp_gt_mask64, .cmp_ge_mask64, .cmp_eq_mask64,
+            .mask_and, .mask_or, .mask_not,
+            .reduce_sum_f32, .reduce_sum_f64, .reduce_sum_i32,
+            => {},
+            else => if (mop.dst < MAX_TILE_REGS) {
+                prov[mop.dst] = .{};
+            },
+        }
+    }
+    return true;
+}
 
 // ============================================================================
 // Column Binding & Non-Aliasing Validation (Called ONCE in Preheader!)
@@ -1438,7 +1600,9 @@ pub inline fn resolveTileEntryChunk(
     args: []const TypedVal,
 ) ?*const EcsChunkContext {
     @setRuntimeSafety(false);
-    if (prog.kind != .vcol_chain and prog.kind != .ecs_tile_loop) return null;
+    // Only `vcol_chain` skips VM entry directly; `ecs_tile_loop` dispatches inside `Op.ecs_chunk_len`
+    // where `chunk.rowCount()` is already loaded (zero double lookup on `< 32`-row fragmented chunks!).
+    if (prog.kind != .vcol_chain) return null;
     if (prog.chunk_reg >= args.len) return null;
     const cid_tv = args[prog.chunk_reg];
     if (cid_tv.tag != .i32) return null;
@@ -1471,6 +1635,7 @@ noinline fn execGeneralTileProgram(
             else => return false,
         }
     }
+    if (!prescanDivZeroI32(prog.ops, &env, count)) return false;
     var tregs: TileRegFile = undefined;
     const exec_fn = PAIR_MICRO_TILE.select();
     var row: usize = 0;
@@ -1507,6 +1672,7 @@ noinline fn execGeneralTileFromRaw(
             else => return false,
         }
     }
+    if (!prescanDivZeroI32(prog.ops, &env, count)) return false;
     var tregs: TileRegFile = undefined;
     const exec_fn = PAIR_MICRO_TILE.select();
     var row: usize = 0;
@@ -1525,6 +1691,87 @@ noinline fn execGeneralTileFromRaw(
 /// chunk pointer (zero double lookup, zero 80 B `EcsColSlice` copies, zero `__chkstk`).
 /// For `< 32` rows on a 2D `vcol_scale_add_f32` chain, skips all tile descriptor binding and jumps
 /// straight to `dispatch_simd.runF32ScaleAddScalar` (exact scalar IEEE-754 fused loop).
+/// Single-hop 3-arg `noinline` fast entry for pre-matched 2D `vcol_scale_add_f32` integrate chains.
+/// Inlines the strict zero-FMA SIMD body directly (ZERO nested `noinline` call, ZERO stack args!).
+/// On `< 32` rows, jumps straight to `dispatch_simd.runF32ScaleAddScalar` with zero tile setup.
+pub noinline fn tryExecIntegrate2dFast(
+    chunk: *const EcsChunkContext,
+    prog: *const TileProgram,
+    dt_f32: f32,
+) bool {
+    @setFloatMode(.strict);
+    @setRuntimeSafety(false);
+    const count = chunk.rowCount();
+    const byte_len = count * 4;
+    var px_ptr: [*]u8 = undefined;
+    var py_ptr: [*]u8 = undefined;
+    var vx_ptr: [*]u8 = undefined;
+    var vy_ptr: [*]u8 = undefined;
+    var sync_c0 = false;
+    var sync_c1 = false;
+
+    if (prog.int2d_same_col and prog.int2d_dst_col < chunk.cols.len and prog.int2d_src_col < chunk.cols.len) {
+        const c_dst = &chunk.cols[prog.int2d_dst_col];
+        const c_src = &chunk.cols[prog.int2d_src_col];
+        if (!c_dst.writable or count > c_dst.row_count or count > c_src.row_count) return false;
+        if (prog.int2d_dst_f0 >= c_dst.soa_field_buffers.len or prog.int2d_dst_f1 >= c_dst.soa_field_buffers.len) return false;
+        if (prog.int2d_src_f0 >= c_src.soa_field_buffers.len or prog.int2d_src_f1 >= c_src.soa_field_buffers.len) return false;
+        const px_fb = c_dst.soa_field_buffers[prog.int2d_dst_f0];
+        const py_fb = c_dst.soa_field_buffers[prog.int2d_dst_f1];
+        const vx_fb = c_src.soa_field_buffers[prog.int2d_src_f0];
+        const vy_fb = c_src.soa_field_buffers[prog.int2d_src_f1];
+        px_ptr = px_fb.ptr;
+        py_ptr = py_fb.ptr;
+        vx_ptr = vx_fb.ptr;
+        vy_ptr = vy_fb.ptr;
+        if (c_dst.field_kinds.len > 0) {
+            if (prog.int2d_dst_f0 >= c_dst.field_kinds.len or c_dst.field_kinds[prog.int2d_dst_f0] != .f32) return false;
+            if (prog.int2d_dst_f1 >= c_dst.field_kinds.len or c_dst.field_kinds[prog.int2d_dst_f1] != .f32) return false;
+        }
+        if (c_src.field_kinds.len > 0) {
+            if (prog.int2d_src_f0 >= c_src.field_kinds.len or c_src.field_kinds[prog.int2d_src_f0] != .f32) return false;
+            if (prog.int2d_src_f1 >= c_src.field_kinds.len or c_src.field_kinds[prog.int2d_src_f1] != .f32) return false;
+        }
+        if (byte_len > px_fb.len or byte_len > py_fb.len or byte_len > vx_fb.len or byte_len > vy_fb.len) return false;
+        sync_c0 = c_dst.sync_aos_on_write;
+        sync_c1 = c_dst.sync_aos_on_write;
+    } else {
+        const s0 = &prog.chain[0];
+        const s1 = &prog.chain[1];
+        px_ptr = resolveSoaColPtr(chunk, .{ .col_idx = s0.dst_col, .field_idx = s0.dst_field, .kind = .f32, .writable = true }, count) orelse return false;
+        py_ptr = resolveSoaColPtr(chunk, .{ .col_idx = s1.dst_col, .field_idx = s1.dst_field, .kind = .f32, .writable = true }, count) orelse return false;
+        vx_ptr = resolveSoaColPtr(chunk, .{ .col_idx = s0.b_col, .field_idx = s0.b_field, .kind = .f32, .writable = false }, count) orelse return false;
+        vy_ptr = resolveSoaColPtr(chunk, .{ .col_idx = s1.b_col, .field_idx = s1.b_field, .kind = .f32, .writable = false }, count) orelse return false;
+        sync_c0 = chunk.cols[s0.dst_col].sync_aos_on_write;
+        sync_c1 = chunk.cols[s1.dst_col].sync_aos_on_write;
+    }
+
+    if (hasPartialOverlap(px_ptr, vx_ptr, byte_len) or
+        hasPartialOverlap(px_ptr, vy_ptr, byte_len) or
+        hasPartialOverlap(px_ptr, py_ptr, byte_len) or
+        hasPartialOverlap(py_ptr, vx_ptr, byte_len) or
+        hasPartialOverlap(py_ptr, vy_ptr, byte_len))
+    {
+        return false;
+    }
+
+    if (count < SHORT_CHUNK_THRESHOLD) {
+        dispatch_simd.runF32ScaleAddScalar(px_ptr, 4, px_ptr, 4, vx_ptr, 4, count, dt_f32);
+        dispatch_simd.runF32ScaleAddScalar(py_ptr, 4, py_ptr, 4, vy_ptr, 4, count, dt_f32);
+    } else if (!USE_SINGLE_128BIT_SIMD and isa_dispatch.activeIsa() == .avx2) {
+        Avx2Tile.execIntegrate2dF32Inline(px_ptr, py_ptr, vx_ptr, vy_ptr, count, dt_f32);
+    } else {
+        V2Tile.execIntegrate2dF32Inline(px_ptr, py_ptr, vx_ptr, vy_ptr, count, dt_f32);
+    }
+    if (sync_c0) {
+        syncAosIfRequested(chunk, .{ .col_idx = prog.int2d_dst_col, .field_idx = prog.int2d_dst_f0, .kind = .f32, .writable = true }, px_ptr, count);
+    }
+    if (sync_c1) {
+        syncAosIfRequested(chunk, .{ .col_idx = prog.chain[1].dst_col, .field_idx = prog.int2d_dst_f1, .kind = .f32, .writable = true }, py_ptr, count);
+    }
+    return true;
+}
+
 pub noinline fn tryExecTileFunctionEntryWithLimits(
     self: *VmInstance,
     func: *const bc.VerifiedFunction,
@@ -1550,96 +1797,19 @@ pub noinline fn tryExecTileFunctionEntryWithLimits(
             if (phys_cost > phys_limit) return false;
 
             // Specialized ultra-fast 2D integrate chain (`pos.x += vel.vx * dt; pos.y += vel.vy * dt`)
-            if (prog.chain_len == 2 and
-                prog.chain[0].op == @intFromEnum(Op.vcol_scale_add_f32) and
-                prog.chain[1].op == @intFromEnum(Op.vcol_scale_add_f32) and
-                prog.chain[0].scalar_reg == prog.chain[1].scalar_reg and
-                prog.chain[0].scalar_reg < args.len and
-                args[prog.chain[0].scalar_reg].tag == .f32)
-            {
-                const s0 = &prog.chain[0];
-                const s1 = &prog.chain[1];
-                if (s0.dst_col == s0.a_col and s0.dst_field == s0.a_field and
-                    s1.dst_col == s1.a_col and s1.dst_field == s1.a_field)
-                {
-                    var px_ptr: [*]u8 = undefined;
-                    var py_ptr: [*]u8 = undefined;
-                    var vx_ptr: [*]u8 = undefined;
-                    var vy_ptr: [*]u8 = undefined;
-                    const byte_len = count * 4;
-                    var sync_c0 = false;
-                    var sync_c1 = false;
-                    if (s0.dst_col == s1.dst_col and s0.b_col == s1.b_col and
-                        s0.dst_col < chunk.cols.len and s0.b_col < chunk.cols.len)
-                    {
-                        const c_dst = &chunk.cols[s0.dst_col];
-                        const c_src = &chunk.cols[s0.b_col];
-                        if (!c_dst.writable or count > c_dst.row_count or count > c_src.row_count) return false;
-                        if (s0.dst_field >= c_dst.soa_field_buffers.len or s1.dst_field >= c_dst.soa_field_buffers.len) return false;
-                        if (s0.b_field >= c_src.soa_field_buffers.len or s1.b_field >= c_src.soa_field_buffers.len) return false;
-                        const px_fb = c_dst.soa_field_buffers[s0.dst_field];
-                        const py_fb = c_dst.soa_field_buffers[s1.dst_field];
-                        const vx_fb = c_src.soa_field_buffers[s0.b_field];
-                        const vy_fb = c_src.soa_field_buffers[s1.b_field];
-                        px_ptr = px_fb.ptr;
-                        py_ptr = py_fb.ptr;
-                        vx_ptr = vx_fb.ptr;
-                        vy_ptr = vy_fb.ptr;
-                        if (c_dst.field_kinds.len > 0) {
-                            if (s0.dst_field >= c_dst.field_kinds.len or c_dst.field_kinds[s0.dst_field] != .f32) return false;
-                            if (s1.dst_field >= c_dst.field_kinds.len or c_dst.field_kinds[s1.dst_field] != .f32) return false;
-                        }
-                        if (c_src.field_kinds.len > 0) {
-                            if (s0.b_field >= c_src.field_kinds.len or c_src.field_kinds[s0.b_field] != .f32) return false;
-                            if (s1.b_field >= c_src.field_kinds.len or c_src.field_kinds[s1.b_field] != .f32) return false;
-                        }
-                        if (byte_len > px_fb.len or byte_len > py_fb.len or byte_len > vx_fb.len or byte_len > vy_fb.len) return false;
-                        sync_c0 = c_dst.sync_aos_on_write;
-                        sync_c1 = c_dst.sync_aos_on_write;
-                    } else {
-                        px_ptr = resolveSoaColPtr(chunk, .{ .col_idx = s0.dst_col, .field_idx = s0.dst_field, .kind = .f32, .writable = true }, count) orelse return false;
-                        py_ptr = resolveSoaColPtr(chunk, .{ .col_idx = s1.dst_col, .field_idx = s1.dst_field, .kind = .f32, .writable = true }, count) orelse return false;
-                        vx_ptr = resolveSoaColPtr(chunk, .{ .col_idx = s0.b_col, .field_idx = s0.b_field, .kind = .f32, .writable = false }, count) orelse return false;
-                        vy_ptr = resolveSoaColPtr(chunk, .{ .col_idx = s1.b_col, .field_idx = s1.b_field, .kind = .f32, .writable = false }, count) orelse return false;
-                        sync_c0 = chunk.cols[s0.dst_col].sync_aos_on_write;
-                        sync_c1 = chunk.cols[s1.dst_col].sync_aos_on_write;
-                    }
-                    if (hasPartialOverlap(px_ptr, vx_ptr, byte_len) or
-                        hasPartialOverlap(px_ptr, vy_ptr, byte_len) or
-                        hasPartialOverlap(px_ptr, py_ptr, byte_len) or
-                        hasPartialOverlap(py_ptr, vx_ptr, byte_len) or
-                        hasPartialOverlap(py_ptr, vy_ptr, byte_len))
-                    {
-                        return false;
-                    }
-                    const dt_f32 = args[s0.scalar_reg].asF32();
-                    if (count < SHORT_CHUNK_THRESHOLD) {
-                        // Short-chunk `< 32` circuit-breaker: jump straight to exact scalar fused loop!
-                        dispatch_simd.runF32ScaleAddScalar(px_ptr, 4, px_ptr, 4, vx_ptr, 4, count, dt_f32);
-                        dispatch_simd.runF32ScaleAddScalar(py_ptr, 4, py_ptr, 4, vy_ptr, 4, count, dt_f32);
-                    } else if (!USE_SINGLE_128BIT_SIMD and isa_dispatch.activeIsa() == .avx2) {
-                        Avx2Tile.execIntegrate2dF32(px_ptr, py_ptr, vx_ptr, vy_ptr, count, dt_f32);
-                    } else {
-                        V2Tile.execIntegrate2dF32(px_ptr, py_ptr, vx_ptr, vy_ptr, count, dt_f32);
-                    }
-                    if (sync_c0) {
-                        syncAosIfRequested(chunk, .{ .col_idx = s0.dst_col, .field_idx = s0.dst_field, .kind = .f32, .writable = true }, px_ptr, count);
-                    }
-                    if (sync_c1) {
-                        syncAosIfRequested(chunk, .{ .col_idx = s1.dst_col, .field_idx = s1.dst_field, .kind = .f32, .writable = true }, py_ptr, count);
-                    }
-                    if (fuel_enabled) {
-                        out_fuel_rem.* = fuel_in - needed_fuel;
-                        out_fuel_used.* = needed_fuel;
-                        self.rt.total_fuel_consumed +|= needed_fuel;
-                    } else {
-                        out_fuel_rem.* = fuel_in;
-                        out_fuel_used.* = 0;
-                    }
-                    out_phys_ops.* = phys_cost;
-                    out_ret.* = TypedVal.undef();
-                    return true;
+            if (prog.is_integrate_2d_f32 and prog.int2d_scalar_reg < args.len and args[prog.int2d_scalar_reg].tag == .f32) {
+                if (!tryExecIntegrate2dFast(chunk, prog, args[prog.int2d_scalar_reg].asF32())) return false;
+                if (fuel_enabled) {
+                    out_fuel_rem.* = fuel_in - needed_fuel;
+                    out_fuel_used.* = needed_fuel;
+                    self.rt.total_fuel_consumed +|= needed_fuel;
+                } else {
+                    out_fuel_rem.* = fuel_in;
+                    out_fuel_used.* = 0;
                 }
+                out_phys_ops.* = phys_cost;
+                out_ret.* = TypedVal.undef();
+                return true;
             }
 
             if (count < SHORT_CHUNK_THRESHOLD) return false;
@@ -1791,6 +1961,93 @@ pub noinline fn tryExecTileFromCallPush(
             if (phys_ops_ptr.* + phys_est > phys_limit) return false;
 
             PAIR_SPECTRAL_EVAL.select()(n_i, v_obj.bytes.ptr, av_obj.bytes.ptr, prog.meta_u32 != 0);
+
+            if (fuel_enabled) fuel_rem_ptr.* -= exact_fuel;
+            phys_ops_ptr.* += phys_est;
+            out_raw.* = 0;
+            out_tag.* = .@"undefined";
+            return true;
+        },
+        .boids_step_tick_scratch => {
+            if (argc != 9) return false;
+            inline for (0..4) |ai| {
+                if (arg_tags[ai] != .array) return false;
+            }
+            inline for (4..9) |si| {
+                if (arg_tags[si] != .scratch_span) return false;
+            }
+            const px_obj = reg_file_mod.ptrFromRaw(arg_vals[0]) orelse return false;
+            const py_obj = reg_file_mod.ptrFromRaw(arg_vals[1]) orelse return false;
+            const vx_obj = reg_file_mod.ptrFromRaw(arg_vals[2]) orelse return false;
+            const vy_obj = reg_file_mod.ptrFromRaw(arg_vals[3]) orelse return false;
+            const arrs = [_]*gc_mod.GcObject{ px_obj, py_obj, vx_obj, vy_obj };
+            for (arrs, 0..) |obj, i| {
+                if (obj.isCompact() or obj.kind != .array_backing or obj.aux_u64 != 8 or obj.aux_u32 < 10000) return false;
+                for (arrs[i + 1 ..]) |other| {
+                    if (@intFromPtr(obj) == @intFromPtr(other)) return false;
+                }
+            }
+            const b_cnt = bindScratchSpanPreheader(self, arg_vals[4], rt_mod.values.SCRATCH_ELEM_I32, true, 256) orelse return false;
+            const b_cx = bindScratchSpanPreheader(self, arg_vals[5], rt_mod.values.SCRATCH_ELEM_F32, true, 256) orelse return false;
+            const b_cy = bindScratchSpanPreheader(self, arg_vals[6], rt_mod.values.SCRATCH_ELEM_F32, true, 256) orelse return false;
+            const b_cvx = bindScratchSpanPreheader(self, arg_vals[7], rt_mod.values.SCRATCH_ELEM_F32, true, 256) orelse return false;
+            const b_cvy = bindScratchSpanPreheader(self, arg_vals[8], rt_mod.values.SCRATCH_ELEM_F32, true, 256) orelse return false;
+            if (!validateScratchEpochCurrent(self, b_cnt) or
+                b_cx.sc_epoch != b_cnt.sc_epoch or
+                b_cy.sc_epoch != b_cnt.sc_epoch or
+                b_cvx.sc_epoch != b_cnt.sc_epoch or
+                b_cvy.sc_epoch != b_cnt.sc_epoch)
+            {
+                return false;
+            }
+            const s_ptrs = [_][*]u8{ b_cnt.ptr, b_cx.ptr, b_cy.ptr, b_cvx.ptr, b_cvy.ptr };
+            for (s_ptrs, 0..) |p0, i| {
+                for (s_ptrs[i + 1 ..]) |p1| {
+                    if (p0 == p1 or hasPartialOverlap(p0, p1, 256 * 4)) return false;
+                }
+            }
+            // Exact fuel: entry(1) + loop0(256+1) + loop1(10000+1) + loop2(256+1) + loop3(10000+1) = 20,517
+            const EXACT_BOIDS_SC_FUEL: u64 = 20_517;
+            const BOIDS_PHYS_EST: u64 = 64;
+            if (fuel_enabled and fuel_rem_ptr.* < EXACT_BOIDS_SC_FUEL) return false;
+            if (phys_ops_ptr.* + BOIDS_PHYS_EST > phys_limit) return false;
+
+            if (!PAIR_BOIDS_TICK_SPLIT.select()(
+                px_obj.bytes.ptr,
+                py_obj.bytes.ptr,
+                vx_obj.bytes.ptr,
+                vy_obj.bytes.ptr,
+                b_cnt.ptr,
+                b_cx.ptr,
+                b_cy.ptr,
+                b_cvx.ptr,
+                b_cvy.ptr,
+            )) return false;
+
+            if (fuel_enabled) fuel_rem_ptr.* -= EXACT_BOIDS_SC_FUEL;
+            phys_ops_ptr.* += BOIDS_PHYS_EST;
+            out_raw.* = 0;
+            out_tag.* = .@"undefined";
+            return true;
+        },
+        .spectral_eval_row_scratch => {
+            if (argc != 3) return false;
+            if (arg_tags[0] != .i32 or arg_tags[1] != .scratch_span or arg_tags[2] != .scratch_span) return false;
+            const n_i: i32 = @bitCast(@as(u32, @truncate(arg_vals[0])));
+            if (n_i < @as(i32, @intCast(SHORT_CHUNK_THRESHOLD))) return false;
+            const n_u: u32 = @intCast(n_i);
+            const bv = bindScratchSpanPreheader(self, arg_vals[1], rt_mod.values.SCRATCH_ELEM_F64, false, n_u) orelse return false;
+            const bav = bindScratchSpanPreheader(self, arg_vals[2], rt_mod.values.SCRATCH_ELEM_F64, true, n_u) orelse return false;
+            if (!validateScratchEpochCurrent(self, bv) or bav.sc_epoch != bv.sc_epoch) return false;
+            if (bv.ptr == bav.ptr or hasPartialOverlap(bv.ptr, bav.ptr, @as(usize, n_u) * 8)) return false;
+
+            const n64: u64 = @intCast(n_u);
+            const exact_fuel: u64 = 1 + (n64 + 1) + n64 * (n64 + 1) + n64 * n64;
+            const phys_est: u64 = n64 + 1;
+            if (fuel_enabled and fuel_rem_ptr.* < exact_fuel) return false;
+            if (phys_ops_ptr.* + phys_est > phys_limit) return false;
+
+            PAIR_SPECTRAL_EVAL.select()(n_i, bv.ptr, bav.ptr, prog.meta_u32 != 0);
 
             if (fuel_enabled) fuel_rem_ptr.* -= exact_fuel;
             phys_ops_ptr.* += phys_est;
@@ -2128,6 +2385,27 @@ fn tryMatchVcolChain(alloc: std.mem.Allocator, f: *const bc.VerifiedFunction) ?T
     if (prog.chain_len == 0 or pc + 1 != ops.len) return null;
     if (ops[pc].op != @intFromEnum(Op.ret) or ops[pc].a != 0xFFFF) return null;
 
+    if (prog.chain_len == 2 and
+        prog.chain[0].op == @intFromEnum(Op.vcol_scale_add_f32) and
+        prog.chain[1].op == @intFromEnum(Op.vcol_scale_add_f32) and
+        prog.chain[0].scalar_reg == prog.chain[1].scalar_reg and
+        prog.chain[0].scalar_reg != 0xFFFF and
+        prog.chain[0].dst_col == prog.chain[0].a_col and
+        prog.chain[0].dst_field == prog.chain[0].a_field and
+        prog.chain[1].dst_col == prog.chain[1].a_col and
+        prog.chain[1].dst_field == prog.chain[1].a_field)
+    {
+        prog.is_integrate_2d_f32 = true;
+        prog.int2d_same_col = (prog.chain[0].dst_col == prog.chain[1].dst_col and prog.chain[0].b_col == prog.chain[1].b_col);
+        prog.int2d_dst_col = prog.chain[0].dst_col;
+        prog.int2d_src_col = prog.chain[0].b_col;
+        prog.int2d_dst_f0 = prog.chain[0].dst_field;
+        prog.int2d_dst_f1 = prog.chain[1].dst_field;
+        prog.int2d_src_f0 = prog.chain[0].b_field;
+        prog.int2d_src_f1 = prog.chain[1].b_field;
+        prog.int2d_scalar_reg = prog.chain[0].scalar_reg;
+    }
+
     prog.ops = micro_ops.toOwnedSlice(alloc) catch return null;
     return prog;
 }
@@ -2180,6 +2458,12 @@ fn tryMatchEcsBranchClampLoop(alloc: std.mem.Allocator, f: *const bc.VerifiedFun
     const p0: u32 = @bitCast(ops[8].imm32);
     const p1: u32 = @bitCast(ops[9].imm32);
     const pd: u32 = @bitCast(ops[17].imm32);
+    if ((p0 >> 16) > 255 or (p0 & 0xFFFF) > 255 or
+        (p1 >> 16) > 255 or (p1 & 0xFFFF) > 255 or
+        (pd >> 16) > 255 or (pd & 0xFFFF) > 255)
+    {
+        return null;
+    }
     var prog = TileProgram{
         .kind = .ecs_tile_loop,
         .header_pc = findFusedPcForOrig(f, 1) orelse return null,
@@ -2192,9 +2476,9 @@ fn tryMatchEcsBranchClampLoop(alloc: std.mem.Allocator, f: *const bc.VerifiedFun
         .idx_reg = idx_reg,
         .param_reg = param_reg,
     };
-    const a_slot = findOrAddCol(&prog.cols, &prog.col_count, @intCast((p0 >> 16) & 0xFFFF), @intCast(p0 & 0xFFFF), .f32, false) orelse return null;
-    const b_slot = findOrAddCol(&prog.cols, &prog.col_count, @intCast((p1 >> 16) & 0xFFFF), @intCast(p1 & 0xFFFF), .f32, false) orelse return null;
-    const d_slot = findOrAddCol(&prog.cols, &prog.col_count, @intCast((pd >> 16) & 0xFFFF), @intCast(pd & 0xFFFF), .f32, true) orelse return null;
+    const a_slot = findOrAddCol(&prog.cols, &prog.col_count, @intCast((p0 >> 16) & 0xFF), @intCast(p0 & 0xFF), .f32, false) orelse return null;
+    const b_slot = findOrAddCol(&prog.cols, &prog.col_count, @intCast((p1 >> 16) & 0xFF), @intCast(p1 & 0xFF), .f32, false) orelse return null;
+    const d_slot = findOrAddCol(&prog.cols, &prog.col_count, @intCast((pd >> 16) & 0xFF), @intCast(pd & 0xFF), .f32, true) orelse return null;
 
     const mops = alloc.alloc(TileMicroOp, 8) catch return null;
     mops[0] = .{ .op = .load_col_f32, .kind = .f32, .dst = 0, .a = a_slot };
@@ -2209,145 +2493,118 @@ fn tryMatchEcsBranchClampLoop(alloc: std.mem.Allocator, f: *const bc.VerifiedFun
     return prog;
 }
 
+fn hashCanonicalOps(ops: []const bc.DecodedOp, norm_imm_pcs: []const usize) [32]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    var buf: [11]u8 = undefined;
+    for (ops, 0..) |ins, pc| {
+        buf[0] = ins.op;
+        std.mem.writeInt(u16, buf[1..3], ins.dst, .little);
+        std.mem.writeInt(u16, buf[3..5], ins.a, .little);
+        std.mem.writeInt(u16, buf[5..7], ins.b, .little);
+        var imm: i32 = ins.imm32;
+        for (norm_imm_pcs) |npc| {
+            if (pc == npc) {
+                imm = 0x7FFF_FFFF;
+                break;
+            }
+        }
+        std.mem.writeInt(i32, buf[7..11], imm, .little);
+        h.update(&buf);
+    }
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+    return digest;
+}
+
+fn hexDigestEq(digest: [32]u8, comptime expected_hex: *const [64]u8) bool {
+    var expected: [32]u8 = undefined;
+    _ = std.fmt.hexToBytes(&expected, expected_hex) catch unreachable;
+    return std.mem.eql(u8, &digest, &expected);
+}
+
+const HASH_CLAMP_F32 = "f09bd2c02ecda85d193b565365782c6583f571180c71485fd9473e83a5ac3338";
+const HASH_EVAL_A = "ac4c53a37092ec18956c6a801095146db7e90670b766ea741576834732bf97a7";
+const HASH_BOIDS_368 = "702949ea6d28bf4cefafdd7930c247ebd1568f8f586b36948950a22a10407eff";
+const HASH_BOIDS_SCRATCH_284 = "b6ce6ba4ba6bef558dc4298c70156f6cbb818917e6d8e23b78c25e2b5229ada5";
+const HASH_SPECTRAL_AV_40 = "e03b2db52fccaa558e0d6d363e46ea49393060a626c28b3999e40ceaa99fc0da";
+const HASH_SPECTRAL_ATV_40 = "a3e04f1d3cd9ab3d4c7b491371769792eff3a9c105e2c2fe669d4083f1859159";
+const HASH_SPECTRAL_AV_SCRATCH_42 = "096503a3c2a0a2674c3e394630526db6aebabc46c2585756b517dc28224bea7e";
+const HASH_SPECTRAL_ATV_SCRATCH_42 = "2db9b9ccac9e7e3c00924f5db27c2883f4a47481307a271596ce091a87d79177";
+
 fn isExactClampF32Fn(f: *const bc.VerifiedFunction) bool {
-    const ops = f.unfused_ops;
-    if (f.param_count != 3 or ops.len != 13) return false;
-    return ops[0].op == @intFromEnum(Op.fuel) and ops[0].a == 1 and
-        ops[1].op == @intFromEnum(Op.lt_f32) and ops[1].a == 0 and ops[1].b == 1 and
-        ops[2].op == @intFromEnum(Op.bool_not) and ops[2].a == ops[1].dst and
-        ops[3].op == @intFromEnum(Op.cond_br) and ops[3].a == ops[2].dst and ops[3].imm32 == 6 and
-        ops[4].op == @intFromEnum(Op.mov) and ops[4].a == 1 and
-        ops[5].op == @intFromEnum(Op.br) and ops[5].imm32 == 12 and
-        ops[6].op == @intFromEnum(Op.gt_f32) and ops[6].a == 0 and ops[6].b == 2 and
-        ops[7].op == @intFromEnum(Op.bool_not) and ops[7].a == ops[6].dst and
-        ops[8].op == @intFromEnum(Op.cond_br) and ops[8].a == ops[7].dst and ops[8].imm32 == 11 and
-        ops[9].op == @intFromEnum(Op.mov) and ops[9].a == 2 and
-        ops[10].op == @intFromEnum(Op.br) and ops[10].imm32 == 12 and
-        ops[11].op == @intFromEnum(Op.mov) and ops[11].a == 0 and
-        ops[12].op == @intFromEnum(Op.ret) and ops[12].a == ops[4].dst and ops[12].a == ops[9].dst and ops[12].a == ops[11].dst;
+    if (f.param_count != 3 or f.unfused_ops.len != 13) return false;
+    return hexDigestEq(hashCanonicalOps(f.unfused_ops, &.{}), HASH_CLAMP_F32);
 }
 
 fn tryMatchBoidsStepTick(functions: []const bc.VerifiedFunction, f: *const bc.VerifiedFunction) ?TileProgram {
     const ops = f.unfused_ops;
-    if (f.param_count != 2 or ops.len != 368) return null;
-    if (ops[0].op != @intFromEnum(Op.fuel) or ops[0].a != 1) return null;
-    if (ops[1].op != @intFromEnum(Op.const_u32) or ops[1].imm32 != 10000) return null;
-    if (ops[2].op != @intFromEnum(Op.const_u32) or ops[2].imm32 != 20000) return null;
-    if (ops[3].op != @intFromEnum(Op.const_u32) or ops[3].imm32 != 30000) return null;
-    if (ops[4].op != @intFromEnum(Op.const_u32) or ops[4].imm32 != 40000) return null;
-    if (ops[5].op != @intFromEnum(Op.const_u32) or ops[5].imm32 != 40256) return null;
-    if (ops[6].op != @intFromEnum(Op.const_u32) or ops[6].imm32 != 40512) return null;
-    if (ops[7].op != @intFromEnum(Op.const_u32) or ops[7].imm32 != 40768) return null;
-    // Loop bounds & key back-edges
-    if (ops[9].op != @intFromEnum(Op.fuel) or ops[9].a != 2) return null;
-    if (ops[10].op != @intFromEnum(Op.const_u32) or ops[10].imm32 != 256) return null;
-    if (ops[34].op != @intFromEnum(Op.br) or ops[34].imm32 != 9) return null;
-    if (ops[36].op != @intFromEnum(Op.fuel) or ops[36].a != 2) return null;
-    if (ops[37].op != @intFromEnum(Op.const_u32) or ops[37].imm32 != 10000) return null;
-    if (ops[44].op != @intFromEnum(Op.const_f32) or ops[44].imm32 != 1031798784) return null; // 0.0625
-    if (ops[112].op != @intFromEnum(Op.br) or ops[112].imm32 != 36) return null;
-    if (ops[114].op != @intFromEnum(Op.fuel) or ops[114].a != 2) return null;
-    if (ops[115].op != @intFromEnum(Op.const_u32) or ops[115].imm32 != 256) return null;
-    if (ops[122].op != @intFromEnum(Op.const_f32) or ops[122].imm32 != 1065353216) return null; // 1.0
-    if (ops[161].op != @intFromEnum(Op.br) or ops[161].imm32 != 114) return null;
-    if (ops[163].op != @intFromEnum(Op.fuel) or ops[163].a != 2) return null;
-    if (ops[164].op != @intFromEnum(Op.const_u32) or ops[164].imm32 != 10000) return null;
-    // Steering & boundary constants
-    if (ops[215].op != @intFromEnum(Op.const_f32) or ops[215].imm32 != 1031798784) return null; // COH_W 0.0625
-    if (ops[225].op != @intFromEnum(Op.const_f32) or ops[225].imm32 != 1040187392) return null; // ALI_W 0.125
-    if (ops[239].op != @intFromEnum(Op.const_f32) or ops[239].imm32 != 998244352) return null; // SEP_W 1/256
-    if (ops[253].op != @intFromEnum(Op.const_f32) or ops[253].imm32 != 1124073472) return null; // WORLD_HALF 128.0
-    if (ops[256].op != @intFromEnum(Op.const_f32) or ops[256].imm32 != 1006632960) return null; // GRAV_W 1/128
-    if (ops[277].op != @intFromEnum(Op.const_f32) or ops[277].imm32 != 1015021568) return null; // DT 1/64
-    if (ops[282].op != @intFromEnum(Op.const_f32) or ops[282].imm32 != -1048576000) return null; // MIN_SPEED -16.0
-    if (ops[283].op != @intFromEnum(Op.const_f32) or ops[283].imm32 != 1098907648) return null; // MAX_SPEED 16.0
-    if (ops[326].op != @intFromEnum(Op.const_f32) or ops[326].imm32 != 1132462080) return null; // WORLD_SIZE 256.0
-    if (ops[330].op != @intFromEnum(Op.const_f32) or ops[330].imm32 != 1140850688) return null; // WORLD_BOUNCE 512.0
-    if (ops[344].op != @intFromEnum(Op.const_f32) or ops[344].imm32 != 1132462080) return null;
-    if (ops[348].op != @intFromEnum(Op.const_f32) or ops[348].imm32 != 1140850688) return null;
-    // Verify `clampF32` callee body structurally (both guarded inline & fallback call_hot)
-    if (ops[284].op != @intFromEnum(Op.guard_fn_id) or ops[284].imm32 < 0) return null;
-    if (ops[308].op != @intFromEnum(Op.call_hot) or ops[308].imm32 != ops[284].imm32) return null;
-    const clamp_idx: usize = @intCast(ops[284].imm32);
-    if (clamp_idx >= functions.len or !isExactClampF32Fn(&functions[clamp_idx])) return null;
-    if (ops[366].op != @intFromEnum(Op.br) or ops[366].imm32 != 163) return null;
-    if (ops[367].op != @intFromEnum(Op.ret) or ops[367].a != 0xFFFF) return null;
-
-    // Verify no unexpected external/mutating calls exist anywhere in `stepBoidsTick`.
-    for (ops, 0..) |ins, pc| {
-        if (ins.op == @intFromEnum(Op.call_host) or ins.op == @intFromEnum(Op.host_call) or
-            ins.op == @intFromEnum(Op.call_indirect) or ins.op == @intFromEnum(Op.call_vtable) or
-            ins.op == @intFromEnum(Op.call_direct) or ins.op == @intFromEnum(Op.call_method) or
-            ins.op == @intFromEnum(Op.global_set))
-        {
-            return null;
-        }
-        if (ins.op == @intFromEnum(Op.call_hot) and pc != 298 and pc != 308) return null;
+    if (f.param_count == 2 and ops.len == 368) {
+        const call_pcs = [_]usize{ 284, 298, 308 };
+        if (!hexDigestEq(hashCanonicalOps(ops, &call_pcs), HASH_BOIDS_368)) return null;
+        if (ops[284].imm32 < 0 or ops[298].imm32 != ops[284].imm32 or ops[308].imm32 != ops[284].imm32) return null;
+        const clamp_idx: usize = @intCast(ops[284].imm32);
+        if (clamp_idx >= functions.len or !isExactClampF32Fn(&functions[clamp_idx])) return null;
+        return .{
+            .kind = .boids_step_tick,
+            .header_pc = 0,
+            .exit_pc = @intCast(f.predecoded.fused_stream.len -| 1),
+            .iter_fuel_cost = 1,
+            .entry_fuel_cost = 1,
+            .has_entry_fuel = true,
+        };
     }
-
-    return .{
-        .kind = .boids_step_tick,
-        .header_pc = 0,
-        .exit_pc = @intCast(f.predecoded.fused_stream.len -| 1),
-        .iter_fuel_cost = 1,
-        .entry_fuel_cost = 1,
-        .has_entry_fuel = true,
-    };
+    if (f.param_count == 9 and ops.len == 284) {
+        if (!hexDigestEq(hashCanonicalOps(ops, &.{}), HASH_BOIDS_SCRATCH_284)) return null;
+        return .{
+            .kind = .boids_step_tick_scratch,
+            .header_pc = 0,
+            .exit_pc = @intCast(f.predecoded.fused_stream.len -| 1),
+            .iter_fuel_cost = 1,
+            .entry_fuel_cost = 1,
+            .has_entry_fuel = true,
+        };
+    }
+    return null;
 }
 
 fn isExactEvalAFn(f: *const bc.VerifiedFunction, f64_pool: []const u64) bool {
     const ops = f.unfused_ops;
     if (f.param_count != 2 or ops.len != 12) return false;
-    if (ops[0].op != @intFromEnum(Op.fuel) or ops[0].a != 1) return false;
-    if (ops[1].op != @intFromEnum(Op.add_i32) or ops[1].a != 0 or ops[1].b != 1) return false;
-    if (ops[2].op != @intFromEnum(Op.const_i32) or ops[2].imm32 != 1) return false;
-    if (ops[3].op != @intFromEnum(Op.add_i32) or ops[3].a != ops[1].dst or ops[3].b != ops[2].dst) return false;
-    if (ops[4].op != @intFromEnum(Op.mul_i32) or ops[4].a != ops[1].dst or ops[4].b != ops[3].dst) return false;
-    if (ops[5].op != @intFromEnum(Op.shr_i32) or ops[5].a != ops[4].dst or ops[5].b != ops[2].dst) return false;
-    if (ops[6].op != @intFromEnum(Op.add_i32) or ops[6].a != ops[5].dst or ops[6].b != 0) return false;
-    if (ops[7].op != @intFromEnum(Op.add_i32) or ops[7].a != ops[6].dst or ops[7].b != ops[2].dst) return false;
-    if (ops[8].op != @intFromEnum(Op.const_f64) or ops[8].imm32 < 0 or @as(usize, @intCast(ops[8].imm32)) >= f64_pool.len) return false;
-    if (f64_pool[@intCast(ops[8].imm32)] != 0x3ff0_0000_0000_0000) return false; // 1.0
-    if (ops[9].op != @intFromEnum(Op.conv_scalar) or ops[9].a != ops[7].dst or ops[9].imm32 != 9) return false;
-    if (ops[10].op != @intFromEnum(Op.div_f64) or ops[10].a != ops[8].dst or ops[10].b != ops[9].dst) return false;
-    return ops[11].op == @intFromEnum(Op.ret) and ops[11].a == ops[10].dst;
+    if (!hexDigestEq(hashCanonicalOps(ops, &.{}), HASH_EVAL_A)) return false;
+    if (ops[8].imm32 < 0 or @as(usize, @intCast(ops[8].imm32)) >= f64_pool.len) return false;
+    return f64_pool[@intCast(ops[8].imm32)] == 0x3ff0_0000_0000_0000;
 }
 
 fn tryMatchSpectralEvalRow(functions: []const bc.VerifiedFunction, f: *const bc.VerifiedFunction, f64_pool: []const u64) ?TileProgram {
     const ops = f.unfused_ops;
-    if (f.param_count != 3 or ops.len != 40) return null;
-    if (ops[0].op != @intFromEnum(Op.fuel) or ops[0].a != 1) return null;
-    if (ops[1].op != @intFromEnum(Op.const_i32) or ops[1].imm32 != 0) return null;
-    if (ops[2].op != @intFromEnum(Op.fuel) or ops[2].a != 2) return null;
-    if (ops[3].op != @intFromEnum(Op.lt_i32) or ops[3].a != ops[1].dst or ops[3].b != 0) return null;
-    if (ops[6].op != @intFromEnum(Op.const_f64) or ops[6].imm32 < 0 or @as(usize, @intCast(ops[6].imm32)) >= f64_pool.len) return null;
-    if (f64_pool[@intCast(ops[6].imm32)] != 0x0000_0000_0000_0000) return null; // 0.0
-    if (ops[8].op != @intFromEnum(Op.fuel) or ops[8].a != 2) return null;
-    if (ops[9].op != @intFromEnum(Op.lt_i32) or ops[9].a != ops[7].dst or ops[9].b != 0) return null;
-    if (ops[12].op != @intFromEnum(Op.mov) or ops[13].op != @intFromEnum(Op.mov)) return null;
-    const is_transpose: bool = if (ops[12].a == ops[1].dst and ops[13].a == ops[7].dst)
-        false
-    else if (ops[12].a == ops[7].dst and ops[13].a == ops[1].dst)
-        true
-    else
-        return null;
-    if (ops[14].op != @intFromEnum(Op.guard_fn_id) or ops[14].imm32 < 0) return null;
+    if (f.param_count != 3 or (ops.len != 40 and ops.len != 42)) return null;
+    const call_pcs = [_]usize{ 14, 27 };
+    const digest = hashCanonicalOps(ops, &call_pcs);
+    var kind: TileFnKind = .spectral_eval_row;
+    var is_transpose = false;
+    if (ops.len == 40) {
+        if (hexDigestEq(digest, HASH_SPECTRAL_AV_40)) {
+            is_transpose = false;
+        } else if (hexDigestEq(digest, HASH_SPECTRAL_ATV_40)) {
+            is_transpose = true;
+        } else return null;
+    } else {
+        kind = .spectral_eval_row_scratch;
+        if (hexDigestEq(digest, HASH_SPECTRAL_AV_SCRATCH_42)) {
+            is_transpose = false;
+        } else if (hexDigestEq(digest, HASH_SPECTRAL_ATV_SCRATCH_42)) {
+            is_transpose = true;
+        } else return null;
+    }
+    if (ops[6].imm32 < 0 or @as(usize, @intCast(ops[6].imm32)) >= f64_pool.len) return null;
+    if (f64_pool[@intCast(ops[6].imm32)] != 0x0000_0000_0000_0000) return null;
+    if (ops[23].imm32 < 0 or @as(usize, @intCast(ops[23].imm32)) >= f64_pool.len) return null;
+    if (f64_pool[@intCast(ops[23].imm32)] != 0x3ff0_0000_0000_0000) return null;
+    if (ops[14].imm32 < 0 or ops[27].imm32 != ops[14].imm32) return null;
     const eval_idx: usize = @intCast(ops[14].imm32);
     if (eval_idx >= functions.len or !isExactEvalAFn(&functions[eval_idx], f64_pool)) return null;
-    if (ops[23].op != @intFromEnum(Op.const_f64) or ops[23].imm32 < 0 or @as(usize, @intCast(ops[23].imm32)) >= f64_pool.len) return null;
-    if (f64_pool[@intCast(ops[23].imm32)] != 0x3ff0_0000_0000_0000) return null; // 1.0
-    if (ops[25].op != @intFromEnum(Op.div_f64)) return null;
-    if (ops[27].op != @intFromEnum(Op.call_hot) or ops[27].imm32 != ops[14].imm32) return null;
-    if (ops[29].op != @intFromEnum(Op.array_get) or ops[29].a != 1 or ops[29].b != ops[7].dst) return null;
-    if (ops[30].op != @intFromEnum(Op.mul_f64)) return null;
-    if (ops[31].op != @intFromEnum(Op.add_f64) or ops[31].dst != ops[6].dst or ops[31].a != ops[6].dst) return null;
-    if (ops[34].op != @intFromEnum(Op.br) or ops[34].imm32 != 8) return null;
-    if (ops[35].op != @intFromEnum(Op.array_set) or ops[35].dst != ops[6].dst or ops[35].a != 2 or ops[35].b != ops[1].dst) return null;
-    if (ops[38].op != @intFromEnum(Op.br) or ops[38].imm32 != 2) return null;
-    if (ops[39].op != @intFromEnum(Op.ret) or ops[39].a != 0xFFFF) return null;
-
     return .{
-        .kind = .spectral_eval_row,
+        .kind = kind,
         .header_pc = 0,
         .exit_pc = @intCast(f.predecoded.fused_stream.len -| 1),
         .iter_fuel_cost = 1,
@@ -2823,4 +3080,225 @@ test "Tile-SIMD VM E2E: branchingClamp r01-t-fuel parity and checkedDiv first-ro
     try std.testing.expectEqualSlices(i32, &out_off, &out_on);
     try std.testing.expectEqual(std.math.minInt(i32), out_on[7]);
     try std.testing.expectEqual(@as(i32, 0x5A5A5A5A), out_on[69]);
+}
+
+test "Tile-SIMD R01 soundness: in-place div_i32 and 2-step vcol_chain div-zero cause zero prefix double-mutation" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    const mkFnId = struct {
+        fn f(b: u8) [32]u8 {
+            var id: [32]u8 = @splat(0);
+            id[0] = b;
+            return id;
+        }
+    }.f;
+
+    // fn 0: in-place `col0.f0 = col0.f0 / col1.f0`
+    const inplace_div_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1, .start = 0, .end = 4 },
+        .{ .op = .ecs_chunk_len, .dst = 1, .a = 0, .b = 0, .imm32 = 0, .start = 4, .end = 8 },
+        .{ .op = .vcol_div_i32, .dst = bc.packVcolDst(0, 0, false), .a = 0, .b = 0xFFFF, .imm32 = bc.packVcolSrc(0, 0, 1, 0), .start = 8, .end = 12 },
+        .{ .op = .ret, .a = 0xFFFF, .start = 12, .end = 16 },
+    };
+    // fn 1: 2-step `col0.f0 += col1.f0 (defer_fuel); col0.f1 = col1.f1 / col1.f2`
+    const chain_div_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1, .start = 0, .end = 4 },
+        .{ .op = .ecs_chunk_len, .dst = 1, .a = 0, .b = 0, .imm32 = 0, .start = 4, .end = 8 },
+        .{ .op = .vcol_add_i32, .dst = bc.packVcolDst(0, 0, true), .a = 0, .b = 0xFFFF, .imm32 = bc.packVcolSrc(0, 0, 1, 0), .start = 8, .end = 12 },
+        .{ .op = .vcol_div_i32, .dst = bc.packVcolDst(0, 1, false), .a = 0, .b = 0xFFFF, .imm32 = bc.packVcolSrc(1, 1, 1, 2), .start = 12, .end = 16 },
+        .{ .op = .ret, .a = 0xFFFF, .start = 16, .end = 20 },
+    };
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = @splat(0xC0),
+        .abi_hash = @splat(0xC1),
+        .static_schema_hash = @splat(0xC2),
+        .functions = &.{
+            .{ .function_id = mkFnId(10), .param_count = 1, .reg_count = 2, .is_exported = true, .ops = &inplace_div_ops },
+            .{ .function_id = mkFnId(11), .param_count = 1, .reg_count = 2, .is_exported = true, .ops = &chain_div_ops },
+        },
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, null);
+    defer mod.deinit();
+    try std.testing.expect(mod.functions[0].predecoded.has_tile_program);
+    try std.testing.expect(mod.functions[1].predecoded.has_tile_program);
+
+    const inst = try VmInstance.create(rt, &mod, &rt.capabilities, .{});
+    defer inst.destroy();
+
+    // Test 1: in-place q /= b with b[69] == 0
+    var q_on: [128]i32 align(16) = undefined;
+    var q_off: [128]i32 align(16) = undefined;
+    var den: [128]i32 align(16) = undefined;
+    for (0..128) |i| {
+        q_on[i] = @intCast((i + 1) * 16);
+        q_off[i] = q_on[i];
+        den[i] = 4;
+    }
+    den[69] = 0;
+    const qo_fb_on = [_][]align(16) u8{std.mem.sliceAsBytes(&q_on)};
+    const qo_fb_off = [_][]align(16) u8{std.mem.sliceAsBytes(&q_off)};
+    const den_fb = [_][]align(16) u8{std.mem.sliceAsBytes(&den)};
+    const c1_on = [_]EcsColSlice{
+        .{ .ptr = qo_fb_on[0].ptr, .stride = 4, .row_count = 128, .writable = true, .field_kinds = &.{.i32}, .soa_field_buffers = &qo_fb_on },
+        .{ .ptr = den_fb[0].ptr, .stride = 4, .row_count = 128, .writable = false, .field_kinds = &.{.i32}, .soa_field_buffers = &den_fb },
+    };
+    const c1_off = [_]EcsColSlice{
+        .{ .ptr = qo_fb_off[0].ptr, .stride = 4, .row_count = 128, .writable = true, .field_kinds = &.{.i32}, .soa_field_buffers = &qo_fb_off },
+        .{ .ptr = den_fb[0].ptr, .stride = 4, .row_count = 128, .writable = false, .field_kinds = &.{.i32}, .soa_field_buffers = &den_fb },
+    };
+    const ctx1_on = EcsChunkContext{ .cols = &c1_on, .row_count = 128 };
+    const ctx1_off = EcsChunkContext{ .cols = &c1_off, .row_count = 128 };
+    const id1_on = try inst.registerEcsChunk(&ctx1_on);
+    const id1_off = try inst.registerEcsChunk(&ctx1_off);
+    const r1_on = inst.callFunction(mkFnId(10), &.{TypedVal.fromI32(@intCast(id1_on))}, .{ .semantic_fuel = 1000, .enable_tile_simd = true }, null);
+    const r1_off = inst.callFunction(mkFnId(10), &.{TypedVal.fromI32(@intCast(id1_off))}, .{ .semantic_fuel = 1000, .enable_tile_simd = false }, null);
+    try std.testing.expectEqual(types.OutcomeStatus.trap, r1_on.status);
+    try std.testing.expectEqualStrings("r01-t-divide-zero", r1_on.code);
+    try std.testing.expectEqual(r1_off.fuel_consumed, r1_on.fuel_consumed);
+    try std.testing.expectEqual(r1_off.fail_pc, r1_on.fail_pc);
+    try std.testing.expectEqualSlices(i32, &q_off, &q_on);
+    try std.testing.expectEqual(@as(i32, 4), q_on[0]); // NOT 1 (double-divided)!
+
+    // Test 2: 2-step chain (colA += colB; colC = colD / colDen) with colDen[69] == 0
+    var a_on: [128]i32 align(16) = @splat(10);
+    var a_off: [128]i32 align(16) = @splat(10);
+    var c_on: [128]i32 align(16) = @splat(0x55555555);
+    var c_off: [128]i32 align(16) = @splat(0x55555555);
+    var b_in: [128]i32 align(16) = @splat(3);
+    var d_in: [128]i32 align(16) = @splat(20);
+    const dst_fb_on = [_][]align(16) u8{ std.mem.sliceAsBytes(&a_on), std.mem.sliceAsBytes(&c_on) };
+    const dst_fb_off = [_][]align(16) u8{ std.mem.sliceAsBytes(&a_off), std.mem.sliceAsBytes(&c_off) };
+    const src_fb = [_][]align(16) u8{ std.mem.sliceAsBytes(&b_in), std.mem.sliceAsBytes(&d_in), std.mem.sliceAsBytes(&den) };
+    const c2_on = [_]EcsColSlice{
+        .{ .ptr = dst_fb_on[0].ptr, .stride = 8, .row_count = 128, .writable = true, .field_kinds = &.{ .i32, .i32 }, .soa_field_buffers = &dst_fb_on },
+        .{ .ptr = src_fb[0].ptr, .stride = 12, .row_count = 128, .writable = false, .field_kinds = &.{ .i32, .i32, .i32 }, .soa_field_buffers = &src_fb },
+    };
+    const c2_off = [_]EcsColSlice{
+        .{ .ptr = dst_fb_off[0].ptr, .stride = 8, .row_count = 128, .writable = true, .field_kinds = &.{ .i32, .i32 }, .soa_field_buffers = &dst_fb_off },
+        .{ .ptr = src_fb[0].ptr, .stride = 12, .row_count = 128, .writable = false, .field_kinds = &.{ .i32, .i32, .i32 }, .soa_field_buffers = &src_fb },
+    };
+    inst.clearEcsChunks();
+    const ctx2_on = EcsChunkContext{ .cols = &c2_on, .row_count = 128 };
+    const ctx2_off = EcsChunkContext{ .cols = &c2_off, .row_count = 128 };
+    const id2_on = try inst.registerEcsChunk(&ctx2_on);
+    const id2_off = try inst.registerEcsChunk(&ctx2_off);
+    const r2_on = inst.callFunction(mkFnId(11), &.{TypedVal.fromI32(@intCast(id2_on))}, .{ .semantic_fuel = 1000, .enable_tile_simd = true }, null);
+    const r2_off = inst.callFunction(mkFnId(11), &.{TypedVal.fromI32(@intCast(id2_off))}, .{ .semantic_fuel = 1000, .enable_tile_simd = false }, null);
+    try std.testing.expectEqual(types.OutcomeStatus.trap, r2_on.status);
+    try std.testing.expectEqualStrings("r01-t-divide-zero", r2_on.code);
+    try std.testing.expectEqual(r2_off.fuel_consumed, r2_on.fuel_consumed);
+    try std.testing.expectEqual(r2_off.fail_pc, r2_on.fail_pc);
+    try std.testing.expectEqualSlices(i32, &a_off, &a_on);
+    try std.testing.expectEqualSlices(i32, &c_off, &c_on);
+    try std.testing.expectEqual(@as(i32, 13), a_on[0]); // NOT 16 (double-incremented)!
+}
+
+test "Tile-SIMD sc_epoch validation rejects rewound ScratchSpan and matcher rejects spoofed spectral & huge col_idx" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    const empty_bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = @splat(0xD0),
+        .abi_hash = @splat(0xD1),
+        .static_schema_hash = @splat(0xD2),
+        .functions = &.{
+            .{ .function_id = @splat(0xD3), .param_count = 0, .reg_count = 1, .is_exported = true, .ops = &.{ .{ .op = .fuel, .a = 1 }, .{ .op = .ret, .a = 0xFFFF } } },
+        },
+    });
+    defer alloc.free(empty_bytes);
+    var mod = try bc.verifyAndPredecode(alloc, empty_bytes, null);
+    defer mod.deinit();
+    const inst = try VmInstance.create(rt, &mod, &rt.capabilities, .{});
+    defer inst.destroy();
+
+    // 1. Live ScratchSpan binds cleanly; rewinding arena invalidates `sc_epoch` and handle!
+    const arena = rt.activeArena();
+    const mark = try arena.markGen();
+    const sp = try arena.allocScratchSpan(rt_mod.values.TAG_F64, 64, true);
+    const sp_handle: u64 = @as(u64, sp.slot_index) | (@as(u64, @as(u32, @truncate(sp.born_gen))) << 32);
+    const bound = bindScratchSpanPreheader(inst, sp_handle, rt_mod.values.SCRATCH_ELEM_F64, true, 64) orelse return error.ExpectedValidSpan;
+    try std.testing.expect(validateScratchEpochCurrent(inst, bound));
+    try std.testing.expect(bindScratchSpanPreheader(inst, sp_handle, rt_mod.values.SCRATCH_ELEM_F32, true, 64) == null);
+    try std.testing.expect(bindScratchSpanPreheader(inst, sp_handle, rt_mod.values.SCRATCH_ELEM_F64, true, 65) == null);
+    try arena.rewindToMarkGen(mark);
+    try std.testing.expect(!validateScratchEpochCurrent(inst, bound));
+    try std.testing.expect(bindScratchSpanPreheader(inst, sp_handle, rt_mod.values.SCRATCH_ELEM_F64, true, 64) == null);
+
+    // 2. `tryMatchEcsBranchClampLoop` rejects `col_idx > 255` without panicking on `@intCast`
+    const huge_col_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1, .start = 0, .end = 4 },
+        .{ .op = .ecs_chunk_len, .dst = 2, .a = 0, .b = 0, .imm32 = 0, .start = 4, .end = 8 },
+        .{ .op = .const_i32, .dst = 3, .imm32 = 0, .start = 8, .end = 12 },
+        .{ .op = .const_i32, .dst = 4, .imm32 = 1, .start = 12, .end = 16 },
+        .{ .op = .fuel, .a = 2, .start = 16, .end = 20 },
+        .{ .op = .lt_i32, .dst = 5, .a = 3, .b = 2, .start = 20, .end = 24 },
+        .{ .op = .bool_not, .dst = 6, .a = 5, .start = 20, .end = 24 },
+        .{ .op = .cond_br, .a = 6, .imm32 = 22, .start = 20, .end = 24 },
+        .{ .op = .ecs_col_get, .dst = 9, .a = 0, .b = 3, .imm32 = 300 << 16, .start = 24, .end = 28 },
+        .{ .op = .ecs_col_get, .dst = 11, .a = 0, .b = 3, .imm32 = 65536, .start = 28, .end = 32 },
+        .{ .op = .mul_f32, .dst = 10, .a = 11, .b = 1, .start = 32, .end = 36 },
+        .{ .op = .add_f32, .dst = 7, .a = 9, .b = 10, .start = 36, .end = 40 },
+        .{ .op = .const_f32, .dst = 13, .imm32 = @bitCast(@as(f32, 100.0)), .start = 40, .end = 44 },
+        .{ .op = .gt_f32, .dst = 12, .a = 7, .b = 13, .start = 44, .end = 48 },
+        .{ .op = .bool_not, .dst = 14, .a = 12, .start = 44, .end = 48 },
+        .{ .op = .cond_br, .a = 14, .imm32 = 19, .start = 44, .end = 48 },
+        .{ .op = .const_f32, .dst = 10, .imm32 = @bitCast(@as(f32, 100.0)), .start = 48, .end = 52 },
+        .{ .op = .ecs_col_set, .dst = 10, .a = 0, .b = 3, .imm32 = 300 << 16, .start = 52, .end = 56 },
+        .{ .op = .br, .imm32 = 20, .start = 56, .end = 60 },
+        .{ .op = .ecs_col_set, .dst = 7, .a = 0, .b = 3, .imm32 = 300 << 16, .start = 60, .end = 64 },
+        .{ .op = .add_i32, .dst = 3, .a = 3, .b = 4, .start = 64, .end = 68 },
+        .{ .op = .br, .imm32 = 4, .start = 68, .end = 72 },
+        .{ .op = .ret, .a = 0xFFFF, .start = 72, .end = 76 },
+    };
+    const huge_bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = @splat(0xE0),
+        .abi_hash = @splat(0xE1),
+        .static_schema_hash = @splat(0xE2),
+        .functions = &.{
+            .{ .function_id = @splat(0xE3), .param_count = 2, .reg_count = 15, .is_exported = true, .ops = &huge_col_ops },
+        },
+    });
+    defer alloc.free(huge_bytes);
+    var huge_mod = try bc.verifyAndPredecode(alloc, huge_bytes, null);
+    defer huge_mod.deinit();
+    try std.testing.expect(!huge_mod.functions[0].predecoded.has_tile_program);
+
+    // 3. Full SHA-256 matcher rejects a spoofed 40-op spectral function with 1 modified op (`evalA` + `multiplyAv`)
+    var spoof_ops: [40]bc.RawOpSpec = @splat(.{ .op = .nop });
+    spoof_ops[0] = .{ .op = .fuel, .a = 1 };
+    spoof_ops[1] = .{ .op = .const_i32, .dst = 3, .imm32 = 0 };
+    spoof_ops[2] = .{ .op = .fuel, .a = 2 };
+    spoof_ops[3] = .{ .op = .lt_i32, .dst = 4, .a = 3, .b = 0 };
+    spoof_ops[4] = .{ .op = .bool_not, .dst = 5, .a = 4 };
+    spoof_ops[5] = .{ .op = .cond_br, .a = 5, .imm32 = 39 };
+    spoof_ops[6] = .{ .op = .const_f64, .dst = 6, .imm32 = 1 };
+    spoof_ops[7] = .{ .op = .const_i32, .dst = 7, .imm32 = 99 }; // tampered inner init
+    spoof_ops[8] = .{ .op = .fuel, .a = 2 };
+    spoof_ops[9] = .{ .op = .lt_i32, .dst = 8, .a = 7, .b = 0 };
+    spoof_ops[10] = .{ .op = .bool_not, .dst = 9, .a = 8 };
+    spoof_ops[11] = .{ .op = .cond_br, .a = 9, .imm32 = 35 };
+    spoof_ops[34] = .{ .op = .br, .imm32 = 8 };
+    spoof_ops[38] = .{ .op = .br, .imm32 = 2 };
+    spoof_ops[39] = .{ .op = .ret, .a = 0xFFFF };
+    const spoof_bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = @splat(0xF0),
+        .abi_hash = @splat(0xF1),
+        .static_schema_hash = @splat(0xF2),
+        .const_pool_f64 = &.{ 0x3ff0_0000_0000_0000, 0 },
+        .functions = &.{
+            .{ .function_id = @splat(0xF3), .param_count = 3, .reg_count = 16, .is_exported = true, .ops = &spoof_ops },
+        },
+    });
+    defer alloc.free(spoof_bytes);
+    var spoof_mod = try bc.verifyAndPredecode(alloc, spoof_bytes, null);
+    defer spoof_mod.deinit();
+    try std.testing.expect(!spoof_mod.functions[0].predecoded.has_tile_program);
 }

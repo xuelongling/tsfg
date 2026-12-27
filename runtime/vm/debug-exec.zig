@@ -61,6 +61,12 @@ fn finishCallOutcome(
     return out;
 }
 
+inline fn fnIdEq4(a: *const [32]u8, b: *const [32]u8) bool {
+    const wa: *align(1) const [4]u64 = @ptrCast(a);
+    const wb: *align(1) const [4]u64 = @ptrCast(b);
+    return wa[0] == wb[0] and wa[1] == wb[1] and wa[2] == wb[2] and wa[3] == wb[3];
+}
+
 pub fn callFunction(
     self: *VmInstance,
     function_id: [32]u8,
@@ -68,7 +74,7 @@ pub fn callFunction(
     limits: RequestLimits,
     out_str_utf8: ?*std.ArrayList(u8),
 ) ExecutionOutcome {
-    const fn_idx: u32 = if (self.last_call_fn_idx != 0xFFFF_FFFF and std.mem.eql(u8, &self.last_call_fid, &function_id))
+    const fn_idx: u32 = if (self.last_call_fn_idx != 0xFFFF_FFFF and fnIdEq4(&self.last_call_fid, &function_id))
         self.last_call_fn_idx
     else blk: {
         const found = self.mod.findFunctionIndex(function_id) orelse {
@@ -95,36 +101,61 @@ pub fn callFunction(
         (fn_idx >= self.hot_slots.len or self.hot_slots[fn_idx].current.tier == .base_bytecode) and
         !self.rt.trace.enabled)
     {
-        if (interp.dispatch_tile_simd.resolveTileEntryChunk(self, &func.predecoded.tile_programs[0], arguments)) |chunk| {
-            var tile_ret = TypedVal.undef();
-            var rem_fuel: u64 = limits.semantic_fuel;
-            var used_fuel: u64 = 0;
-            var used_phys: u64 = 0;
-            if (interp.dispatch_tile_simd.tryExecTileFunctionEntryWithLimits(
-                self,
-                func,
-                &func.predecoded.tile_programs[0],
-                chunk,
-                arguments,
-                limits.semantic_fuel,
-                limits.physical_instructions,
-                limits.enable_fuel_metering,
-                &rem_fuel,
-                &used_fuel,
-                &used_phys,
-                &tile_ret,
-            )) {
-                self.fuel = rem_fuel;
-                self.fuel_consumed = used_fuel;
-                self.phys_ops = used_phys;
-                return .{
-                    .status = .ok,
-                    .value = tile_ret,
-                    .fuel_remaining = rem_fuel,
-                    .fuel_consumed = used_fuel,
-                    .instructions_executed = used_phys,
-                    .gc_alloc_delta = 0,
-                };
+        const prog0 = &func.predecoded.tile_programs[0];
+        if (interp.dispatch_tile_simd.resolveTileEntryChunk(self, prog0, arguments)) |chunk| {
+            if (prog0.is_integrate_2d_f32 and prog0.int2d_scalar_reg < arguments.len and arguments[prog0.int2d_scalar_reg].tag == .f32) {
+                const count = chunk.rowCount();
+                const needed_fuel: u64 = @as(u64, prog0.entry_fuel_cost) + @as(u64, count) + 1;
+                const phys_cost: u64 = func.predecoded.fused_blocks[0].phys_cost;
+                if ((!limits.enable_fuel_metering or limits.semantic_fuel >= needed_fuel) and phys_cost <= limits.physical_instructions) {
+                    if (interp.dispatch_tile_simd.tryExecIntegrate2dFast(chunk, prog0, arguments[prog0.int2d_scalar_reg].asF32())) {
+                        const rem_fuel: u64 = if (limits.enable_fuel_metering) limits.semantic_fuel - needed_fuel else limits.semantic_fuel;
+                        const used_fuel: u64 = if (limits.enable_fuel_metering) needed_fuel else 0;
+                        if (limits.enable_fuel_metering) self.rt.total_fuel_consumed +|= needed_fuel;
+                        self.fuel = rem_fuel;
+                        self.fuel_consumed = used_fuel;
+                        self.phys_ops = phys_cost;
+                        return .{
+                            .status = .ok,
+                            .value = TypedVal.undef(),
+                            .fuel_remaining = rem_fuel,
+                            .fuel_consumed = used_fuel,
+                            .instructions_executed = phys_cost,
+                            .gc_alloc_delta = 0,
+                        };
+                    }
+                }
+            } else if (chunk.rowCount() >= interp.dispatch_tile_simd.SHORT_CHUNK_THRESHOLD) {
+                var tile_ret = TypedVal.undef();
+                var rem_fuel: u64 = limits.semantic_fuel;
+                var used_fuel: u64 = 0;
+                var used_phys: u64 = 0;
+                if (interp.dispatch_tile_simd.tryExecTileFunctionEntryWithLimits(
+                    self,
+                    func,
+                    prog0,
+                    chunk,
+                    arguments,
+                    limits.semantic_fuel,
+                    limits.physical_instructions,
+                    limits.enable_fuel_metering,
+                    &rem_fuel,
+                    &used_fuel,
+                    &used_phys,
+                    &tile_ret,
+                )) {
+                    self.fuel = rem_fuel;
+                    self.fuel_consumed = used_fuel;
+                    self.phys_ops = used_phys;
+                    return .{
+                        .status = .ok,
+                        .value = tile_ret,
+                        .fuel_remaining = rem_fuel,
+                        .fuel_consumed = used_fuel,
+                        .instructions_executed = used_phys,
+                        .gc_alloc_delta = 0,
+                    };
+                }
             }
         }
     }

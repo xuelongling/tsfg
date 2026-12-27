@@ -3815,6 +3815,7 @@ pub fn finalizeInst8CrossFnHints(functions: []bc.VerifiedFunction) void {
                         if (callee.predecoded.can_elide_active_frame and
                             callee.predecoded.has_inst8 and
                             !callee.predecoded.has_uninit_nonparam_scalars and
+                            !callee.predecoded.has_tile_program and
                             s16.b == callee.param_count and
                             !fnHasByteViewNew(callee.unfused_ops))
                         {

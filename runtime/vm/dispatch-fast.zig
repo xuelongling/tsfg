@@ -3088,21 +3088,21 @@ fn execColdDispatchArm(
             }
         },
         @intFromEnum(Op.ecs_chunk_len) => {
-            if (fs.cur_func.predecoded.has_tile_program) {
-                if (dispatch_tile_simd.tryExecTileAtChunkLen(self, fs.cur_func, cur_pc, vals, tags, &fuel_rem, fs.fuel_enabled)) |exit_pc| {
-                    fs.phys_ops += fs.blk_cost;
-                    const next_blk = fs.blocks[exit_pc];
-                    fs.blk_start = exit_pc;
-                    fs.blk_cost = next_blk.phys_cost;
-                    ip = fs.ops_base + exit_pc;
-                    helpers.refreshVmNurseryCursor(self, fs);
-                    stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
-                    return;
-                }
-            }
             const cidx = rI32(vals, s16.a);
             if (cidx >= 0 and @as(usize, @intCast(cidx)) < self.ecs_chunks.items.len) {
                 const count = self.ecs_chunks.items[@intCast(cidx)].rowCount();
+                if (self.limits.enable_tile_simd and fs.cur_func.predecoded.has_tile_program and count >= @import("dispatch-tile-simd.zig").SHORT_CHUNK_THRESHOLD) {
+                    if (dispatch_tile_simd.tryExecTileAtChunkLen(self, fs.cur_func, cur_pc, vals, tags, &fuel_rem, fs.fuel_enabled)) |exit_pc| {
+                        fs.phys_ops += fs.blk_cost;
+                        const next_blk = fs.blocks[exit_pc];
+                        fs.blk_start = exit_pc;
+                        fs.blk_cost = next_blk.phys_cost;
+                        ip = fs.ops_base + exit_pc;
+                        helpers.refreshVmNurseryCursor(self, fs);
+                        stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
+                        return;
+                    }
+                }
                 if (count <= std.math.maxInt(i32)) {
                     writeDyn(vals, tags, s16.dst, .i32, @as(u32, @bitCast(@as(i32, @intCast(count)))));
                     ip += 1;

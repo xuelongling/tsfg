@@ -1029,9 +1029,9 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
         f.fused_count = predecoded_fn.stats.superinstructions_fused;
     }
     compact_tbl.deinitSiteTids(allocator);
+    predecode.tile_simd.analyzeModuleTilePrograms(allocator, functions, f64_pool);
     predecode.finalizeInst8CrossFnHints(functions);
     predecode.finalizeFastCalls(functions, str_pool);
-    predecode.tile_simd.analyzeModuleTilePrograms(allocator, functions, f64_pool);
 
     const raw_copy = allocator.dupe(u8, bytes) catch return error.OutOfMemory;
     return .{
