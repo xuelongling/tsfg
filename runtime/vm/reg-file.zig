@@ -789,11 +789,6 @@ pub const VmRegFile = struct {
         };
     }
 
-    /// Canonicalize f32 NaN to positive quiet NaN (`0x7FC0_0000`).
-    inline fn canonF32(v: f32) f32 {
-        return if (std.math.isNan(v)) @bitCast(@as(u32, 0x7FC0_0000)) else v;
-    }
-
     /// Unpack a `VecStore` handle into contiguous `[4]f32` slots (`.vec3f` lane 3 cleared to `0.0`).
     pub fn unpackVecStoreToSlots(
         store: *rt_mod.vec_math.VecStore,
@@ -801,32 +796,11 @@ pub const VmRegFile = struct {
         handle: u64,
         dst: [*][4]f32,
     ) bool {
-        return switch (tag) {
-            .vec3f => blk: {
-                const v = store.loadVec3(handle) catch break :blk false;
-                dst[0] = .{ canonF32(v.x), canonF32(v.y), canonF32(v.z), 0.0 };
-                break :blk true;
-            },
-            .vec4f => blk: {
-                const v = store.loadVec4(handle) catch break :blk false;
-                dst[0] = .{ canonF32(v.x), canonF32(v.y), canonF32(v.z), canonF32(v.w) };
-                break :blk true;
-            },
-            .quatf => blk: {
-                const q = store.loadQuat(handle) catch break :blk false;
-                dst[0] = .{ canonF32(q.x), canonF32(q.y), canonF32(q.z), canonF32(q.w) };
-                break :blk true;
-            },
-            .mat4f => blk: {
-                const m = store.loadMat4(handle) catch break :blk false;
-                dst[0] = .{ canonF32(m.c0.x), canonF32(m.c0.y), canonF32(m.c0.z), canonF32(m.c0.w) };
-                dst[1] = .{ canonF32(m.c1.x), canonF32(m.c1.y), canonF32(m.c1.z), canonF32(m.c1.w) };
-                dst[2] = .{ canonF32(m.c2.x), canonF32(m.c2.y), canonF32(m.c2.z), canonF32(m.c2.w) };
-                dst[3] = .{ canonF32(m.c3.x), canonF32(m.c3.y), canonF32(m.c3.z), canonF32(m.c3.w) };
-                break :blk true;
-            },
-            else => false,
-        };
+        const n = vregSlotCountForTag(tag);
+        if (n == 0) return false;
+        store.loadSlots(handle, dst[0..n]) catch return false;
+        if (tag == .vec3f) dst[0][3] = 0.0;
+        return true;
     }
 
     /// Pack contiguous `[4]f32` slots into a `VecStore` handle (`.vec3f` lane 3 cleared to `0.0`).
@@ -836,15 +810,12 @@ pub const VmRegFile = struct {
         src: [*]const [4]f32,
     ) ?u64 {
         return switch (tag) {
-            .vec3f => store.storeVec3(.{ .x = canonF32(src[0][0]), .y = canonF32(src[0][1]), .z = canonF32(src[0][2]), ._pad = 0.0 }) catch null,
-            .vec4f => store.storeVec4(.{ .x = canonF32(src[0][0]), .y = canonF32(src[0][1]), .z = canonF32(src[0][2]), .w = canonF32(src[0][3]) }) catch null,
-            .quatf => store.storeQuat(.{ .x = canonF32(src[0][0]), .y = canonF32(src[0][1]), .z = canonF32(src[0][2]), .w = canonF32(src[0][3]) }) catch null,
-            .mat4f => store.storeMat4(.{
-                .c0 = .{ .x = canonF32(src[0][0]), .y = canonF32(src[0][1]), .z = canonF32(src[0][2]), .w = canonF32(src[0][3]) },
-                .c1 = .{ .x = canonF32(src[1][0]), .y = canonF32(src[1][1]), .z = canonF32(src[1][2]), .w = canonF32(src[1][3]) },
-                .c2 = .{ .x = canonF32(src[2][0]), .y = canonF32(src[2][1]), .z = canonF32(src[2][2]), .w = canonF32(src[2][3]) },
-                .c3 = .{ .x = canonF32(src[3][0]), .y = canonF32(src[3][1]), .z = canonF32(src[3][2]), .w = canonF32(src[3][3]) },
-            }) catch null,
+            .vec3f => blk: {
+                const tmp: [1][4]f32 = .{.{ src[0][0], src[0][1], src[0][2], 0.0 }};
+                break :blk store.storeSlots(&tmp, false) catch null;
+            },
+            .vec4f, .quatf => store.storeSlots(src[0..1], false) catch null,
+            .mat4f => store.storeSlots(src[0..4], false) catch null,
             else => null,
         };
     }

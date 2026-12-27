@@ -652,33 +652,35 @@ pub const VecStore = struct {
         }
     }
 
-    /// Copies 1 slot (`Vec3f`/`Vec4f`/`Quatf`) or 4 column slots (`Mat4f`) out of `VecStore`.
+    /// Copies 1 slot (`Vec3f`/`Vec4f`/`Quatf`) or 4 column slots (`Mat4f`) out of `VecStore`
+    /// with canonical quiet NaN (`0x7FC0_0000`).
     pub fn loadSlots(self: *VecStore, id: u64, dst: [][4]f32) RuntimeError!void {
         switch (dst.len) {
             1 => {
                 const v = try self.loadVec4(id);
-                dst[0] = .{ v.x, v.y, v.z, v.w };
+                dst[0] = .{ canonF32(v.x), canonF32(v.y), canonF32(v.z), canonF32(v.w) };
             },
             4 => {
                 const m = try self.loadMat4(id);
-                dst[0] = .{ m.c0.x, m.c0.y, m.c0.z, m.c0.w };
-                dst[1] = .{ m.c1.x, m.c1.y, m.c1.z, m.c1.w };
-                dst[2] = .{ m.c2.x, m.c2.y, m.c2.z, m.c2.w };
-                dst[3] = .{ m.c3.x, m.c3.y, m.c3.z, m.c3.w };
+                dst[0] = .{ canonF32(m.c0.x), canonF32(m.c0.y), canonF32(m.c0.z), canonF32(m.c0.w) };
+                dst[1] = .{ canonF32(m.c1.x), canonF32(m.c1.y), canonF32(m.c1.z), canonF32(m.c1.w) };
+                dst[2] = .{ canonF32(m.c2.x), canonF32(m.c2.y), canonF32(m.c2.z), canonF32(m.c2.w) };
+                dst[3] = .{ canonF32(m.c3.x), canonF32(m.c3.y), canonF32(m.c3.z), canonF32(m.c3.w) };
             },
             else => return error.InvalidHandle,
         }
     }
 
-    /// Stores 1 slot (`Vec3f`/`Vec4f`/`Quatf`) or 4 column slots (`Mat4f`) into `VecStore`.
+    /// Stores 1 slot (`Vec3f`/`Vec4f`/`Quatf`) or 4 column slots (`Mat4f`) into `VecStore`
+    /// with canonical quiet NaN (`0x7FC0_0000`).
     pub fn storeSlots(self: *VecStore, src: []const [4]f32, pin: bool) RuntimeError!u64 {
         return switch (src.len) {
-            1 => self.storeVec4Inner(.{ .x = src[0][0], .y = src[0][1], .z = src[0][2], .w = src[0][3] }, pin),
+            1 => self.storeVec4Inner(.{ .x = canonF32(src[0][0]), .y = canonF32(src[0][1]), .z = canonF32(src[0][2]), .w = canonF32(src[0][3]) }, pin),
             4 => self.storeMat4Inner(.{
-                .c0 = .{ .x = src[0][0], .y = src[0][1], .z = src[0][2], .w = src[0][3] },
-                .c1 = .{ .x = src[1][0], .y = src[1][1], .z = src[1][2], .w = src[1][3] },
-                .c2 = .{ .x = src[2][0], .y = src[2][1], .z = src[2][2], .w = src[2][3] },
-                .c3 = .{ .x = src[3][0], .y = src[3][1], .z = src[3][2], .w = src[3][3] },
+                .c0 = .{ .x = canonF32(src[0][0]), .y = canonF32(src[0][1]), .z = canonF32(src[0][2]), .w = canonF32(src[0][3]) },
+                .c1 = .{ .x = canonF32(src[1][0]), .y = canonF32(src[1][1]), .z = canonF32(src[1][2]), .w = canonF32(src[1][3]) },
+                .c2 = .{ .x = canonF32(src[2][0]), .y = canonF32(src[2][1]), .z = canonF32(src[2][2]), .w = canonF32(src[2][3]) },
+                .c3 = .{ .x = canonF32(src[3][0]), .y = canonF32(src[3][1]), .z = canonF32(src[3][2]), .w = canonF32(src[3][3]) },
             }, pin),
             else => error.InvalidHandle,
         };
