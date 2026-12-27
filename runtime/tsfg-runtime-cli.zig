@@ -888,71 +888,12 @@ pub fn main(init: std.process.Init) !void {
                     std.debug.print("tsfg-runtime: failed to load --hybrid-lib '{s}'\n", .{lp});
                     std.process.exit(6);
                 };
-                const mh: *engine.TsfgModule = @ptrCast(@alignCast(hybrid_lib_handle.?));
-                if (mh.native_lib) |hmod| {
-                    const meta_ptr_raw = platform.lookupSymbol(hmod, "tsfg_aot_fn_meta_table");
-                    const meta_cnt_raw = platform.lookupSymbol(hmod, "tsfg_aot_fn_meta_count");
-                    if (meta_ptr_raw != null and meta_cnt_raw != null) {
-                        const cnt_ptr: *const u32 = @ptrCast(@alignCast(meta_cnt_raw.?));
-                        const tbl_ptr: [*]const engine.TsfgAotFnMetaEntry = @ptrCast(@alignCast(meta_ptr_raw.?));
-                        const count = @min(@as(usize, cnt_ptr.*), 65536);
-                        for (0..count) |mi| {
-                            const e = tbl_ptr[mi];
-                            if (e.boxed_fn == null and e.unboxed_fn == null) continue;
-                            try aot_candidates.append(allocator, .{
-                                .fn_id = e.fn_index,
-                                .fn_name = if (e.name) |np| std.mem.span(np) else "",
-                                .semantic_hash = e.semantic_hash,
-                                .aot_fn_ptr = e.boxed_fn,
-                                .unboxed_fn = e.unboxed_fn,
-                                .scalar_arg_count = e.scalar_arg_count,
-                                .vreg_arg_count = e.vreg_arg_count,
-                                .vreg_ret_slots = e.vreg_ret_slots,
-                                .global_block_idx = mh.global_block_idx,
-                                .module_id = mh.cross_tier_mod_id,
-                            });
-                        }
-                    } else if (mh.hot_desc) |desc| {
-                        if (desc.exports) |exps| {
-                            var sym_buf: [512]u8 = undefined;
-                            for (0..desc.export_count) |ei| {
-                                const ex = exps[ei];
-                                const ename = if (ex.name) |np| std.mem.span(np) else "";
-                                const hash: u64 = if (base_mod_opt) |*bm|
-                                    if (bm.findFunctionByName(ename)) |bi| engine.computeFnSemanticHash(bm, bi) else 0
-                                else
-                                    0;
-                                var ub_ptr: ?engine.TsfgUnboxedNativeFn = null;
-                                if (std.fmt.bufPrint(sym_buf[0 .. sym_buf.len - 1], "__tsfg_ub_fn_{d}", .{ei}) catch null) |s| {
-                                    sym_buf[s.len] = 0;
-                                    const csym: [*:0]const u8 = @ptrCast(&sym_buf[0]);
-                                    if (platform.lookupSymbol(hmod, csym)) |raw| ub_ptr = @ptrCast(@alignCast(raw));
-                                }
-                                if (ub_ptr == null and ename.len > 0) {
-                                    const pfx = "__tsfg_ub_";
-                                    if (pfx.len + ename.len + 1 <= sym_buf.len) {
-                                        @memcpy(sym_buf[0..pfx.len], pfx);
-                                        for (ename, 0..) |c, ci| {
-                                            sym_buf[pfx.len + ci] = if ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_') c else '_';
-                                        }
-                                        sym_buf[pfx.len + ename.len] = 0;
-                                        const csym: [*:0]const u8 = @ptrCast(&sym_buf[0]);
-                                        if (platform.lookupSymbol(hmod, csym)) |raw| ub_ptr = @ptrCast(@alignCast(raw));
-                                    }
-                                }
-                                try aot_candidates.append(allocator, .{
-                                    .fn_id = @intCast(ei),
-                                    .fn_name = ename,
-                                    .semantic_hash = hash,
-                                    .aot_fn_ptr = ex.fn_ptr,
-                                    .unboxed_fn = ub_ptr,
-                                    .global_block_idx = mh.global_block_idx,
-                                    .module_id = mh.cross_tier_mod_id,
-                                });
-                            }
-                        }
-                    }
-                }
+                try engine.collectHybridAotCandidatesFromModule(
+                    allocator,
+                    &aot_candidates,
+                    hybrid_lib_handle.?,
+                    if (base_mod_opt) |*bm| bm else null,
+                );
             }
 
             if (base_mod_opt) |*bm| {

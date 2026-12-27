@@ -5253,7 +5253,6 @@ pub fn execFusedThreaded(
     helpers.refreshVmNurseryCursor(self, &fstate_storage);
     const ip: [*]const Inst8 = ops_base + start_pc;
     if (self.limits.enable_stencil and
-        self.hot_dispatch_hook == null and
         self.total_hot_patches == 0 and
         entry_mod == self.mod and
         !self.pgo_deopt.isPinnedUnfused(entry_mod, self.mod, entry_fn_idx))

@@ -21,6 +21,7 @@ pub const cross_tier = @import("cross-tier/registry.zig");
 pub const cross_tier_thunks = @import("cross-tier/thunks.zig");
 
 const c_eng = @import("c-abi/engine.zig");
+const loader_abi = @import("c-abi/loader-abi.zig");
 const c_coll = @import("c-abi/collections.zig");
 pub const c_ecs = @import("c-abi/ecs-abi.zig");
 pub const c_compartment = @import("c-abi/compartment-abi.zig");
@@ -116,6 +117,8 @@ pub const TsfgAotFnMetaEntry = c_eng.TsfgAotFnMetaEntry;
 pub const HybridAotFnCandidate = c_eng.HybridAotFnCandidate;
 pub const HybridBindReport = c_eng.HybridBindReport;
 pub const computeFnSemanticHash = cross_tier.computeFnSemanticHash;
+pub const inferUniformRetTag = cross_tier.inferUniformRetTag;
+pub const collectHybridAotCandidatesFromModule = loader_abi.collectHybridAotCandidatesFromModule;
 pub const TsfgHotExportEntry = c_eng.TsfgHotExportEntry;
 pub const TsfgHotModuleDesc = c_eng.TsfgHotModuleDesc;
 pub const TsfgStaticHotModuleBind = c_eng.TsfgStaticHotModuleBind;

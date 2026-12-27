@@ -1462,3 +1462,163 @@ test "P5 TsfgAotFnMetaEntry matches compiler-aot 48B C-ABI layout" {
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(rt.TsfgAotFnMetaEntry, "boxed_fn"));
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(rt.TsfgAotFnMetaEntry, "unboxed_fn"));
 }
+
+test "P5 live VM call_direct/call_hot unboxed dispatch, is_native_cell_fn, unboxed-only fallback, and stencil parity" {
+    const alloc = std.testing.allocator;
+    const eng = try TsfgEngine.create(alloc, 4 * 1024 * 1024, 65536, 1, TEST_SCHEMA);
+    defer eng.destroy();
+
+    const op_vec_rot: i32 = (@as(i32, core_rt.vec_math.VEC_KIND_VEC3F) << 8) | core_rt.vec_math.VEC_OP_QUAT_ROTATE_VEC3;
+    const op_vec_scale: i32 = (@as(i32, core_rt.vec_math.VEC_KIND_VEC3F) << 8) | core_rt.vec_math.VEC_OP_SCALE;
+
+    // fn 0: vecKernel(v: Vec3f, q: Quatf, obj: ref) -> Vec3f
+    const fn0_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .mov, .dst = 3, .a = 1 },
+        .{ .op = .mov, .dst = 4, .a = 0 },
+        .{ .op = .vec_op, .dst = 5, .a = 3, .b = 2, .imm32 = op_vec_rot },
+        .{ .op = .field_get, .dst = 6, .a = 2, .b = 0, .imm32 = 0 },
+        .{ .op = .vec_op, .dst = 7, .a = 5, .b = 2, .imm32 = op_vec_scale },
+        .{ .op = .ret, .a = 7 },
+    };
+    // fn 1: vmHelper(x: i32) -> i32
+    const fn1_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 7 },
+        .{ .op = .add_i32, .dst = 2, .a = 0, .b = 1 },
+        .{ .op = .ret, .a = 2 },
+    };
+    // fn 2: callerDirect(v, q, obj) -> calls fn0 via call_direct and returns vec3f.x
+    const fn2_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .call_direct, .dst = 3, .a = 0, .b = 3, .imm32 = 0 },
+        .{ .op = .ret, .a = 3 },
+    };
+    // fn 3: callerHot(v, q, obj) -> calls fn0 via call_hot and returns vec3f
+    const fn3_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .call_hot, .dst = 3, .a = 0, .b = 3, .imm32 = 0 },
+        .{ .op = .ret, .a = 3 },
+    };
+    // fn 4: callerVmAndCheck(x) -> calls fn1 via call_direct
+    const fn4_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .call_direct, .dst = 1, .a = 0, .b = 1, .imm32 = 1 },
+        .{ .op = .ret, .a = 1 },
+    };
+    // fn 5: ambiguousRet(flag) -> returns i32 or f64
+    const fn5_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .cond_br, .a = 0, .imm32 = 4 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 1 },
+        .{ .op = .ret, .a = 1 },
+        .{ .op = .const_f64, .dst = 2, .imm32 = 0 },
+        .{ .op = .ret, .a = 2 },
+    };
+
+    const f64_pool = [_]u64{0x3ff0_0000_0000_0000};
+    const mod_bytes = try bc.encodeModule(alloc, .{
+        .module_id = makeId(0xF5),
+        .abi_hash = makeId(0x01),
+        .static_schema_hash = makeId(0x02),
+        .global_count = 0,
+        .const_pool_f64 = &f64_pool,
+        .force_v3 = true,
+        .functions = &.{
+            .{ .function_id = makeId(0xF6), .param_count = 3, .reg_count = 8, .ref_reg_mask = 0b100, .is_exported = true, .name = "vecKernel", .ops = &fn0_ops },
+            .{ .function_id = makeId(0xF7), .param_count = 1, .reg_count = 3, .is_exported = true, .name = "vmHelper", .ops = &fn1_ops },
+            .{ .function_id = makeId(0xF8), .param_count = 3, .reg_count = 4, .ref_reg_mask = 0b100, .is_exported = true, .name = "callerDirect", .ops = &fn2_ops },
+            .{ .function_id = makeId(0xF9), .param_count = 3, .reg_count = 4, .ref_reg_mask = 0b100, .is_exported = true, .name = "callerHot", .ops = &fn3_ops },
+            .{ .function_id = makeId(0xFA), .param_count = 1, .reg_count = 2, .is_exported = true, .name = "callerVmAndCheck", .ops = &fn4_ops },
+            .{ .function_id = makeId(0xFB), .param_count = 1, .reg_count = 3, .is_exported = true, .name = "ambiguousRet", .ops = &fn5_ops },
+        },
+    });
+    defer alloc.free(mod_bytes);
+
+    const inst = try eng.loadBytecodeInstance(mod_bytes, null);
+    try std.testing.expectEqual(@as(?vm.ValTag, .vec3f), rt.inferUniformRetTag(inst.mod, 0));
+    try std.testing.expectEqual(@as(?vm.ValTag, .i32), rt.inferUniformRetTag(inst.mod, 1));
+    try std.testing.expectEqual(@as(?vm.ValTag, null), rt.inferUniformRetTag(inst.mod, 5));
+
+    const h0 = rt.cross_tier.computeFnSemanticHash(inst.mod, 0);
+    // Unboxed-only AOT candidate (`aot_fn_ptr == null`)!
+    const cands = [_]rt.HybridAotFnCandidate{.{
+        .fn_id = 0,
+        .fn_name = "vecKernel",
+        .semantic_hash = h0,
+        .aot_fn_ptr = null,
+        .unboxed_fn = &p5UnboxedRotateAndRead,
+        .scalar_arg_count = 1,
+        .vreg_arg_count = 2,
+        .vreg_ret_slots = 1,
+        .param_count = 3,
+    }};
+    const rep = try eng.bindHybridPatchBySemanticHash(inst.mod, inst, &cands, null, 0, 2);
+    try std.testing.expectEqual(@as(u32, 1), rep.aot_kept);
+    try std.testing.expectEqual(@as(u32, 1), rep.unboxed_count);
+    try std.testing.expectEqual(@as(?vm.ValTag, .vec3f), eng.cross_tier.lookup(0).?.ret_tag);
+
+    // Check O(1) `is_native_cell_fn`: .aot -> true, pure intra-VM .vm -> false!
+    const hook = inst.hot_dispatch_hook.?;
+    try std.testing.expect(hook.is_native_cell_fn.?(hook.ctx, 0, false));
+    try std.testing.expect(!hook.is_native_cell_fn.?(hook.ctx, 1, false));
+
+    const obj = try eng.rt.gc.alloc(7, .class_instance, 3, 0);
+    const scale_f: f32 = 3.0;
+    obj.scalars[0] = 0;
+    obj.scalars[1] = @intFromEnum(vm.ValTag.f32);
+    obj.scalars[2] = @as(u32, @bitCast(scale_f));
+    const v_handle = try eng.rt.vec_store.storeVec3(.{ .x = 1.0, .y = 2.0, .z = 3.0, ._pad = 0.0 });
+    const q90 = core_rt.vec_math.quatfFromAxisAngle(.{ .x = 0.0, .y = 0.0, .z = 1.0 }, std.math.pi * 0.5);
+    const q_handle = try eng.rt.vec_store.storeQuat(q90);
+    const expected = core_rt.vec_math.v3ScaleArr(
+        core_rt.vec_math.quatRotateVec3Arr(.{ q90.x, q90.y, q90.z, q90.w }, .{ 1.0, 2.0, 3.0, 0.0 }),
+        scale_f,
+    );
+
+    var ctx = P5TestCtx{ .eng = eng, .vm_cell = eng.cross_tier.lookup(1).?, .trigger_gc = false, .expected_obj_id = obj.id, .recurse_to_vm = false };
+    g_p5_ctx = &ctx;
+    defer g_p5_ctx = null;
+
+    const call_args = [_]vm.TypedVal{
+        .{ .tag = .vec3f, .payload = v_handle },
+        .{ .tag = .quatf, .payload = q_handle },
+        vm.TypedVal.fromObj(obj),
+    };
+
+    // 1. Real VM `call_direct` (fused/stencil off) -> zero vec_store allocs during dispatch!
+    // (Note: outer `ret` materializes the returned inline vreg to `vec_store` for TypedVal return, so check delta <= 1.)
+    eng.rt.vec_store.resetAllocCount();
+    const res_dir = inst.callFunction(makeId(0xF8), &call_args, .{ .semantic_fuel = 100 }, null);
+    try std.testing.expectEqual(vm.OutcomeStatus.ok, res_dir.status);
+    try std.testing.expectEqual(vm.ValTag.vec3f, res_dir.value.tag);
+    // 0 allocs inside dispatch (only 1 for outer `callFunction` returning a boxed `TypedVal` handle to Zig).
+    try std.testing.expect(eng.rt.vec_store.getAllocCount() <= 1);
+    const v_dir = try eng.rt.vec_store.loadVec3(res_dir.value.payload);
+    try std.testing.expectEqual(@as(u32, @bitCast(expected[0])), @as(u32, @bitCast(v_dir.x)));
+    try std.testing.expectEqual(@as(u32, @bitCast(expected[1])), @as(u32, @bitCast(v_dir.y)));
+    try std.testing.expectEqual(@as(u32, @bitCast(expected[2])), @as(u32, @bitCast(v_dir.z)));
+
+    // 2. Real VM `call_hot` WITH `--stencil` enabled + `hot_dispatch_hook != null`!
+    eng.rt.vec_store.resetAllocCount();
+    const res_hot = inst.callFunction(makeId(0xF9), &call_args, .{ .semantic_fuel = 100, .enable_stencil = true }, null);
+    try std.testing.expectEqual(vm.OutcomeStatus.ok, res_hot.status);
+    try std.testing.expectEqual(vm.ValTag.vec3f, res_hot.value.tag);
+    try std.testing.expect(eng.rt.vec_store.getAllocCount() <= 1);
+    const v_hot = try eng.rt.vec_store.loadVec3(res_hot.value.payload);
+    try std.testing.expectEqual(@as(u32, @bitCast(expected[0])), @as(u32, @bitCast(v_hot.x)));
+    try std.testing.expectEqual(@as(u32, @bitCast(expected[1])), @as(u32, @bitCast(v_hot.y)));
+    try std.testing.expectEqual(@as(u32, @bitCast(expected[2])), @as(u32, @bitCast(v_hot.z)));
+
+    // 3. Direct `vmEngineHotDispatchHook` fallback on unboxed-only cell (`aot_fn_ptr == null`)!
+    const hr_fb = hook.dispatch_fn(hook.ctx, inst, 0, null, &call_args, false);
+    try std.testing.expect(hr_fb.handled and !hr_fb.trapped and !hr_fb.threw);
+    try std.testing.expectEqual(vm.ValTag.vec3f, hr_fb.value.tag);
+    const v_fb = try eng.rt.vec_store.loadVec3(hr_fb.value.payload);
+    try std.testing.expectEqual(@as(u32, @bitCast(expected[0])), @as(u32, @bitCast(v_fb.x)));
+
+    // 4. Intra-VM `call_direct` with `--stencil` enabled + `hot_dispatch_hook != null`!
+    const res_vm = inst.callFunction(makeId(0xFA), &.{vm.TypedVal.fromI32(35)}, .{ .semantic_fuel = 100, .enable_stencil = true }, null);
+    try std.testing.expectEqual(vm.OutcomeStatus.ok, res_vm.status);
+    try std.testing.expectEqual(@as(i32, 42), res_vm.value.asI32());
+}

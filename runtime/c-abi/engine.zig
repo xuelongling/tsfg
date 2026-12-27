@@ -534,6 +534,8 @@ pub const TsfgEngine = struct {
             .dispatch_fn = &loader_abi.vmEngineHotDispatchHook,
             .version_fn = &vmEngineDispatchVersionHook,
             .register_bc_closure_fn = &loader_abi.vmEngineRegisterBcClosure,
+            .is_native_cell_fn = &loader_abi.vmEngineIsNativeCellFn,
+            .dispatch_unboxed_fn = &loader_abi.vmEngineUnboxedDispatchHook,
         };
         inst.host_fn_hook = .{ .ctx = self, .call_fn = &vmEngineHostFnHook };
     }

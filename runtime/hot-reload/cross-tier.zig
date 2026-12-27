@@ -1255,6 +1255,17 @@ pub fn bindHybridPatchBySemanticHash(
         if (findMatchingAotCandidate(aot_candidates, local_idx, f.name, bc_hash, tm_opt)) |cand| {
             const eff_pcount: u16 = if (cand.param_count > 0) cand.param_count else f.param_count;
             const eff_gblk: u32 = if (cand.global_block_idx != 0) cand.global_block_idx else gblock_idx;
+            const inferred_ret: ?vm.ValTag = if (cand.vreg_ret_slots == 4)
+                .mat4f
+            else
+                ct_registry.inferUniformRetTag(vm_mod, local_idx);
+            const eff_ret_tag: ?vm.ValTag = if (cand.vreg_ret_slots == 0)
+                (if (inferred_ret) |rt| switch (rt) {
+                    .vec3f, .vec4f, .quatf, .mat4f => null,
+                    else => rt,
+                } else null)
+            else
+                inferred_ret;
             try cross_tier.registerAotCellUnboxed(
                 cell_id,
                 cand.aot_fn_ptr,
@@ -1264,6 +1275,7 @@ pub fn bindHybridPatchBySemanticHash(
                     .scalar_arg_count = cand.scalar_arg_count,
                     .vreg_arg_count = cand.vreg_arg_count,
                     .vreg_ret_slots = cand.vreg_ret_slots,
+                    .ret_tag = eff_ret_tag,
                 },
                 cand.module_id,
                 local_idx,

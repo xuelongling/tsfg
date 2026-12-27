@@ -138,7 +138,130 @@ pub const UnboxedFnMeta = struct {
     scalar_arg_count: u16 = 0,
     vreg_arg_count: u16 = 0,
     vreg_ret_slots: u8 = 0,
+    ret_tag: ?vm.ValTag = null,
 };
+
+fn vecKindToValTag(kind: u8) ?vm.ValTag {
+    return switch (kind) {
+        0 => .vec2f,
+        1 => .vec3f,
+        2 => .vec4f,
+        3 => .quatf,
+        4 => .mat4f,
+        else => null,
+    };
+}
+
+/// Infer a uniform static return `ValTag` from a verified function's unfused ops when every
+/// `.ret` site produces the exact same known tag (used by unboxed `VM -> AOT` calls to write
+/// exact caller tags with zero `TsfgVal` boxing). Returns `null` when ambiguous.
+pub fn inferUniformRetTag(mod: *const bc.VerifiedModule, fn_idx: u32) ?vm.ValTag {
+    if (fn_idx >= mod.functions.len) return null;
+    const f = &mod.functions[fn_idx];
+    if (f.reg_count > 256) return null;
+    var state: [256]u8 = @splat(0); // 0 = unset, 1 = exact, 2 = conflict
+    var rtags: [256]vm.ValTag = @splat(.@"undefined");
+    const vec_math = @import("../core/vec-math.zig");
+
+    for (f.unfused_ops) |ins| {
+        const op_e: bc.Op = std.enums.fromInt(bc.Op, ins.op) orelse {
+            if (ins.dst < 256) state[ins.dst] = 2;
+            continue;
+        };
+        if (op_e == .ret or op_e == .br or op_e == .cond_br or op_e == .fuel or op_e == .nop or
+            op_e == .global_set or op_e == .field_set or op_e == .array_set or op_e == .array_resize or
+            op_e == .env_set or op_e == .map_set or op_e == .set_add or op_e == .span_set or
+            op_e == .scratch_rewind or op_e == .scratch_span_set or op_e == .byte_view_release or
+            op_e == .gc_safepoint or op_e == .mark_uninit or op_e == .mark_init or op_e == .check_init or
+            op_e == .console_log or op_e == .throw_exc or op_e == .unreachable_trap)
+        {
+            continue;
+        }
+        if (ins.dst >= 256) continue;
+        const produced: ?vm.ValTag = switch (op_e) {
+            .const_i32, .add_i32, .sub_i32, .mul_i32, .div_i32, .rem_i32, .neg_i32,
+            .bit_and, .bit_or, .bit_xor, .bit_not, .shl_i32, .shr_i32, .ushr_i32,
+            .narrow_i32, .get_type_id, .str_len, .str_char_code_at, .str_view_len,
+            .array_push, .map_size, .set_size,
+            => .i32,
+            .const_u32, .div_u32, .rem_u32, .str_view_byte_at, .scratch_span_len, .scratch_write => .u32,
+            .const_i64, .add_i64, .sub_i64, .mul_i64, .div_i64, .rem_i64, .shl_i64, .shr_i64, .ushr_i64 => .i64,
+            .const_u64, .div_u64, .rem_u64 => .u64,
+            .const_f32, .add_f32, .sub_f32, .mul_f32, .div_f32, .rem_f32, .neg_f32, .f32_round, .vec_field_get => .f32,
+            .const_f64, .add_f64, .sub_f64, .mul_f64, .div_f64, .neg_f64 => .f64,
+            .const_bool, .bool_not, .strict_eq,
+            .lt_i32, .le_i32, .gt_i32, .ge_i32,
+            .lt_f64, .le_f64, .gt_f64, .ge_f64,
+            .lt_i64, .le_i64, .gt_i64, .ge_i64,
+            .lt_u32, .le_u32, .gt_u32, .ge_u32,
+            .lt_u64, .le_u64, .gt_u64, .ge_u64,
+            .lt_f32, .le_f32, .gt_f32, .ge_f32,
+            .map_has, .map_delete, .set_has, .set_delete, .instanceof_op,
+            => .bool,
+            .const_undef => .@"undefined",
+            .const_null => .@"null",
+            .const_str, .str_concat, .str_slice, .str_to_string, .str_to_case, .typeof_op => .string,
+            .new_obj, .new_obj_dyn => .ref,
+            .array_new, .collection_entries => .array,
+            .map_new => .map,
+            .set_new => .set,
+            .make_closure => .closure,
+            .int_wrap => switch (ins.imm32) {
+                8, 16, 32 => .i32,
+                -8, -16, -32 => .u32,
+                64 => .i64,
+                -64 => .u64,
+                else => null,
+            },
+            .vec_op => blk: {
+                const base_op: u8 = @intCast(ins.imm32 & 0xFF);
+                const kind: u8 = @intCast((ins.imm32 >> 8) & 0xFF);
+                break :blk switch (base_op) {
+                    vec_math.VEC_OP_VEC2F => .vec2f,
+                    vec_math.VEC_OP_VEC3F, vec_math.VEC_OP_QUAT_ROTATE_VEC3 => .vec3f,
+                    vec_math.VEC_OP_VEC4F, vec_math.VEC_OP_MAT4_TRANSFORM_VEC4 => .vec4f,
+                    vec_math.VEC_OP_QUATF_IDENTITY, vec_math.VEC_OP_QUATF_FROM_AXIS_ANGLE, vec_math.VEC_OP_QUAT_MUL, vec_math.VEC_OP_QUAT_SLERP => .quatf,
+                    vec_math.VEC_OP_MAT4F_IDENTITY, vec_math.VEC_OP_MAT4F_PERSPECTIVE, vec_math.VEC_OP_MAT4F_TRS, vec_math.VEC_OP_MAT4_MUL, vec_math.VEC_OP_MAT4_TRANSPOSE => .mat4f,
+                    vec_math.VEC_OP_DOT, vec_math.VEC_OP_LENGTH, vec_math.VEC_OP_LENGTH_SQ => .f32,
+                    vec_math.VEC_OP_ADD, vec_math.VEC_OP_SUB, vec_math.VEC_OP_MUL, vec_math.VEC_OP_SCALE, vec_math.VEC_OP_CROSS, vec_math.VEC_OP_NORMALIZE, vec_math.VEC_OP_LERP, vec_math.VEC_OP_CLAMP => vecKindToValTag(kind),
+                    else => null,
+                };
+            },
+            .mov => if (ins.a < 256 and state[ins.a] == 1) rtags[ins.a] else null,
+            else => null,
+        };
+        if (produced) |pt| {
+            if (state[ins.dst] == 0) {
+                state[ins.dst] = 1;
+                rtags[ins.dst] = pt;
+            } else if (state[ins.dst] == 1 and rtags[ins.dst] != pt) {
+                state[ins.dst] = 2;
+            }
+        } else {
+            state[ins.dst] = 2;
+        }
+    }
+
+    var ret_seen = false;
+    var ret_tag: vm.ValTag = .@"undefined";
+    for (f.unfused_ops) |ins| {
+        const op_e: bc.Op = std.enums.fromInt(bc.Op, ins.op) orelse continue;
+        if (op_e != .ret) continue;
+        const cur_t: vm.ValTag = if (ins.a == 0xFFFF)
+            .@"undefined"
+        else if (ins.a < 256 and state[ins.a] == 1)
+            rtags[ins.a]
+        else
+            return null;
+        if (!ret_seen) {
+            ret_seen = true;
+            ret_tag = cur_t;
+        } else if (ret_tag != cur_t) {
+            return null;
+        }
+    }
+    return if (ret_seen) ret_tag else null;
+}
 
 /// Bit 31 tags global engine cell IDs stored in closure headers (`cl_obj.scalars[0]`).
 pub const GLOBAL_CELL_TAG_BIT: u32 = 0x8000_0000;
@@ -172,6 +295,7 @@ pub const CrossTierFnCell = struct {
     scalar_arg_count: u16 = 0,
     vreg_arg_count: u16 = 0,
     vreg_ret_slots: u8 = 0,
+    ret_tag: ?vm.ValTag = null,
     global_block_idx: u32 = 0,
     env_param_shift: bool = false,
     param_count: u16 = 0,
@@ -434,6 +558,7 @@ pub const CrossTierRegistry = struct {
             .scalar_arg_count = meta.scalar_arg_count,
             .vreg_arg_count = meta.vreg_arg_count,
             .vreg_ret_slots = meta.vreg_ret_slots,
+            .ret_tag = meta.ret_tag,
             .global_block_idx = global_block_idx,
             .env_param_shift = env_param_shift,
             .param_count = param_count,
@@ -451,6 +576,7 @@ pub const CrossTierRegistry = struct {
         cell.scalar_arg_count = meta.scalar_arg_count;
         cell.vreg_arg_count = meta.vreg_arg_count;
         cell.vreg_ret_slots = meta.vreg_ret_slots;
+        cell.ret_tag = meta.ret_tag;
         self.bumpGeneration();
     }
 

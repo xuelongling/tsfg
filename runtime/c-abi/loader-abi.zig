@@ -120,6 +120,333 @@ pub const TsfgModule = struct {
     aot_desc_fast_i32: std.ArrayList(DescFastI32Cache) = .empty,
 };
 
+pub fn vmEngineIsNativeCellFn(ctx: *anyopaque, cell_id: u32, _: bool) bool {
+    const eng: *TsfgEngine = @ptrCast(@alignCast(ctx));
+    const clean_id = cell_id & 0x7FFF_FFFF;
+    if (eng.cross_tier.lookupPtr(clean_id)) |cell| {
+        if (cell.tier == .aot) return true;
+        if (eng.vm_instances.items.len > 1 and cell.vm_inst != null) return true;
+    }
+    if (eng.hot.cells.get(clean_id)) |hc| {
+        return hc.current.load(.acquire).tier == .native;
+    }
+    return false;
+}
+
+fn loadVecStoreSlots(store: *@import("../core/vec-math.zig").VecStore, tag: vm.ValTag, handle: u64, dst: [*][4]f32) bool {
+    return switch (tag) {
+        .vec3f => blk: {
+            const v = store.loadVec3(handle) catch break :blk false;
+            dst[0] = .{ v.x, v.y, v.z, 0.0 };
+            break :blk true;
+        },
+        .vec4f => blk: {
+            const v = store.loadVec4(handle) catch break :blk false;
+            dst[0] = .{ v.x, v.y, v.z, v.w };
+            break :blk true;
+        },
+        .quatf => blk: {
+            const q = store.loadQuat(handle) catch break :blk false;
+            dst[0] = .{ q.x, q.y, q.z, q.w };
+            break :blk true;
+        },
+        .mat4f => blk: {
+            const m = store.loadMat4(handle) catch break :blk false;
+            dst[0] = .{ m.c0.x, m.c0.y, m.c0.z, m.c0.w };
+            dst[1] = .{ m.c1.x, m.c1.y, m.c1.z, m.c1.w };
+            dst[2] = .{ m.c2.x, m.c2.y, m.c2.z, m.c2.w };
+            dst[3] = .{ m.c3.x, m.c3.y, m.c3.z, m.c3.w };
+            break :blk true;
+        },
+        else => false,
+    };
+}
+
+fn storeVecSlotsToStore(store: *@import("../core/vec-math.zig").VecStore, tag: vm.ValTag, src: [*]const [4]f32) ?u64 {
+    return switch (tag) {
+        .vec3f => store.storeVec3(.{ .x = src[0][0], .y = src[0][1], .z = src[0][2], ._pad = 0.0 }) catch null,
+        .vec4f => store.storeVec4(.{ .x = src[0][0], .y = src[0][1], .z = src[0][2], .w = src[0][3] }) catch null,
+        .quatf => store.storeQuat(.{ .x = src[0][0], .y = src[0][1], .z = src[0][2], .w = src[0][3] }) catch null,
+        .mat4f => store.storeMat4(.{
+            .c0 = .{ .x = src[0][0], .y = src[0][1], .z = src[0][2], .w = src[0][3] },
+            .c1 = .{ .x = src[1][0], .y = src[1][1], .z = src[1][2], .w = src[1][3] },
+            .c2 = .{ .x = src[2][0], .y = src[2][1], .z = src[2][2], .w = src[2][3] },
+            .c3 = .{ .x = src[3][0], .y = src[3][1], .z = src[3][2], .w = src[3][3] },
+        }) catch null,
+        else => null,
+    };
+}
+
+fn buildScalarTypedVal(ret_tag: vm.ValTag, raw: u64) vm.TypedVal {
+    if (ret_tag.isManagedRef()) {
+        const obj_opt: ?*gc.GcObject = if (raw == 0) null else @ptrFromInt(@as(usize, @intCast(raw)));
+        return .{
+            .tag = ret_tag,
+            .payload = if (obj_opt) |o| o.getExistingStableId() else 0,
+            .obj_ptr = obj_opt,
+        };
+    }
+    const bits: u64 = switch (ret_tag) {
+        .i32, .u32, .f32 => @as(u32, @truncate(raw)),
+        .bool => @intFromBool(raw != 0),
+        .@"undefined", .@"null" => 0,
+        else => raw,
+    };
+    return .{ .tag = ret_tag, .payload = bits, .obj_ptr = null };
+}
+
+fn callAotUnboxedFromTypedArgs(
+    eng: *TsfgEngine,
+    vm_inst: *vm.VmInstance,
+    cell: *const cross_tier_reg.CrossTierFnCell,
+    args: []const vm.TypedVal,
+) vm.HotDispatchResult {
+    var scalars_buf: [64]u64 = undefined;
+    var vregs_buf: [64][4]f32 align(16) = undefined;
+    var sc_idx: usize = 0;
+    var vr_idx: usize = 0;
+    for (args) |a| {
+        if (vm.reg_file.isWideVecTag(a.tag)) {
+            const n = vm.reg_file.vregSlotCountForTag(a.tag);
+            if (vr_idx + n > vregs_buf.len) {
+                return .{ .handled = true, .trapped = true, .trap_code = "r01-t-invalid-handle" };
+            }
+            if (vm.reg_file.isInlineVregRaw(a.payload)) {
+                const src_abs = vm.reg_file.inlineVregAbsIdx(a.payload);
+                if (src_abs + n > vm_inst.reg_file.vregs.len) {
+                    return .{ .handled = true, .trapped = true, .trap_code = "r01-t-invalid-handle" };
+                }
+                for (0..n) |k| vregs_buf[vr_idx + k] = vm_inst.reg_file.vregs[src_abs + k];
+            } else if (!loadVecStoreSlots(&eng.rt.vec_store, a.tag, a.payload, vregs_buf[vr_idx..].ptr)) {
+                return .{ .handled = true, .trapped = true, .trap_code = "r01-t-invalid-handle" };
+            }
+            vr_idx += n;
+        } else {
+            if (sc_idx >= scalars_buf.len) {
+                return .{ .handled = true, .trapped = true, .trap_code = "r01-t-invalid-handle" };
+            }
+            scalars_buf[sc_idx] = if (a.tag.isManagedRef())
+                (if (a.obj_ptr) |p| @intFromPtr(p) else 0)
+            else
+                a.payload;
+            sc_idx += 1;
+        }
+    }
+    var out_scalar: u64 = 0;
+    var out_vregs: [4][4]f32 align(16) = undefined;
+    const out_v_ptr: ?*align(16) [4]f32 = if (cell.vreg_ret_slots > 0) &out_vregs[0] else null;
+    const hr = cross_tier_thunks.callAotUnboxedCellPtrFromVm(
+        eng,
+        vm_inst,
+        cell,
+        if (sc_idx > 0) scalars_buf[0..sc_idx].ptr else null,
+        if (vr_idx > 0) vregs_buf[0..vr_idx].ptr else null,
+        &out_scalar,
+        out_v_ptr,
+        null,
+        null,
+        null,
+    );
+    if (hr.trapped or hr.threw or !hr.handled) return hr;
+    if (cell.vreg_ret_slots > 0) {
+        const ret_tag: vm.ValTag = if (cell.ret_tag) |t| t else if (cell.vreg_ret_slots == 4) .mat4f else .vec3f;
+        const handle = storeVecSlotsToStore(&eng.rt.vec_store, ret_tag, &out_vregs) orelse {
+            return .{ .handled = true, .trapped = true, .trap_code = "r01-t-oom" };
+        };
+        return .{ .handled = true, .value = .{ .tag = ret_tag, .payload = handle, .obj_ptr = null } };
+    }
+    const ret_tag: vm.ValTag = cell.ret_tag orelse .i32;
+    return .{ .handled = true, .value = buildScalarTypedVal(ret_tag, out_scalar) };
+}
+
+/// Zero-marshaling `VM -> AOT` hook invoked before `frame.materializeTypedArgs`.
+pub fn vmEngineUnboxedDispatchHook(
+    ctx: *anyopaque,
+    vm_inst: *vm.VmInstance,
+    cell_id: u32,
+    frame: vm.reg_file.RegFrame,
+    arg_base: u16,
+    arg_count: u16,
+    dst: u16,
+    _: bool,
+) vm.UnboxedDispatchResult {
+    const eng: *TsfgEngine = @ptrCast(@alignCast(ctx));
+    const clean_id = cell_id & 0x7FFF_FFFF;
+    const cell = eng.cross_tier.lookupPtr(clean_id) orelse return .{ .status = .not_handled };
+    if (cell.tier != .aot or !cell.active or cell.unboxed_fn == null or cell.env_param_shift) {
+        return .{ .status = .not_handled };
+    }
+    if (cell.vreg_ret_slots > 0) {
+        if (dst == 0xFFFF or frame.vreg_file == null or dst >= frame.vreg_map.len or frame.vreg_map[dst] == vm.reg_file.NO_VREG) {
+            return .{ .status = .not_handled };
+        }
+        if (cell.ret_tag == null and cell.vreg_ret_slots != 4 and cell.aot_fn_ptr != null) {
+            return .{ .status = .not_handled };
+        }
+    } else if (dst != 0xFFFF and cell.ret_tag == null and cell.aot_fn_ptr != null) {
+        return .{ .status = .not_handled };
+    }
+
+    const base_i: usize = arg_base;
+    const argc_i: usize = arg_count;
+    if (base_i + argc_i > frame.len) return .{ .status = .not_handled };
+
+    var scalars_buf: [16]u64 = undefined;
+    var vregs_buf: [16][4]f32 align(16) = undefined;
+    var scalars_ptr: ?[*]const u64 = null;
+    var vregs_ptr: ?[*]const [4]f32 = null;
+
+    if (cell.vreg_arg_count == 0) {
+        if (argc_i != cell.scalar_arg_count) return .{ .status = .not_handled };
+        for (0..argc_i) |k| {
+            if (vm.reg_file.isWideVecTag(frame.tags[base_i + k])) return .{ .status = .not_handled };
+        }
+        if (argc_i > 0) scalars_ptr = frame.scalars + base_i;
+    } else {
+        if (argc_i > 16) return .{ .status = .not_handled };
+        var sc_idx: usize = 0;
+        var vr_idx: usize = 0;
+        for (0..argc_i) |k| {
+            const slot = base_i + k;
+            const tg = frame.tags[slot];
+            const raw = frame.scalars[slot];
+            if (vm.reg_file.isWideVecTag(tg)) {
+                const n = vm.reg_file.vregSlotCountForTag(tg);
+                if (vr_idx + n > vregs_buf.len) return .{ .status = .not_handled };
+                if (vm.reg_file.isInlineVregRaw(raw)) {
+                    const vf = frame.vreg_file orelse return .{ .status = .not_handled };
+                    const src_abs = vm.reg_file.inlineVregAbsIdx(raw);
+                    if (src_abs + n > vf.vregs.len) return .{ .status = .not_handled };
+                    for (0..n) |j| vregs_buf[vr_idx + j] = vf.vregs[src_abs + j];
+                } else if (!loadVecStoreSlots(&eng.rt.vec_store, tg, raw, vregs_buf[vr_idx..].ptr)) {
+                    return .{ .status = .not_handled };
+                }
+                vr_idx += n;
+            } else {
+                if (sc_idx >= scalars_buf.len) return .{ .status = .not_handled };
+                scalars_buf[sc_idx] = raw;
+                sc_idx += 1;
+            }
+        }
+        if (sc_idx != cell.scalar_arg_count or vr_idx != cell.vreg_arg_count) {
+            return .{ .status = .not_handled };
+        }
+        if (sc_idx > 0) scalars_ptr = scalars_buf[0..sc_idx].ptr;
+        if (vr_idx > 0) vregs_ptr = vregs_buf[0..vr_idx].ptr;
+    }
+
+    var out_scalar: u64 = 0;
+    var out_vregs: [4][4]f32 align(16) = undefined;
+    const ret_slots = cell.vreg_ret_slots;
+    const out_v_ptr: ?*align(16) [4]f32 = if (ret_slots > 0) &out_vregs[0] else null;
+    const hr = cross_tier_thunks.callAotUnboxedCellPtrFromVm(
+        eng,
+        vm_inst,
+        cell,
+        scalars_ptr,
+        vregs_ptr,
+        &out_scalar,
+        out_v_ptr,
+        null,
+        null,
+        null,
+    );
+    if (hr.trapped) return .{ .status = .trapped, .trap_code = hr.trap_code };
+    if (hr.threw) return .{ .status = .threw, .exc_val = hr.exc_val };
+    if (!hr.handled) return .{ .status = .not_handled };
+
+    if (ret_slots > 0) {
+        const ret_tag: vm.ValTag = if (cell.ret_tag) |t| t else if (ret_slots == 4) .mat4f else .vec3f;
+        const dst_abs = frame.vreg_base + frame.vreg_map[dst];
+        // Re-read `vm_inst.reg_file.vregs` in case a re-entrant `AOT -> VM` call grew the buffer.
+        if (dst_abs + ret_slots > vm_inst.reg_file.vregs.len) {
+            return .{ .status = .trapped, .trap_code = "r05-execution-abort-invalid-frame" };
+        }
+        for (0..ret_slots) |j| vm_inst.reg_file.vregs[dst_abs + j] = out_vregs[j];
+        frame.scalars[dst] = vm.reg_file.packInlineVregRaw(dst_abs);
+        frame.tags[dst] = ret_tag;
+        return .{ .status = .handled_wrote_frame };
+    }
+    if (dst == 0xFFFF) return .{ .status = .handled_wrote_frame };
+    const ret_tag: vm.ValTag = cell.ret_tag orelse .i32;
+    return .{ .status = .handled_value, .value = buildScalarTypedVal(ret_tag, out_scalar) };
+}
+
+/// Populate `out` with AOT function candidates exported by a loaded `--hybrid-lib` handle
+/// (prefers `tsfg_aot_fn_meta_table`/`tsfg_aot_fn_meta_count`, falls back to `tsfg_hot_module_desc`
+/// + `__tsfg_ub_fn_<i>` / `__tsfg_ub_<safeExportName>`).
+pub fn collectHybridAotCandidatesFromModule(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(c_eng.HybridAotFnCandidate),
+    mod_handle: *anyopaque,
+    base_mod: ?*const bytecode.VerifiedModule,
+) !void {
+    const mh: *TsfgModule = @ptrCast(@alignCast(mod_handle));
+    const hmod = mh.native_lib orelse return;
+    const meta_ptr_raw = platform.lookupSymbol(hmod, "tsfg_aot_fn_meta_table");
+    const meta_cnt_raw = platform.lookupSymbol(hmod, "tsfg_aot_fn_meta_count");
+    if (meta_ptr_raw != null and meta_cnt_raw != null) {
+        const cnt_ptr: *const u32 = @ptrCast(@alignCast(meta_cnt_raw.?));
+        const tbl_ptr: [*]const c_eng.TsfgAotFnMetaEntry = @ptrCast(@alignCast(meta_ptr_raw.?));
+        const count = @min(@as(usize, cnt_ptr.*), 65536);
+        for (0..count) |mi| {
+            const e = tbl_ptr[mi];
+            if (e.boxed_fn == null and e.unboxed_fn == null) continue;
+            try out.append(allocator, .{
+                .fn_id = e.fn_index,
+                .fn_name = if (e.name) |np| std.mem.span(np) else "",
+                .semantic_hash = e.semantic_hash,
+                .aot_fn_ptr = e.boxed_fn,
+                .unboxed_fn = e.unboxed_fn,
+                .scalar_arg_count = e.scalar_arg_count,
+                .vreg_arg_count = e.vreg_arg_count,
+                .vreg_ret_slots = e.vreg_ret_slots,
+                .global_block_idx = mh.global_block_idx,
+                .module_id = mh.cross_tier_mod_id,
+            });
+        }
+        return;
+    }
+    const desc = mh.hot_desc orelse return;
+    const exps = desc.exports orelse return;
+    var sym_buf: [512]u8 = undefined;
+    for (0..desc.export_count) |ei| {
+        const ex = exps[ei];
+        const ename = if (ex.name) |np| std.mem.span(np) else "";
+        const hash: u64 = if (base_mod) |bm|
+            if (bm.findFunctionByName(ename)) |bi| cross_tier_reg.computeFnSemanticHash(bm, bi) else 0
+        else
+            0;
+        var ub_ptr: ?c_eng.TsfgUnboxedNativeFn = null;
+        if (std.fmt.bufPrint(sym_buf[0 .. sym_buf.len - 1], "__tsfg_ub_fn_{d}", .{ei}) catch null) |s| {
+            sym_buf[s.len] = 0;
+            const csym: [*:0]const u8 = @ptrCast(&sym_buf[0]);
+            if (platform.lookupSymbol(hmod, csym)) |raw| ub_ptr = @ptrCast(@alignCast(raw));
+        }
+        if (ub_ptr == null and ename.len > 0) {
+            const pfx = "__tsfg_ub_";
+            if (pfx.len + ename.len + 1 <= sym_buf.len) {
+                @memcpy(sym_buf[0..pfx.len], pfx);
+                for (ename, 0..) |c, ci| {
+                    sym_buf[pfx.len + ci] = if ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_') c else '_';
+                }
+                sym_buf[pfx.len + ename.len] = 0;
+                const csym: [*:0]const u8 = @ptrCast(&sym_buf[0]);
+                if (platform.lookupSymbol(hmod, csym)) |raw| ub_ptr = @ptrCast(@alignCast(raw));
+            }
+        }
+        try out.append(allocator, .{
+            .fn_id = @intCast(ei),
+            .fn_name = ename,
+            .semantic_hash = hash,
+            .aot_fn_ptr = ex.fn_ptr,
+            .unboxed_fn = ub_ptr,
+            .global_block_idx = mh.global_block_idx,
+            .module_id = mh.cross_tier_mod_id,
+        });
+    }
+}
+
 pub fn vmEngineHotDispatchHook(
     ctx: *anyopaque,
     vm_inst: *vm.VmInstance,
@@ -130,12 +457,17 @@ pub fn vmEngineHotDispatchHook(
 ) vm.HotDispatchResult {
     const eng: *TsfgEngine = @ptrCast(@alignCast(ctx));
     const clean_id = cell_id & 0x7FFF_FFFF;
-    if (eng.cross_tier.lookup(clean_id)) |cell| {
+    if (eng.cross_tier.lookupPtr(clean_id)) |cell| {
         switch (cell.tier) {
-            .aot => return cross_tier_thunks.vmToAotThunk(eng, vm_inst, cell, env_obj, args),
+            .aot => {
+                if (cell.aot_fn_ptr == null and cell.unboxed_fn != null) {
+                    return callAotUnboxedFromTypedArgs(eng, vm_inst, cell, args);
+                }
+                return cross_tier_thunks.vmToAotThunk(eng, vm_inst, cell.*, env_obj, args);
+            },
             .vm => {
                 if (cell.vm_inst != null and cell.vm_inst.? != vm_inst) {
-                    return cross_tier_thunks.vmToVmThunk(eng, vm_inst, cell, env_obj, args);
+                    return cross_tier_thunks.vmToVmThunk(eng, vm_inst, cell.*, env_obj, args);
                 }
                 // Same-VM module call: fall through to hot-reload table or fast intra-VM dispatch.
             },
