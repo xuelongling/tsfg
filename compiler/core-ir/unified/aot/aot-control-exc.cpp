@@ -1555,7 +1555,7 @@ bool FnLowerer::build(bool asDirectUnboxedVmBridge, llvm::StringRef overrideSymb
           auto dstP = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, v4Ty, directOutVregPtr,
                                                 llvm::ArrayRef<mlir::LLVM::GEPArg>{static_cast<int32_t>(c)});
           mlir::Value vv = mlir::LLVM::LoadOp::create(mb.b, loc(), v4Ty, srcP, /*alignment=*/16);
-          mlir::LLVM::StoreOp::create(mb.b, loc(), vv, dstP, /*alignment=*/16);
+          mlir::LLVM::StoreOp::create(mb.b, loc(), vv, dstP, /*alignment=*/4);
         }
         mlir::cf::BranchOp::create(mb.b, loc(), doneB);
         mb.b.setInsertionPointToStart(doneB);

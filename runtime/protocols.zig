@@ -102,12 +102,16 @@ pub const TmetaFunctionHash = struct {
     vregRetSlots: ?u8 = null,
 };
 
-fn isValidSemanticHash16(text: []const u8) bool {
+pub fn isValidSemanticHash16(text: []const u8) bool {
     if (text.len != 16) return false;
     for (text) |c| {
         if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) return false;
     }
     return true;
+}
+
+pub inline fn isValidVregRetSlots(slots: u8) bool {
+    return slots == 0 or slots == 1 or slots == 4;
 }
 
 pub const TmetaPayload = struct {
@@ -177,7 +181,7 @@ pub fn validateTmetaEnvelope(allocator: std.mem.Allocator, bytes: []const u8, ex
         for (fn_hashes, 0..) |fh, fi| {
             if (fh.name.len == 0 or !isValidSemanticHash16(fh.semanticHash)) return error.MalformedJson;
             if (fh.unboxedSymbol) |sym| if (sym.len == 0) return error.MalformedJson;
-            if (fh.vregRetSlots) |slots| if (slots != 0 and slots != 1 and slots != 4) return error.MalformedJson;
+            if (fh.vregRetSlots) |slots| if (!isValidVregRetSlots(slots)) return error.MalformedJson;
             for (fn_hashes[0..fi]) |prev| {
                 if (prev.fnIndex == fh.fnIndex) return error.MalformedJson;
             }

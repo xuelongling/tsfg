@@ -857,95 +857,60 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(5);
         }
 
-        var hybrid_report: engine.HybridBindReport = .{};
-        var hybrid_hash_matched: u32 = 0;
-        var hybrid_hash_changed: u32 = 0;
-        var hybrid_lib_handle: ?*anyopaque = null;
-        defer if (hybrid_lib_handle) |lh| engine.tsfg_engine_unload_module(eng, lh);
+        var hybrid_session = hr.cross_tier.HybridCliSession{};
+        defer hybrid_session.deinit(inst);
 
         if (hybrid_aot) {
-            var base_mod_opt: ?engine.bytecode.VerifiedModule = null;
-            defer if (base_mod_opt) |*bm| bm.deinit();
-            if (hybrid_base_path) |bp| {
-                const base_bytes = try std.Io.Dir.cwd().readFileAlloc(io, bp, allocator, .limited(8 * 1024 * 1024));
-                defer allocator.free(base_bytes);
-                base_mod_opt = try engine.bytecode.verifyAndPredecode(allocator, base_bytes, null);
-            }
-
-            var tmeta_hashes_opt: ?[]engine.r04_protocols.TmetaFunctionHash = null;
-            defer if (tmeta_hashes_opt) |th| hr.cross_tier.freeTmetaFunctionHashes(allocator, th);
-            if (hybrid_tmeta_path) |tp| {
-                const tm_bytes = try std.Io.Dir.cwd().readFileAlloc(io, tp, allocator, .limited(8 * 1024 * 1024));
-                defer allocator.free(tm_bytes);
-                tmeta_hashes_opt = try hr.cross_tier.parseTmetaFunctionHashesAlloc(allocator, tm_bytes);
-            } else if (hybrid_lib_path != null) {
-                tmeta_hashes_opt = try hr.cross_tier.loadCandidateSiblingTmetaHashesAlloc(allocator, io, args[2]);
-            }
-
-            var aot_candidates: std.ArrayList(engine.HybridAotFnCandidate) = .empty;
-            defer aot_candidates.deinit(allocator);
-
-            if (hybrid_lib_path) |lp| {
-                hybrid_lib_handle = engine.tsfg_engine_load_hot_library_ex(eng, lp.ptr, 0) orelse {
-                    std.debug.print("tsfg-runtime: failed to load --hybrid-lib '{s}'\n", .{lp});
+            hybrid_session = eng.loadAndBindHybridCliSession(allocator, io, inst, .{
+                .bytecode_path = args[2],
+                .hybrid_base_path = hybrid_base_path,
+                .hybrid_tmeta_path = hybrid_tmeta_path,
+                .hybrid_lib_path = hybrid_lib_path,
+            }) catch |err| {
+                if (err == error.HybridLibLoadFailed) {
+                    std.debug.print("tsfg-runtime: failed to load --hybrid-lib '{s}'\n", .{hybrid_lib_path orelse ""});
                     std.process.exit(6);
-                };
-                try engine.collectHybridAotCandidatesFromModule(
-                    allocator,
-                    &aot_candidates,
-                    hybrid_lib_handle.?,
-                    if (base_mod_opt) |*bm| bm else null,
-                );
-            }
-
-            if (base_mod_opt) |*bm| {
-                for (0..inst.mod.functions.len) |fi| {
-                    const f = &inst.mod.functions[fi];
-                    const h_new = engine.computeFnSemanticHash(inst.mod, @intCast(fi));
-                    const matched = if (bm.findFunctionByName(f.name)) |bi|
-                        engine.computeFnSemanticHash(bm, bi) == h_new
-                    else if (fi < bm.functions.len)
-                        engine.computeFnSemanticHash(bm, @intCast(fi)) == h_new
-                    else
-                        false;
-                    if (matched) hybrid_hash_matched += 1 else hybrid_hash_changed += 1;
                 }
-            }
-
-            if (aot_candidates.items.len > 0 or hybrid_lib_handle != null) {
-                hybrid_report = eng.bindHybridPatchBySemanticHash(
-                    inst.mod,
-                    inst,
-                    aot_candidates.items,
-                    tmeta_hashes_opt,
-                    null,
-                    inst.mod.code_version,
-                ) catch |err| {
-                    if (err == error.HybridTmetaRequiredForNativeLib) {
-                        std.debug.print("tsfg-runtime: --hybrid-lib '{s}' exports HIR-domain fnSemanticHash metadata; pass --hybrid-tmeta <file.tmeta> or place a sibling <stem>.tmeta beside the bytecode\n", .{hybrid_lib_path orelse ""});
-                        std.process.exit(6);
-                    }
-                    return err;
-                };
-            } else {
-                hybrid_report.vm_routed = @intCast(inst.mod.functions.len);
-            }
+                if (err == error.InvalidHybridTmeta) {
+                    std.debug.print("tsfg-runtime: failed to parse --hybrid-tmeta '{s}'\n", .{hybrid_tmeta_path orelse ""});
+                    std.process.exit(6);
+                }
+                if (err == error.HybridTmetaRequiredForNativeLib) {
+                    std.debug.print("tsfg-runtime: --hybrid-lib '{s}' exports HIR-domain fnSemanticHash metadata; pass --hybrid-tmeta <file.tmeta> or place a sibling <stem>.tmeta beside the bytecode\n", .{hybrid_lib_path orelse ""});
+                    std.process.exit(6);
+                }
+                return err;
+            };
         }
 
         const run_limits = engine.vm.RequestLimits{ .enable_stencil = use_stencil };
-        for (init_indices.items) |ii| {
-            if (ii < inst.mod.functions.len) {
-                _ = inst.callFunction(inst.mod.functions[ii].function_id, &.{}, run_limits, null);
-            }
-        }
-
         var last = engine.vm.ExecutionOutcome{ .status = .ok };
         var str_buf: std.ArrayList(u8) = .empty;
         defer str_buf.deinit(allocator);
-        for (0..frames) |_| {
-            str_buf.clearRetainingCapacity();
-            last = inst.callFunction(inst.mod.functions[fn_idx].function_id, call_args.items, run_limits, &str_buf);
-            if (last.status != .ok) break;
+        var init_failed = false;
+        for (init_indices.items) |ii| {
+            if (ii < inst.mod.functions.len) {
+                const init_res = if (hybrid_aot)
+                    eng.callHybridFunction(allocator, inst, hybrid_session.cell_base, @intCast(ii), &.{}, run_limits, &str_buf)
+                else
+                    inst.callFunction(inst.mod.functions[ii].function_id, &.{}, run_limits, null);
+                if (init_res.status != .ok) {
+                    last = init_res;
+                    init_failed = true;
+                    break;
+                }
+            }
+        }
+
+        if (!init_failed) {
+            for (0..frames) |_| {
+                str_buf.clearRetainingCapacity();
+                last = if (hybrid_aot)
+                    eng.callHybridFunction(allocator, inst, hybrid_session.cell_base, @intCast(fn_idx), call_args.items, run_limits, &str_buf)
+                else
+                    inst.callFunction(inst.mod.functions[fn_idx].function_id, call_args.items, run_limits, &str_buf);
+                if (last.status != .ok) break;
+            }
         }
 
         var out: std.ArrayList(u8) = .empty;
@@ -978,7 +943,7 @@ pub fn main(init: std.process.Init) !void {
             try out.print(
                 allocator,
                 ",\"hybridAot\":true,\"aotKept\":{d},\"vmRouted\":{d},\"unboxedCount\":{d},\"hashMatched\":{d},\"hashChanged\":{d}",
-                .{ hybrid_report.aot_kept, hybrid_report.vm_routed, hybrid_report.unboxed_count, hybrid_hash_matched, hybrid_hash_changed },
+                .{ hybrid_session.report.aot_kept, hybrid_session.report.vm_routed, hybrid_session.report.unboxed_count, hybrid_session.hash_matched, hybrid_session.hash_changed },
             );
         }
         if (profile) {

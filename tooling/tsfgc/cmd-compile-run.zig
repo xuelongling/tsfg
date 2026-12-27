@@ -771,18 +771,7 @@ pub fn resolveEntryFnIndex(mod: *const rt.bytecode.VerifiedModule, entry: []cons
 }
 
 pub fn isNonEmptyModuleInit(f: *const rt.bytecode.VerifiedFunction) bool {
-    const is_init_name = std.mem.eql(u8, f.name, "$moduleInit") or std.mem.endsWith(u8, f.name, "::$moduleInit");
-    if (!is_init_name) return false;
-    const ops = f.unfused_ops;
-    if (ops.len == 2 and ops[0].op == @intFromEnum(rt.bytecode.Op.fuel) and ops[1].op == @intFromEnum(rt.bytecode.Op.ret)) {
-        return false;
-    }
-    if (ops.len == 3 and ops[0].op == @intFromEnum(rt.bytecode.Op.fuel) and
-        ops[1].op == @intFromEnum(rt.bytecode.Op.const_undef) and ops[2].op == @intFromEnum(rt.bytecode.Op.ret))
-    {
-        return false;
-    }
-    return true;
+    return rt.hot_reload.cross_tier.isNonEmptyModuleInit(f);
 }
 
 fn executeHybridAotRun(
@@ -807,94 +796,41 @@ fn executeHybridAotRun(
         return 2;
     };
 
-    var base_mod_opt: ?rt.bytecode.VerifiedModule = null;
-    defer if (base_mod_opt) |*bm| bm.deinit();
-    var matched: u32 = 0;
-    var changed: u32 = 0;
-    if (opts.hybrid_base) |bp| {
-        const abs_bp = try ju.resolvePathAlloc(allocator, io, bp);
-        defer allocator.free(abs_bp);
-        const base_bytes = try ju.readFileAlloc(allocator, io, abs_bp, 8 * 1024 * 1024);
-        defer allocator.free(base_bytes);
-        base_mod_opt = rt.bytecode.verifyAndPredecode(allocator, base_bytes, null) catch return 2;
-        const bm = &base_mod_opt.?;
-        for (0..inst.mod.functions.len) |fi| {
-            const h_new = rt.cross_tier.computeFnSemanticHash(inst.mod, @intCast(fi));
-            const f = &inst.mod.functions[fi];
-            const is_match = if (bm.findFunctionByName(f.name)) |bi|
-                rt.cross_tier.computeFnSemanticHash(bm, bi) == h_new
-            else if (fi < bm.functions.len)
-                rt.cross_tier.computeFnSemanticHash(bm, @intCast(fi)) == h_new
-            else
-                false;
-            if (is_match) matched += 1 else changed += 1;
-        }
-    } else {
-        changed = @intCast(inst.mod.functions.len);
-    }
+    const abs_bp_opt: ?[]u8 = if (opts.hybrid_base) |bp| try ju.resolvePathAlloc(allocator, io, bp) else null;
+    defer if (abs_bp_opt) |p| allocator.free(p);
+    const abs_tp_opt: ?[]u8 = if (opts.hybrid_tmeta) |tp| try ju.resolvePathAlloc(allocator, io, tp) else null;
+    defer if (abs_tp_opt) |p| allocator.free(p);
+    const abs_lp_opt: ?[]u8 = if (opts.hybrid_lib) |lp| try ju.resolvePathAlloc(allocator, io, lp) else null;
+    defer if (abs_lp_opt) |p| allocator.free(p);
 
-    var tmeta_hashes_opt: ?[]rt.r04_protocols.TmetaFunctionHash = null;
-    defer if (tmeta_hashes_opt) |th| rt.hot_reload.cross_tier.freeTmetaFunctionHashes(allocator, th);
-    if (opts.hybrid_tmeta) |tp| {
-        const abs_tp = try ju.resolvePathAlloc(allocator, io, tp);
-        defer allocator.free(abs_tp);
-        const tm_bytes = try ju.readFileAlloc(allocator, io, abs_tp, 8 * 1024 * 1024);
-        defer allocator.free(tm_bytes);
-        tmeta_hashes_opt = rt.hot_reload.cross_tier.parseTmetaFunctionHashesAlloc(allocator, tm_bytes) catch null;
-    } else if (in_memory_tmeta) |tm_bytes| {
-        if (tm_bytes.len > 0) {
-            tmeta_hashes_opt = try rt.hot_reload.cross_tier.parseTmetaFunctionHashesAlloc(allocator, tm_bytes);
-        }
-    } else if (opts.hybrid_lib != null) {
-        tmeta_hashes_opt = try rt.hot_reload.cross_tier.loadCandidateSiblingTmetaHashesAlloc(allocator, io, abs_input);
-    }
-
-    var hybrid_lib_handle: ?*anyopaque = null;
-    defer if (hybrid_lib_handle) |lh| rt.tsfg_engine_unload_module(eng, lh);
-    var aot_candidates: std.ArrayList(rt.HybridAotFnCandidate) = .empty;
-    defer aot_candidates.deinit(allocator);
-    if (opts.hybrid_lib) |lp| {
-        const abs_lp = try ju.resolvePathAlloc(allocator, io, lp);
-        defer allocator.free(abs_lp);
-        const abs_lp_z = try allocator.alloc(u8, abs_lp.len + 1);
-        defer allocator.free(abs_lp_z);
-        @memcpy(abs_lp_z[0..abs_lp.len], abs_lp);
-        abs_lp_z[abs_lp.len] = 0;
-        hybrid_lib_handle = rt.tsfg_engine_load_hot_library_ex(eng, @ptrCast(abs_lp_z.ptr), 0) orelse {
-            const em = try allocator.print("r09-hybrid-load: failed to load --hybrid-lib '{s}'\n", .{lp});
+    var hybrid_session = eng.loadAndBindHybridCliSession(allocator, io, inst, .{
+        .bytecode_path = abs_input,
+        .hybrid_base_path = abs_bp_opt,
+        .hybrid_tmeta_path = abs_tp_opt,
+        .in_memory_tmeta = in_memory_tmeta,
+        .hybrid_lib_path = abs_lp_opt,
+    }) catch |err| {
+        if (err == error.HybridLibLoadFailed) {
+            const em = try allocator.print("r09-hybrid-load: failed to load --hybrid-lib '{s}'\n", .{opts.hybrid_lib orelse ""});
             defer allocator.free(em);
             try ju.writeStderr(io, em);
             return 2;
-        };
-        try rt.collectHybridAotCandidatesFromModule(
-            allocator,
-            &aot_candidates,
-            hybrid_lib_handle.?,
-            if (base_mod_opt) |*bm| bm else null,
-        );
-    }
-
-    var hybrid_report: rt.HybridBindReport = .{};
-    if (aot_candidates.items.len > 0 or hybrid_lib_handle != null) {
-        hybrid_report = eng.bindHybridPatchBySemanticHash(
-            inst.mod,
-            inst,
-            aot_candidates.items,
-            tmeta_hashes_opt,
-            null,
-            inst.mod.code_version,
-        ) catch |err| {
-            if (err == error.HybridTmetaRequiredForNativeLib) {
-                const em = try allocator.print("r09-hybrid-tmeta-required: --hybrid-lib '{s}' exports HIR-domain fnSemanticHash metadata; pass --hybrid-tmeta <file.tmeta> or place a sibling <stem>.tmeta beside the bytecode\n", .{opts.hybrid_lib orelse ""});
-                defer allocator.free(em);
-                try ju.writeStderr(io, em);
-                return 2;
-            }
-            return err;
-        };
-    } else {
-        hybrid_report.vm_routed = @intCast(inst.mod.functions.len);
-    }
+        }
+        if (err == error.InvalidHybridTmeta) {
+            const em = try allocator.print("r09-hybrid-tmeta-invalid: failed to parse --hybrid-tmeta '{s}'\n", .{opts.hybrid_tmeta orelse ""});
+            defer allocator.free(em);
+            try ju.writeStderr(io, em);
+            return 2;
+        }
+        if (err == error.HybridTmetaRequiredForNativeLib) {
+            const em = try allocator.print("r09-hybrid-tmeta-required: --hybrid-lib '{s}' exports HIR-domain fnSemanticHash metadata; pass --hybrid-tmeta <file.tmeta> or place a sibling <stem>.tmeta beside the bytecode\n", .{opts.hybrid_lib orelse ""});
+            defer allocator.free(em);
+            try ju.writeStderr(io, em);
+            return 2;
+        }
+        return err;
+    };
+    defer hybrid_session.deinit(inst);
 
     var call_args: std.ArrayList(rt.vm.TypedVal) = .empty;
     defer call_args.deinit(allocator);
@@ -913,15 +849,25 @@ fn executeHybridAotRun(
         .physical_instructions = @max(@as(u64, 10_000_000), fuel *| 64),
         .use_superinstructions = !opts.unfused,
     };
-    for (inst.mod.functions, 0..) |f, i| {
-        if (i == fn_idx) continue;
-        if (isNonEmptyModuleInit(&f)) {
-            _ = inst.callFunction(f.function_id, &.{}, run_limits, null);
-        }
-    }
     var str_buf: std.ArrayList(u8) = .empty;
     defer str_buf.deinit(allocator);
-    const res = inst.callFunction(inst.mod.functions[fn_idx].function_id, call_args.items, run_limits, &str_buf);
+    var res = rt.vm.ExecutionOutcome{ .status = .ok };
+    var init_failed = false;
+    for (inst.mod.functions, 0..) |*f, i| {
+        if (i == fn_idx) continue;
+        if (rt.hot_reload.cross_tier.isNonEmptyModuleInit(f)) {
+            const init_res = eng.callHybridFunction(allocator, inst, hybrid_session.cell_base, @intCast(i), &.{}, run_limits, &str_buf);
+            if (init_res.status != .ok) {
+                res = init_res;
+                init_failed = true;
+                break;
+            }
+        }
+    }
+    if (!init_failed) {
+        str_buf.clearRetainingCapacity();
+        res = eng.callHybridFunction(allocator, inst, hybrid_session.cell_base, @intCast(fn_idx), call_args.items, run_limits, &str_buf);
+    }
 
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
@@ -952,12 +898,12 @@ fn executeHybridAotRun(
             res.instructions_executed,
             eng.rt.gc.stats.minor_collections,
             eng.rt.gc.stats.major_collections,
-            hybrid_report.aot_kept,
-            hybrid_report.vm_routed,
-            hybrid_report.unboxed_count,
-            matched,
-            changed,
-            if (tmeta_hashes_opt) |th| th.len else 0,
+            hybrid_session.report.aot_kept,
+            hybrid_session.report.vm_routed,
+            hybrid_session.report.unboxed_count,
+            hybrid_session.hash_matched,
+            hybrid_session.hash_changed,
+            hybrid_session.tmeta_hash_count,
         },
     );
     try ju.writeStdout(io, out.items);

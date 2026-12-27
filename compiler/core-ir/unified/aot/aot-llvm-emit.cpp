@@ -8199,14 +8199,17 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
       const std::string semHex =
           (hf.semanticHash.size() == 16) ? hf.semanticHash : computeFnSemanticHash(prog, hf);
       const uint64_t semU64 = fnSemanticHashHexToU64(semHex);
-      const auto ubMeta = classifyFnUnboxedBridge(prog, fidx, fnExpectsEnvParam(fidx), P);
+      const bool expectsEnv = fnExpectsEnvParam(fidx);
+      const auto ubMeta = classifyFnUnboxedBridge(prog, fidx, expectsEnv, P);
       const std::string boxedSym = fnSymPrefix + std::to_string(i);
       llvm::Function *boxedFn = llvmMod->getFunction(boxedSym);
       if (boxedFn && boxedFn->isDeclaration()) boxedFn = nullptr;
       llvm::Function *unboxedFn = ubMeta.eligible ? llvmMod->getFunction(ubMeta.unboxedSymbol) : nullptr;
       if (unboxedFn && unboxedFn->isDeclaration()) unboxedFn = nullptr;
       if (unboxedFn) markMetaExport(unboxedFn);
-      const uint8_t flags = (unboxedFn ? 1u : 0u) | (exportedFnIndices.count(fidx) ? 2u : 0u);
+      // flags: bit0 = has_unboxed, bit1 = is_exported, bit2 = expects_env
+      const uint8_t flags = (unboxedFn ? 1u : 0u) | (exportedFnIndices.count(fidx) ? 2u : 0u) |
+                            (expectsEnv ? 4u : 0u);
       const std::string entryName = !hf.name.empty() ? hf.name : ("fn_" + std::to_string(i));
       auto *nameArr = llvm::ConstantDataArray::getString(llvmCtx, entryName, /*AddNull=*/true);
       auto *nameGv = new llvm::GlobalVariable(

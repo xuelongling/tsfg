@@ -510,12 +510,29 @@ pub const VmInstance = struct {
             },
         };
         const rv = self.execFunctionInModuleArgs(target_mod, target_fn_idx, cargs);
-        const st: types.OutcomeStatus = if (self.failed)
+        var st: types.OutcomeStatus = if (self.failed)
             self.fail_outcome.status
         else if (self.exc_active)
             .managed_exception
         else
             .ok;
+        if (st == .ok and out_vreg != null and self.unboxed_ret_vreg_written == 0 and reg_file_mod.isWideVecTag(rv.tag)) {
+            const slots = reg_file_mod.vregSlotCountForTag(rv.tag);
+            if (slots > 0 and slots <= out_vreg_cap) {
+                var unpacked: [4][4]f32 align(16) = undefined;
+                if (reg_file_mod.VmRegFile.unpackVecStoreToSlots(&self.rt.vec_store, rv.tag, rv.payload, &unpacked)) {
+                    const dst_many: [*]align(16) [4]f32 = @ptrCast(out_vreg.?);
+                    for (0..slots) |k| dst_many[k] = unpacked[k];
+                    self.unboxed_ret_vreg_written = @intCast(slots);
+                } else {
+                    self.setAbort("r01-t-invalid-handle", .{ .start = 0, .end = 0 });
+                    st = self.fail_outcome.status;
+                }
+            } else {
+                self.setAbort("r01-t-invalid-handle", .{ .start = 0, .end = 0 });
+                st = self.fail_outcome.status;
+            }
+        }
         if (st == .ok) {
             if (out_scalar) |os| {
                 if (rv.tag.isManagedRef()) {
@@ -863,8 +880,11 @@ pub const VmInstance = struct {
                 };
             }
             self.reg_file.vreg_sp = needed_v;
-            switch (call_args) {
-                .unboxed_slice => |us| self.reg_file.copyUnboxedVectorArgsIntoFrame(
+        }
+        switch (call_args) {
+            .unboxed_slice => |us| if (frame_vreg_stride > 0 or us.vreg_count > 0) {
+                if (!self.reg_file.copyUnboxedVectorArgsIntoFrame(
+                    &self.rt.vec_store,
                     frame_scalars,
                     frame_tags,
                     copy_res.copied,
@@ -874,8 +894,20 @@ pub const VmInstance = struct {
                     us.vregs,
                     us.vreg_count,
                     us.param_tags,
-                ),
-                else => self.reg_file.copyOrUnboxVectorArgs(
+                )) {
+                    if (frame_vreg_stride > 0) self.reg_file.vreg_sp = frame_vreg_base;
+                    if (using_overflow) {
+                        overflow_node.free(self.rt.allocator);
+                    } else {
+                        for (0..copy_res.copied) |k| frame_tags[k] = .@"undefined";
+                        self.reg_file.sp = base_sp;
+                    }
+                    self.setAbort("r05-execution-abort-oom", entry_span);
+                    return TypedVal.undef();
+                }
+            },
+            else => if (frame_vreg_stride > 0) {
+                self.reg_file.copyOrUnboxVectorArgs(
                     &self.rt.vec_store,
                     frame_scalars,
                     frame_tags,
@@ -883,8 +915,8 @@ pub const VmInstance = struct {
                     frame_vreg_base,
                     func.predecoded.vreg_map,
                     func.predecoded.vreg_param_mask,
-                ),
-            }
+                );
+            },
         }
 
         const frame_idx = self.reg_file.frames.items.len;

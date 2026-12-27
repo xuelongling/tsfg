@@ -535,7 +535,7 @@ pub const TsfgEngine = struct {
             .version_fn = &vmEngineDispatchVersionHook,
             .register_bc_closure_fn = &loader_abi.vmEngineRegisterBcClosure,
             .is_native_cell_fn = &loader_abi.vmEngineIsNativeCellFn,
-            .dispatch_unboxed_fn = &loader_abi.vmEngineUnboxedDispatchHook,
+            .dispatch_unboxed_fn = &cross_tier_thunks.vmEngineUnboxedDispatchHook,
         };
         inst.host_fn_hook = .{ .ctx = self, .call_fn = &vmEngineHostFnHook };
     }
@@ -605,6 +605,111 @@ pub const TsfgEngine = struct {
             cell_base_opt,
             code_version,
         );
+    }
+
+    fn hybridLoadLibCb(ctx: *anyopaque, path_z: [*:0]const u8) ?*anyopaque {
+        return loader_abi.loadHotLibraryEx(ctx, path_z, 0);
+    }
+
+    fn hybridUnloadLibCb(ctx: *anyopaque, mod_handle: *anyopaque) void {
+        loader_abi.unloadModule(ctx, mod_handle);
+    }
+
+    pub fn loadAndBindHybridCliSession(
+        self: *TsfgEngine,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        inst: *vm.VmInstance,
+        opts: hot_reload.cross_tier.HybridCliSessionOpts,
+    ) !hot_reload.cross_tier.HybridCliSession {
+        return hot_reload.cross_tier.loadAndBindHybridCliSession(
+            allocator,
+            io,
+            &self.hot,
+            &self.cross_tier,
+            inst,
+            opts,
+            .{
+                .ctx = self,
+                .load_lib_fn = &hybridLoadLibCb,
+                .unload_lib_fn = &hybridUnloadLibCb,
+                .get_lib_info_fn = &loader_abi.getHybridLibBindingInfo,
+                .collect_candidates_fn = &loader_abi.collectHybridAotCandidatesFromModule,
+                .rebind_cell_map_fn = &loader_abi.rebindHybridLibCellMap,
+            },
+        );
+    }
+
+    pub fn callHybridFunction(
+        self: *TsfgEngine,
+        allocator: std.mem.Allocator,
+        inst: *vm.VmInstance,
+        cell_base: u32,
+        fn_idx: u32,
+        args: []const vm.TypedVal,
+        limits: vm.RequestLimits,
+        out_str_utf8: ?*std.ArrayList(u8),
+    ) vm.ExecutionOutcome {
+        if (fn_idx >= inst.mod.functions.len) {
+            return .{ .status = .invalid_request, .code = "r05-request-function", .fuel_remaining = limits.semantic_fuel };
+        }
+        if (self.cross_tier.lookupPtr(cell_base + fn_idx)) |cell| {
+            if (cell.tier == .aot and cell.active) {
+                inst.limits = limits;
+                inst.fuel = limits.semantic_fuel;
+                inst.fuel_consumed = 0;
+                inst.phys_ops = 0;
+                inst.failed = false;
+                inst.exc_active = false;
+                inst.exc_val = vm.TypedVal.undef();
+                const use_unboxed = cell.unboxed_fn != null and !cell.env_param_shift and
+                    (cell.ret_tag != null or cell.vreg_ret_slots == 4 or cell.aot_fn_ptr == null);
+                const hr = if (use_unboxed)
+                    cross_tier_thunks.callAotUnboxedFromTypedArgs(self, inst, cell, args)
+                else if (cell.aot_fn_ptr != null)
+                    cross_tier_thunks.vmToAotThunk(self, inst, cell.*, null, args)
+                else
+                    return inst.callFunction(inst.mod.functions[fn_idx].function_id, args, limits, out_str_utf8);
+                if (hr.trapped) {
+                    return .{
+                        .status = .trap,
+                        .code = hr.trap_code,
+                        .fuel_remaining = inst.fuel,
+                        .fuel_consumed = inst.fuel_consumed,
+                        .instructions_executed = inst.phys_ops,
+                    };
+                }
+                if (hr.threw) {
+                    return .{
+                        .status = .managed_exception,
+                        .value = hr.exc_val,
+                        .code = "r01-e-uncaught",
+                        .fuel_remaining = inst.fuel,
+                        .fuel_consumed = inst.fuel_consumed,
+                        .instructions_executed = inst.phys_ops,
+                    };
+                }
+                if (hr.value.tag == .string) {
+                    if (out_str_utf8) |dst_buf| {
+                        if (vm.VmInstance.getStringObj(hr.value)) |sobj| {
+                            const utf8 = core_rt.stringToLossyUtf8Alloc(allocator, sobj) catch null;
+                            if (utf8) |u8s| {
+                                defer allocator.free(u8s);
+                                dst_buf.appendSlice(allocator, u8s) catch {};
+                            }
+                        }
+                    }
+                }
+                return .{
+                    .status = .ok,
+                    .value = hr.value,
+                    .fuel_remaining = inst.fuel,
+                    .fuel_consumed = inst.fuel_consumed,
+                    .instructions_executed = inst.phys_ops,
+                };
+            }
+        }
+        return inst.callFunction(inst.mod.functions[fn_idx].function_id, args, limits, out_str_utf8);
     }
 };
 

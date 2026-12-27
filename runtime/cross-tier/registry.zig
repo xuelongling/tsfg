@@ -12,6 +12,7 @@ const bc = @import("../tsfg-bytecode.zig");
 const vm = @import("../tsfg-vm.zig");
 const gc = @import("../gen-gc.zig");
 const core_rt = @import("../tsfg-core-runtime.zig");
+const proto = @import("../protocols.zig");
 const globals_mod = @import("module-globals.zig");
 
 pub const TsfgHotNativeFn = core_rt.TsfgHotNativeFn;
@@ -21,7 +22,7 @@ pub const ModuleGlobalBlock = globals_mod.ModuleGlobalBlock;
 pub const ModuleGlobalTable = globals_mod.ModuleGlobalTable;
 
 pub inline fn isValidVregRetSlots(slots: u8) bool {
-    return slots == 0 or slots == 1 or slots == 4;
+    return proto.isValidVregRetSlots(slots);
 }
 
 /// Format a 64-bit normalized `fnSemanticHash` as 16 lowercase hex chars (`tmeta.schema.json` 1.5.0).
@@ -33,10 +34,7 @@ pub fn formatSemanticHashHex(hash: u64) [16]u8 {
 
 /// Parse a 16-char lowercase hex `fnSemanticHash` string into `u64` (big-endian SHA-256 prefix).
 pub fn parseSemanticHashHex(text: []const u8) ?u64 {
-    if (text.len != 16) return null;
-    for (text) |c| {
-        if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) return null;
-    }
+    if (!proto.isValidSemanticHash16(text)) return null;
     var bytes: [8]u8 = undefined;
     _ = std.fmt.hexToBytes(&bytes, text) catch return null;
     return std.mem.readInt(u64, &bytes, .big);
@@ -48,12 +46,7 @@ fn hashInt(h: *std.crypto.hash.sha2.Sha256, comptime T: type, val: T) void {
     h.update(&buf);
 }
 
-/// Compute normalized 64-bit `fnSemanticHash` (first 8 bytes of SHA-256, big-endian) over an
-/// R05 bytecode function's semantics, stripping `SourceSpan`, `DecodedOp.aux`, `debug_lines`,
-/// `debug_files`, `fn.name`, `fn.function_id`, and `module_id`, while dereferencing `const_pool_*`
-/// literals so edits to comments, whitespace, line numbers, or unrelated functions leave every
-/// unchanged function's hash bit-identical.
-pub fn computeFnSemanticHash(mod: *const bc.VerifiedModule, fn_idx: u32) u64 {
+fn computeLocalFnSemanticHash(mod: *const bc.VerifiedModule, fn_idx: u32) u64 {
     if (fn_idx >= mod.functions.len) return 0;
     const f = &mod.functions[fn_idx];
     var h = std.crypto.hash.sha2.Sha256.init(.{});
@@ -130,6 +123,201 @@ pub fn computeFnSemanticHash(mod: *const bc.VerifiedModule, fn_idx: u32) u64 {
     var digest: [32]u8 = undefined;
     h.final(&digest);
     return std.mem.readInt(u64, digest[0..8], .big);
+}
+
+fn directCalleeIdx(mod: *const bc.VerifiedModule, ins: bc.DecodedOp) ?u32 {
+    const op_e: bc.Op = std.enums.fromInt(bc.Op, ins.op) orelse return null;
+    return switch (op_e) {
+        .call_direct, .call_method, .call_hot, .make_closure => blk: {
+            if (ins.imm32 < 0) break :blk null;
+            const idx: usize = @intCast(ins.imm32);
+            if (idx >= mod.functions.len) break :blk null;
+            break :blk @intCast(idx);
+        },
+        else => null,
+    };
+}
+
+fn computeFnSemanticHashWithAlloc(mod: *const bc.VerifiedModule, fn_idx: u32, alloc: std.mem.Allocator) !u64 {
+    const n = mod.functions.len;
+    if (fn_idx >= n) return 0;
+    const local_hashes = try alloc.alloc(u64, n);
+    defer alloc.free(local_hashes);
+    const final_hashes = try alloc.alloc(u64, n);
+    defer alloc.free(final_hashes);
+    const visited = try alloc.alloc(bool, n);
+    defer alloc.free(visited);
+    @memset(visited, false);
+    const index_arr = try alloc.alloc(i32, n);
+    defer alloc.free(index_arr);
+    @memset(index_arr, -1);
+    const low_arr = try alloc.alloc(i32, n);
+    defer alloc.free(low_arr);
+    @memset(low_arr, 0);
+    const on_stack = try alloc.alloc(bool, n);
+    defer alloc.free(on_stack);
+    @memset(on_stack, false);
+    const scc_id = try alloc.alloc(u32, n);
+    defer alloc.free(scc_id);
+    @memset(scc_id, 0);
+
+    var tarjan_stack: std.ArrayList(u32) = .empty;
+    defer tarjan_stack.deinit(alloc);
+    var scc_nodes: std.ArrayList(u32) = .empty;
+    defer scc_nodes.deinit(alloc);
+    var scc_bounds: std.ArrayList([2]usize) = .empty;
+    defer scc_bounds.deinit(alloc);
+
+    const Frame = struct { u: u32, op_i: usize };
+    var dfs: std.ArrayList(Frame) = .empty;
+    defer dfs.deinit(alloc);
+    var next_idx: i32 = 0;
+
+    // Iterative Tarjan SCC rooted at `fn_idx` (handles arbitrary depth without stack overflow).
+    index_arr[fn_idx] = next_idx;
+    low_arr[fn_idx] = next_idx;
+    next_idx += 1;
+    try tarjan_stack.append(alloc, fn_idx);
+    on_stack[fn_idx] = true;
+    visited[fn_idx] = true;
+    local_hashes[fn_idx] = computeLocalFnSemanticHash(mod, fn_idx);
+    try dfs.append(alloc, .{ .u = fn_idx, .op_i = 0 });
+
+    while (dfs.items.len > 0) {
+        const top = &dfs.items[dfs.items.len - 1];
+        const u = top.u;
+        const ops = mod.functions[u].unfused_ops;
+        var descended = false;
+        while (top.op_i < ops.len) {
+            const oi = top.op_i;
+            top.op_i += 1;
+            const w = directCalleeIdx(mod, ops[oi]) orelse continue;
+            if (index_arr[w] == -1) {
+                index_arr[w] = next_idx;
+                low_arr[w] = next_idx;
+                next_idx += 1;
+                try tarjan_stack.append(alloc, w);
+                on_stack[w] = true;
+                visited[w] = true;
+                local_hashes[w] = computeLocalFnSemanticHash(mod, w);
+                try dfs.append(alloc, .{ .u = w, .op_i = 0 });
+                descended = true;
+                break;
+            } else if (on_stack[w]) {
+                if (index_arr[w] < low_arr[u]) low_arr[u] = index_arr[w];
+            }
+        }
+        if (descended) continue;
+        _ = dfs.pop();
+        if (dfs.items.len > 0) {
+            const parent = dfs.items[dfs.items.len - 1].u;
+            if (low_arr[u] < low_arr[parent]) low_arr[parent] = low_arr[u];
+        }
+        if (low_arr[u] == index_arr[u]) {
+            const start = scc_nodes.items.len;
+            const cid: u32 = @intCast(scc_bounds.items.len);
+            while (true) {
+                const w = tarjan_stack.pop().?;
+                on_stack[w] = false;
+                scc_id[w] = cid;
+                try scc_nodes.append(alloc, w);
+                if (w == u) break;
+            }
+            const end = scc_nodes.items.len;
+            std.mem.sort(u32, scc_nodes.items[start..end], {}, std.sort.asc(u32));
+            try scc_bounds.append(alloc, .{ start, end });
+        }
+    }
+
+    var ext_deps: std.ArrayList(u64) = .empty;
+    defer ext_deps.deinit(alloc);
+    var comp_locals: std.ArrayList(u64) = .empty;
+    defer comp_locals.deinit(alloc);
+
+    for (scc_bounds.items, 0..) |b, ci| {
+        const comp = scc_nodes.items[b[0]..b[1]];
+        ext_deps.clearRetainingCapacity();
+        for (comp) |u| {
+            for (mod.functions[u].unfused_ops) |ins| {
+                const w = directCalleeIdx(mod, ins) orelse continue;
+                if (scc_id[w] != ci) try ext_deps.append(alloc, final_hashes[w]);
+            }
+        }
+        std.mem.sort(u64, ext_deps.items, {}, std.sort.asc(u64));
+        var uniq_len: usize = 0;
+        for (ext_deps.items) |dv| {
+            if (uniq_len == 0 or ext_deps.items[uniq_len - 1] != dv) {
+                ext_deps.items[uniq_len] = dv;
+                uniq_len += 1;
+            }
+        }
+        const deps = ext_deps.items[0..uniq_len];
+
+        if (comp.len == 1) {
+            const u = comp[0];
+            if (deps.len == 0) {
+                final_hashes[u] = local_hashes[u];
+            } else {
+                var h = std.crypto.hash.sha2.Sha256.init(.{});
+                h.update("tsfg-r05-fn-dep-v1\x00");
+                hashInt(&h, u64, local_hashes[u]);
+                hashInt(&h, u32, @intCast(deps.len));
+                for (deps) |dv| hashInt(&h, u64, dv);
+                var dig: [32]u8 = undefined;
+                h.final(&dig);
+                final_hashes[u] = std.mem.readInt(u64, dig[0..8], .big);
+            }
+        } else {
+            comp_locals.clearRetainingCapacity();
+            for (comp) |u| try comp_locals.append(alloc, local_hashes[u]);
+            std.mem.sort(u64, comp_locals.items, {}, std.sort.asc(u64));
+            var sh = std.crypto.hash.sha2.Sha256.init(.{});
+            sh.update("tsfg-r05-fn-scc-v1\x00");
+            hashInt(&sh, u32, @intCast(comp_locals.items.len));
+            for (comp_locals.items) |lh| hashInt(&sh, u64, lh);
+            hashInt(&sh, u32, @intCast(deps.len));
+            for (deps) |dv| hashInt(&sh, u64, dv);
+            var sdig: [32]u8 = undefined;
+            sh.final(&sdig);
+            for (comp) |u| {
+                var h = std.crypto.hash.sha2.Sha256.init(.{});
+                h.update("tsfg-r05-fn-dep-v1\x00");
+                hashInt(&h, u64, local_hashes[u]);
+                h.update(&sdig);
+                var dig: [32]u8 = undefined;
+                h.final(&dig);
+                final_hashes[u] = std.mem.readInt(u64, dig[0..8], .big);
+            }
+        }
+    }
+    return final_hashes[fn_idx];
+}
+
+/// Compute normalized 64-bit `fnSemanticHash` (first 8 bytes of SHA-256, big-endian) over an
+/// R05 bytecode function's semantics, including a deterministic Tarjan-SCC transitive fold over
+/// direct/method/hot/closure callees, stripping `SourceSpan`, `DecodedOp.aux`, `debug_lines`,
+/// `debug_files`, `fn.name`, `fn.function_id`, and `module_id`, while dereferencing `const_pool_*`
+/// literals so edits to comments, whitespace, line numbers, or unrelated functions leave every
+/// unchanged function's hash bit-identical.
+pub fn computeFnSemanticHash(mod: *const bc.VerifiedModule, fn_idx: u32) u64 {
+    if (fn_idx >= mod.functions.len) return 0;
+    // Fast path: leaf function with zero internal callees avoids any scratch arena setup.
+    var has_callee = false;
+    for (mod.functions[fn_idx].unfused_ops) |ins| {
+        if (directCalleeIdx(mod, ins) != null) {
+            has_callee = true;
+            break;
+        }
+    }
+    if (!has_callee) return computeLocalFnSemanticHash(mod, fn_idx);
+
+    var stack_buf: [16 * 1024]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+    if (computeFnSemanticHashWithAlloc(mod, fn_idx, fba.allocator())) |h| {
+        return h;
+    } else |_| {
+        return computeFnSemanticHashWithAlloc(mod, fn_idx, std.heap.smp_allocator) catch computeLocalFnSemanticHash(mod, fn_idx);
+    }
 }
 
 pub const UnboxedFnMeta = struct {

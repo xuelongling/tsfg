@@ -1139,6 +1139,174 @@ pub const HybridBindReport = struct {
     unboxed_count: u32 = 0,
 };
 
+pub const HybridLibInfo = struct {
+    cell_base: u32 = 0,
+    global_block_idx: u32 = 0,
+    global_slot_count: usize = 0,
+    fn_count: u32 = 0,
+};
+
+pub const HybridCliSessionOpts = struct {
+    bytecode_path: []const u8,
+    hybrid_base_path: ?[]const u8 = null,
+    hybrid_tmeta_path: ?[]const u8 = null,
+    in_memory_tmeta: ?[]const u8 = null,
+    hybrid_lib_path: ?[]const u8 = null,
+};
+
+pub const HybridCliHostCallbacks = struct {
+    ctx: *anyopaque,
+    load_lib_fn: *const fn (*anyopaque, [*:0]const u8) ?*anyopaque,
+    unload_lib_fn: *const fn (*anyopaque, *anyopaque) void,
+    get_lib_info_fn: *const fn (*anyopaque) HybridLibInfo,
+    collect_candidates_fn: *const fn (std.mem.Allocator, *std.ArrayList(HybridAotFnCandidate), *anyopaque, ?*const bc.VerifiedModule) anyerror!void,
+    rebind_cell_map_fn: *const fn (std.mem.Allocator, *anyopaque, *const bc.VerifiedModule, u32) anyerror!void,
+};
+
+pub const HybridCliSession = struct {
+    report: HybridBindReport = .{},
+    hash_matched: u32 = 0,
+    hash_changed: u32 = 0,
+    tmeta_hash_count: usize = 0,
+    cell_base: u32 = 0,
+    lib_handle: ?*anyopaque = null,
+    host_ctx: ?*anyopaque = null,
+    unload_lib_fn: ?*const fn (*anyopaque, *anyopaque) void = null,
+
+    pub fn deinit(self: *HybridCliSession, inst: *vm.VmInstance) void {
+        if (self.lib_handle) |lh| {
+            inst.shared_globals = null;
+            if (self.unload_lib_fn) |uf| uf(self.host_ctx.?, lh);
+            self.lib_handle = null;
+        }
+    }
+};
+
+/// Return true if `f` is a `$moduleInit` function with executable body instructions.
+pub fn isNonEmptyModuleInit(f: *const bc.VerifiedFunction) bool {
+    const is_init = std.mem.eql(u8, f.name, "$moduleInit") or std.mem.endsWith(u8, f.name, "::$moduleInit");
+    if (!is_init) return false;
+    const ops = f.unfused_ops;
+    if (ops.len == 0) return false;
+    if (ops.len == 2 and ops[0].op == @intFromEnum(bc.Op.fuel) and ops[1].op == @intFromEnum(bc.Op.ret)) {
+        return false;
+    }
+    if (ops.len == 3 and ops[0].op == @intFromEnum(bc.Op.fuel) and
+        (ops[1].op == @intFromEnum(bc.Op.const_undef) or ops[1].op == @intFromEnum(bc.Op.mov)) and
+        ops[2].op == @intFromEnum(bc.Op.ret))
+    {
+        return false;
+    }
+    return true;
+}
+
+/// Shared `--hybrid-aot` loader & binder for `tsfg-runtime` and `tsfgc run`:
+///   - Propagates explicit `--hybrid-tmeta` parse errors strictly.
+///   - Binds `inst.shared_globals` to the loaded library's `ModuleGlobalBlock`.
+///   - Shares `mh.shared_cell_base` between AOT `gMapPtr` (name-remapped `v1_idx -> v2_idx`)
+///     and `bindHybridPatchBySemanticHash` (no split-brain).
+pub fn loadAndBindHybridCliSession(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    hot_opt: ?*HotReloadRuntime,
+    cross_tier: *ct_registry.CrossTierRegistry,
+    inst: *vm.VmInstance,
+    opts: HybridCliSessionOpts,
+    host: HybridCliHostCallbacks,
+) !HybridCliSession {
+    var session = HybridCliSession{
+        .host_ctx = host.ctx,
+        .unload_lib_fn = host.unload_lib_fn,
+    };
+    errdefer session.deinit(inst);
+
+    var base_mod_opt: ?bc.VerifiedModule = null;
+    defer if (base_mod_opt) |*bm| bm.deinit();
+    if (opts.hybrid_base_path) |bp| {
+        const base_bytes = try std.Io.Dir.cwd().readFileAlloc(io, bp, allocator, .limited(8 * 1024 * 1024));
+        defer allocator.free(base_bytes);
+        base_mod_opt = try bc.verifyAndPredecode(allocator, base_bytes, null);
+        const bm = &base_mod_opt.?;
+        for (0..inst.mod.functions.len) |fi| {
+            const h_new = ct_registry.computeFnSemanticHash(inst.mod, @intCast(fi));
+            const f = &inst.mod.functions[fi];
+            const is_match = if (bm.findFunctionByName(f.name)) |bi|
+                ct_registry.computeFnSemanticHash(bm, bi) == h_new
+            else if (fi < bm.functions.len)
+                ct_registry.computeFnSemanticHash(bm, @intCast(fi)) == h_new
+            else
+                false;
+            if (is_match) session.hash_matched += 1 else session.hash_changed += 1;
+        }
+    } else if (opts.hybrid_lib_path != null) {
+        session.hash_changed = @intCast(inst.mod.functions.len);
+    }
+
+    var tmeta_hashes_opt: ?[]proto.TmetaFunctionHash = null;
+    defer if (tmeta_hashes_opt) |th| freeTmetaFunctionHashes(allocator, th);
+    if (opts.hybrid_tmeta_path) |tp| {
+        const tm_bytes = try std.Io.Dir.cwd().readFileAlloc(io, tp, allocator, .limited(8 * 1024 * 1024));
+        defer allocator.free(tm_bytes);
+        tmeta_hashes_opt = parseTmetaFunctionHashesAlloc(allocator, tm_bytes) catch return error.InvalidHybridTmeta;
+    } else if (opts.in_memory_tmeta) |tm_bytes| {
+        if (tm_bytes.len > 0) {
+            tmeta_hashes_opt = parseTmetaFunctionHashesAlloc(allocator, tm_bytes) catch return error.InvalidHybridTmeta;
+        }
+    } else if (opts.hybrid_lib_path != null) {
+        tmeta_hashes_opt = try loadCandidateSiblingTmetaHashesAlloc(allocator, io, opts.bytecode_path);
+    }
+    session.tmeta_hash_count = if (tmeta_hashes_opt) |th| th.len else 0;
+
+    var aot_candidates: std.ArrayList(HybridAotFnCandidate) = .empty;
+    defer aot_candidates.deinit(allocator);
+
+    var eff_cell_base: u32 = if (inst.has_engine_cell_base) inst.cell_base else 0;
+    if (opts.hybrid_lib_path) |lp| {
+        const lp_z = try allocator.alloc(u8, lp.len + 1);
+        defer allocator.free(lp_z);
+        @memcpy(lp_z[0..lp.len], lp);
+        lp_z[lp.len] = 0;
+        const lh = host.load_lib_fn(host.ctx, @ptrCast(lp_z.ptr)) orelse return error.HybridLibLoadFailed;
+        session.lib_handle = lh;
+
+        const lib_info = host.get_lib_info_fn(lh);
+        if (lib_info.global_block_idx != 0) {
+            const gblock = cross_tier.globals.blockByIndex(lib_info.global_block_idx) orelse return error.InvalidGlobalBlock;
+            try gblock.ensureCapacitySlots(allocator, @max(lib_info.global_slot_count, inst.mod.global_count));
+            inst.shared_globals = gblock;
+        }
+        if (lib_info.cell_base != 0) {
+            eff_cell_base = lib_info.cell_base;
+            inst.cell_base = eff_cell_base;
+            inst.has_engine_cell_base = true;
+        }
+        try host.collect_candidates_fn(
+            allocator,
+            &aot_candidates,
+            lh,
+            if (base_mod_opt) |*bm| bm else null,
+        );
+        try host.rebind_cell_map_fn(allocator, lh, inst.mod, eff_cell_base);
+    }
+    session.cell_base = eff_cell_base;
+
+    if (aot_candidates.items.len > 0 or session.lib_handle != null) {
+        session.report = try bindHybridPatchBySemanticHash(
+            hot_opt,
+            cross_tier,
+            inst.mod,
+            inst,
+            aot_candidates.items,
+            tmeta_hashes_opt,
+            eff_cell_base,
+            inst.mod.code_version,
+        );
+    } else {
+        session.report.vm_routed = @intCast(inst.mod.functions.len);
+    }
+    return session;
+}
+
 /// Parse optional `functionHashes` entries from a `tsfg.tmeta` 1.5.0 envelope (or bare payload JSON).
 pub fn parseTmetaFunctionHashesAlloc(
     allocator: std.mem.Allocator,
@@ -1321,7 +1489,7 @@ pub fn bindHybridPatchBySemanticHash(
                 cand.module_id,
                 local_idx,
                 eff_gblk,
-                cand.env_param_shift,
+                cand.env_param_shift or ct_registry.CrossTierRegistry.fnExpectsEnvParam(f),
                 eff_pcount,
             );
             if (hot_opt) |hr| {

@@ -789,6 +789,66 @@ pub const VmRegFile = struct {
         };
     }
 
+    /// Canonicalize f32 NaN to positive quiet NaN (`0x7FC0_0000`).
+    inline fn canonF32(v: f32) f32 {
+        return if (std.math.isNan(v)) @bitCast(@as(u32, 0x7FC0_0000)) else v;
+    }
+
+    /// Unpack a `VecStore` handle into contiguous `[4]f32` slots (`.vec3f` lane 3 cleared to `0.0`).
+    pub fn unpackVecStoreToSlots(
+        store: *rt_mod.vec_math.VecStore,
+        tag: ValTag,
+        handle: u64,
+        dst: [*][4]f32,
+    ) bool {
+        return switch (tag) {
+            .vec3f => blk: {
+                const v = store.loadVec3(handle) catch break :blk false;
+                dst[0] = .{ canonF32(v.x), canonF32(v.y), canonF32(v.z), 0.0 };
+                break :blk true;
+            },
+            .vec4f => blk: {
+                const v = store.loadVec4(handle) catch break :blk false;
+                dst[0] = .{ canonF32(v.x), canonF32(v.y), canonF32(v.z), canonF32(v.w) };
+                break :blk true;
+            },
+            .quatf => blk: {
+                const q = store.loadQuat(handle) catch break :blk false;
+                dst[0] = .{ canonF32(q.x), canonF32(q.y), canonF32(q.z), canonF32(q.w) };
+                break :blk true;
+            },
+            .mat4f => blk: {
+                const m = store.loadMat4(handle) catch break :blk false;
+                dst[0] = .{ canonF32(m.c0.x), canonF32(m.c0.y), canonF32(m.c0.z), canonF32(m.c0.w) };
+                dst[1] = .{ canonF32(m.c1.x), canonF32(m.c1.y), canonF32(m.c1.z), canonF32(m.c1.w) };
+                dst[2] = .{ canonF32(m.c2.x), canonF32(m.c2.y), canonF32(m.c2.z), canonF32(m.c2.w) };
+                dst[3] = .{ canonF32(m.c3.x), canonF32(m.c3.y), canonF32(m.c3.z), canonF32(m.c3.w) };
+                break :blk true;
+            },
+            else => false,
+        };
+    }
+
+    /// Pack contiguous `[4]f32` slots into a `VecStore` handle (`.vec3f` lane 3 cleared to `0.0`).
+    pub fn storeVecSlotsToStore(
+        store: *rt_mod.vec_math.VecStore,
+        tag: ValTag,
+        src: [*]const [4]f32,
+    ) ?u64 {
+        return switch (tag) {
+            .vec3f => store.storeVec3(.{ .x = canonF32(src[0][0]), .y = canonF32(src[0][1]), .z = canonF32(src[0][2]), ._pad = 0.0 }) catch null,
+            .vec4f => store.storeVec4(.{ .x = canonF32(src[0][0]), .y = canonF32(src[0][1]), .z = canonF32(src[0][2]), .w = canonF32(src[0][3]) }) catch null,
+            .quatf => store.storeQuat(.{ .x = canonF32(src[0][0]), .y = canonF32(src[0][1]), .z = canonF32(src[0][2]), .w = canonF32(src[0][3]) }) catch null,
+            .mat4f => store.storeMat4(.{
+                .c0 = .{ .x = canonF32(src[0][0]), .y = canonF32(src[0][1]), .z = canonF32(src[0][2]), .w = canonF32(src[0][3]) },
+                .c1 = .{ .x = canonF32(src[1][0]), .y = canonF32(src[1][1]), .z = canonF32(src[1][2]), .w = canonF32(src[1][3]) },
+                .c2 = .{ .x = canonF32(src[2][0]), .y = canonF32(src[2][1]), .z = canonF32(src[2][2]), .w = canonF32(src[2][3]) },
+                .c3 = .{ .x = canonF32(src[3][0]), .y = canonF32(src[3][1]), .z = canonF32(src[3][2]), .w = canonF32(src[3][3]) },
+            }) catch null,
+            else => null,
+        };
+    }
+
     /// Unbox a `VecStore` handle into `vregs[dst_abs ..]` (zero allocations).
     pub fn unboxStoreVecInto(
         self: *VmRegFile,
@@ -797,45 +857,17 @@ pub const VmRegFile = struct {
         handle: u64,
         dst_abs: usize,
     ) bool {
+        const n = vregSlotCountForTag(tag);
+        if (n == 0 or dst_abs + n > self.vregs.len) return false;
         if (isInlineVregRaw(handle)) {
             const src_abs = inlineVregAbsIdx(handle);
-            const n = vregSlotCountForTag(tag);
-            if (n == 0 or src_abs + n > self.vregs.len or dst_abs + n > self.vregs.len) return false;
+            if (src_abs + n > self.vregs.len) return false;
             var k: usize = 0;
             while (k < n) : (k += 1) self.vregs[dst_abs + k] = self.vregs[src_abs + k];
             return true;
         }
         assertVregsAligned(self.vregs);
-        return switch (tag) {
-            .vec3f => blk: {
-                if (dst_abs >= self.vregs.len) break :blk false;
-                const v = store.loadVec3(handle) catch break :blk false;
-                self.vregs[dst_abs] = .{ v.x, v.y, v.z, 0.0 };
-                break :blk true;
-            },
-            .vec4f => blk: {
-                if (dst_abs >= self.vregs.len) break :blk false;
-                const v = store.loadVec4(handle) catch break :blk false;
-                self.vregs[dst_abs] = .{ v.x, v.y, v.z, v.w };
-                break :blk true;
-            },
-            .quatf => blk: {
-                if (dst_abs >= self.vregs.len) break :blk false;
-                const q = store.loadQuat(handle) catch break :blk false;
-                self.vregs[dst_abs] = .{ q.x, q.y, q.z, q.w };
-                break :blk true;
-            },
-            .mat4f => blk: {
-                if (dst_abs + 4 > self.vregs.len) break :blk false;
-                const m = store.loadMat4(handle) catch break :blk false;
-                self.vregs[dst_abs + 0] = vec4ToVreg(m.c0);
-                self.vregs[dst_abs + 1] = vec4ToVreg(m.c1);
-                self.vregs[dst_abs + 2] = vec4ToVreg(m.c2);
-                self.vregs[dst_abs + 3] = vec4ToVreg(m.c3);
-                break :blk true;
-            },
-            else => false,
-        };
+        return unpackVecStoreToSlots(store, tag, handle, self.vregs[dst_abs..].ptr);
     }
 
     /// Copy wide-vector arguments into callee `vregs[callee_vreg_base ..]` using `vreg_map`.
@@ -988,21 +1020,18 @@ pub const VmRegFile = struct {
                 var s_idx: usize = 0;
                 const ref_mask = if (us.param_ref_mask != 0) us.param_ref_mask else us.fallback_ref_mask;
                 for (0..n) |i| {
-                    const is_vreg = i < us.vreg_map.len and us.vreg_map[i] != NO_VREG;
+                    const ptag_opt: ?ValTag = if (us.param_tags) |pt| pt[i] else null;
+                    const is_wide_param = if (ptag_opt) |tg| isWideVecTag(tg) else false;
+                    const is_vreg = (i < us.vreg_map.len and us.vreg_map[i] != NO_VREG) or is_wide_param;
                     if (is_vreg) {
-                        const vtag: ValTag = if (us.param_tags) |pt|
-                            pt[i]
-                        else
-                            .vec4f;
-                        dst_tags[i] = vtag;
+                        dst_tags[i] = ptag_opt orelse .vec4f;
                         dst_scalars[i] = 0;
                         continue;
                     }
                     const raw: u64 = if (us.scalars != null and s_idx < us.scalar_count) us.scalars.?[s_idx] else 0;
                     s_idx += 1;
                     dst_scalars[i] = raw;
-                    if (us.param_tags) |pt| {
-                        const tg = pt[i];
+                    if (ptag_opt) |tg| {
                         dst_tags[i] = tg;
                         if (tg.isManagedRef() and raw != 0) {
                             if (i < 64) {
@@ -1024,10 +1053,11 @@ pub const VmRegFile = struct {
         return res;
     }
 
-    /// Zero-copy direct transfer of unboxed 16B `[4]f32` vector arguments into callee `vregs[]`.
-    /// Never touches `TsfgVal` or `rt.vec_store`.
+    /// Transfer unboxed 16B `[4]f32` vector arguments directly into callee `vregs[]` when mapped,
+    /// or box them into `store` (`VecStore`) when a wide-vector parameter has `NO_VREG` / `vreg_stride == 0`.
     pub fn copyUnboxedVectorArgsIntoFrame(
         self: *VmRegFile,
+        store: *rt_mod.vec_math.VecStore,
         dst_scalars: [*]u64,
         dst_tags: [*]ValTag,
         copied: usize,
@@ -1037,17 +1067,17 @@ pub const VmRegFile = struct {
         vregs_src: ?[*]const [4]f32,
         vreg_count: usize,
         param_tags: ?[*]const ValTag,
-    ) void {
-        if (copied == 0 or callee_vreg_map.len == 0 or vregs_src == null or vreg_count == 0) return;
-        assertVregsAligned(self.vregs);
+    ) bool {
+        if (copied == 0 or vregs_src == null or vreg_count == 0) return true;
         const src = vregs_src.?;
-        const lim = @min(copied, callee_vreg_map.len);
         var v_cursor: usize = 0;
         var i: usize = 0;
-        while (i < lim) : (i += 1) {
-            const v_idx = callee_vreg_map[i];
-            if (v_idx == NO_VREG) continue;
-            const tg: ValTag = if (param_tags) |pt| pt[i] else blk: {
+        while (i < copied) : (i += 1) {
+            const v_idx: u16 = if (i < callee_vreg_map.len) callee_vreg_map[i] else NO_VREG;
+            const ptag_opt: ?ValTag = if (param_tags) |pt| pt[i] else null;
+            const is_wide_param = if (ptag_opt) |tg| isWideVecTag(tg) else false;
+            if (v_idx == NO_VREG and !is_wide_param) continue;
+            const tg: ValTag = ptag_opt orelse blk: {
                 var next_v: u16 = callee_vreg_stride;
                 var j: usize = i + 1;
                 while (j < callee_vreg_map.len) : (j += 1) {
@@ -1060,16 +1090,25 @@ pub const VmRegFile = struct {
             };
             const slots = vregSlotCountForTag(tg);
             if (slots == 0) continue;
-            const dst_abs = callee_vreg_base + v_idx;
-            if (v_cursor + slots > vreg_count or dst_abs + slots > self.vregs.len) break;
-            var k: usize = 0;
-            while (k < slots) : (k += 1) {
-                self.vregs[dst_abs + k] = src[v_cursor + k];
+            if (v_cursor + slots > vreg_count) break;
+            if (v_idx != NO_VREG and callee_vreg_stride > 0) {
+                assertVregsAligned(self.vregs);
+                const dst_abs = callee_vreg_base + v_idx;
+                if (dst_abs + slots > self.vregs.len) break;
+                var k: usize = 0;
+                while (k < slots) : (k += 1) {
+                    self.vregs[dst_abs + k] = src[v_cursor + k];
+                }
+                dst_scalars[i] = packInlineVregRaw(dst_abs);
+                dst_tags[i] = tg;
+            } else {
+                const handle = storeVecSlotsToStore(store, tg, src + v_cursor) orelse return false;
+                dst_scalars[i] = handle;
+                dst_tags[i] = tg;
             }
-            dst_scalars[i] = packInlineVregRaw(dst_abs);
-            dst_tags[i] = tg;
             v_cursor += slots;
         }
+        return true;
     }
 
     /// Fast packed `u64` tag-template initialization for pure-scalar frames (1-4 `u64` stores

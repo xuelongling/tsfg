@@ -413,6 +413,7 @@ uint32_t wideVecVregSlotsForType(llvm::StringRef rawType);
 FnUnboxedBridgeMeta classifyFnUnboxedBridge(const HirProgram &prog, uint32_t fnIdx,
                                             bool expectsEnv = false,
                                             llvm::StringRef staticPrefix = "");
+void computeAllFnSemanticHashes(HirProgram &prog);
 std::string computeFnSemanticHash(const HirProgram &prog, const HirFunction &fn);
 uint64_t fnSemanticHashHexToU64(llvm::StringRef hex16);
 llvm::json::Array buildFunctionHashesJson(const HirProgram &prog,

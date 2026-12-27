@@ -239,6 +239,9 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
   }
   (void)usedSchemaCodec;
   (void)usedDetMathFixedPrng;
+  if (wantBytecode || wantTmeta || wantAotObj || wantAotEntry) {
+    computeAllFnSemanticHashes(optProg);
+  }
   if (coroInfo.empty()) {
     HirSroaOptOptions sroaOpts;
     sroaOpts.allowClassMethodInlining = allowClsInline;

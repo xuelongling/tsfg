@@ -1142,7 +1142,7 @@ test "S6 pkg-tmeta-policy preserves complete component/struct types, validates l
     try std.testing.expect(std.mem.indexOf(u8, env_stripped, "publicHeader") != null);
 }
 
-const FnHashEntry = struct { fn_index: u32, name: []const u8, scalar_arg_count: ?u32 = null, semantic_hash: []const u8, unboxed_symbol: ?[]const u8 = null, vreg_arg_count: ?u32 = null, vreg_ret_slots: ?u8 = null };
+const TmetaFnHash = rt.r04_protocols.TmetaFunctionHash;
 fn jsonOptU32(o: std.json.ObjectMap, key: []const u8) !?u32 {
     const v = o.get(key) orelse return null;
     return if (v == .integer and v.integer >= 0 and v.integer <= std.math.maxInt(u32)) @intCast(v.integer) else error.InvalidFunctionHash;
@@ -1152,34 +1152,37 @@ fn buildCanonicalFunctionHashesFieldAlloc(a: std.mem.Allocator, core_tmeta_bytes
     const parsed = try std.json.parseFromSlice(std.json.Value, a, core_tmeta_bytes, .{});
     const arr = if (parsed.value == .object) (parsed.value.object.get("functionHashes") orelse return "") else return "";
     if (arr != .array or arr.array.items.len == 0) return "";
-    var list: std.ArrayList(FnHashEntry) = .empty;
+    var list: std.ArrayList(TmetaFnHash) = .empty;
     for (arr.array.items) |item| {
         if (item != .object) return error.InvalidFunctionHash;
         const o = item.object;
         const fn_idx = (try jsonOptU32(o, "fnIndex")) orelse return error.InvalidFunctionHash;
         const name = jsonOptStr(o, "name") orelse return error.InvalidFunctionHash;
         const sem = jsonOptStr(o, "semanticHash") orelse return error.InvalidFunctionHash;
-        if (name.len == 0 or sem.len != 16) return error.InvalidFunctionHash;
-        for (sem) |c| if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) return error.InvalidFunctionHash;
-        var e: FnHashEntry = .{ .fn_index = fn_idx, .name = name, .semantic_hash = sem,
-            .scalar_arg_count = try jsonOptU32(o, "scalarArgCount"), .vreg_arg_count = try jsonOptU32(o, "vregArgCount") };
-        if (o.get("unboxedSymbol")) |v| e.unboxed_symbol = if (v == .string and v.string.len > 0) v.string else return error.InvalidFunctionHash;
-        if (o.get("vregRetSlots")) |v| e.vreg_ret_slots = if (v == .integer and (v.integer == 0 or v.integer == 1 or v.integer == 4)) @intCast(v.integer) else return error.InvalidFunctionHash;
-        for (list.items) |prev| if (prev.fn_index == e.fn_index) return error.InvalidFunctionHash;
+        if (name.len == 0 or !rt.r04_protocols.isValidSemanticHash16(sem)) return error.InvalidFunctionHash;
+        var e: TmetaFnHash = .{ .fnIndex = fn_idx, .name = name, .semanticHash = sem,
+            .scalarArgCount = try jsonOptU32(o, "scalarArgCount"), .vregArgCount = try jsonOptU32(o, "vregArgCount") };
+        if (o.get("unboxedSymbol")) |v| e.unboxedSymbol = if (v == .string and v.string.len > 0) v.string else return error.InvalidFunctionHash;
+        if (o.get("vregRetSlots")) |v| {
+            if (v != .integer or v.integer < 0 or v.integer > std.math.maxInt(u8) or
+                !rt.r04_protocols.isValidVregRetSlots(@intCast(v.integer))) return error.InvalidFunctionHash;
+            e.vregRetSlots = @intCast(v.integer);
+        }
+        for (list.items) |prev| if (prev.fnIndex == e.fnIndex) return error.InvalidFunctionHash;
         try list.append(a, e);
     }
-    std.mem.sort(FnHashEntry, list.items, {}, struct { fn lt(_: void, x: FnHashEntry, y: FnHashEntry) bool { return x.fn_index < y.fn_index; } }.lt);
+    std.mem.sort(TmetaFnHash, list.items, {}, struct { fn lt(_: void, x: TmetaFnHash, y: TmetaFnHash) bool { return x.fnIndex < y.fnIndex; } }.lt);
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(a, ",\"functionHashes\":[");
     for (list.items, 0..) |e, i| {
         if (i > 0) try out.append(a, ',');
-        try out.print(a, "{{\"fnIndex\":{d},\"name\":", .{e.fn_index});
+        try out.print(a, "{{\"fnIndex\":{d},\"name\":", .{e.fnIndex});
         try ju.appendJsonString(&out, a, e.name);
-        if (e.scalar_arg_count) |sc| try out.print(a, ",\"scalarArgCount\":{d}", .{sc});
-        try out.print(a, ",\"semanticHash\":\"{s}\"", .{e.semantic_hash});
-        if (e.unboxed_symbol) |sym| { try out.appendSlice(a, ",\"unboxedSymbol\":"); try ju.appendJsonString(&out, a, sym); }
-        if (e.vreg_arg_count) |vc| try out.print(a, ",\"vregArgCount\":{d}", .{vc});
-        if (e.vreg_ret_slots) |vr| try out.print(a, ",\"vregRetSlots\":{d}", .{vr});
+        if (e.scalarArgCount) |sc| try out.print(a, ",\"scalarArgCount\":{d}", .{sc});
+        try out.print(a, ",\"semanticHash\":\"{s}\"", .{e.semanticHash});
+        if (e.unboxedSymbol) |sym| { try out.appendSlice(a, ",\"unboxedSymbol\":"); try ju.appendJsonString(&out, a, sym); }
+        if (e.vregArgCount) |vc| try out.print(a, ",\"vregArgCount\":{d}", .{vc});
+        if (e.vregRetSlots) |vr| try out.print(a, ",\"vregRetSlots\":{d}", .{vr});
         try out.append(a, '}');
     }
     try out.append(a, ']');
