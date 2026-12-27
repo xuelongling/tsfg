@@ -33,6 +33,18 @@ pub const DEFAULT_CALL_FRAMES_CAP: usize = 128;
 pub const OVERFLOW_SP: usize = std.math.maxInt(usize);
 pub const NO_ACTIVE_FRAME: usize = std.math.maxInt(usize);
 
+/// Lazy per-frame side state for wide-vector `vregs[]` and `VecStore` escape watermarks.
+/// Allocated and touched ONLY when `fs.vregs_ever_active` is true, keeping pure-scalar `VmCallFrame`
+/// at its exact Phase 1 footprint (120 B on 64-bit, 0 extra stores/loads on scalar calls).
+pub const VmVregCallSide = struct {
+    caller_vreg_base: usize = 0,
+    caller_vreg_stride: u16 = 0,
+    callee_vreg_base: usize = 0,
+    callee_vreg_stride: u16 = 0,
+    vec_store_wm: rt_mod.vec_math.VecStoreWatermark = .{},
+    vec_escaped: bool = false,
+};
+
 /// Saved caller state for a non-recursive VM-to-VM frame pushed inside `dispatch-fast.zig`.
 pub const VmCallFrame = struct {
     caller_mod: *const bc.VerifiedModule,
@@ -55,13 +67,13 @@ pub const VmCallFrame = struct {
     pushed_active_frame: bool = true,
     caller_stencil_ret: ?[*]const u8 = null,
     caller_stencil_epoch: u64 = 0,
-    caller_vreg_base: usize = 0,
-    caller_vreg_stride: u16 = 0,
-    callee_vreg_base: usize = 0,
-    callee_vreg_stride: u16 = 0,
-    vec_store_wm: rt_mod.vec_math.VecStoreWatermark = .{},
-    vec_escaped: bool = false,
 };
+
+comptime {
+    if (@sizeOf(usize) == 8 and @sizeOf(VmCallFrame) > 120) {
+        @compileError("VmCallFrame exceeded Phase 1 slim footprint (120 B on 64-bit)");
+    }
+}
 
 /// 8-way Polymorphic per-call-site vtable dispatch cache (fast monomorphic slot 0 + 7 polymorphic slots).
 pub const VtableCallSiteIc = struct {
@@ -146,6 +158,7 @@ pub const VtableCallSiteIc = struct {
 /// Persistent pre-allocated non-recursive call stack and dense per-call-site vtable IC table.
 pub const CallFrameStack = struct {
     frames: []VmCallFrame = &.{},
+    vreg_side: []VmVregCallSide = &.{},
     sp: usize = 0,
     vtable_ics: []VtableCallSiteIc = &.{},
     fn_ic_base: []u32 = &.{},
@@ -178,6 +191,7 @@ pub const CallFrameStack = struct {
 
     pub fn deinit(self: *CallFrameStack, allocator: std.mem.Allocator) void {
         if (self.frames.len > 0) allocator.free(self.frames);
+        if (self.vreg_side.len > 0) allocator.free(self.vreg_side);
         if (self.vtable_ics.len > 0) allocator.free(self.vtable_ics);
         if (self.fn_ic_base.len > 0) allocator.free(self.fn_ic_base);
         self.* = .{};
@@ -187,6 +201,26 @@ pub const CallFrameStack = struct {
         if (needed <= self.frames.len) return;
         const next_cap = @max(needed, self.frames.len * 2);
         self.frames = try allocator.realloc(self.frames, next_cap);
+        if (self.vreg_side.len > 0) {
+            const old_len = self.vreg_side.len;
+            self.vreg_side = try allocator.realloc(self.vreg_side, next_cap);
+            if (next_cap > old_len) @memset(self.vreg_side[old_len..], .{});
+        }
+    }
+
+    pub fn ensureVregSide(self: *CallFrameStack, allocator: std.mem.Allocator) ![]VmVregCallSide {
+        if (self.vreg_side.len >= self.frames.len) return self.vreg_side;
+        const old_len = self.vreg_side.len;
+        const next_cap = self.frames.len;
+        const new_buf = try allocator.alloc(VmVregCallSide, next_cap);
+        const live = @min(self.sp, old_len);
+        if (live > 0) @memcpy(new_buf[0..live], self.vreg_side[0..live]);
+        var k: usize = live;
+        while (k < self.sp) : (k += 1) new_buf[k] = .{ .vec_escaped = true };
+        if (self.sp < next_cap) @memset(new_buf[self.sp..], .{});
+        if (old_len > 0) allocator.free(self.vreg_side);
+        self.vreg_side = new_buf;
+        return self.vreg_side;
     }
 
     pub fn invalidateVtableIcs(self: *CallFrameStack) void {
@@ -332,8 +366,11 @@ pub noinline fn unwindAllInLoopFrames(
         }
 
         self.reg_file.sp = cf.callee_sp_restore;
-        if (cf.callee_vreg_stride > 0) self.reg_file.vreg_sp = cf.callee_vreg_base;
-        if (!cf.vec_escaped) self.rt.vec_store.rewind(cf.vec_store_wm);
+        if (self.call_frames.vreg_side.len > self.call_frames.sp) {
+            const vs = self.call_frames.vreg_side[self.call_frames.sp];
+            if (vs.callee_vreg_stride > 0) self.reg_file.vreg_sp = vs.callee_vreg_base;
+            if (!vs.vec_escaped) self.rt.vec_store.rewind(vs.vec_store_wm);
+        }
         self.releaseFrameByteViews(cf.callee_byte_view_mark);
         self.releaseFrameBorrows(cf.callee_borrow_mark);
         self.depth -= 1;

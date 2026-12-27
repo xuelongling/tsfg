@@ -3526,8 +3526,11 @@ pub inline fn popCalleeFrame(
         }
     }
     self.reg_file.sp = cf.callee_sp_restore;
-    if (cf.callee_vreg_stride > 0) self.reg_file.vreg_sp = cf.callee_vreg_base;
-    if (!cf.vec_escaped) self.rt.vec_store.rewind(cf.vec_store_wm);
+    if (self.call_frames.vreg_side.len > self.call_frames.sp) {
+        const vs = self.call_frames.vreg_side[self.call_frames.sp];
+        if (vs.callee_vreg_stride > 0) self.reg_file.vreg_sp = vs.callee_vreg_base;
+        if (!vs.vec_escaped) self.rt.vec_store.rewind(vs.vec_store_wm);
+    }
     if (self.active_byte_views.items.len > cf.callee_byte_view_mark) self.releaseFrameByteViews(cf.callee_byte_view_mark);
     if (self.active_borrows.items.len > cf.callee_borrow_mark) self.releaseFrameBorrows(cf.callee_borrow_mark);
     self.depth -= 1;
@@ -3864,10 +3867,13 @@ pub inline fn syncCalleeFramePointers(self: *VmInstance, fstate: *dispatch_fast.
     fstate.cur_frame_idx = cf.caller_frame_idx;
     fstate.scalars = cf.caller_scalars;
     fstate.tags = cf.caller_tags;
-    fstate.cur_vreg_base = cf.caller_vreg_base;
-    fstate.cur_vreg_stride = cf.caller_vreg_stride;
-    if (self.reg_file.vregs.len > 0) {
-        fstate.vregs = self.reg_file.vregs.ptr + cf.caller_vreg_base;
+    if (fstate.vregs_ever_active and self.call_frames.vreg_side.len > self.call_frames.sp) {
+        const vs = self.call_frames.vreg_side[self.call_frames.sp];
+        fstate.cur_vreg_base = vs.caller_vreg_base;
+        fstate.cur_vreg_stride = vs.caller_vreg_stride;
+        if (self.reg_file.vregs.len > 0) {
+            fstate.vregs = self.reg_file.vregs.ptr + vs.caller_vreg_base;
+        }
     }
     if (cf.caller_frame_idx == call_frames_mod.NO_ACTIVE_FRAME) {
         fstate.cur_mask = &cf.caller_func.predecoded.may_hold_ref;

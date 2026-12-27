@@ -35,9 +35,14 @@ function parseLastJsonLine(stdout) {
   return null;
 }
 
-function wrapPinCpu(cmd, args, pinCpu, envInfo) {
-  if (pinCpu !== undefined && pinCpu !== null && pinCpu !== "" && envInfo.capabilities.hasTaskset) {
-    return { cmd: envInfo.tools.taskset, args: ["-c", String(pinCpu), cmd, ...args] };
+function wrapPinCpu(cmd, args, pinCpu, envInfo, forwardFlag = false) {
+  if (pinCpu !== undefined && pinCpu !== null && pinCpu !== "") {
+    if (envInfo.capabilities.hasTaskset) {
+      return { cmd: envInfo.tools.taskset, args: ["-c", String(pinCpu), cmd, ...args] };
+    }
+    if (forwardFlag && envInfo.capabilities.vmSupportsPinCpu) {
+      return { cmd, args: [...args, "--pin-cpu", String(pinCpu)] };
+    }
   }
   return { cmd, args };
 }
@@ -221,6 +226,7 @@ export function compileTsfgPgoArtifact(envInfo, baseArtifact, buildDir, id, inne
 function invokeTsfgVmBench(envInfo, vmBin, artifact, opts) {
   const args = ["--bench", String(artifact.fnIdx), String(opts.iters)];
   if (opts.unfused) args.push("--unfused");
+  if (opts.stencil) args.push("--stencil");
   if (opts.noFuel && envInfo.capabilities.vmSupportsNoFuel) {
     args.push("--no-fuel");
   } else {
@@ -230,7 +236,7 @@ function invokeTsfgVmBench(envInfo, vmBin, artifact, opts) {
   if (artifact.initFns.length > 0) args.push("--init-fns", artifact.initFns.join(","));
   args.push("--args", String(opts.inner));
 
-  const pinned = wrapPinCpu(vmBin, args, opts.pinCpu, envInfo);
+  const pinned = wrapPinCpu(vmBin, args, opts.pinCpu, envInfo, true);
   const res = runTool(pinned.cmd, pinned.args, {
     env: envInfo.tsfgEnv,
     input: artifact.tbcBytes,
@@ -252,8 +258,9 @@ function invokeTsfgVmBench(envInfo, vmBin, artifact, opts) {
 
 export function runTsfgVmTarget(envInfo, targetId, artifact, opts) {
   const isUnfused = targetId === "tsfg-vm-unfused";
-  const isNoFuel = targetId === "tsfg-vm-nofuel" || targetId === "tsfg-vm-fast";
-  const vmBin = targetId === "tsfg-vm-fast" ? envInfo.tools.tsfgVmFast : envInfo.tools.tsfgVmSafe;
+  const isStencil = targetId === "tsfg-vm-stencil";
+  const isNoFuel = targetId === "tsfg-vm-nofuel" || targetId === "tsfg-vm-fast" || isStencil;
+  const vmBin = (targetId === "tsfg-vm-fast" || isStencil) ? envInfo.tools.tsfgVmFast : envInfo.tools.tsfgVmSafe;
   const fuel = isNoFuel ? MAX_FUEL_PROXY : (opts.fuel ?? 50000000);
   const timeoutMs = opts.timeoutMs ?? 120000;
 
@@ -264,6 +271,7 @@ export function runTsfgVmTarget(envInfo, targetId, artifact, opts) {
     inner: opts.inner,
     fuel,
     unfused: isUnfused,
+    stencil: isStencil,
     noFuel: isNoFuel,
     pinCpu: opts.pinCpu,
     timeoutMs,
@@ -302,6 +310,7 @@ export function runTsfgVmTarget(envInfo, targetId, artifact, opts) {
         inner: opts.inner,
         fuel,
         unfused: isUnfused,
+        stencil: isStencil,
         noFuel: isNoFuel,
         pinCpu: opts.pinCpu,
         timeoutMs,

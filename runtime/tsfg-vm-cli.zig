@@ -131,13 +131,30 @@ fn appendFusionBreakdownJson(out: *std.ArrayList(u8), allocator: std.mem.Allocat
     );
 }
 
+fn pinProcessToCpu(cpu_idx: u32) void {
+    const builtin = @import("builtin");
+    if (cpu_idx >= 64) return;
+    if (builtin.target.os.tag == .windows) {
+        const Win = struct {
+            extern "kernel32" fn GetCurrentProcess() callconv(.winapi) *anyopaque;
+            extern "kernel32" fn SetProcessAffinityMask(hProcess: *anyopaque, dwProcessAffinityMask: usize) callconv(.winapi) i32;
+        };
+        const mask: usize = @as(usize, 1) << @intCast(cpu_idx);
+        _ = Win.SetProcessAffinityMask(Win.GetCurrentProcess(), mask);
+    } else if (builtin.target.os.tag == .linux) {
+        var set: [128 / @sizeOf(usize)]usize = @splat(0);
+        set[0] = @as(usize, 1) << @intCast(cpu_idx);
+        _ = std.os.linux.syscall3(.sched_setaffinity, 0, @sizeOf(@TypeOf(set)), @intFromPtr(&set));
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const io = init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     if (args.len < 2 or std.mem.eql(u8, args[1], "--help") or std.mem.eql(u8, args[1], "-h")) {
-        const usage = "tsfg-vm usage (reads .tbc bytecode module from stdin):\n  --verify-only [--emit-opt-goals[=<path>]]\n  --emit-opt-goals[=<path>]\n  --run <fn_idx> [--unfused] [--no-fuel] [--stencil] [--gc-stress] [--fuel N] [--init-fn i | --init-fns i0,i1] [--args a,b] [--breakpoint-pc P] [--breakpoint-offset O] [--debug-step] [--profile-trace] [--emit-opt-goals[=<path>]]\n  --bench <fn_idx> <iters> [--unfused] [--no-fuel] [--stencil] [--gc-stress] [--fuel N] [--warmup W] [--init-fn i | --init-fns i0,i1] [--args a,b] [--emit-opt-goals[=<path>]]\n";
+        const usage = "tsfg-vm usage (reads .tbc bytecode module from stdin):\n  --verify-only [--emit-opt-goals[=<path>]]\n  --emit-opt-goals[=<path>]\n  --run <fn_idx> [--unfused] [--no-fuel] [--stencil] [--gc-stress] [--pin-cpu N] [--fuel N] [--init-fn i | --init-fns i0,i1] [--args a,b] [--breakpoint-pc P] [--breakpoint-offset O] [--debug-step] [--profile-trace] [--emit-opt-goals[=<path>]]\n  --bench <fn_idx> <iters> [--unfused] [--no-fuel] [--stencil] [--gc-stress] [--pin-cpu N] [--fuel N] [--warmup W] [--init-fn i | --init-fns i0,i1] [--args a,b] [--emit-opt-goals[=<path>]]\n";
         if (args.len >= 2) {
             try writeStdout(io, usage);
             return;
@@ -252,6 +269,10 @@ pub fn main(init: std.process.Init) !void {
             gc_stress = true;
         } else if (std.mem.eql(u8, args[ai], "--stencil")) {
             use_stencil = true;
+        } else if (std.mem.eql(u8, args[ai], "--pin-cpu") and ai + 1 < args.len) {
+            ai += 1;
+            const cpu_idx = try std.fmt.parseInt(u32, args[ai], 10);
+            pinProcessToCpu(cpu_idx);
         } else if (std.mem.eql(u8, args[ai], "--profile-trace")) {
             profile_trace = true;
         } else if (std.mem.eql(u8, args[ai], "--debug-step")) {
@@ -361,7 +382,7 @@ pub fn main(init: std.process.Init) !void {
         defer out.deinit(allocator);
         try out.print(
             allocator,
-            "{{\"mode\":\"{s}\",\"iters\":{d},\"status\":\"{s}\",\"tag\":{d},\"value\":{d},\"i32\":{d},\"i64Str\":\"{d}\",\"u32\":{d},\"u64Str\":\"{d}\",\"f32Bits\":\"{x:0>8}\",\"f64Bits\":\"{x:0>16}\",\"bool\":{},\"code\":\"{s}\",\"fuelConsumed\":{d},\"instructions\":{d},\"elapsedNs\":{d},\"fusedOps\":{d},\"expandedBytes\":{d},\"rawTbcBytes\":{d},\"hotUnfusedBytes\":{d},\"hotFusedBytes\":{d},\"coldSideTableBytes\":{d},\"predecodeBytes\":{d},\"fusionSkippedByTarget\":{d},\"gcAllocCount\":{d},\"gcMinorCollections\":{d},\"gcMajorCollections\":{d},\"gcLiveBytes\":{d},\"vecStoreAllocs\":{d},\"fusionBreakdown\":",
+            "{{\"mode\":\"{s}\",\"iters\":{d},\"status\":\"{s}\",\"tag\":{d},\"value\":{d},\"i32\":{d},\"i64Str\":\"{d}\",\"u32\":{d},\"u64Str\":\"{d}\",\"f32Bits\":\"{x:0>8}\",\"f64Bits\":\"{x:0>16}\",\"bool\":{},\"code\":\"{s}\",\"fuelConsumed\":{d},\"instructions\":{d},\"elapsedNs\":{d},\"fusedOps\":{d},\"expandedBytes\":{d},\"rawTbcBytes\":{d},\"hotUnfusedBytes\":{d},\"hotFusedBytes\":{d},\"coldSideTableBytes\":{d},\"predecodeBytes\":{d},\"fusionSkippedByTarget\":{d},\"gcAllocCount\":{d},\"gcMinorCollections\":{d},\"gcMajorCollections\":{d},\"gcLiveBytes\":{d},\"vecStoreAllocs\":{d},",
             .{
                 if (unfused) "unfused" else "fused",
                 bench_iters,
@@ -392,6 +413,17 @@ pub fn main(init: std.process.Init) !void {
                 gc_major,
                 rt.gc.stats.live_bytes,
                 rt.vec_store.getAllocCount(),
+            },
+        );
+        try out.print(
+            allocator,
+            "\"stencilCompiledFns\":{d},\"stencilTotalFns\":{d},\"stencilCompileNs\":{d},\"stencilFastBytes\":{d},\"stencilColdBytes\":{d},\"fusionBreakdown\":",
+            .{
+                inst.stencil_cache.compiled_fns,
+                inst.stencil_cache.total_fns,
+                inst.stencil_cache.compile_ns,
+                inst.stencil_cache.fast_code_bytes,
+                inst.stencil_cache.cold_code_bytes,
             },
         );
         try appendFusionBreakdownJson(&out, allocator, ps.fusion_counts);

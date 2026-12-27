@@ -22,6 +22,7 @@ export const TARGET_CATALOG = [
   { id: "tsfg-vm-pgo", group: "G1", required: true, label: "tsfg-vm (ReleaseSafe + PGO + Fuel)" },
   { id: "tsfg-vm-nofuel", group: "G1", required: false, label: "tsfg-vm (ReleaseSafe + Fused + No-Fuel)" },
   { id: "tsfg-vm-fast", group: "G1", required: true, label: "tsfg-vm (ReleaseFast + Fused)" },
+  { id: "tsfg-vm-stencil", group: "G1", required: false, label: "tsfg-vm (ReleaseFast + Fused + --stencil)" },
   { id: "quickjs", group: "G1", required: true, label: "QuickJS (qjs)" },
   { id: "v8-jitless", group: "G1", required: true, label: "Node.js V8 Ignition (--jitless)" },
   { id: "luajit-interp", group: "G1", required: false, label: "LuaJIT Interpreter (-joff)" },
@@ -313,6 +314,8 @@ export function probeEnvironment(options = {}) {
   const vmHelp = tsfgVmSafeBin ? runCapture(tsfgVmSafeBin, ["--help"], tsfgEnv) : { stdout: "", stderr: "" };
   const vmHelpText = `${vmHelp.stdout}\n${vmHelp.stderr}`;
   const vmSupportsNoFuel = /--no-fuel/.test(vmHelpText);
+  const vmSupportsStencil = /--stencil/.test(vmHelpText);
+  const vmSupportsPinCpu = /--pin-cpu/.test(vmHelpText);
 
   const nodeVer = nodeBin ? firstLine(runCapture(nodeBin, ["--version"]).stdout) : "";
   const nodeJitlessOk = nodeBin ? runCapture(nodeBin, ["--jitless", "-e", "process.exit(0)"]).ok : false;
@@ -376,6 +379,12 @@ export function probeEnvironment(options = {}) {
       nativeFlag: vmSupportsNoFuel,
       binary: tsfgVmFastBin,
       version: tsfgVmFastBin ? `${tsfgcVer || "tsfg-vm"} (ReleaseFast)` : "unavailable",
+    },
+    "tsfg-vm-stencil": {
+      available: Boolean(tsfgcBin && tsfgVmFastBin && vmSupportsStencil),
+      nativeFlag: vmSupportsNoFuel && vmSupportsStencil,
+      binary: tsfgVmFastBin,
+      version: tsfgVmFastBin && vmSupportsStencil ? `${tsfgcVer || "tsfg-vm"} (ReleaseFast --stencil)` : "unavailable",
     },
     quickjs: {
       available: Boolean(qjsBin && tscBin),
@@ -471,6 +480,8 @@ export function probeEnvironment(options = {}) {
     tsfgEnv,
     capabilities: {
       vmSupportsNoFuel,
+      vmSupportsStencil,
+      vmSupportsPinCpu,
       hasAvx2,
       hasTaskset: Boolean(tasksetBin),
       hasPerf: Boolean(perfBin),
