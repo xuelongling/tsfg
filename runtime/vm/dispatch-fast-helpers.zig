@@ -720,13 +720,33 @@ pub inline fn execSuperFieldGetIcArithLeaf(active_mod: *const bc.VerifiedModule,
         if (rt == @intFromEnum(ValTag.i32)) {
             const fv: i32 = @bitCast(@as(u32, @truncate(fraw)));
             const ov: i32 = @as(i16, @bitCast(s16.b));
-            const res: i32 = if (ak == .sub_i32) (fv -% ov) else (fv +% ov);
+            const res: i32 = switch (ak) {
+                .sub_i32 => fv -% ov,
+                .mul_i32 => fv *% ov,
+                else => fv +% ov,
+            };
             writeDyn(vals, tags, s16.dst, .i32, @as(u32, @bitCast(res)));
             return true;
         }
         return false;
     }
     const otag = tags[s16.b];
+    if (rt == @intFromEnum(ValTag.f32) and otag == .f32) {
+        @setFloatMode(.strict);
+        const fv: f32 = @bitCast(@as(u32, @truncate(fraw)));
+        const ov = rF32(vals, s16.b);
+        const l = if (lhs_is_field) fv else ov;
+        const r = if (lhs_is_field) ov else fv;
+        const res: f32 = switch (ak) {
+            .add_f32 => l + r,
+            .sub_f32 => l - r,
+            .mul_f32 => l * r,
+            else => return false,
+        };
+        tags[s16.dst] = .f32;
+        storeStrictF32(vals, s16.dst, res);
+        return true;
+    }
     if (rt == @intFromEnum(ValTag.f64) and otag == .f64) {
         @setFloatMode(.strict);
         const fv: f64 = @bitCast(fraw);
@@ -790,7 +810,11 @@ pub inline fn execSuperFieldIncIcLeaf(active_mod: *const bc.VerifiedModule, base
         if (rt == @intFromEnum(ValTag.i32)) {
             const fv: i32 = @bitCast(@as(u32, @truncate(fraw)));
             const ov: i32 = @as(i16, @bitCast(s16.b));
-            const res: i32 = if (ak == .sub_i32) (fv -% ov) else (fv +% ov);
+            const res: i32 = switch (ak) {
+                .sub_i32 => fv -% ov,
+                .mul_i32 => fv *% ov,
+                else => fv +% ov,
+            };
             const bits: u64 = @as(u32, @bitCast(res));
             if (s16.dst != 0xFFFF) writeDyn(vals, tags, s16.dst, .i32, bits);
             slot_ptr.* = bits;
@@ -799,6 +823,21 @@ pub inline fn execSuperFieldIncIcLeaf(active_mod: *const bc.VerifiedModule, base
         return false;
     }
     const otag = tags[s16.b];
+    if (rt == @intFromEnum(ValTag.f32) and otag == .f32) {
+        @setFloatMode(.strict);
+        const fv: f32 = @bitCast(@as(u32, @truncate(fraw)));
+        const ov = rF32(vals, s16.b);
+        const res: f32 = switch (ak) {
+            .add_f32 => fv + ov,
+            .sub_f32 => fv - ov,
+            .mul_f32 => fv * ov,
+            else => return false,
+        };
+        const bits: u64 = if (res != res) types.CANON_NAN_F32 else @as(u32, @bitCast(res));
+        if (s16.dst != 0xFFFF) writeDyn(vals, tags, s16.dst, .f32, bits);
+        slot_ptr.* = bits;
+        return true;
+    }
     if (rt == @intFromEnum(ValTag.i32) and otag == .i32) {
         const fv: i32 = @bitCast(@as(u32, @truncate(fraw)));
         const ov = rI32(vals, s16.b);
@@ -3433,6 +3472,464 @@ pub fn execFastCallBuiltinById(
     return true;
 }
 
+noinline fn loadVec4FromStoreCold(
+    store: *rt_mod.vec_math.VecStore,
+    raw: u64,
+    out: *[4]f32,
+) bool {
+    @branchHint(.cold);
+    const v4 = store.loadVec4(raw) catch return false;
+    out.* = .{ v4.x, v4.y, v4.z, v4.w };
+    return true;
+}
+
+noinline fn loadMat4FromStoreCold(
+    store: *rt_mod.vec_math.VecStore,
+    raw: u64,
+    out: *[4][4]f32,
+) bool {
+    @branchHint(.cold);
+    const m = store.loadMat4(raw) catch return false;
+    out.* = .{
+        .{ m.c0.x, m.c0.y, m.c0.z, m.c0.w },
+        .{ m.c1.x, m.c1.y, m.c1.z, m.c1.w },
+        .{ m.c2.x, m.c2.y, m.c2.z, m.c2.w },
+        .{ m.c3.x, m.c3.y, m.c3.z, m.c3.w },
+    };
+    return true;
+}
+
+inline fn loadVec4ForChain(
+    vregs: []align(16) [4]f32,
+    store: *rt_mod.vec_math.VecStore,
+    vals: [*]const u64,
+    tags: [*]const ValTag,
+    r: usize,
+    expected: ValTag,
+) ?[4]f32 {
+    @setRuntimeSafety(false);
+    if (tags[r] != expected) {
+        @branchHint(.unlikely);
+        return null;
+    }
+    const raw = vals[r];
+    if (reg_file_mod.isInlineVregRaw(raw)) {
+        const abs = reg_file_mod.inlineVregAbsIdx(raw);
+        if (abs >= vregs.len) {
+            @branchHint(.unlikely);
+            return null;
+        }
+        return vregs.ptr[abs];
+    }
+    var tmp: [4]f32 = undefined;
+    if (!loadVec4FromStoreCold(store, raw, &tmp)) return null;
+    return tmp;
+}
+
+inline fn loadMat4ForChain(
+    vregs: []align(16) [4]f32,
+    store: *rt_mod.vec_math.VecStore,
+    vals: [*]const u64,
+    tags: [*]const ValTag,
+    r: usize,
+) ?[4][4]f32 {
+    @setRuntimeSafety(false);
+    if (tags[r] != .mat4f) {
+        @branchHint(.unlikely);
+        return null;
+    }
+    const raw = vals[r];
+    if (reg_file_mod.isInlineVregRaw(raw)) {
+        const abs = reg_file_mod.inlineVregAbsIdx(raw);
+        if (abs + 4 > vregs.len) {
+            @branchHint(.unlikely);
+            return null;
+        }
+        return .{ vregs.ptr[abs + 0], vregs.ptr[abs + 1], vregs.ptr[abs + 2], vregs.ptr[abs + 3] };
+    }
+    var tmp: [4][4]f32 = undefined;
+    if (!loadMat4FromStoreCold(store, raw, &tmp)) return null;
+    return tmp;
+}
+
+inline fn readScalarF32ForChain(vals: [*]const u64, tags: [*]const ValTag, r: usize, checked_f64: bool) ?f32 {
+    @setFloatMode(.strict);
+    @setRuntimeSafety(false);
+    const vec_math = rt_mod.vec_math;
+    const t = tags[r];
+    if (t == .f32) {
+        return vec_math.canonF32(@bitCast(@as(u32, @truncate(vals[r]))));
+    }
+    if (t == .f64) {
+        const d: f64 = @bitCast(vals[r]);
+        const f: f32 = @floatCast(d);
+        if (checked_f64 and !std.math.isNan(d) and !std.math.isInf(d) and std.math.isInf(f)) return null;
+        return vec_math.canonF32(f);
+    }
+    return readScalarF32Fallback(vals, r, t);
+}
+
+noinline fn readScalarF32Fallback(vals: [*]const u64, r: usize, t: ValTag) ?f32 {
+    @branchHint(.cold);
+    @setFloatMode(.strict);
+    @setRuntimeSafety(false);
+    return switch (t) {
+        .i32 => @floatFromInt(@as(i32, @bitCast(@as(u32, @truncate(vals[r]))))),
+        .u32 => @floatFromInt(@as(u32, @truncate(vals[r]))),
+        .i64 => @floatFromInt(@as(i64, @bitCast(vals[r]))),
+        .u64 => @floatFromInt(vals[r]),
+        else => null,
+    };
+}
+
+inline fn storeVec4InlineChain(
+    vregs: []align(16) [4]f32,
+    vreg_base: usize,
+    vals: [*]u64,
+    tags: [*]ValTag,
+    dst: u8,
+    dst_vreg: u8,
+    tag: ValTag,
+    val: [4]f32,
+) bool {
+    @setRuntimeSafety(false);
+    const abs = vreg_base + dst_vreg;
+    if (abs >= vregs.len) {
+        @branchHint(.unlikely);
+        return false;
+    }
+    vregs.ptr[abs] = val;
+    vals[dst] = reg_file_mod.packInlineVregRaw(abs);
+    tags[dst] = tag;
+    return true;
+}
+
+inline fn storeMat4InlineChain(
+    vregs: []align(16) [4]f32,
+    vreg_base: usize,
+    vals: [*]u64,
+    tags: [*]ValTag,
+    dst: u8,
+    dst_vreg: u8,
+    m: *const [4][4]f32,
+) bool {
+    @setRuntimeSafety(false);
+    const abs = vreg_base + dst_vreg;
+    if (abs + 4 > vregs.len) {
+        @branchHint(.unlikely);
+        return false;
+    }
+    vregs.ptr[abs + 0] = m[0];
+    vregs.ptr[abs + 1] = m[1];
+    vregs.ptr[abs + 2] = m[2];
+    vregs.ptr[abs + 3] = m[3];
+    vals[dst] = reg_file_mod.packInlineVregRaw(abs);
+    tags[dst] = .mat4f;
+    return true;
+}
+
+noinline fn execVec3FromScalarsKernel(
+    vregs: []align(16) [4]f32,
+    vb: usize,
+    vals: [*]u64,
+    tags: [*]ValTag,
+    d: predecode.VecChainDesc,
+) bool {
+    @setFloatMode(.strict);
+    @setRuntimeSafety(false);
+    const chk_f64 = (d.flags & 2) != 0;
+    const x = readScalarF32ForChain(vals, tags, d.r0, chk_f64) orelse return false;
+    const y = readScalarF32ForChain(vals, tags, d.r1, chk_f64) orelse return false;
+    const z = readScalarF32ForChain(vals, tags, d.r2, chk_f64) orelse return false;
+    return storeVec4InlineChain(vregs, vb, vals, tags, d.dst, d.dst_vreg, .vec3f, .{ x, y, z, 0.0 });
+}
+
+noinline fn execQuatRotTrsMulKernel(
+    vregs: []align(16) [4]f32,
+    vb: usize,
+    store: *rt_mod.vec_math.VecStore,
+    vals: [*]u64,
+    tags: [*]ValTag,
+    d: predecode.VecChainDesc,
+) bool {
+    @setFloatMode(.strict);
+    @setRuntimeSafety(false);
+    const vec_math = rt_mod.vec_math;
+    const chk_f64 = (d.flags & 2) != 0;
+    const parent_m = loadMat4ForChain(vregs, store, vals, tags, d.r0) orelse return false;
+    const q = loadVec4ForChain(vregs, store, vals, tags, d.r1, .quatf) orelse return false;
+    const local_pos = loadVec4ForChain(vregs, store, vals, tags, d.r2, .vec3f) orelse return false;
+    const s: [4]f32 = if ((d.flags & 1) != 0)
+        (loadVec4ForChain(vregs, store, vals, tags, d.r3, .vec3f) orelse return false)
+    else blk: {
+        const sx = readScalarF32ForChain(vals, tags, d.r3, chk_f64) orelse return false;
+        const sy = readScalarF32ForChain(vals, tags, d.r4, chk_f64) orelse return false;
+        const sz = readScalarF32ForChain(vals, tags, d.r5, chk_f64) orelse return false;
+        break :blk .{ sx, sy, sz, 0.0 };
+    };
+    const pos = vec_math.quatRotateVec3Arr(q, local_pos);
+    var local_m: [4][4]f32 = undefined;
+    vec_math.mat4TrsArr(pos, q, s, &local_m);
+    var world_m: [4][4]f32 = undefined;
+    vec_math.mat4MulArr(&parent_m, &local_m, &world_m);
+    if (d.aux0 != 0xFF) {
+        @branchHint(.unlikely);
+        if (!storeVec4InlineChain(vregs, vb, vals, tags, d.aux0, d.aux0_vreg, .vec3f, pos)) return false;
+    }
+    if (d.aux1 != 0xFF) {
+        @branchHint(.unlikely);
+        if (!storeMat4InlineChain(vregs, vb, vals, tags, d.aux1, d.aux1_vreg, &local_m)) return false;
+    }
+    return storeMat4InlineChain(vregs, vb, vals, tags, d.dst, d.dst_vreg, &world_m);
+}
+
+noinline fn execMat4XformV3wAddKernel(
+    vregs: []align(16) [4]f32,
+    vb: usize,
+    store: *rt_mod.vec_math.VecStore,
+    vals: [*]u64,
+    tags: [*]ValTag,
+    d: predecode.VecChainDesc,
+) bool {
+    @setFloatMode(.strict);
+    @setRuntimeSafety(false);
+    const vec_math = rt_mod.vec_math;
+    const chk_f64 = (d.flags & 2) != 0;
+    const m = loadMat4ForChain(vregs, store, vals, tags, d.r0) orelse return false;
+    const v3 = loadVec4ForChain(vregs, store, vals, tags, d.r1, .vec3f) orelse return false;
+    const acc = loadVec4ForChain(vregs, store, vals, tags, d.r2, .vec3f) orelse return false;
+    const w = readScalarF32ForChain(vals, tags, d.r3, chk_f64) orelse return false;
+    const p4 = vec_math.mat4TransformVec4Arr(&m, .{ v3[0], v3[1], v3[2], w });
+    const out_acc = vec_math.v3AddArr(acc, .{ p4[0], p4[1], p4[2], 0.0 });
+    if (d.aux0 != 0xFF) {
+        @branchHint(.unlikely);
+        if (!storeVec4InlineChain(vregs, vb, vals, tags, d.aux0, d.aux0_vreg, .vec4f, p4)) return false;
+    }
+    return storeVec4InlineChain(vregs, vb, vals, tags, d.dst, d.dst_vreg, .vec3f, out_acc);
+}
+
+noinline fn execMiscVecChainKernel(
+    vregs: []align(16) [4]f32,
+    vb: usize,
+    store: *rt_mod.vec_math.VecStore,
+    vals: [*]u64,
+    tags: [*]ValTag,
+    fc_id: u8,
+    d: predecode.VecChainDesc,
+) bool {
+    @setFloatMode(.strict);
+    @setRuntimeSafety(false);
+    const vec_math = rt_mod.vec_math;
+    const chk_f64 = (d.flags & 2) != 0;
+    switch (fc_id) {
+        predecode.FC_TRS_MAT4_MUL => {
+            const parent_m = loadMat4ForChain(vregs, store, vals, tags, d.r0) orelse return false;
+            const q = loadVec4ForChain(vregs, store, vals, tags, d.r1, .quatf) orelse return false;
+            const t = loadVec4ForChain(vregs, store, vals, tags, d.r2, .vec3f) orelse return false;
+            const s = loadVec4ForChain(vregs, store, vals, tags, d.r3, .vec3f) orelse return false;
+            var local_m: [4][4]f32 = undefined;
+            vec_math.mat4TrsArr(t, q, s, &local_m);
+            var world_m: [4][4]f32 = undefined;
+            vec_math.mat4MulArr(&parent_m, &local_m, &world_m);
+            if (d.aux1 != 0xFF) {
+                if (!storeMat4InlineChain(vregs, vb, vals, tags, d.aux1, d.aux1_vreg, &local_m)) return false;
+            }
+            return storeMat4InlineChain(vregs, vb, vals, tags, d.dst, d.dst_vreg, &world_m);
+        },
+        predecode.FC_MAT4_XFORM_V3W => {
+            const m = loadMat4ForChain(vregs, store, vals, tags, d.r0) orelse return false;
+            const v3 = loadVec4ForChain(vregs, store, vals, tags, d.r1, .vec3f) orelse return false;
+            const w = readScalarF32ForChain(vals, tags, d.r3, chk_f64) orelse return false;
+            const p4 = vec_math.mat4TransformVec4Arr(&m, .{ v3[0], v3[1], v3[2], w });
+            return storeVec4InlineChain(vregs, vb, vals, tags, d.dst, d.dst_vreg, .vec4f, p4);
+        },
+        predecode.FC_QUAT_ROT_V3_ADD => {
+            const q = loadVec4ForChain(vregs, store, vals, tags, d.r0, .quatf) orelse return false;
+            const v3 = loadVec4ForChain(vregs, store, vals, tags, d.r1, .vec3f) orelse return false;
+            const acc = loadVec4ForChain(vregs, store, vals, tags, d.r2, .vec3f) orelse return false;
+            const rotated = vec_math.quatRotateVec3Arr(q, v3);
+            const out_acc = vec_math.v3AddArr(acc, rotated);
+            if (d.aux0 != 0xFF) {
+                if (!storeVec4InlineChain(vregs, vb, vals, tags, d.aux0, d.aux0_vreg, .vec3f, rotated)) return false;
+            }
+            return storeVec4InlineChain(vregs, vb, vals, tags, d.dst, d.dst_vreg, .vec3f, out_acc);
+        },
+        else => return false,
+    }
+}
+
+noinline fn execTrsSkinAccumSlow(
+    vregs: []align(16) [4]f32,
+    vb: usize,
+    store: *rt_mod.vec_math.VecStore,
+    vals: [*]u64,
+    tags: [*]ValTag,
+    descs: [*]const predecode.VecChainDesc,
+) bool {
+    @branchHint(.cold);
+    @setFloatMode(.strict);
+    @setRuntimeSafety(false);
+    const vec_math = rt_mod.vec_math;
+    const qd = descs[0];
+    const xd = descs[1];
+    const vd = descs[2];
+    const chk_q = (qd.flags & 2) != 0;
+    const chk_x = (xd.flags & 2) != 0;
+    const parent_m = loadMat4ForChain(vregs, store, vals, tags, qd.r0) orelse return false;
+    const q = loadVec4ForChain(vregs, store, vals, tags, qd.r1, .quatf) orelse return false;
+    const acc = loadVec4ForChain(vregs, store, vals, tags, xd.r2, .vec3f) orelse return false;
+    const lx = readScalarF32ForChain(vals, tags, vd.r0, false) orelse return false;
+    const ly = readScalarF32ForChain(vals, tags, vd.r1, false) orelse return false;
+    const lz = readScalarF32ForChain(vals, tags, vd.r2, false) orelse return false;
+    const s: [4]f32 = if ((qd.flags & 1) != 0)
+        (loadVec4ForChain(vregs, store, vals, tags, qd.r3, .vec3f) orelse return false)
+    else blk: {
+        const sx = readScalarF32ForChain(vals, tags, qd.r3, chk_q) orelse return false;
+        const sy = readScalarF32ForChain(vals, tags, qd.r4, chk_q) orelse return false;
+        const sz = readScalarF32ForChain(vals, tags, qd.r5, chk_q) orelse return false;
+        break :blk .{ sx, sy, sz, 0.0 };
+    };
+    const w = readScalarF32ForChain(vals, tags, xd.r3, chk_x) orelse return false;
+    const pos = vec_math.quatRotateVec3Arr(q, .{ lx, ly, lz, 0.0 });
+    var local_m: [4][4]f32 = undefined;
+    vec_math.mat4TrsArr(pos, q, s, &local_m);
+    var world_m: [4][4]f32 = undefined;
+    vec_math.mat4MulArr(&parent_m, &local_m, &world_m);
+    const p4 = vec_math.mat4TransformVec4Arr(&world_m, .{ lx, ly, lz, w });
+    const out_acc = vec_math.v3AddArr(acc, .{ p4[0], p4[1], p4[2], 0.0 });
+    return storeVec4InlineChain(vregs, vb, vals, tags, xd.dst, xd.dst_vreg, .vec3f, out_acc);
+}
+
+/// XMM-resident strict IEEE-754 non-FMA kernel for `[vec3f] + quatRotateVec3 + mat4TRS + mat4Mul + mat4TransformVec4 + v3Add`.
+/// Separates cold `VecStore` / non-float scalar fallbacks out-of-line so LLVM keeps all matrices in XMM registers.
+noinline fn execTrsSkinAccumKernel(
+    self: *VmInstance,
+    vb: usize,
+    vals: [*]u64,
+    tags: [*]ValTag,
+    descs: [*]const predecode.VecChainDesc,
+) bool {
+    @setFloatMode(.strict);
+    @setRuntimeSafety(false);
+    const vregs = self.reg_file.vregs;
+    const vlen = vregs.len;
+    const qd = descs[0];
+    const xd = descs[1];
+    const vd = descs[2];
+    if (tags[qd.r0] != .mat4f or tags[qd.r1] != .quatf or tags[xd.r2] != .vec3f or
+        tags[vd.r0] != .f32 or tags[vd.r1] != .f32 or tags[vd.r2] != .f32)
+    {
+        return execTrsSkinAccumSlow(vregs, vb, &self.rt.vec_store, vals, tags, descs);
+    }
+    const pm_raw = vals[qd.r0];
+    const q_raw = vals[qd.r1];
+    const acc_raw = vals[xd.r2];
+    if (!reg_file_mod.isInlineVregRaw(pm_raw) or !reg_file_mod.isInlineVregRaw(q_raw) or !reg_file_mod.isInlineVregRaw(acc_raw)) {
+        return execTrsSkinAccumSlow(vregs, vb, &self.rt.vec_store, vals, tags, descs);
+    }
+    const pm_abs = reg_file_mod.inlineVregAbsIdx(pm_raw);
+    const q_abs = reg_file_mod.inlineVregAbsIdx(q_raw);
+    const acc_abs = reg_file_mod.inlineVregAbsIdx(acc_raw);
+    const dst_abs = vb + xd.dst_vreg;
+    if (pm_abs + 4 > vlen or q_abs >= vlen or acc_abs >= vlen or dst_abs >= vlen) {
+        return execTrsSkinAccumSlow(vregs, vb, &self.rt.vec_store, vals, tags, descs);
+    }
+
+    const vec_math = rt_mod.vec_math;
+    const fastF = struct {
+        inline fn read(vs: [*]const u64, ts: [*]const ValTag, r: usize) ?f32 {
+            @setFloatMode(.strict);
+            @setRuntimeSafety(false);
+            const t = ts[r];
+            if (t == .f32) return @bitCast(@as(u32, @truncate(vs[r])));
+            if (t == .f64) {
+                const db: f64 = @bitCast(vs[r]);
+                const f: f32 = @floatCast(db);
+                if (!std.math.isNan(db) and !std.math.isInf(db) and std.math.isInf(f)) return null;
+                return f;
+            }
+            return null;
+        }
+    }.read;
+
+    var sx: f32 = undefined;
+    var sy: f32 = undefined;
+    var sz: f32 = undefined;
+    if ((qd.flags & 1) != 0) {
+        if (tags[qd.r3] != .vec3f or !reg_file_mod.isInlineVregRaw(vals[qd.r3])) {
+            return execTrsSkinAccumSlow(vregs, vb, &self.rt.vec_store, vals, tags, descs);
+        }
+        const sa = reg_file_mod.inlineVregAbsIdx(vals[qd.r3]);
+        if (sa >= vlen) return execTrsSkinAccumSlow(vregs, vb, &self.rt.vec_store, vals, tags, descs);
+        const sv = vregs.ptr[sa];
+        sx = sv[0];
+        sy = sv[1];
+        sz = sv[2];
+    } else {
+        sx = fastF(vals, tags, qd.r3) orelse return execTrsSkinAccumSlow(vregs, vb, &self.rt.vec_store, vals, tags, descs);
+        sy = fastF(vals, tags, qd.r4) orelse return execTrsSkinAccumSlow(vregs, vb, &self.rt.vec_store, vals, tags, descs);
+        sz = fastF(vals, tags, qd.r5) orelse return execTrsSkinAccumSlow(vregs, vb, &self.rt.vec_store, vals, tags, descs);
+    }
+    const w = fastF(vals, tags, xd.r3) orelse return execTrsSkinAccumSlow(vregs, vb, &self.rt.vec_store, vals, tags, descs);
+
+    const lx = vec_math.canonF32(@bitCast(@as(u32, @truncate(vals[vd.r0]))));
+    const ly = vec_math.canonF32(@bitCast(@as(u32, @truncate(vals[vd.r1]))));
+    const lz = vec_math.canonF32(@bitCast(@as(u32, @truncate(vals[vd.r2]))));
+    const vp = vregs.ptr;
+    const pm: [4][4]f32 = .{ vp[pm_abs + 0], vp[pm_abs + 1], vp[pm_abs + 2], vp[pm_abs + 3] };
+    const q = vp[q_abs];
+    const acc = vp[acc_abs];
+    const pos = vec_math.quatRotateVec3Arr(q, .{ lx, ly, lz, 0.0 });
+    var lm: [4][4]f32 = undefined;
+    vec_math.mat4TrsArr(pos, q, .{ vec_math.canonF32(sx), vec_math.canonF32(sy), vec_math.canonF32(sz), 0.0 }, &lm);
+    var wm: [4][4]f32 = undefined;
+    vec_math.mat4MulArr(&pm, &lm, &wm);
+    const p4 = vec_math.mat4TransformVec4Arr(&wm, .{ lx, ly, lz, vec_math.canonF32(w) });
+    vp[dst_abs] = vec_math.v3AddArr(acc, .{ p4[0], p4[1], p4[2], 0.0 });
+    vals[xd.dst] = reg_file_mod.packInlineVregRaw(dst_abs);
+    tags[xd.dst] = .vec3f;
+    return true;
+}
+
+/// Dispatch router for fused `vregs[]` 3D transform chain micro-kernels (keeps each kernel tight,
+/// zero `VecStore` allocations, zero bloat in `DISPATCH_TABLE*.run`, clean `guard_fn_id` deopt).
+inline fn execFusedVecChainKernel(
+    self: *VmInstance,
+    fs: *dispatch_fast.LoopFrameState,
+    vals: [*]u64,
+    tags: [*]ValTag,
+    fc_id: u8,
+    desc_idx: u32,
+) bool {
+    @setFloatMode(.strict);
+    @setRuntimeSafety(false);
+    const descs = fs.cur_func.predecoded.vec_chain_descs;
+    if (desc_idx >= descs.len) {
+        @branchHint(.unlikely);
+        return false;
+    }
+    const vregs = self.reg_file.vregs;
+    if (vregs.len == 0) {
+        @branchHint(.unlikely);
+        return false;
+    }
+    const vb = fs.cur_vreg_base;
+    if (fc_id == predecode.FC_TRS_SKIN_ACCUM) {
+        if (desc_idx + 2 >= descs.len) {
+            @branchHint(.unlikely);
+            return false;
+        }
+        return execTrsSkinAccumKernel(self, vb, vals, tags, descs.ptr + desc_idx);
+    }
+    const d = descs.ptr[desc_idx];
+    return switch (fc_id) {
+        predecode.FC_VEC3_FROM_SCALARS => execVec3FromScalarsKernel(vregs, vb, vals, tags, d),
+        predecode.FC_QUAT_ROT_TRS_MUL => execQuatRotTrsMulKernel(vregs, vb, &self.rt.vec_store, vals, tags, d),
+        predecode.FC_MAT4_XFORM_V3W_ADD => execMat4XformV3wAddKernel(vregs, vb, &self.rt.vec_store, vals, tags, d),
+        else => execMiscVecChainKernel(vregs, vb, &self.rt.vec_store, vals, tags, fc_id, d),
+    };
+}
+
 /// Zero-frame `OP_FASTCALL_BUILTIN` executor operating directly on caller `vals[]`/`tags[]`/`vregs[]`.
 pub fn execFastCallBuiltin(
     self: *VmInstance,
@@ -3443,8 +3940,13 @@ pub fn execFastCallBuiltin(
 ) bool {
     @setFloatMode(.strict);
     @setRuntimeSafety(false);
+    const imm_u: u32 = @bitCast(ins.imm32);
+    const raw_fc: u8 = @truncate(imm_u);
+    if (raw_fc >= 128) {
+        return execFusedVecChainKernel(self, fs, vals, tags, raw_fc, imm_u >> 8);
+    }
     if (self.host_fn_hook != null) return false;
-    const fc: regtypes.FastCallId = std.enums.fromInt(regtypes.FastCallId, @as(u8, @truncate(@as(u32, @bitCast(ins.imm32))))) orelse return false;
+    const fc: regtypes.FastCallId = std.enums.fromInt(regtypes.FastCallId, raw_fc) orelse return false;
     return execFastCallBuiltinById(self, fs.cur_vreg_base, fs.cur_func.predecoded.vreg_map, fs.cur_reg_count, fs.cur_mask, fs.cur_pure, vals, tags, fc, ins.dst, ins.a, ins.b);
 }
 
@@ -3516,25 +4018,38 @@ pub inline fn popCalleeFrame(
     mask: *const RefBitSet,
     is_pure: bool,
 ) VmCallFrame {
+    @setRuntimeSafety(false);
     self.call_frames.sp -= 1;
     const cf = self.call_frames.frames[self.call_frames.sp];
     if (cf.pushed_active_frame) {
         const popped_af = self.reg_file.frames.pop().?;
-        if (popped_af.inline_mask_idx != 0xFFFF) self.reg_file.popInlineMask(popped_af.inline_mask_idx);
+        if (popped_af.inline_mask_idx != 0xFFFF) {
+            @branchHint(.unlikely);
+            self.reg_file.popInlineMask(popped_af.inline_mask_idx);
+        }
         if (cf.was_overlapped and !is_pure) {
+            @branchHint(.unlikely);
             VmRegFile.clearFrameRefsOnExit(.{ .scalars = vals, .tags = tags, .len = reg_count, .may_hold_ref = mask, .is_pure_scalar = false });
         }
     }
     self.reg_file.sp = cf.callee_sp_restore;
     if (self.call_frames.vreg_side.len > self.call_frames.sp) {
+        @branchHint(.unlikely);
         const vs = self.call_frames.vreg_side[self.call_frames.sp];
         if (vs.callee_vreg_stride > 0) self.reg_file.vreg_sp = vs.callee_vreg_base;
         if (!vs.vec_escaped) self.rt.vec_store.rewind(vs.vec_store_wm);
     }
-    if (self.active_byte_views.items.len > cf.callee_byte_view_mark) self.releaseFrameByteViews(cf.callee_byte_view_mark);
-    if (self.active_borrows.items.len > cf.callee_borrow_mark) self.releaseFrameBorrows(cf.callee_borrow_mark);
+    if (self.active_byte_views.items.len > cf.callee_byte_view_mark) {
+        @branchHint(.unlikely);
+        self.releaseFrameByteViews(cf.callee_byte_view_mark);
+    }
+    if (self.active_borrows.items.len > cf.callee_borrow_mark) {
+        @branchHint(.unlikely);
+        self.releaseFrameBorrows(cf.callee_borrow_mark);
+    }
     self.depth -= 1;
     if (cf.callee_hot_slot != 0xFFFF_FFFF) {
+        @branchHint(.unlikely);
         const slot = &self.hot_slots[cf.callee_hot_slot];
         slot.active_frames -= 1;
         if (slot.active_frames == 0) _ = self.reclaimRetiredPatches();

@@ -877,3 +877,342 @@ pub fn execGuardOrMacroOp(
         else => unreachable,
     }
 }
+
+// ============================================================================
+// Track C2 Unit Tests: 3D TRS Fusion, Flattening + CSE, GcObject Field ICs
+// ============================================================================
+const c2_vm_eval = @import("eval-bridge.zig");
+const c2_regtypes = @import("predecode-regtypes.zig");
+
+fn c2FnId(tag: u8) [32]u8 {
+    var out: [32]u8 = @splat(0);
+    out[0] = tag;
+    out[1] = 0xC2;
+    return out;
+}
+
+test "Track C2: 3D TRS transform chain fusion (vecStoreAllocs=0, strict bit parity, r01-t-fuel, f64->f32 overflow deopt)" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    const op_vec3f: i32 = @intCast((@as(u32, vec_math.VEC_KIND_VEC3F) << 8) | vec_math.VEC_OP_VEC3F);
+    const op_vec4f: i32 = @intCast((@as(u32, vec_math.VEC_KIND_VEC4F) << 8) | vec_math.VEC_OP_VEC4F);
+    const op_q_id: i32 = @intCast((@as(u32, vec_math.VEC_KIND_QUATF) << 8) | vec_math.VEC_OP_QUATF_IDENTITY);
+    const op_q_rot: i32 = @intCast((@as(u32, vec_math.VEC_KIND_QUATF) << 8) | vec_math.VEC_OP_QUAT_ROTATE_VEC3);
+    const op_m_id: i32 = @intCast((@as(u32, vec_math.VEC_KIND_MAT4F) << 8) | vec_math.VEC_OP_MAT4F_IDENTITY);
+    const op_m_trs: i32 = @intCast((@as(u32, vec_math.VEC_KIND_MAT4F) << 8) | vec_math.VEC_OP_MAT4F_TRS);
+    const op_m_mul: i32 = @intCast((@as(u32, vec_math.VEC_KIND_MAT4F) << 8) | vec_math.VEC_OP_MAT4_MUL);
+    const op_m_xf: i32 = @intCast((@as(u32, vec_math.VEC_KIND_MAT4F) << 8) | vec_math.VEC_OP_MAT4_TRANSFORM_VEC4);
+    const op_v3_add: i32 = @intCast((@as(u32, vec_math.VEC_KIND_VEC3F) << 8) | vec_math.VEC_OP_ADD);
+
+    // param 0: f64 scale/w (1.0 normally, 1e300 to test overflow deopt)
+    const ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_f32, .dst = 1, .imm32 = @bitCast(@as(f32, 1.5)) },
+        .{ .op = .const_f32, .dst = 2, .imm32 = @bitCast(@as(f32, -0.25)) },
+        .{ .op = .const_f32, .dst = 3, .imm32 = @bitCast(@as(f32, 2.0)) },
+        .{ .op = .vec_op, .dst = 4, .a = 0, .b = 0, .imm32 = op_q_id }, // rot
+        .{ .op = .vec_op, .dst = 5, .a = 0, .b = 0, .imm32 = op_m_id }, // parentM
+        .{ .op = .vec_op, .dst = 6, .a = 1, .b = 3, .imm32 = op_vec3f }, // acc
+        // Fusable `[vec3f] + quatRot + scale + mat4TRS + mat4Mul + vec4f + mat4Transform + vec3f + vecAdd`
+        .{ .op = .mov, .dst = 10, .a = 1 },
+        .{ .op = .mov, .dst = 11, .a = 2 },
+        .{ .op = .mov, .dst = 12, .a = 3 },
+        .{ .op = .vec_op, .dst = 13, .a = 10, .b = 3, .imm32 = op_vec3f }, // localPos
+        .{ .op = .mov, .dst = 14, .a = 4 },
+        .{ .op = .mov, .dst = 15, .a = 13 },
+        .{ .op = .vec_op, .dst = 16, .a = 14, .b = 2, .imm32 = op_q_rot }, // pos
+        .{ .op = .conv_scalar, .dst = 17, .a = 0, .imm32 = @intFromEnum(bc.ConvCode.checked_to_f32) },
+        .{ .op = .mov, .dst = 18, .a = 17 },
+        .{ .op = .mov, .dst = 19, .a = 17 },
+        .{ .op = .mov, .dst = 20, .a = 17 },
+        .{ .op = .vec_op, .dst = 21, .a = 18, .b = 3, .imm32 = op_vec3f }, // scale
+        .{ .op = .mov, .dst = 22, .a = 16 },
+        .{ .op = .mov, .dst = 23, .a = 4 },
+        .{ .op = .mov, .dst = 24, .a = 21 },
+        .{ .op = .vec_op, .dst = 25, .a = 22, .b = 3, .imm32 = op_m_trs }, // localM
+        .{ .op = .mov, .dst = 26, .a = 5 },
+        .{ .op = .mov, .dst = 27, .a = 25 },
+        .{ .op = .vec_op, .dst = 28, .a = 26, .b = 2, .imm32 = op_m_mul }, // worldM
+        .{ .op = .vec_field_get, .dst = 29, .a = 13, .b = 0, .imm32 = vec_math.VEC_KIND_VEC3F },
+        .{ .op = .vec_field_get, .dst = 30, .a = 13, .b = 1, .imm32 = vec_math.VEC_KIND_VEC3F },
+        .{ .op = .vec_field_get, .dst = 31, .a = 13, .b = 2, .imm32 = vec_math.VEC_KIND_VEC3F },
+        .{ .op = .conv_scalar, .dst = 32, .a = 0, .imm32 = @intFromEnum(bc.ConvCode.checked_to_f32) },
+        .{ .op = .mov, .dst = 33, .a = 29 },
+        .{ .op = .mov, .dst = 34, .a = 30 },
+        .{ .op = .mov, .dst = 35, .a = 31 },
+        .{ .op = .mov, .dst = 36, .a = 32 },
+        .{ .op = .vec_op, .dst = 37, .a = 33, .b = 4, .imm32 = op_vec4f },
+        .{ .op = .mov, .dst = 38, .a = 28 },
+        .{ .op = .mov, .dst = 39, .a = 37 },
+        .{ .op = .vec_op, .dst = 40, .a = 38, .b = 2, .imm32 = op_m_xf },
+        .{ .op = .vec_field_get, .dst = 41, .a = 40, .b = 0, .imm32 = vec_math.VEC_KIND_VEC4F },
+        .{ .op = .vec_field_get, .dst = 42, .a = 40, .b = 1, .imm32 = vec_math.VEC_KIND_VEC4F },
+        .{ .op = .vec_field_get, .dst = 43, .a = 40, .b = 2, .imm32 = vec_math.VEC_KIND_VEC4F },
+        .{ .op = .mov, .dst = 44, .a = 41 },
+        .{ .op = .mov, .dst = 45, .a = 42 },
+        .{ .op = .mov, .dst = 46, .a = 43 },
+        .{ .op = .vec_op, .dst = 47, .a = 44, .b = 3, .imm32 = op_vec3f },
+        .{ .op = .mov, .dst = 48, .a = 6 },
+        .{ .op = .mov, .dst = 49, .a = 47 },
+        .{ .op = .vec_op, .dst = 6, .a = 48, .b = 2, .imm32 = op_v3_add },
+        .{ .op = .vec_field_get, .dst = 50, .a = 6, .b = 0, .imm32 = vec_math.VEC_KIND_VEC3F },
+        .{ .op = .ret, .a = 50 },
+    };
+
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = @splat(0xC1),
+        .abi_hash = @splat(0xC2),
+        .static_schema_hash = @splat(0xC3),
+        .functions = &.{.{ .function_id = c2FnId(1), .param_count = 1, .reg_count = 52, .ops = &ops }},
+    });
+    defer alloc.free(bytes);
+
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xC2)));
+    defer mod.deinit();
+
+    // Confirm fused TRS-skin-accum descriptor was emitted.
+    var saw_skin = false;
+    for (mod.functions[0].predecoded.inst8_stream) |i8i| {
+        if (i8i.op == c2_regtypes.OP_FASTCALL_BUILTIN and @as(u8, @truncate(@as(u32, @bitCast(i8i.imm32)))) == predecode.FC_TRS_SKIN_ACCUM) {
+            saw_skin = true;
+        }
+    }
+    try std.testing.expect(saw_skin);
+
+    const vec_before = rt.vec_store.getAllocCount();
+    const u_ok = c2_vm_eval.eval_bytecode(rt, &mod, c2FnId(1), &.{TypedVal.fromF64Bits(@bitCast(@as(f64, 1.0)))}, &rt.capabilities, .{ .semantic_fuel = 10, .use_superinstructions = false });
+    const vec_after_unfused = rt.vec_store.getAllocCount();
+    const f_ok = c2_vm_eval.eval_bytecode(rt, &mod, c2FnId(1), &.{TypedVal.fromF64Bits(@bitCast(@as(f64, 1.0)))}, &rt.capabilities, .{ .semantic_fuel = 10, .use_superinstructions = true });
+    const vec_after_fused = rt.vec_store.getAllocCount();
+    try std.testing.expectEqual(types.OutcomeStatus.ok, f_ok.status);
+    try std.testing.expectEqual(u_ok.value.payload, f_ok.value.payload);
+    try std.testing.expectEqual(u_ok.instructions_executed, f_ok.instructions_executed);
+    try std.testing.expect(vec_after_unfused >= vec_before);
+    try std.testing.expectEqual(@as(u64, 0), vec_after_fused - vec_after_unfused);
+
+    const f_exact = c2_vm_eval.eval_bytecode(rt, &mod, c2FnId(1), &.{TypedVal.fromF64Bits(@bitCast(@as(f64, 1.0)))}, &rt.capabilities, .{ .semantic_fuel = 1, .use_superinstructions = true });
+    const f_short = c2_vm_eval.eval_bytecode(rt, &mod, c2FnId(1), &.{TypedVal.fromF64Bits(@bitCast(@as(f64, 1.0)))}, &rt.capabilities, .{ .semantic_fuel = 0, .use_superinstructions = true });
+    try std.testing.expectEqual(types.OutcomeStatus.ok, f_exact.status);
+    try std.testing.expectEqual(types.OutcomeStatus.trap, f_short.status);
+    try std.testing.expectEqualStrings("r01-t-fuel", f_short.code);
+
+    // Overflowing f64 -> f32 triggers clean `guard_fn_id` deopt to untouched unfused stream.
+    const u_ovf = c2_vm_eval.eval_bytecode(rt, &mod, c2FnId(1), &.{TypedVal.fromF64Bits(@bitCast(@as(f64, 1.0e300)))}, &rt.capabilities, .{ .semantic_fuel = 10, .use_superinstructions = false });
+    const f_ovf = c2_vm_eval.eval_bytecode(rt, &mod, c2FnId(1), &.{TypedVal.fromF64Bits(@bitCast(@as(f64, 1.0e300)))}, &rt.capabilities, .{ .semantic_fuel = 10, .use_superinstructions = true });
+    try std.testing.expectEqual(u_ovf.status, f_ovf.status);
+    try std.testing.expectEqualStrings(u_ovf.code, f_ovf.code);
+}
+
+test "Track C2: bounded flattening preserves GC roots across expanded regs, exact fuel, and guard_fn_id hot-patch deopt" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 2 * 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    // Callee 0: allocates a new class instance storing param 0 in field 0 and returns it.
+    const callee_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .new_obj, .dst = 1, .a = 1, .b = 0, .imm32 = 1 },
+        .{ .op = .field_set, .a = 1, .b = 0, .dst = 0 },
+        .{ .op = .ret, .a = 1 },
+    };
+    // Caller 1 (non-pure): allocates anchor obj, calls callee 0 via `call_hot`, triggers GC, reads both.
+    const caller_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .new_obj, .dst = 1, .a = 1, .b = 0, .imm32 = 1 },
+        .{ .op = .field_set, .a = 1, .b = 0, .dst = 0 },
+        .{ .op = .const_i32, .dst = 2, .imm32 = 77 },
+        .{ .op = .call_hot, .dst = 3, .a = 2, .b = 1, .imm32 = 0 },
+        .{ .op = .gc_safepoint },
+        .{ .op = .field_get, .dst = 4, .a = 1, .b = 0 },
+        .{ .op = .field_get, .dst = 5, .a = 3, .b = 0 },
+        .{ .op = .add_i32, .dst = 6, .a = 4, .b = 5 },
+        .{ .op = .ret, .a = 6 },
+    };
+
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = @splat(0xC4),
+        .abi_hash = @splat(0xC5),
+        .static_schema_hash = @splat(0xC6),
+        .type_table = &.{
+            .{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 1, .ref_fields = 0, .vtable_fn_indices = &.{} },
+        },
+        .functions = &.{
+            .{ .function_id = c2FnId(10), .param_count = 1, .reg_count = 2, .ops = &callee_ops },
+            .{ .function_id = c2FnId(11), .param_count = 1, .reg_count = 7, .ops = &caller_ops },
+        },
+    });
+    defer alloc.free(bytes);
+
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xC5)));
+    defer mod.deinit();
+
+    // Confirm flattening expanded caller regs and recorded callee ref slot (>= orig reg_count=7) in `may_hold_ref`.
+    try std.testing.expectEqual(@as(u16, 1), mod.functions[1].predecoded.flattened_call_count);
+    try std.testing.expect(mod.functions[1].reg_count > 7);
+    try std.testing.expect(mod.functions[1].predecoded.may_hold_ref.isSet(8));
+
+    // Stress GC at every safepoint/allocation.
+    const r_ok = c2_vm_eval.eval_bytecode(rt, &mod, c2FnId(11), &.{TypedVal.fromI32(100)}, &rt.capabilities, .{
+        .semantic_fuel = 2,
+        .use_superinstructions = true,
+        .gc_stress_interval = 1,
+    });
+    try std.testing.expectEqual(types.OutcomeStatus.ok, r_ok.status);
+    try std.testing.expectEqual(@as(i32, 177), r_ok.value.asI32());
+
+    // Exact fuel boundary: `exactFuel - 1 = 1` traps cleanly with `r01-t-fuel`.
+    const r_fuel = c2_vm_eval.eval_bytecode(rt, &mod, c2FnId(11), &.{TypedVal.fromI32(100)}, &rt.capabilities, .{
+        .semantic_fuel = 1,
+        .use_superinstructions = true,
+    });
+    try std.testing.expectEqual(types.OutcomeStatus.trap, r_fuel.status);
+    try std.testing.expectEqualStrings("r01-t-fuel", r_fuel.code);
+
+    // Hot-patch guard deopt: when `hot_dispatch_hook` is installed, `guard_fn_id` misses and
+    // deopts to untouched `unfused_ops[call_pc]`, invoking the hook instead of the inlined body.
+    const HookState = struct {
+        called: bool = false,
+        fn cb(ctx: *anyopaque, vm_inst: *VmInstance, _: u32, _: ?*gc_mod.GcObject, _: []const TypedVal, _: bool) types.HotDispatchResult {
+            const st: *@This() = @ptrCast(@alignCast(ctx));
+            st.called = true;
+            const obj = vm_inst.rt.gc.alloc(1, .class_instance, 3, 0) catch return .{};
+            obj.scalars[0] = 1;
+            obj.scalars[1] = @intFromEnum(ValTag.i32);
+            obj.scalars[2] = 555;
+            return .{ .handled = true, .value = TypedVal.fromManaged(.ref, obj) };
+        }
+    };
+    var hs: HookState = .{};
+    const vm = try VmInstance.create(rt, &mod, &rt.capabilities, .{
+        .semantic_fuel = 10,
+        .use_superinstructions = true,
+    });
+    defer vm.destroy();
+    vm.hot_dispatch_hook = .{ .ctx = &hs, .dispatch_fn = HookState.cb };
+    const r_deopt = vm.execFunction(1, &.{TypedVal.fromI32(100)});
+    try std.testing.expect(hs.called);
+    try std.testing.expect(!vm.failed and !vm.exc_active);
+    try std.testing.expectEqual(@as(i32, 655), r_deopt.asI32());
+}
+
+test "Track C2: flattening + same-object field_get CSE folds Permute-style swap into OP_ARRAY_SWAP_I32_IC" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    const swap_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .field_get, .dst = 3, .a = 0, .b = 0 },
+        .{ .op = .array_get, .dst = 4, .a = 3, .b = 1 },
+        .{ .op = .field_get, .dst = 5, .a = 0, .b = 0 },
+        .{ .op = .field_get, .dst = 6, .a = 0, .b = 0 },
+        .{ .op = .array_get, .dst = 7, .a = 6, .b = 2 },
+        .{ .op = .array_set, .a = 5, .b = 1, .dst = 7 },
+        .{ .op = .field_get, .dst = 8, .a = 0, .b = 0 },
+        .{ .op = .array_set, .a = 8, .b = 2, .dst = 4 },
+        .{ .op = .ret, .a = 0xFFFF },
+    };
+    const caller_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .new_obj, .dst = 0, .a = 0, .b = 1, .imm32 = 1 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 11 },
+        .{ .op = .const_i32, .dst = 2, .imm32 = 22 },
+        .{ .op = .array_new, .dst = 3, .a = 1, .b = 2, .imm32 = 6 },
+        .{ .op = .field_set, .a = 0, .b = 0, .dst = 3 },
+        .{ .op = .const_i32, .dst = 4, .imm32 = 0 },
+        .{ .op = .const_i32, .dst = 5, .imm32 = 1 },
+        .{ .op = .mov, .dst = 6, .a = 0 },
+        .{ .op = .mov, .dst = 7, .a = 4 },
+        .{ .op = .mov, .dst = 8, .a = 5 },
+        .{ .op = .call_hot, .dst = 9, .a = 6, .b = 3, .imm32 = 0 },
+        .{ .op = .field_get, .dst = 9, .a = 0, .b = 0 },
+        .{ .op = .array_get, .dst = 10, .a = 9, .b = 4 },
+        .{ .op = .ret, .a = 10 },
+    };
+
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = @splat(0xC7),
+        .abi_hash = @splat(0xC8),
+        .static_schema_hash = @splat(0xC9),
+        .type_table = &.{
+            .{ .numeric_type_id = 1, .kind = .class, .scalar_fields = 0, .ref_fields = 1, .vtable_fn_indices = &.{} },
+        },
+        .functions = &.{
+            .{ .function_id = c2FnId(20), .param_count = 3, .reg_count = 9, .ops = &swap_ops },
+            .{ .function_id = c2FnId(21), .param_count = 0, .reg_count = 11, .ops = &caller_ops },
+        },
+    });
+    defer alloc.free(bytes);
+
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xC8)));
+    defer mod.deinit();
+
+    var saw_swap = false;
+    for (mod.functions[1].predecoded.inst8_stream) |i8i| {
+        if (i8i.op == c2_regtypes.OP_ARRAY_SWAP_I32_IC) saw_swap = true;
+    }
+    try std.testing.expect(saw_swap);
+
+    const r = c2_vm_eval.eval_bytecode(rt, &mod, c2FnId(21), &.{}, &rt.capabilities, .{ .semantic_fuel = 10, .use_superinstructions = true });
+    try std.testing.expectEqual(types.OutcomeStatus.ok, r.status);
+    try std.testing.expectEqual(@as(i32, 22), r.value.asI32());
+}
+
+test "Track C2: uniform GcObject super_field_* (mul_i32 imm, f32) and macro_field_ic parity" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    const f32_half: i32 = @bitCast(@as(f32, 0.5));
+    const ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        // Use 12 scalar fields so object stays uniform `GcObject` (exceeds CompactObj8 limit).
+        .{ .op = .new_obj, .dst = 1, .a = 12, .b = 0, .imm32 = 9 },
+        .{ .op = .const_i32, .dst = 2, .imm32 = 7 },
+        .{ .op = .field_set, .a = 1, .b = 0, .dst = 2 },
+        // super_field_inc_ic mul_i32 imm: f0 = f0 * 3 (= 21)
+        .{ .op = .field_get, .dst = 3, .a = 1, .b = 0 },
+        .{ .op = .const_i32, .dst = 4, .imm32 = 3 },
+        .{ .op = .mul_i32, .dst = 5, .a = 3, .b = 4 },
+        .{ .op = .field_set, .a = 1, .b = 0, .dst = 5 },
+        // super_field_get_ic_arith mul_i32 imm: t = f0 * 2 (= 42)
+        .{ .op = .field_get, .dst = 6, .a = 1, .b = 0 },
+        .{ .op = .const_i32, .dst = 7, .imm32 = 2 },
+        .{ .op = .mul_i32, .dst = 8, .a = 6, .b = 7 },
+        // super_field_inc_ic f32: f1 = 1.5 + 0.5 (= 2.0)
+        .{ .op = .const_f32, .dst = 9, .imm32 = @bitCast(@as(f32, 1.5)) },
+        .{ .op = .field_set, .a = 1, .b = 1, .dst = 9 },
+        .{ .op = .const_f32, .dst = 10, .imm32 = f32_half },
+        .{ .op = .field_get, .dst = 11, .a = 1, .b = 1 },
+        .{ .op = .add_f32, .dst = 12, .a = 11, .b = 10 },
+        .{ .op = .field_set, .a = 1, .b = 1, .dst = 12 },
+        .{ .op = .field_get, .dst = 13, .a = 1, .b = 1 },
+        .{ .op = .conv_scalar, .dst = 14, .a = 13, .imm32 = @intFromEnum(bc.ConvCode.checked_to_i32) },
+        .{ .op = .add_i32, .dst = 15, .a = 8, .b = 14 },
+        .{ .op = .ret, .a = 15 },
+    };
+
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = @splat(0xCA),
+        .abi_hash = @splat(0xCB),
+        .static_schema_hash = @splat(0xCC),
+        .functions = &.{.{ .function_id = c2FnId(30), .param_count = 0, .reg_count = 16, .ops = &ops }},
+    });
+    defer alloc.free(bytes);
+
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xCB)));
+    defer mod.deinit();
+
+    const ru = c2_vm_eval.eval_bytecode(rt, &mod, c2FnId(30), &.{}, &rt.capabilities, .{ .semantic_fuel = 10, .use_superinstructions = false });
+    const rf = c2_vm_eval.eval_bytecode(rt, &mod, c2FnId(30), &.{}, &rt.capabilities, .{ .semantic_fuel = 10, .use_superinstructions = true });
+    try std.testing.expectEqual(types.OutcomeStatus.ok, rf.status);
+    try std.testing.expectEqual(@as(i32, 44), rf.value.asI32());
+    try std.testing.expectEqual(ru.value.asI32(), rf.value.asI32());
+    try std.testing.expectEqual(ru.instructions_executed, rf.instructions_executed);
+}
