@@ -29,208 +29,21 @@ const BlockMeta = predecode.BlockMeta;
 const LoopFrameState = dispatch_fast.LoopFrameState;
 const TailDispatchFn = dispatch_fast.TailDispatchFn;
 const TAIL_CC = dispatch_fast.TAIL_CC;
-const StencilCodeBuf = sx.StencilCodeBuf;
-const BlockCache = sx.BlockCache;
-const IslandSlot = sx.IslandSlot;
-const HotHookCheckInfo = sx.HotHookCheckInfo;
 const PinKind = sx.PinKind;
 const PinnedGpr = sx.PinnedGpr;
 const PinnedXmm = sx.PinnedXmm;
 const FlushPlan = sx.FlushPlan;
-const ColdTrailerKey = sx.ColdTrailerKey;
-const ColdExitFixup = sx.ColdExitFixup;
-const BcJumpFixup = sx.BcJumpFixup;
-const SelfAddrFixup = sx.SelfAddrFixup;
-const next_pc_u16 = sx.next_pc_u16;
 const inst8BranchTarget = sx.inst8BranchTarget;
-const probeHotHookLayout = sx.probeHotHookLayout;
-const probeHostHookLayout = sx.probeHostHookLayout;
-const ISLAND_BYTES = sx.ISLAND_BYTES;
-const SLAB_DEFAULT_BYTES = sx.SLAB_DEFAULT_BYTES;
 const LOOP_GPR_POOL = sx.LOOP_GPR_POOL;
 const LOOP_XMM_POOL = sx.LOOP_XMM_POOL;
-const R_RAX = sx.R_RAX;
 const R_CL_SCRATCH = sx.R_CL_SCRATCH;
-const R_RCX_TMP = sx.R_RCX_TMP;
-const R_RDX = sx.R_RDX;
-const R_RBX = sx.R_RBX;
-const R_RSI = sx.R_RSI;
-const R_FS = sx.R_FS;
-const R_R8 = sx.R_R8;
 const R_R9 = sx.R_R9;
 const R_R10 = sx.R_R10;
 const R_R11 = sx.R_R11;
-const R_IP = sx.R_IP;
-const R_VALS = sx.R_VALS;
-const R_TAGS = sx.R_TAGS;
-const R_FUEL = sx.R_FUEL;
-const CC_E = sx.CC_E;
-const CC_NE = sx.CC_NE;
-const CC_B = sx.CC_B;
-const CC_AE = sx.CC_AE;
-const CC_BE = sx.CC_BE;
-const CC_A = sx.CC_A;
-const CC_L = sx.CC_L;
-const CC_GE = sx.CC_GE;
-const CC_LE = sx.CC_LE;
-const CC_G = sx.CC_G;
-const OFF_FS_PHYS_OPS = sx.OFF_FS_PHYS_OPS;
-const OFF_FS_PHYS_LIMIT = sx.OFF_FS_PHYS_LIMIT;
-const OFF_FS_VM = sx.OFF_FS_VM;
-const OFF_FS_ENTRY_CF_SP = sx.OFF_FS_ENTRY_CF_SP;
-const OFF_FS_DEPTH_LIMIT = sx.OFF_FS_DEPTH_LIMIT;
-const OFF_FS_CUR_MOD = sx.OFF_FS_CUR_MOD;
-const OFF_FS_CUR_FUNC = sx.OFF_FS_CUR_FUNC;
-const OFF_FS_CUR_FN_IDX = sx.OFF_FS_CUR_FN_IDX;
-const OFF_FS_OPS_BASE = sx.OFF_FS_OPS_BASE;
-const OFF_FS_SIDE16_BASE = sx.OFF_FS_SIDE16_BASE;
-const OFF_FS_ARRAY_ICS = sx.OFF_FS_ARRAY_ICS;
-const OFF_FS_BLOCKS = sx.OFF_FS_BLOCKS;
-const OFF_FS_CUR_BASE_SP = sx.OFF_FS_CUR_BASE_SP;
-const OFF_FS_CUR_FRAME_IDX = sx.OFF_FS_CUR_FRAME_IDX;
-const OFF_FS_CUR_REG_COUNT = sx.OFF_FS_CUR_REG_COUNT;
-const OFF_FS_SCALARS = sx.OFF_FS_SCALARS;
-const OFF_FS_TAGS = sx.OFF_FS_TAGS;
-const OFF_FS_VREGS = sx.OFF_FS_VREGS;
-const OFF_FS_VREGS_EVER_ACTIVE = sx.OFF_FS_VREGS_EVER_ACTIVE;
-const OFF_FS_CUR_VREG_BASE = sx.OFF_FS_CUR_VREG_BASE;
-const OFF_FS_CUR_VREG_STRIDE = sx.OFF_FS_CUR_VREG_STRIDE;
-const OFF_FS_CUR_MASK = sx.OFF_FS_CUR_MASK;
-const OFF_FS_CUR_PURE = sx.OFF_FS_CUR_PURE;
-const OFF_FS_BLK_START = sx.OFF_FS_BLK_START;
-const OFF_FS_BLK_COST = sx.OFF_FS_BLK_COST;
-const OFF_FS_FUEL_ENABLED = sx.OFF_FS_FUEL_ENABLED;
-const OFF_FS_SC_EPOCH = sx.OFF_FS_SC_EPOCH;
-const OFF_FS_NURSERY_CUR = sx.OFF_FS_NURSERY_CUR;
-const OFF_FS_EFF_NURSERY_LIMIT = sx.OFF_FS_EFF_NURSERY_LIMIT;
-const OFF_FS_YOUNG_PTR = sx.OFF_FS_YOUNG_PTR;
-const OFF_FS_YOUNG_LEN = sx.OFF_FS_YOUNG_LEN;
-const OFF_FS_FAST_ALLOC_COUNT = sx.OFF_FS_FAST_ALLOC_COUNT;
-const OFF_FS_MAJOR_MARKING = sx.OFF_FS_MAJOR_MARKING;
-const OFF_FS_DEOPT_TGT_PC = sx.OFF_FS_DEOPT_TGT_PC;
-const OFF_FS_CALLEE_MOD = sx.OFF_FS_CALLEE_MOD;
-const OFF_FS_CALLEE_IDX = sx.OFF_FS_CALLEE_IDX;
-const OFF_FS_HOT_SLOT = sx.OFF_FS_HOT_SLOT;
-const OFF_FS_ARG_BASE = sx.OFF_FS_ARG_BASE;
-const OFF_FS_ARGC = sx.OFF_FS_ARGC;
-const OFF_FS_DST = sx.OFF_FS_DST;
-const OFF_FS_OVERLAP = sx.OFF_FS_OVERLAP;
-const OFF_FS_PREPEND_ENV = sx.OFF_FS_PREPEND_ENV;
-const OFF_FS_ENV_OBJ = sx.OFF_FS_ENV_OBJ;
-const OFF_FS_RET_RAW = sx.OFF_FS_RET_RAW;
-const OFF_FS_RET_TAG = sx.OFF_FS_RET_TAG;
-const OFF_FS_STENCIL_RET = sx.OFF_FS_STENCIL_RET;
-const OFF_FS_STENCIL_SAVE_R9 = sx.OFF_FS_STENCIL_SAVE_R9;
-const OFF_FS_STENCIL_HOIST1_PTR = sx.OFF_FS_STENCIL_HOIST1_PTR;
-const OFF_FS_STENCIL_HOIST1_LEN = sx.OFF_FS_STENCIL_HOIST1_LEN;
-const OFF_FS_STENCIL_HOIST2_PTR = sx.OFF_FS_STENCIL_HOIST2_PTR;
-const OFF_FS_STENCIL_HOIST2_LEN = sx.OFF_FS_STENCIL_HOIST2_LEN;
-const OFF_VM_DEPTH = sx.OFF_VM_DEPTH;
-const OFF_VM_RT = sx.OFF_VM_RT;
-const OFF_VM_HOT_HOOK = sx.OFF_VM_HOT_HOOK;
-const OFF_VM_HOST_HOOK = sx.OFF_VM_HOST_HOOK;
-const OFF_VM_CODE_EPOCH = sx.OFF_VM_CODE_EPOCH;
-const OFF_VM_HOT_PATCHES = sx.OFF_VM_HOT_PATCHES;
-const OFF_VM_SCRATCH_CACHE = sx.OFF_VM_SCRATCH_CACHE;
-const OFF_RT_GC_NEXT_ID = sx.OFF_RT_GC_NEXT_ID;
-const OFF_RT_BC_SLOTS_PTR = sx.OFF_RT_BC_SLOTS_PTR;
-const OFF_RT_BC_SLOTS_LEN = sx.OFF_RT_BC_SLOTS_LEN;
-const OFF_BCS_GEN = sx.OFF_BCS_GEN;
-const OFF_BCS_BACKING = sx.OFF_BCS_BACKING;
-const OFF_BCS_IS_WRITER = sx.OFF_BCS_IS_WRITER;
-const OFF_BCS_OFFSET = sx.OFF_BCS_OFFSET;
-const OFF_BCS_SCRATCH_HANDLE = sx.OFF_BCS_SCRATCH_HANDLE;
-const OFF_VM_REG_SCALARS_PTR = sx.OFF_VM_REG_SCALARS_PTR;
-const OFF_VM_REG_SCALARS_LEN = sx.OFF_VM_REG_SCALARS_LEN;
-const OFF_VM_REG_TAGS_PTR = sx.OFF_VM_REG_TAGS_PTR;
-const OFF_VM_REG_SP = sx.OFF_VM_REG_SP;
-const OFF_VM_REG_FRAMES_PTR = sx.OFF_VM_REG_FRAMES_PTR;
-const OFF_VM_REG_FRAMES_LEN = sx.OFF_VM_REG_FRAMES_LEN;
-const OFF_VM_REG_FRAMES_CAP = sx.OFF_VM_REG_FRAMES_CAP;
-const OFF_AF_BASE = sx.OFF_AF_BASE;
-const OFF_AF_MASK = sx.OFF_AF_MASK;
-const OFF_AF_OVERFLOW = sx.OFF_AF_OVERFLOW;
-const OFF_AF_REG_COUNT = sx.OFF_AF_REG_COUNT;
-const OFF_AF_INLINE_MASK_IDX = sx.OFF_AF_INLINE_MASK_IDX;
-const OFF_AF_PURE = sx.OFF_AF_PURE;
-const OFF_AF_IS_OVERFLOW = sx.OFF_AF_IS_OVERFLOW;
-const OFF_AF_VREG_BASE = sx.OFF_AF_VREG_BASE;
-const OFF_AF_VREG_STRIDE = sx.OFF_AF_VREG_STRIDE;
-const OFF_VM_CF_FRAMES = sx.OFF_VM_CF_FRAMES;
-const OFF_VM_CF_FRAMES_LEN = sx.OFF_VM_CF_FRAMES_LEN;
-const OFF_VM_CF_VT_ICS = sx.OFF_VM_CF_VT_ICS;
-const OFF_VM_CF_VT_ICS_LEN = sx.OFF_VM_CF_VT_ICS_LEN;
-const OFF_VM_CF_SP = sx.OFF_VM_CF_SP;
-const OFF_VT_EXP_TID = sx.OFF_VT_EXP_TID;
-const OFF_VT_EPOCH = sx.OFF_VT_EPOCH;
-const OFF_VT_FN_IDX = sx.OFF_VT_FN_IDX;
-const OFF_VT_ALT_COUNT = sx.OFF_VT_ALT_COUNT;
-const OFF_VT_ALT_TIDS = sx.OFF_VT_ALT_TIDS;
-const OFF_VT_ALT_FN_IDXS = sx.OFF_VT_ALT_FN_IDXS;
-const OFF_VM_BORROWS_LEN = sx.OFF_VM_BORROWS_LEN;
-const OFF_VM_BVS_LEN = sx.OFF_VM_BVS_LEN;
-const OFF_SCE_HANDLE = sx.OFF_SCE_HANDLE;
-const OFF_SCE_EPOCH = sx.OFF_SCE_EPOCH;
-const OFF_SCE_VIEW_PTR = sx.OFF_SCE_VIEW_PTR;
-const OFF_SCE_VIEW_LEN = sx.OFF_SCE_VIEW_LEN;
-const OFF_SCE_VIEW_KIND = sx.OFF_SCE_VIEW_KIND;
-const OFF_SCE_VIEW_MUT = sx.OFF_SCE_VIEW_MUT;
-const OFF_CF_CALLER_MOD = sx.OFF_CF_CALLER_MOD;
-const OFF_CF_CALLER_FUNC = sx.OFF_CF_CALLER_FUNC;
-const OFF_CF_CALLER_FN_IDX = sx.OFF_CF_CALLER_FN_IDX;
-const OFF_CF_RETURN_IP = sx.OFF_CF_RETURN_IP;
-const OFF_CF_CALL_PC = sx.OFF_CF_CALL_PC;
-const OFF_CF_DST_REG = sx.OFF_CF_DST_REG;
-const OFF_CF_CALLER_BASE_SP = sx.OFF_CF_CALLER_BASE_SP;
-const OFF_CF_CALLER_SCALARS = sx.OFF_CF_CALLER_SCALARS;
-const OFF_CF_CALLER_TAGS = sx.OFF_CF_CALLER_TAGS;
-const OFF_CF_CALLER_REG_CNT = sx.OFF_CF_CALLER_REG_CNT;
-const OFF_CF_CALLER_FRAME_IDX = sx.OFF_CF_CALLER_FRAME_IDX;
-const OFF_CF_CALLER_PURE = sx.OFF_CF_CALLER_PURE;
-const OFF_CF_SP_RESTORE = sx.OFF_CF_SP_RESTORE;
-const OFF_CF_BORROW_MARK = sx.OFF_CF_BORROW_MARK;
-const OFF_CF_BV_MARK = sx.OFF_CF_BV_MARK;
-const OFF_CF_HOT_SLOT = sx.OFF_CF_HOT_SLOT;
-const OFF_CF_WAS_OVERLAPPED = sx.OFF_CF_WAS_OVERLAPPED;
-const OFF_CF_PUSHED_AF = sx.OFF_CF_PUSHED_AF;
-const OFF_CF_STENCIL_RET = sx.OFF_CF_STENCIL_RET;
-const OFF_CF_STENCIL_EPOCH = sx.OFF_CF_STENCIL_EPOCH;
-const OFF_OBJ_ID = sx.OFF_OBJ_ID;
-const OFF_OBJ_TYPE_ID = sx.OFF_OBJ_TYPE_ID;
-const OFF_OBJ_KIND = sx.OFF_OBJ_KIND;
-const OFF_OBJ_GEN = sx.OFF_OBJ_GEN;
-const OFF_OBJ_AGE = sx.OFF_OBJ_AGE;
-const OFF_OBJ_COLOR = sx.OFF_OBJ_COLOR;
-const OFF_OBJ_IN_REM_SET = sx.OFF_OBJ_IN_REM_SET;
-const OFF_OBJ_ALLOC_MODE = sx.OFF_OBJ_ALLOC_MODE;
-const OFF_OBJ_DETACHED = sx.OFF_OBJ_DETACHED;
-const OFF_OBJ_IN_HB_LIST = sx.OFF_OBJ_IN_HB_LIST;
-const OFF_OBJ_AUX_U32 = sx.OFF_OBJ_AUX_U32;
-const OFF_OBJ_AUX_U32_2 = sx.OFF_OBJ_AUX_U32_2;
-const OFF_OBJ_AUX_U64 = sx.OFF_OBJ_AUX_U64;
-const OFF_OBJ_BYTES_PTR = sx.OFF_OBJ_BYTES_PTR;
-const OFF_OBJ_BYTES_LEN = sx.OFF_OBJ_BYTES_LEN;
-const OFF_OBJ_SCALARS_PTR = sx.OFF_OBJ_SCALARS_PTR;
-const OFF_OBJ_SCALARS_LEN = sx.OFF_OBJ_SCALARS_LEN;
-const OFF_OBJ_EDGES_PTR = sx.OFF_OBJ_EDGES_PTR;
-const OFF_OBJ_EDGES_LEN = sx.OFF_OBJ_EDGES_LEN;
-const OFF_OBJ_APPROX_BYTES = sx.OFF_OBJ_APPROX_BYTES;
-const OFF_OBJ_BLOCK_BYTES = sx.OFF_OBJ_BLOCK_BYTES;
-const OFF_OBJ_FWD_PTR = sx.OFF_OBJ_FWD_PTR;
-const OFF_FN_REG_COUNT = sx.OFF_FN_REG_COUNT;
-const OFF_FN_PARAM_COUNT = sx.OFF_FN_PARAM_COUNT;
-const OFF_FN_PRE = sx.OFF_FN_PRE;
-const OFF_FN_INST8_PTR = sx.OFF_FN_INST8_PTR;
-const OFF_FN_FUSED_PTR = sx.OFF_FN_FUSED_PTR;
-const OFF_FN_AIC_PTR = sx.OFF_FN_AIC_PTR;
-const OFF_FN_BLK_PTR = sx.OFF_FN_BLK_PTR;
-const OFF_FN_MAY_HOLD_REF = sx.OFF_FN_MAY_HOLD_REF;
-const OFF_FN_CALL_READY_MASK = sx.OFF_FN_CALL_READY_MASK;
-const OFF_FN_ENTRY_TAGS_PTR = sx.OFF_FN_ENTRY_TAGS_PTR;
-const OFF_FN_PURE_FRAME = sx.OFF_FN_PURE_FRAME;
-const OFF_FN_CAN_ELIDE_AF = sx.OFF_FN_CAN_ELIDE_AF;
-const OFF_FN_VREG_STRIDE = sx.OFF_FN_VREG_STRIDE;
-const OFF_FN_HAS_UNINIT_NONPARAM = sx.OFF_FN_HAS_UNINIT_NONPARAM;
+
+pub const OFF_FS_HOIST_PTRS: i32 = @offsetOf(LoopFrameState, "hoist_ptrs");
+pub const OFF_FS_HOIST_LENS: i32 = @offsetOf(LoopFrameState, "hoist_lens");
+pub const MAX_HOIST_SLOTS: usize = 8;
 
 pub const NaturalLoop = struct {
     hdr_pc: usize,
@@ -252,6 +65,64 @@ pub const HoistKind = enum(u8) {
     arr_or_scratch_f64 = 11,
     arr_or_scratch_bool = 12,
     scratch_bool = 13,
+    byte_cursor_view_ro = 14,
+    byte_cursor_view_rw = 15,
+    byte_cursor_slot = 16,
+};
+
+pub const HoistSlot = struct {
+    kind: HoistKind = .none,
+    reg: u8 = NO_REG8,
+    mut: bool = false,
+    freq: u32 = 0,
+    pair_slot: u8 = NO_REG8,
+};
+
+pub const BulkAffineRef = struct {
+    reg: u8 = NO_REG8,
+    hoist_slot: u8 = NO_REG8,
+    scale: i32 = 1,
+    disp: i32 = 0,
+    is_write: bool = false,
+    is_cursor: bool = false,
+};
+
+pub const BulkShape = enum(u8) {
+    none = 0,
+    bottom_inc1_lt = 1,
+    bottom_inc_stride = 2,
+    bottom_inc_imm = 3,
+    bottom_macro_inc_lt = 4,
+    top_while = 5,
+};
+
+pub const BulkLoopPlan = struct {
+    shape: BulkShape = .none,
+    idx_reg: u8 = NO_REG8,
+    bound_reg: u8 = NO_REG8,
+    bound_imm: i32 = 0,
+    bound_is_imm: bool = false,
+    stride_reg: u8 = NO_REG8,
+    stride_imm: i32 = 1,
+    stride_is_imm: bool = true,
+    is_u32: bool = false,
+    is_le: bool = false,
+    body_start_pc: u32 = 0,
+    hdr_end_pc: u32 = 0,
+    exit_pc: u32 = 0,
+    hdr_fuel: u32 = 0,
+    body_fuel: u32 = 0,
+    hdr_phys: u32 = 0,
+    body_phys: u32 = 0,
+    hdr_const_reg: u8 = NO_REG8,
+    hdr_const_val: i32 = 0,
+    hdr_const_is_u32: bool = false,
+    skip_latch_add: bool = false,
+    has_fastcall: bool = false,
+    refs: [32]BulkAffineRef = @splat(.{}),
+    ref_len: u8 = 0,
+    cursor_slot: [MAX_HOIST_SLOTS]u8 = @splat(NO_REG8),
+    cursor_bytes: [MAX_HOIST_SLOTS]u32 = @splat(0),
 };
 
 pub const LoopPinPlan = struct {
@@ -269,6 +140,12 @@ pub const LoopPinPlan = struct {
     hoist2_kind: HoistKind = .none,
     hoist2_reg: u8 = NO_REG8,
     hoist2_mut: bool = false,
+    hoists: [MAX_HOIST_SLOTS]HoistSlot = @splat(.{}),
+    hoist_len: u8 = 0,
+    hoist_slot_map: [256]i8 = @splat(-1),
+    cursor_view_slot: [256]i8 = @splat(-1),
+    cursor_ptr_slot: [256]i8 = @splat(-1),
+    bulk: ?BulkLoopPlan = null,
     dirty_gpr_mask: u16 = 0,
     dirty_xmm_mask: u16 = 0,
     unwashed_nan_mask: u16 = 0,
@@ -288,6 +165,22 @@ pub const LoopPinPlan = struct {
     // Unique vreg slot & tag per bc_reg inside straight-line wide-vector loops.
     vreg_slot: [256]u8 = @splat(NO_REG8),
     vreg_tag: [256]u8 = @splat(0),
+
+    pub fn findHoist(self: *const LoopPinPlan, bc_reg: u16) ?u8 {
+        if (bc_reg >= 256) return null;
+        const s = self.hoist_slot_map[bc_reg];
+        if (s < 0) return null;
+        return @intCast(s);
+    }
+    pub fn findCursorView(self: *const LoopPinPlan, bc_reg: u16) ?struct { view_slot: u8, slot_slot: u8, is_rw: bool } {
+        if (bc_reg >= 256) return null;
+        const vs = self.cursor_view_slot[bc_reg];
+        const ss = self.cursor_ptr_slot[bc_reg];
+        if (vs < 0 or ss < 0) return null;
+        const vu: u8 = @intCast(vs);
+        const su: u8 = @intCast(ss);
+        return .{ .view_slot = vu, .slot_slot = su, .is_rw = self.hoists[vu].kind == .byte_cursor_view_rw };
+    }
 
     pub fn getGpr(self: *const LoopPinPlan, bc_reg: u16) ?*const PinnedGpr {
         if (bc_reg >= 256) return null;
@@ -324,10 +217,7 @@ pub const LoopPinPlan = struct {
             x.dirty = true;
             const bit = @as(u16, 1) << @intCast(x.phys);
             self.dirty_xmm_mask |= bit;
-            if (may_produce_nan) {
-                x.unwashed = true;
-                self.unwashed_nan_mask |= bit;
-            }
+            if (may_produce_nan) { x.unwashed = true; self.unwashed_nan_mask |= bit; }
         }
     }
     pub fn markDirtyVreg(self: *LoopPinPlan, v_idx: u8) void {
@@ -376,9 +266,7 @@ pub const LoopPinPlan = struct {
         };
     }
     pub fn scratchGpr(self: *const LoopPinPlan, fallback_idx: u8) u8 {
-        if (self.hoist_kind == .none) {
-            return if (fallback_idx == 0) R_R10 else R_R11;
-        }
+        if (self.hoist_kind == .none) return if (fallback_idx == 0) R_R10 else R_R11;
         // Pick an unpinned GPR from LOOP_GPR_POOL if available.
         var taken: u16 = 0;
         var i: usize = 0;
@@ -407,113 +295,64 @@ pub const LoopPinPlan = struct {
     }
 };
 
+pub inline fn hoistMatchesArray(hk: HoistKind) ?HoistKind {
+    return switch (hk) {
+        .arr_i32, .arr_or_scratch_i32, .scratch_i32 => .arr_or_scratch_i32,
+        .arr_f64, .arr_or_scratch_f64, .scratch_f64 => .arr_or_scratch_f64,
+        .arr_or_scratch_f32, .scratch_f32 => .arr_or_scratch_f32,
+        .arr_bool, .arr_or_scratch_bool, .scratch_bool => .arr_or_scratch_bool,
+        else => null,
+    };
+}
+pub inline fn hoistMatchesScratch(hk: HoistKind) ?HoistKind {
+    return switch (hk) {
+        .scratch_f32, .arr_or_scratch_f32 => .scratch_f32,
+        .scratch_i32, .arr_or_scratch_i32, .arr_i32 => .scratch_i32,
+        .scratch_f64, .arr_or_scratch_f64, .arr_f64 => .scratch_f64,
+        .scratch_u8 => .scratch_u8,
+        .scratch_bool, .arr_or_scratch_bool, .arr_bool => .scratch_bool,
+        else => null,
+    };
+}
+pub inline fn isHoistScratchDirect(hk: HoistKind) bool {
+    return hk == .scratch_f32 or hk == .scratch_i32 or hk == .scratch_f64 or hk == .scratch_u8 or hk == .scratch_bool;
+}
+
 pub fn isLoopBodyOpSupported(f: *const bc.VerifiedFunction, pc: usize, ins: Inst8) bool {
     const opc = ins.op;
     return switch (opc) {
-        @intFromEnum(Op.nop),
-        @intFromEnum(Op.fuel),
-        regtypes.OP_CONST_I32_SS,
-        regtypes.OP_CONST_U32_SS,
-        regtypes.OP_CONST_BOOL_SS,
-        regtypes.OP_CONST_F32_SS,
-        regtypes.OP_CONST_F64_SS,
-        regtypes.OP_MOV_SS,
-        regtypes.OP_ADD_I32_SS,
-        regtypes.OP_SUB_I32_SS,
-        regtypes.OP_MUL_I32_SS,
-        regtypes.OP_NEG_I32_SS,
-        regtypes.OP_ADD_I32_IMM_SS,
-        regtypes.OP_SUB_I32_IMM_SS,
-        regtypes.OP_MUL_I32_IMM_SS,
-        regtypes.OP_BIT_AND_I32_SS,
-        regtypes.OP_BIT_OR_I32_SS,
-        regtypes.OP_BIT_XOR_I32_SS,
-        regtypes.OP_SHL_I32_SS,
-        regtypes.OP_SHR_I32_SS,
-        regtypes.OP_USHR_I32_SS,
-        regtypes.OP_BOOL_NOT_SS,
-        regtypes.OP_LT_I32_SS,
-        regtypes.OP_LE_I32_SS,
-        regtypes.OP_GT_I32_SS,
-        regtypes.OP_GE_I32_SS,
-        regtypes.OP_ADD_F64_SS,
-        regtypes.OP_SUB_F64_SS,
-        regtypes.OP_MUL_F64_SS,
-        regtypes.OP_DIV_F64_SS,
-        regtypes.OP_NEG_F64_SS,
-        regtypes.OP_LT_F64_SS,
-        regtypes.OP_LE_F64_SS,
-        regtypes.OP_GT_F64_SS,
-        regtypes.OP_GE_F64_SS,
-        regtypes.OP_ADD_F32_SS,
-        regtypes.OP_SUB_F32_SS,
-        regtypes.OP_MUL_F32_SS,
-        regtypes.OP_DIV_F32_SS,
-        regtypes.OP_FMUL_FADD_F64_SS,
-        regtypes.OP_FMUL_FSUB_F64_SS,
-        regtypes.OP_FMUL_FADD_F32_SS,
-        regtypes.OP_FMUL_FSUB_F32_SS,
-        regtypes.OP_SUPER_ADD_I32_IMM_SS,
-        regtypes.OP_SUPER_SUB_MUL_I32_IMM_SS,
-        regtypes.OP_SUPER_LOCAL_ARITH_MOV_SS,
-        regtypes.OP_SUPER_ARITH2_SS,
-        regtypes.OP_MACRO_ARITH_I32_SS,
-        regtypes.OP_SUPER_FOR_INC1_LT_I32_SS,
-        regtypes.OP_FOR_INC_STRIDE_LT_I32_SS,
-        regtypes.OP_FUEL_FOR_INC_STRIDE_LT_I32_SS,
-        regtypes.OP_SUPER_FOR_INC_LT_BACKEDGE_SS,
-        regtypes.OP_SUPER_FOR_INC_IMM_BACKEDGE_SS,
-        @intFromEnum(Op.macro_branch_loop),
-        @intFromEnum(Op.br),
-        @intFromEnum(Op.cond_br),
-        regtypes.OP_BR_IF_LT_I32_FAST,
-        regtypes.OP_BR_IF_LE_I32_FAST,
-        regtypes.OP_BR_IF_EQ_I32_FAST,
-        regtypes.OP_BR_IF_NE_I32_FAST,
-        regtypes.OP_FUEL_BR_IF_LT_I32_FAST,
-        regtypes.OP_FUEL_BR_IF_LE_I32_FAST,
-        regtypes.OP_FUEL_BR_IF_EQ_I32_FAST,
-        regtypes.OP_FUEL_BR_IF_NE_I32_FAST,
-        regtypes.OP_BR_IF_LT_U32_FAST,
-        regtypes.OP_BR_IF_LE_U32_FAST,
-        regtypes.OP_FUEL_BR_IF_LT_U32_FAST,
-        regtypes.OP_FUEL_BR_IF_LE_U32_FAST,
-        regtypes.OP_BR_IF_LT_F64_SS,
-        regtypes.OP_BR_IF_NLT_F64_SS,
-        regtypes.OP_FUEL_BR_IF_LT_F64_SS,
-        regtypes.OP_FUEL_BR_IF_NLT_F64_SS,
-        regtypes.OP_BR_IF_LE_F64_SS,
-        regtypes.OP_BR_IF_NLE_F64_SS,
-        regtypes.OP_FUEL_BR_IF_LE_F64_SS,
-        regtypes.OP_FUEL_BR_IF_NLE_F64_SS,
-        regtypes.OP_BR_IF_LT_F32_SS,
-        regtypes.OP_BR_IF_NLT_F32_SS,
-        regtypes.OP_FUEL_BR_IF_LT_F32_SS,
-        regtypes.OP_FUEL_BR_IF_NLT_F32_SS,
-        regtypes.OP_BR_IF_LE_F32_SS,
-        regtypes.OP_BR_IF_NLE_F32_SS,
-        regtypes.OP_FUEL_BR_IF_LE_F32_SS,
-        regtypes.OP_FUEL_BR_IF_NLE_F32_SS,
-        @intFromEnum(Op.super_br_if_lt_i32),
-        regtypes.OP_ARRAY_GET_I32_IC_SS,
-        regtypes.OP_ARRAY_GET_F64_IC_SS,
-        regtypes.OP_ARRAY_GET_BOOL_IC_SS,
-        regtypes.OP_ARRAY_GET_PACKED_REF_IC,
-        regtypes.OP_ARRAY_SET_I32_IC_SS,
-        regtypes.OP_ARRAY_SET_F64_IC_SS,
-        regtypes.OP_ARRAY_SET_BOOL_IC_SS,
-        regtypes.OP_ARRAY_SWAP_I32_IC,
-        regtypes.OP_SCRATCH_GET_SS,
-        regtypes.OP_SCRATCH_SET_SS,
-        regtypes.OP_CONV_I32_TO_U32_SS,
-        regtypes.OP_FIELD_GET_COMPACT_SCALAR,
-        regtypes.OP_FIELD_GET_COMPACT_REF,
-        regtypes.OP_FIELD_SET_COMPACT_SCALAR,
-        regtypes.OP_ARRAY_GET_IC,
-        regtypes.OP_ARRAY_SET_IC,
-        @intFromEnum(Op.mov),
-        @intFromEnum(Op.array_len),
-        @intFromEnum(Op.super_br_if_eq_imm),
+        @intFromEnum(Op.nop), @intFromEnum(Op.fuel), regtypes.OP_CONST_I32_SS, regtypes.OP_CONST_U32_SS,
+        regtypes.OP_CONST_BOOL_SS, regtypes.OP_CONST_F32_SS, regtypes.OP_CONST_F64_SS, regtypes.OP_MOV_SS,
+        regtypes.OP_ADD_I32_SS, regtypes.OP_SUB_I32_SS, regtypes.OP_MUL_I32_SS, regtypes.OP_NEG_I32_SS,
+        regtypes.OP_ADD_I32_IMM_SS, regtypes.OP_SUB_I32_IMM_SS, regtypes.OP_MUL_I32_IMM_SS, regtypes.OP_BIT_AND_I32_SS,
+        regtypes.OP_BIT_OR_I32_SS, regtypes.OP_BIT_XOR_I32_SS, regtypes.OP_SHL_I32_SS, regtypes.OP_SHR_I32_SS,
+        regtypes.OP_USHR_I32_SS, regtypes.OP_BOOL_NOT_SS, regtypes.OP_LT_I32_SS, regtypes.OP_LE_I32_SS,
+        regtypes.OP_GT_I32_SS, regtypes.OP_GE_I32_SS, regtypes.OP_ADD_F64_SS, regtypes.OP_SUB_F64_SS,
+        regtypes.OP_MUL_F64_SS, regtypes.OP_DIV_F64_SS, regtypes.OP_NEG_F64_SS, regtypes.OP_LT_F64_SS,
+        regtypes.OP_LE_F64_SS, regtypes.OP_GT_F64_SS, regtypes.OP_GE_F64_SS, regtypes.OP_ADD_F32_SS,
+        regtypes.OP_SUB_F32_SS, regtypes.OP_MUL_F32_SS, regtypes.OP_DIV_F32_SS, regtypes.OP_FMUL_FADD_F64_SS,
+        regtypes.OP_FMUL_FSUB_F64_SS, regtypes.OP_FMUL_FADD_F32_SS, regtypes.OP_FMUL_FSUB_F32_SS,
+        regtypes.OP_SUPER_ADD_I32_IMM_SS, regtypes.OP_SUPER_SUB_MUL_I32_IMM_SS, regtypes.OP_SUPER_LOCAL_ARITH_MOV_SS,
+        regtypes.OP_SUPER_ARITH2_SS, regtypes.OP_MACRO_ARITH_I32_SS, regtypes.OP_SUPER_FOR_INC1_LT_I32_SS,
+        regtypes.OP_FOR_INC_STRIDE_LT_I32_SS, regtypes.OP_FUEL_FOR_INC_STRIDE_LT_I32_SS,
+        @intFromEnum(Op.super_for_inc_lt_backedge), regtypes.OP_SUPER_FOR_INC_LT_BACKEDGE_SS,
+        regtypes.OP_SUPER_FOR_INC_IMM_BACKEDGE_SS, @intFromEnum(Op.macro_branch_loop), @intFromEnum(Op.br),
+        @intFromEnum(Op.cond_br), regtypes.OP_BR_IF_LT_I32_FAST, regtypes.OP_BR_IF_LE_I32_FAST,
+        regtypes.OP_BR_IF_EQ_I32_FAST, regtypes.OP_BR_IF_NE_I32_FAST, regtypes.OP_FUEL_BR_IF_LT_I32_FAST,
+        regtypes.OP_FUEL_BR_IF_LE_I32_FAST, regtypes.OP_FUEL_BR_IF_EQ_I32_FAST, regtypes.OP_FUEL_BR_IF_NE_I32_FAST,
+        regtypes.OP_BR_IF_LT_U32_FAST, regtypes.OP_BR_IF_LE_U32_FAST, regtypes.OP_FUEL_BR_IF_LT_U32_FAST,
+        regtypes.OP_FUEL_BR_IF_LE_U32_FAST, regtypes.OP_BR_IF_LT_F64_SS, regtypes.OP_BR_IF_NLT_F64_SS,
+        regtypes.OP_FUEL_BR_IF_LT_F64_SS, regtypes.OP_FUEL_BR_IF_NLT_F64_SS, regtypes.OP_BR_IF_LE_F64_SS,
+        regtypes.OP_BR_IF_NLE_F64_SS, regtypes.OP_FUEL_BR_IF_LE_F64_SS, regtypes.OP_FUEL_BR_IF_NLE_F64_SS,
+        regtypes.OP_BR_IF_LT_F32_SS, regtypes.OP_BR_IF_NLT_F32_SS, regtypes.OP_FUEL_BR_IF_LT_F32_SS,
+        regtypes.OP_FUEL_BR_IF_NLT_F32_SS, regtypes.OP_BR_IF_LE_F32_SS, regtypes.OP_BR_IF_NLE_F32_SS,
+        regtypes.OP_FUEL_BR_IF_LE_F32_SS, regtypes.OP_FUEL_BR_IF_NLE_F32_SS, @intFromEnum(Op.super_br_if_lt_i32),
+        regtypes.OP_ARRAY_GET_I32_IC_SS, regtypes.OP_ARRAY_GET_F64_IC_SS, regtypes.OP_ARRAY_GET_BOOL_IC_SS,
+        regtypes.OP_ARRAY_GET_PACKED_REF_IC, regtypes.OP_ARRAY_SET_I32_IC_SS, regtypes.OP_ARRAY_SET_F64_IC_SS,
+        regtypes.OP_ARRAY_SET_BOOL_IC_SS, regtypes.OP_ARRAY_SWAP_I32_IC, regtypes.OP_SCRATCH_GET_SS,
+        regtypes.OP_SCRATCH_SET_SS, regtypes.OP_CONV_I32_TO_U32_SS, regtypes.OP_FIELD_GET_COMPACT_SCALAR,
+        regtypes.OP_FIELD_GET_COMPACT_REF, regtypes.OP_FIELD_SET_COMPACT_SCALAR, regtypes.OP_ARRAY_GET_IC,
+        regtypes.OP_ARRAY_SET_IC, @intFromEnum(Op.mov), @intFromEnum(Op.array_len), @intFromEnum(Op.super_br_if_eq_imm),
         => true,
         @intFromEnum(Op.int_wrap) => blk: {
             break :blk switch (ins.imm32) {
@@ -524,13 +363,8 @@ pub fn isLoopBodyOpSupported(f: *const bc.VerifiedFunction, pc: usize, ins: Inst
         regtypes.OP_WARM_PURE_SIDECAR => blk: {
             const s16 = f.predecoded.fused_stream[pc];
             break :blk switch (s16.op) {
-                @intFromEnum(Op.bit_and),
-                @intFromEnum(Op.bit_or),
-                @intFromEnum(Op.bit_xor),
-                @intFromEnum(Op.bit_not),
-                @intFromEnum(Op.shl_i32),
-                @intFromEnum(Op.shr_i32),
-                @intFromEnum(Op.ushr_i32),
+                @intFromEnum(Op.bit_and), @intFromEnum(Op.bit_or), @intFromEnum(Op.bit_xor), @intFromEnum(Op.bit_not),
+                @intFromEnum(Op.shl_i32), @intFromEnum(Op.shr_i32), @intFromEnum(Op.ushr_i32),
                 => true,
                 @intFromEnum(Op.int_wrap) => switch (s16.imm32) {
                     8, -8, 16, -16, 32, -32 => true,
@@ -543,8 +377,7 @@ pub fn isLoopBodyOpSupported(f: *const bc.VerifiedFunction, pc: usize, ins: Inst
         regtypes.OP_COLD_SIDECAR => blk: {
             const s16 = f.predecoded.fused_stream[pc];
             break :blk switch (s16.op) {
-                @intFromEnum(Op.neg_f32),
-                @intFromEnum(Op.lt_f32), @intFromEnum(Op.le_f32), @intFromEnum(Op.gt_f32), @intFromEnum(Op.ge_f32),
+                @intFromEnum(Op.neg_f32), @intFromEnum(Op.lt_f32), @intFromEnum(Op.le_f32), @intFromEnum(Op.gt_f32), @intFromEnum(Op.ge_f32),
                 @intFromEnum(Op.le_f64), @intFromEnum(Op.gt_f64), @intFromEnum(Op.ge_f64) => true,
                 else => false,
             };
@@ -565,20 +398,41 @@ pub fn isLoopBodyOpSupported(f: *const bc.VerifiedFunction, pc: usize, ins: Inst
         },
         @intFromEnum(Op.scratch_span_set) => blk: {
             const s16 = f.predecoded.fused_stream[pc];
-            break :blk s16.extra == 0 or s16.extra == super_mod.SCRATCH_SET_EXTRA_IMM_INT;
+            break :blk s16.extra == 0 or s16.extra == super_mod.SCRATCH_SET_EXTRA_IMM_INT or s16.extra == super_mod.SCRATCH_SET_EXTRA_FUSED_IDX;
         },
         regtypes.OP_FASTCALL_BUILTIN => blk: {
             const fc_id: u8 = @truncate(@as(u32, @bitCast(ins.imm32)));
             break :blk switch (fc_id) {
-                @intFromEnum(regtypes.FastCallId.math_sqrt),
-                @intFromEnum(regtypes.FastCallId.math_abs),
-                @intFromEnum(regtypes.FastCallId.math_clz32),
-                @intFromEnum(regtypes.FastCallId.math_fround),
+                @intFromEnum(regtypes.FastCallId.math_sqrt), @intFromEnum(regtypes.FastCallId.math_abs),
+                @intFromEnum(regtypes.FastCallId.math_clz32), @intFromEnum(regtypes.FastCallId.math_fround),
                 => ins.b >= 1,
-                @intFromEnum(regtypes.FastCallId.math_imul) => ins.b >= 2,
+                @intFromEnum(regtypes.FastCallId.math_imul), @intFromEnum(regtypes.FastCallId.math_min),
+                @intFromEnum(regtypes.FastCallId.math_max), @intFromEnum(regtypes.FastCallId.vec2f),
+                @intFromEnum(regtypes.FastCallId.vec_add), @intFromEnum(regtypes.FastCallId.vec_sub),
+                @intFromEnum(regtypes.FastCallId.vec_mul), @intFromEnum(regtypes.FastCallId.vec_scale),
+                => ins.b >= 2,
+                @intFromEnum(regtypes.FastCallId.vec_clamp) => ins.b >= 3,
                 else => false,
             };
         },
+        @intFromEnum(Op.byte_op) => blk: {
+            const bm = rt_mod.binary_codec;
+            const s16 = f.predecoded.fused_stream[pc];
+            const bop: u16 = @truncate(@as(u32, @bitCast(s16.imm32)));
+            break :blk switch (bop) {
+                bm.BYTE_OP_READ_U8, bm.BYTE_OP_READ_I8, bm.BYTE_OP_READ_U16_LE, bm.BYTE_OP_READ_U16_BE,
+                bm.BYTE_OP_READ_I16_LE, bm.BYTE_OP_READ_I16_BE, bm.BYTE_OP_READ_I32_LE, bm.BYTE_OP_READ_I32_BE,
+                bm.BYTE_OP_READ_U32_LE, bm.BYTE_OP_READ_U32_BE, bm.BYTE_OP_READ_F32_LE, bm.BYTE_OP_READ_F32_BE,
+                => true,
+                bm.BYTE_OP_WRITE_U8, bm.BYTE_OP_WRITE_I8, bm.BYTE_OP_WRITE_U16_LE, bm.BYTE_OP_WRITE_U16_BE,
+                bm.BYTE_OP_WRITE_I16_LE, bm.BYTE_OP_WRITE_I16_BE, bm.BYTE_OP_WRITE_I32_LE, bm.BYTE_OP_WRITE_I32_BE,
+                bm.BYTE_OP_WRITE_U32_LE, bm.BYTE_OP_WRITE_U32_BE, bm.BYTE_OP_WRITE_F32_LE, bm.BYTE_OP_WRITE_F32_BE,
+                => s16.b != 0xFFFF,
+                else => false,
+            };
+        },
+        @intFromEnum(Op.str_view_byte_at), @intFromEnum(Op.array_push),
+        => true,
         @intFromEnum(Op.vec_field_get) => blk: {
             const imm_u: u32 = @bitCast(ins.imm32);
             break :blk ((imm_u & regtypes.VEC_FIELD_IMM_VREG_BIT) != 0 and ins.b <= 3) or
@@ -590,8 +444,9 @@ pub fn isLoopBodyOpSupported(f: *const bc.VerifiedFunction, pc: usize, ins: Inst
             const vkind: u8 = @truncate((op_u >> 8) & 0xFF);
             if ((op_u & regtypes.VEC_IMM_VREG_PACKED) == 0) {
                 break :blk (base_op == rt_mod.vec_math.VEC_OP_VEC2F and ins.b >= 2) or
-                    (vkind == rt_mod.vec_math.VEC_KIND_VEC2F and ins.b >= 2 and
-                    (base_op == rt_mod.vec_math.VEC_OP_ADD or base_op == rt_mod.vec_math.VEC_OP_SUB or base_op == rt_mod.vec_math.VEC_OP_MUL));
+                    (vkind == rt_mod.vec_math.VEC_KIND_VEC2F and
+                    ((ins.b >= 2 and (base_op == rt_mod.vec_math.VEC_OP_ADD or base_op == rt_mod.vec_math.VEC_OP_SUB or base_op == rt_mod.vec_math.VEC_OP_MUL or base_op == rt_mod.vec_math.VEC_OP_SCALE)) or
+                    (ins.b >= 3 and base_op == rt_mod.vec_math.VEC_OP_CLAMP)));
             }
             const extra = f.predecoded.fused_stream[pc].extra;
             const dv: u8 = @truncate(extra);
@@ -637,7 +492,13 @@ pub fn isLoopBodyOpSupported(f: *const bc.VerifiedFunction, pc: usize, ins: Inst
         @intFromEnum(Op.conv_scalar) => blk: {
             const s16 = f.predecoded.fused_stream[pc];
             const conv: bc.ConvCode = @enumFromInt(@as(u32, @intCast(s16.imm32)));
-            break :blk s16.extra != 0 and (conv == .checked_to_f64 or conv == .checked_to_f32 or conv == .checked_to_i32);
+            break :blk switch (conv) {
+                .checked_to_f64, .checked_to_f32, .checked_to_i32, .checked_to_u32, .wrap_to_i8, .wrap_to_i16,
+                .wrap_to_i32, .wrap_to_u8, .wrap_to_u16, .wrap_to_u32, .bits_f32_to_u32, .bits_u32_to_f32,
+                .bits_f32_to_i32, .bits_i32_to_f32,
+                => true,
+                else => false,
+            };
         },
         else => false,
     };
@@ -678,19 +539,13 @@ pub fn findInnermostLoops(alloc: std.mem.Allocator, f: *const bc.VerifiedFunctio
         // Skip overlaps with already accepted loops.
         var overlaps = false;
         for (loops.items) |acc| {
-            if (cand.hdr_pc <= acc.latch_pc and cand.latch_pc >= acc.hdr_pc) {
-                overlaps = true;
-                break;
-            }
+            if (cand.hdr_pc <= acc.latch_pc and cand.latch_pc >= acc.hdr_pc) { overlaps = true; break; }
         }
         if (overlaps) continue;
         // Reject loops containing exception handlers.
         var has_handler = false;
         for (f.predecoded.fused_handlers) |h| {
-            if (h.handler_pc >= cand.hdr_pc and h.handler_pc <= cand.latch_pc) {
-                has_handler = true;
-                break;
-            }
+            if (h.handler_pc >= cand.hdr_pc and h.handler_pc <= cand.latch_pc) { has_handler = true; break; }
         }
         if (has_handler) continue;
         // Reject external jumps into the middle (hdr_pc .. latch_pc].
@@ -733,15 +588,15 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
     var arr_freq: [256]u32 = @splat(0);
     var arr_kind: [256]HoistKind = @splat(.none);
     var arr_mut: [256]bool = @splat(false);
+    var cursor_freq: [256]u32 = @splat(0);
+    var cursor_mut: [256]bool = @splat(false);
     var local_scratch_ek: [256]u8 = @splat(0xFF);
     const mergeScratchEk = struct {
         fn merge(tbl: *[256]u8, r: usize, ek: u8) void {
             if (r >= 256) return;
             if (tbl[r] == 0xFF) {
                 tbl[r] = ek;
-            } else if (tbl[r] != ek) {
-                tbl[r] = 0xFE;
-            }
+            } else if (tbl[r] != ek) tbl[r] = 0xFE;
         }
     }.merge;
     const intScratchHoistKind = struct {
@@ -759,27 +614,13 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
         if (s.op == @intFromEnum(Op.scratch_alloc_span) or s.op == @intFromEnum(Op.scratch_alloc_read_span)) {
             mergeScratchEk(&local_scratch_ek, s.dst, @truncate(s.b));
         } else switch (s.op) {
-            @intFromEnum(Op.scratch_span_set),
-            @intFromEnum(Op.array_set),
-            @intFromEnum(Op.field_set),
-            @intFromEnum(Op.env_set),
-            @intFromEnum(Op.global_set),
-            @intFromEnum(Op.br),
-            @intFromEnum(Op.cond_br),
-            @intFromEnum(Op.fuel),
-            @intFromEnum(Op.ret),
-            @intFromEnum(Op.scratch_rewind),
-            @intFromEnum(Op.throw_exc),
-            @intFromEnum(Op.console_log),
-            @intFromEnum(Op.guard_fn_id),
-            @intFromEnum(Op.guard_shape),
-            @intFromEnum(Op.macro_branch_loop),
-            @intFromEnum(Op.super_br_if_cmp_i32),
-            @intFromEnum(Op.super_fuel_br_if_cmp),
-            @intFromEnum(Op.super_br_if_eq_imm),
-            @intFromEnum(Op.scratch_write),
-            @intFromEnum(Op.map_set),
-            @intFromEnum(Op.set_add),
+            @intFromEnum(Op.scratch_span_set), @intFromEnum(Op.array_set), @intFromEnum(Op.field_set),
+            @intFromEnum(Op.env_set), @intFromEnum(Op.global_set), @intFromEnum(Op.br), @intFromEnum(Op.cond_br),
+            @intFromEnum(Op.fuel), @intFromEnum(Op.ret), @intFromEnum(Op.scratch_rewind), @intFromEnum(Op.throw_exc),
+            @intFromEnum(Op.console_log), @intFromEnum(Op.guard_fn_id), @intFromEnum(Op.guard_shape),
+            @intFromEnum(Op.macro_branch_loop), @intFromEnum(Op.super_br_if_cmp_i32),
+            @intFromEnum(Op.super_fuel_br_if_cmp), @intFromEnum(Op.super_br_if_eq_imm), @intFromEnum(Op.scratch_write),
+            @intFromEnum(Op.map_set), @intFromEnum(Op.set_add),
             => {},
             else => local_scratch_ek[s.dst] = 0xFE,
         }
@@ -813,9 +654,7 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
                     const dek = last_def_ek[u.dst];
                     if (dek != 0xFF) mergeScratchEk(&local_scratch_ek, u.a, dek);
                 },
-                else => {
-                    if (u.dst < 256) last_def_ek[u.dst] = 0xFF;
-                },
+                else => { if (u.dst < 256) last_def_ek[u.dst] = 0xFF; },
             }
         }
     }
@@ -840,9 +679,7 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
             fq[r] +|= 1;
             if (ks[r] == .none) {
                 ks[r] = k;
-            } else if (ks[r] != k) {
-                ks[r] = .conflict;
-            }
+            } else if (ks[r] != k) ks[r] = .conflict;
         }
     }.set;
     // Live straight-line vreg slot/tag tracking for Pass 1 (while `plan.vreg_slot`/`plan.vreg_tag`
@@ -856,11 +693,7 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
             if (r >= 256) return;
             af[r] +|= 1;
             if (is_mut) am[r] = true;
-            if (ak[r] == .none) {
-                ak[r] = k;
-            } else if (ak[r] != k) {
-                af[r] = 0;
-            }
+            if (ak[r] == .none) { ak[r] = k; } else if (ak[r] != k) { ak[r] = .vregs_base; af[r] = 0; }
         }
     }.set;
 
@@ -870,82 +703,42 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
         const s16 = f.predecoded.fused_stream[pc];
         switch (ins.op) {
             @intFromEnum(Op.nop), @intFromEnum(Op.fuel), @intFromEnum(Op.br) => {},
-            regtypes.OP_CONST_I32_SS => {
-                markKind(&kinds, &freq, ins.dst, .i32);
-                written[ins.dst] = true;
-            },
-            regtypes.OP_CONST_U32_SS => {
-                markKind(&kinds, &freq, ins.dst, .u32);
-                written[ins.dst] = true;
-            },
-            regtypes.OP_CONST_BOOL_SS => {
-                markKind(&kinds, &freq, ins.dst, .bool_v);
-                written[ins.dst] = true;
-            },
-            regtypes.OP_CONST_F32_SS => {
-                markKind(&kinds, &freq, ins.dst, .f32);
-                written[ins.dst] = true;
-            },
-            regtypes.OP_CONST_F64_SS => {
-                markKind(&kinds, &freq, ins.dst, .f64);
-                written[ins.dst] = true;
-            },
+            regtypes.OP_CONST_I32_SS => { markKind(&kinds, &freq, ins.dst, .i32); written[ins.dst] = true; },
+            regtypes.OP_CONST_U32_SS => { markKind(&kinds, &freq, ins.dst, .u32); written[ins.dst] = true; },
+            regtypes.OP_CONST_BOOL_SS => { markKind(&kinds, &freq, ins.dst, .bool_v); written[ins.dst] = true; },
+            regtypes.OP_CONST_F32_SS => { markKind(&kinds, &freq, ins.dst, .f32); written[ins.dst] = true; },
+            regtypes.OP_CONST_F64_SS => { markKind(&kinds, &freq, ins.dst, .f64); written[ins.dst] = true; },
             regtypes.OP_MOV_SS => {
                 // Propagate only if source kind is known/consistent (consulting static entry_tags); otherwise conflict.
-                const staticKind = struct {
-                    fn get(func: *const bc.VerifiedFunction, r: u16) PinKind {
-                        if (r >= 256 or r < func.param_count or r >= func.predecoded.entry_tags.len) return .none;
-                        if (!func.predecoded.is_static_scalar.isSet(r)) return .none;
-                        return switch (func.predecoded.entry_tags[r]) {
-                            .i32 => .i32,
-                            .u32 => .u32,
-                            .f32 => .f32,
-                            .f64 => .f64,
-                            .bool => .bool_v,
-                            else => .none,
-                        };
-                    }
-                }.get;
                 var sk = kinds[ins.a];
-                if (sk == .none) sk = staticKind(f, ins.a);
+                if (sk == .none) sk = staticScalarKind(f, ins.a);
                 var dk = kinds[ins.dst];
-                if (dk == .none) dk = staticKind(f, ins.dst);
+                if (dk == .none) dk = staticScalarKind(f, ins.dst);
                 const k = if (sk != .none and sk != .conflict) sk else dk;
                 if (k == .none or k == .conflict) {
-                    kinds[ins.a] = .conflict;
-                    kinds[ins.dst] = .conflict;
-                } else {
-                    markKind(&kinds, &freq, ins.a, k);
-                    markKind(&kinds, &freq, ins.dst, k);
-                }
+                    kinds[ins.a] = .conflict; kinds[ins.dst] = .conflict;
+                } else markKind(&kinds, &freq, ins.a, k); markKind(&kinds, &freq, ins.dst, k);
                 written[ins.dst] = true;
             },
             regtypes.OP_ADD_I32_SS, regtypes.OP_SUB_I32_SS, regtypes.OP_MUL_I32_SS,
             regtypes.OP_BIT_AND_I32_SS, regtypes.OP_BIT_OR_I32_SS, regtypes.OP_BIT_XOR_I32_SS => {
-                markKind(&kinds, &freq, ins.a, .i32);
-                markKind(&kinds, &freq, ins.b, .i32);
-                markKind(&kinds, &freq, ins.dst, .i32);
-                written[ins.dst] = true;
+                markKind(&kinds, &freq, ins.a, .i32); markKind(&kinds, &freq, ins.b, .i32);
+                markKind(&kinds, &freq, ins.dst, .i32); written[ins.dst] = true;
             },
             regtypes.OP_SHL_I32_SS, regtypes.OP_SHR_I32_SS, regtypes.OP_USHR_I32_SS => {
                 plan.uses_cl_shift = true;
-                markKind(&kinds, &freq, ins.a, .i32);
-                markKind(&kinds, &freq, ins.b, .i32);
-                markKind(&kinds, &freq, ins.dst, .i32);
-                written[ins.dst] = true;
+                markKind(&kinds, &freq, ins.a, .i32); markKind(&kinds, &freq, ins.b, .i32);
+                markKind(&kinds, &freq, ins.dst, .i32); written[ins.dst] = true;
             },
             regtypes.OP_NEG_I32_SS, regtypes.OP_ADD_I32_IMM_SS, regtypes.OP_SUB_I32_IMM_SS, regtypes.OP_MUL_I32_IMM_SS,
             regtypes.OP_SUPER_ADD_I32_IMM_SS, regtypes.OP_SUPER_SUB_MUL_I32_IMM_SS => {
                 const is_u32_out = (s16.extra & (super_mod.SUPER_ARITH_EXTRA_U32_OUT | super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT)) != 0;
                 const ak_in: PinKind = if (kinds[ins.a] == .u32 or (kinds[ins.a] == .none and staticScalarKind(f, ins.a) == .u32)) .u32 else .i32;
-                markKind(&kinds, &freq, ins.a, ak_in);
-                markKind(&kinds, &freq, ins.dst, if (is_u32_out) .u32 else .i32);
+                markKind(&kinds, &freq, ins.a, ak_in); markKind(&kinds, &freq, ins.dst, if (is_u32_out) .u32 else .i32);
                 written[ins.dst] = true;
             },
             regtypes.OP_BOOL_NOT_SS => {
-                markKind(&kinds, &freq, ins.a, .bool_v);
-                markKind(&kinds, &freq, ins.dst, .bool_v);
-                written[ins.dst] = true;
+                markKind(&kinds, &freq, ins.a, .bool_v); markKind(&kinds, &freq, ins.dst, .bool_v); written[ins.dst] = true;
             },
             @intFromEnum(Op.cond_br) => {
                 // cond_br tests 64-bit vals[a] != 0; compatible with bool/i32/u32.
@@ -954,47 +747,38 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
                 else kinds[ins.a] = .conflict;
             },
             regtypes.OP_LT_I32_SS, regtypes.OP_LE_I32_SS, regtypes.OP_GT_I32_SS, regtypes.OP_GE_I32_SS => {
-                markKind(&kinds, &freq, ins.a, .i32);
-                markKind(&kinds, &freq, ins.b, .i32);
-                markKind(&kinds, &freq, ins.dst, .bool_v);
-                written[ins.dst] = true;
+                markKind(&kinds, &freq, ins.a, .i32); markKind(&kinds, &freq, ins.b, .i32);
+                markKind(&kinds, &freq, ins.dst, .bool_v); written[ins.dst] = true;
             },
             regtypes.OP_BR_IF_LT_I32_FAST, regtypes.OP_BR_IF_LE_I32_FAST, regtypes.OP_BR_IF_EQ_I32_FAST, regtypes.OP_BR_IF_NE_I32_FAST,
             regtypes.OP_FUEL_BR_IF_LT_I32_FAST, regtypes.OP_FUEL_BR_IF_LE_I32_FAST, regtypes.OP_FUEL_BR_IF_EQ_I32_FAST, regtypes.OP_FUEL_BR_IF_NE_I32_FAST,
             @intFromEnum(Op.super_br_if_lt_i32) => {
-                markKind(&kinds, &freq, ins.a, .i32);
-                markKind(&kinds, &freq, ins.b, .i32);
+                markKind(&kinds, &freq, ins.a, .i32); markKind(&kinds, &freq, ins.b, .i32);
                 if (ins.op == @intFromEnum(Op.super_br_if_lt_i32) and ins.dst != NO_REG8) {
-                    kinds[ins.dst] = .conflict;
-                    written[ins.dst] = true;
+                    kinds[ins.dst] = .conflict; written[ins.dst] = true;
                 }
             },
             regtypes.OP_BR_IF_LT_U32_FAST, regtypes.OP_BR_IF_LE_U32_FAST,
             regtypes.OP_FUEL_BR_IF_LT_U32_FAST, regtypes.OP_FUEL_BR_IF_LE_U32_FAST => {
-                markKind(&kinds, &freq, ins.a, .u32);
-                markKind(&kinds, &freq, ins.b, .u32);
+                markKind(&kinds, &freq, ins.a, .u32); markKind(&kinds, &freq, ins.b, .u32);
             },
             regtypes.OP_SUPER_FOR_INC1_LT_I32_SS => {
-                markKind(&kinds, &freq, ins.dst, .i32);
-                markKind(&kinds, &freq, ins.a, .i32);
-                written[ins.dst] = true;
+                markKind(&kinds, &freq, ins.dst, .i32); markKind(&kinds, &freq, ins.a, .i32); written[ins.dst] = true;
             },
             regtypes.OP_FOR_INC_STRIDE_LT_I32_SS, regtypes.OP_FUEL_FOR_INC_STRIDE_LT_I32_SS => {
-                markKind(&kinds, &freq, ins.dst, .i32);
-                markKind(&kinds, &freq, ins.a, .i32);
-                markKind(&kinds, &freq, ins.b, .i32);
-                written[ins.dst] = true;
+                markKind(&kinds, &freq, ins.dst, .i32); markKind(&kinds, &freq, ins.a, .i32);
+                markKind(&kinds, &freq, ins.b, .i32); written[ins.dst] = true;
             },
-            regtypes.OP_SUPER_FOR_INC_LT_BACKEDGE_SS => {
+            @intFromEnum(Op.super_for_inc_lt_backedge), regtypes.OP_SUPER_FOR_INC_LT_BACKEDGE_SS => {
                 const gk: PinKind = if (((s16.extra >> 30) & 1) != 0) .u32 else .i32;
-                markKind(&kinds, &freq, s16.dst, gk);
-                markKind(&kinds, &freq, s16.a, gk);
+                const is_sreg = ins.op == @intFromEnum(Op.super_for_inc_lt_backedge) and ((@as(u32, @bitCast(s16.imm32)) & super_mod.STRIDE_REG_BIT) != 0);
+                markKind(&kinds, &freq, s16.dst, gk); markKind(&kinds, &freq, s16.a, gk);
+                if (is_sreg) markKind(&kinds, &freq, s16.b, gk);
                 written[s16.dst] = true;
             },
             regtypes.OP_SUPER_FOR_INC_IMM_BACKEDGE_SS => {
                 const gk: PinKind = if (((s16.extra >> 30) & 1) != 0) .u32 else .i32;
-                markKind(&kinds, &freq, s16.dst, gk);
-                written[s16.dst] = true;
+                markKind(&kinds, &freq, s16.dst, gk); written[s16.dst] = true;
             },
             @intFromEnum(Op.macro_branch_loop) => {
                 const sub: bc.MacroBranchLoop = @enumFromInt(bc.unpackMacroSub(s16.imm32));
@@ -1003,53 +787,39 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
                 if (sub == .fuel_inc_lt_br_i32) written[s16.a] = true;
             },
             regtypes.OP_ADD_F64_SS, regtypes.OP_SUB_F64_SS, regtypes.OP_MUL_F64_SS, regtypes.OP_DIV_F64_SS => {
-                markKind(&kinds, &freq, ins.a, .f64);
-                markKind(&kinds, &freq, ins.b, .f64);
-                markKind(&kinds, &freq, ins.dst, .f64);
-                written[ins.dst] = true;
+                markKind(&kinds, &freq, ins.a, .f64); markKind(&kinds, &freq, ins.b, .f64);
+                markKind(&kinds, &freq, ins.dst, .f64); written[ins.dst] = true;
             },
             regtypes.OP_NEG_F64_SS => {
-                markKind(&kinds, &freq, ins.a, .f64);
-                markKind(&kinds, &freq, ins.dst, .f64);
-                written[ins.dst] = true;
+                markKind(&kinds, &freq, ins.a, .f64); markKind(&kinds, &freq, ins.dst, .f64); written[ins.dst] = true;
             },
             regtypes.OP_FMUL_FADD_F64_SS, regtypes.OP_FMUL_FSUB_F64_SS => {
                 const z_u: u32 = @bitCast(ins.imm32);
-                markKind(&kinds, &freq, ins.a, .f64);
-                markKind(&kinds, &freq, ins.b, .f64);
+                markKind(&kinds, &freq, ins.a, .f64); markKind(&kinds, &freq, ins.b, .f64);
                 if ((z_u & 0x200) == 0) markKind(&kinds, &freq, z_u & 0xFF, .f64);
-                markKind(&kinds, &freq, ins.dst, .f64);
-                written[ins.dst] = true;
+                markKind(&kinds, &freq, ins.dst, .f64); written[ins.dst] = true;
             },
             regtypes.OP_ADD_F32_SS, regtypes.OP_SUB_F32_SS, regtypes.OP_MUL_F32_SS, regtypes.OP_DIV_F32_SS => {
-                markKind(&kinds, &freq, ins.a, .f32);
-                markKind(&kinds, &freq, ins.b, .f32);
-                markKind(&kinds, &freq, ins.dst, .f32);
-                written[ins.dst] = true;
+                markKind(&kinds, &freq, ins.a, .f32); markKind(&kinds, &freq, ins.b, .f32);
+                markKind(&kinds, &freq, ins.dst, .f32); written[ins.dst] = true;
             },
             regtypes.OP_FMUL_FADD_F32_SS, regtypes.OP_FMUL_FSUB_F32_SS => {
                 const z_u: u32 = @bitCast(ins.imm32);
-                markKind(&kinds, &freq, ins.a, .f32);
-                markKind(&kinds, &freq, ins.b, .f32);
+                markKind(&kinds, &freq, ins.a, .f32); markKind(&kinds, &freq, ins.b, .f32);
                 if ((z_u & 0x200) == 0) markKind(&kinds, &freq, z_u & 0xFF, .f32);
-                markKind(&kinds, &freq, ins.dst, .f32);
-                written[ins.dst] = true;
+                markKind(&kinds, &freq, ins.dst, .f32); written[ins.dst] = true;
             },
             regtypes.OP_LT_F64_SS, regtypes.OP_LE_F64_SS, regtypes.OP_GT_F64_SS, regtypes.OP_GE_F64_SS => {
-                markKind(&kinds, &freq, ins.a, .f64);
-                markKind(&kinds, &freq, ins.b, .f64);
-                markKind(&kinds, &freq, ins.dst, .bool_v);
-                written[ins.dst] = true;
+                markKind(&kinds, &freq, ins.a, .f64); markKind(&kinds, &freq, ins.b, .f64);
+                markKind(&kinds, &freq, ins.dst, .bool_v); written[ins.dst] = true;
             },
             regtypes.OP_BR_IF_LT_F64_SS, regtypes.OP_BR_IF_NLT_F64_SS, regtypes.OP_FUEL_BR_IF_LT_F64_SS, regtypes.OP_FUEL_BR_IF_NLT_F64_SS,
             regtypes.OP_BR_IF_LE_F64_SS, regtypes.OP_BR_IF_NLE_F64_SS, regtypes.OP_FUEL_BR_IF_LE_F64_SS, regtypes.OP_FUEL_BR_IF_NLE_F64_SS => {
-                markKind(&kinds, &freq, ins.a, .f64);
-                markKind(&kinds, &freq, ins.b, .f64);
+                markKind(&kinds, &freq, ins.a, .f64); markKind(&kinds, &freq, ins.b, .f64);
             },
             regtypes.OP_BR_IF_LT_F32_SS, regtypes.OP_BR_IF_NLT_F32_SS, regtypes.OP_FUEL_BR_IF_LT_F32_SS, regtypes.OP_FUEL_BR_IF_NLT_F32_SS,
             regtypes.OP_BR_IF_LE_F32_SS, regtypes.OP_BR_IF_NLE_F32_SS, regtypes.OP_FUEL_BR_IF_LE_F32_SS, regtypes.OP_FUEL_BR_IF_NLE_F32_SS => {
-                markKind(&kinds, &freq, ins.a, .f32);
-                markKind(&kinds, &freq, ins.b, .f32);
+                markKind(&kinds, &freq, ins.a, .f32); markKind(&kinds, &freq, ins.b, .f32);
             },
             regtypes.OP_SUPER_LOCAL_ARITH_MOV_SS => {
                 const ak: ArithKind = @enumFromInt(@as(u8, @truncate(s16.extra)));
@@ -1062,17 +832,13 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
                 if (k == .i32) {
                     const ak_a: PinKind = if (kinds[s16.a] == .u32 or (kinds[s16.a] == .none and staticScalarKind(f, s16.a) == .u32)) .u32 else .i32;
                     const ak_b: PinKind = if (kinds[s16.b] == .u32 or (kinds[s16.b] == .none and staticScalarKind(f, s16.b) == .u32)) .u32 else .i32;
-                    markKind(&kinds, &freq, s16.a, ak_a);
-                    markKind(&kinds, &freq, s16.b, ak_b);
+                    markKind(&kinds, &freq, s16.a, ak_a); markKind(&kinds, &freq, s16.b, ak_b);
                     markKind(&kinds, &freq, s16.dst, if (chk_u32) .u32 else .i32);
                 } else {
                     if (chk_u32) {
                         kinds[s16.dst] = .conflict;
-                    } else {
-                        markKind(&kinds, &freq, s16.dst, k);
-                    }
-                    markKind(&kinds, &freq, s16.a, k);
-                    markKind(&kinds, &freq, s16.b, k);
+                    } else markKind(&kinds, &freq, s16.dst, k);
+                    markKind(&kinds, &freq, s16.a, k); markKind(&kinds, &freq, s16.b, k);
                 }
                 written[s16.dst] = true;
             },
@@ -1083,78 +849,53 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
                     .add_f32, .sub_f32, .mul_f32 => .f32,
                     .add_f64, .sub_f64, .mul_f64 => .f64,
                 };
-                markKind(&kinds, &freq, s16.a, k);
-                markKind(&kinds, &freq, s16.b, k);
-                markKind(&kinds, &freq, @intCast(s16.imm32), k);
-                markKind(&kinds, &freq, s16.dst, k);
-                written[s16.dst] = true;
+                markKind(&kinds, &freq, s16.a, k); markKind(&kinds, &freq, s16.b, k);
+                markKind(&kinds, &freq, @intCast(s16.imm32), k); markKind(&kinds, &freq, s16.dst, k); written[s16.dst] = true;
             },
             regtypes.OP_MACRO_ARITH_I32_SS => {
                 const sub: bc.MacroArithI32 = @enumFromInt(bc.unpackMacroSub(ins.imm32));
                 if (sub == .shl_add_i32) plan.uses_cl_shift = true;
-                markKind(&kinds, &freq, ins.a, .i32);
-                markKind(&kinds, &freq, ins.b, .i32);
+                markKind(&kinds, &freq, ins.a, .i32); markKind(&kinds, &freq, ins.b, .i32);
                 if (sub == .madd_i32 or sub == .msub_i32 or sub == .shl_add_i32 or sub == .clamp_i32) {
                     markKind(&kinds, &freq, bc.unpackMacroRegC(ins.imm32), .i32);
                 }
-                markKind(&kinds, &freq, ins.dst, .i32);
-                written[ins.dst] = true;
+                markKind(&kinds, &freq, ins.dst, .i32); written[ins.dst] = true;
             },
             regtypes.OP_ARRAY_GET_I32_IC_SS => {
                 markArr(&arr_freq, &arr_kind, &arr_mut, ins.a, .arr_i32, false);
-                kinds[ins.a] = .conflict;
-                markKind(&kinds, &freq, ins.b, .i32);
-                markKind(&kinds, &freq, ins.dst, .i32);
+                kinds[ins.a] = .conflict; markKind(&kinds, &freq, ins.b, .i32); markKind(&kinds, &freq, ins.dst, .i32);
                 written[ins.dst] = true;
             },
             regtypes.OP_ARRAY_SET_I32_IC_SS => {
                 markArr(&arr_freq, &arr_kind, &arr_mut, ins.a, .arr_i32, true);
-                kinds[ins.a] = .conflict;
-                markKind(&kinds, &freq, ins.b, .i32);
-                markKind(&kinds, &freq, ins.dst, .i32);
+                kinds[ins.a] = .conflict; markKind(&kinds, &freq, ins.b, .i32); markKind(&kinds, &freq, ins.dst, .i32);
             },
             regtypes.OP_ARRAY_GET_F64_IC_SS => {
                 markArr(&arr_freq, &arr_kind, &arr_mut, ins.a, .arr_f64, false);
-                kinds[ins.a] = .conflict;
-                markKind(&kinds, &freq, ins.b, .i32);
-                markKind(&kinds, &freq, ins.dst, .f64);
+                kinds[ins.a] = .conflict; markKind(&kinds, &freq, ins.b, .i32); markKind(&kinds, &freq, ins.dst, .f64);
                 written[ins.dst] = true;
             },
             regtypes.OP_ARRAY_SET_F64_IC_SS => {
                 markArr(&arr_freq, &arr_kind, &arr_mut, ins.a, .arr_f64, true);
-                kinds[ins.a] = .conflict;
-                markKind(&kinds, &freq, ins.b, .i32);
-                markKind(&kinds, &freq, ins.dst, .f64);
+                kinds[ins.a] = .conflict; markKind(&kinds, &freq, ins.b, .i32); markKind(&kinds, &freq, ins.dst, .f64);
             },
             regtypes.OP_ARRAY_GET_BOOL_IC_SS => {
                 markArr(&arr_freq, &arr_kind, &arr_mut, ins.a, .arr_bool, false);
-                kinds[ins.a] = .conflict;
-                markKind(&kinds, &freq, ins.b, .i32);
-                markKind(&kinds, &freq, ins.dst, .bool_v);
+                kinds[ins.a] = .conflict; markKind(&kinds, &freq, ins.b, .i32); markKind(&kinds, &freq, ins.dst, .bool_v);
                 written[ins.dst] = true;
             },
             regtypes.OP_ARRAY_SET_BOOL_IC_SS => {
                 markArr(&arr_freq, &arr_kind, &arr_mut, ins.a, .arr_bool, true);
-                kinds[ins.a] = .conflict;
-                markKind(&kinds, &freq, ins.b, .i32);
-                markKind(&kinds, &freq, ins.dst, .bool_v);
+                kinds[ins.a] = .conflict; markKind(&kinds, &freq, ins.b, .i32); markKind(&kinds, &freq, ins.dst, .bool_v);
             },
             regtypes.OP_ARRAY_GET_PACKED_REF_IC => {
-                kinds[ins.a] = .conflict;
-                markKind(&kinds, &freq, ins.b, .i32);
-                kinds[ins.dst] = .conflict;
+                kinds[ins.a] = .conflict; markKind(&kinds, &freq, ins.b, .i32); kinds[ins.dst] = .conflict;
                 written[ins.dst] = true;
             },
-            regtypes.OP_FIELD_GET_COMPACT_REF => {
-                kinds[ins.a] = .conflict;
-                kinds[ins.dst] = .conflict;
-                written[ins.dst] = true;
-            },
+            regtypes.OP_FIELD_GET_COMPACT_REF => { kinds[ins.a] = .conflict; kinds[ins.dst] = .conflict; written[ins.dst] = true; },
             @intFromEnum(Op.int_wrap) => {
                 const dk: PinKind = if (ins.imm32 == -8 or ins.imm32 == -16 or ins.imm32 == -32) .u32 else .i32;
-                markKind(&kinds, &freq, ins.a, dk);
-                markKind(&kinds, &freq, ins.dst, dk);
-                written[ins.dst] = true;
+                markKind(&kinds, &freq, ins.a, dk); markKind(&kinds, &freq, ins.dst, dk); written[ins.dst] = true;
             },
             regtypes.OP_FIELD_GET_COMPACT_SCALAR => {
                 const imm_u: u32 = @bitCast(ins.imm32);
@@ -1170,9 +911,7 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
                     markKind(&kinds, &freq, ins.dst, .u32);
                 } else if (tb == @intFromEnum(ValTag.bool)) {
                     markKind(&kinds, &freq, ins.dst, .bool_v);
-                } else {
-                    kinds[ins.dst] = .conflict;
-                }
+                } else kinds[ins.dst] = .conflict;
                 written[ins.dst] = true;
             },
             regtypes.OP_FIELD_SET_COMPACT_SCALAR => {
@@ -1189,33 +928,23 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
                     markKind(&kinds, &freq, ins.dst, .u32);
                 } else if (tb == @intFromEnum(ValTag.bool)) {
                     markKind(&kinds, &freq, ins.dst, .bool_v);
-                } else {
-                    kinds[ins.dst] = .conflict;
-                }
+                } else kinds[ins.dst] = .conflict;
             },
             regtypes.OP_CONV_I32_TO_U32_SS => {
-                markKind(&kinds, &freq, ins.a, .i32);
-                markKind(&kinds, &freq, ins.dst, .u32);
-                written[ins.dst] = true;
+                markKind(&kinds, &freq, ins.a, .i32); markKind(&kinds, &freq, ins.dst, .u32); written[ins.dst] = true;
             },
             regtypes.OP_COLD_SIDECAR => {
                 switch (s16.op) {
                     @intFromEnum(Op.neg_f32) => {
-                        markKind(&kinds, &freq, s16.a, .f32);
-                        markKind(&kinds, &freq, s16.dst, .f32);
-                        written[s16.dst] = true;
+                        markKind(&kinds, &freq, s16.a, .f32); markKind(&kinds, &freq, s16.dst, .f32); written[s16.dst] = true;
                     },
                     @intFromEnum(Op.lt_f32), @intFromEnum(Op.le_f32), @intFromEnum(Op.gt_f32), @intFromEnum(Op.ge_f32) => {
-                        markKind(&kinds, &freq, s16.a, .f32);
-                        markKind(&kinds, &freq, s16.b, .f32);
-                        markKind(&kinds, &freq, s16.dst, .bool_v);
-                        written[s16.dst] = true;
+                        markKind(&kinds, &freq, s16.a, .f32); markKind(&kinds, &freq, s16.b, .f32);
+                        markKind(&kinds, &freq, s16.dst, .bool_v); written[s16.dst] = true;
                     },
                     @intFromEnum(Op.le_f64), @intFromEnum(Op.gt_f64), @intFromEnum(Op.ge_f64) => {
-                        markKind(&kinds, &freq, s16.a, .f64);
-                        markKind(&kinds, &freq, s16.b, .f64);
-                        markKind(&kinds, &freq, s16.dst, .bool_v);
-                        written[s16.dst] = true;
+                        markKind(&kinds, &freq, s16.a, .f64); markKind(&kinds, &freq, s16.b, .f64);
+                        markKind(&kinds, &freq, s16.dst, .bool_v); written[s16.dst] = true;
                     },
                     else => {},
                 }
@@ -1224,9 +953,7 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
                 const ak: ArithKind = @enumFromInt(@as(u8, @truncate((s16.extra >> 8) & 0xFF)));
                 kinds[s16.a] = .conflict;
                 const pk: PinKind = if (ak == .add_f64 or ak == .sub_f64 or ak == .mul_f64) .f64 else .i32;
-                markKind(&kinds, &freq, s16.b, pk);
-                markKind(&kinds, &freq, s16.dst, pk);
-                written[s16.dst] = true;
+                markKind(&kinds, &freq, s16.b, pk); markKind(&kinds, &freq, s16.dst, pk); written[s16.dst] = true;
             },
             @intFromEnum(Op.scratch_span_get) => {
                 kinds[s16.a] = .conflict;
@@ -1241,16 +968,12 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
                 kinds[s16.a] = .conflict;
                 const ik: PinKind = if (kinds[s16.b] == .u32 or (kinds[s16.b] == .none and staticScalarKind(f, s16.b) == .u32)) .u32 else .i32;
                 markKind(&kinds, &freq, s16.b, ik);
-                if (s16.extra == super_mod.SCRATCH_SET_EXTRA_IMM_INT) {
-                    arr_freq[s16.a] +|= 1;
-                }
+                if (s16.extra == super_mod.SCRATCH_SET_EXTRA_IMM_INT) arr_freq[s16.a] +|= 1;
             },
             @intFromEnum(Op.vec_field_get) => {
                 const imm_u: u32 = @bitCast(ins.imm32);
                 if ((imm_u & regtypes.VEC_FIELD_IMM_VREG_BIT) == 0) {
-                    kinds[ins.a] = .conflict;
-                    markKind(&kinds, &freq, ins.dst, .f32);
-                    written[ins.dst] = true;
+                    kinds[ins.a] = .conflict; markKind(&kinds, &freq, ins.dst, .f32); written[ins.dst] = true;
                 } else {
                     plan.uses_vregs = true;
                     const vkind: u8 = @truncate(imm_u);
@@ -1272,8 +995,7 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
                             plan.inv_vreg_len += 1;
                         }
                     }
-                    markKind(&kinds, &freq, ins.dst, .f32);
-                    written[ins.dst] = true;
+                    markKind(&kinds, &freq, ins.dst, .f32); written[ins.dst] = true;
                 }
             },
             @intFromEnum(Op.vec_op) => {
@@ -1282,14 +1004,11 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
                 const vkind: u8 = @truncate((op_u >> 8) & 0xFF);
                 if ((op_u & regtypes.VEC_IMM_VREG_PACKED) == 0) {
                     if (base_op == rt_mod.vec_math.VEC_OP_VEC2F) {
-                        markKind(&kinds, &freq, ins.a, .f32);
-                        markKind(&kinds, &freq, ins.a + 1, .f32);
+                        markKind(&kinds, &freq, ins.a, .f32); markKind(&kinds, &freq, ins.a + 1, .f32);
                     } else if (vkind == rt_mod.vec_math.VEC_KIND_VEC2F) {
-                        kinds[ins.a] = .conflict;
-                        kinds[ins.a + 1] = .conflict;
+                        kinds[ins.a] = .conflict; kinds[ins.a + 1] = .conflict;
                     }
-                    kinds[ins.dst] = .conflict;
-                    written[ins.dst] = true;
+                    kinds[ins.dst] = .conflict; written[ins.dst] = true;
                     continue;
                 }
                 plan.uses_vregs = true;
@@ -1319,18 +1038,15 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
                 var dst_vt: u8 = 0;
                 switch (base_op) {
                     rt_mod.vec_math.VEC_OP_VEC3F => {
-                        markKind(&kinds, &freq, ins.a, .f32);
-                        markKind(&kinds, &freq, ins.a + 1, .f32);
+                        markKind(&kinds, &freq, ins.a, .f32); markKind(&kinds, &freq, ins.a + 1, .f32);
                         markKind(&kinds, &freq, ins.a + 2, .f32);
                         plan.markDirtyVreg(dv);
                         dst_vt = @intFromEnum(ValTag.vec3f);
                         plan.recordPack(@intCast(ins.dst), dv, dst_vt);
                     },
                     rt_mod.vec_math.VEC_OP_VEC4F => {
-                        markKind(&kinds, &freq, ins.a, .f32);
-                        markKind(&kinds, &freq, ins.a + 1, .f32);
-                        markKind(&kinds, &freq, ins.a + 2, .f32);
-                        markKind(&kinds, &freq, ins.a + 3, .f32);
+                        markKind(&kinds, &freq, ins.a, .f32); markKind(&kinds, &freq, ins.a + 1, .f32);
+                        markKind(&kinds, &freq, ins.a + 2, .f32); markKind(&kinds, &freq, ins.a + 3, .f32);
                         plan.markDirtyVreg(dv);
                         dst_vt = @intFromEnum(ValTag.vec4f);
                         plan.recordPack(@intCast(ins.dst), dv, dst_vt);
@@ -1382,8 +1098,7 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
             regtypes.OP_VEC_MOV => {
                 plan.uses_vregs = true;
                 const dv: u8 = @truncate(@as(u32, @bitCast(ins.imm32)));
-                kinds[ins.a] = .conflict;
-                kinds[ins.dst] = .conflict;
+                kinds[ins.a] = .conflict; kinds[ins.dst] = .conflict;
                 if (!written[ins.a] and plan.vreg_slot[ins.a] == NO_REG8 and ins.a < f.predecoded.vreg_map.len and f.predecoded.vreg_map[ins.a] < 255) {
                     plan.vreg_slot[ins.a] = @intCast(f.predecoded.vreg_map[ins.a]);
                 }
@@ -1393,12 +1108,8 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
                 const src_vt = live_vtag[ins.a];
                 if (src_vt == @intFromEnum(ValTag.mat4f)) {
                     inline for (0..4) |k| plan.markDirtyVreg(dv + @as(u8, k));
-                } else {
-                    plan.markDirtyVreg(dv);
-                }
-                if (src_vt != 0) {
-                    plan.recordPack(@intCast(ins.dst), dv, src_vt);
-                }
+                } else plan.markDirtyVreg(dv);
+                if (src_vt != 0) plan.recordPack(@intCast(ins.dst), dv, src_vt);
                 live_vslot[ins.dst] = dv;
                 live_vtag[ins.dst] = src_vt;
                 written[ins.dst] = true;
@@ -1407,69 +1118,39 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
                 switch (s16.op) {
                     @intFromEnum(Op.bit_and), @intFromEnum(Op.bit_or), @intFromEnum(Op.bit_xor) => {
                         const pk: PinKind = if (kinds[s16.a] == .u32 and kinds[s16.b] == .u32) .u32 else .i32;
-                        markKind(&kinds, &freq, s16.a, pk);
-                        markKind(&kinds, &freq, s16.b, pk);
-                        markKind(&kinds, &freq, s16.dst, pk);
-                        written[s16.dst] = true;
+                        markKind(&kinds, &freq, s16.a, pk); markKind(&kinds, &freq, s16.b, pk);
+                        markKind(&kinds, &freq, s16.dst, pk); written[s16.dst] = true;
                     },
                     @intFromEnum(Op.bit_not) => {
                         const pk: PinKind = if (kinds[s16.a] == .u32) .u32 else .i32;
-                        markKind(&kinds, &freq, s16.a, pk);
-                        markKind(&kinds, &freq, s16.dst, pk);
-                        written[s16.dst] = true;
+                        markKind(&kinds, &freq, s16.a, pk); markKind(&kinds, &freq, s16.dst, pk); written[s16.dst] = true;
                     },
                     @intFromEnum(Op.shl_i32), @intFromEnum(Op.shr_i32), @intFromEnum(Op.ushr_i32) => {
                         plan.uses_cl_shift = true;
-                        markKind(&kinds, &freq, s16.a, .i32);
-                        markKind(&kinds, &freq, s16.b, .i32);
-                        markKind(&kinds, &freq, s16.dst, .i32);
-                        written[s16.dst] = true;
+                        markKind(&kinds, &freq, s16.a, .i32); markKind(&kinds, &freq, s16.b, .i32);
+                        markKind(&kinds, &freq, s16.dst, .i32); written[s16.dst] = true;
                     },
                     @intFromEnum(Op.int_wrap) => {
                         const dk: PinKind = if (s16.imm32 == -8 or s16.imm32 == -16 or s16.imm32 == -32) .u32 else .i32;
-                        markKind(&kinds, &freq, s16.a, dk);
-                        markKind(&kinds, &freq, s16.dst, dk);
-                        written[s16.dst] = true;
+                        markKind(&kinds, &freq, s16.a, dk); markKind(&kinds, &freq, s16.dst, dk); written[s16.dst] = true;
                     },
                     @intFromEnum(Op.math_binary) => {
-                        markKind(&kinds, &freq, s16.a, .i32);
-                        markKind(&kinds, &freq, s16.b, .i32);
-                        markKind(&kinds, &freq, s16.dst, .i32);
-                        written[s16.dst] = true;
+                        markKind(&kinds, &freq, s16.a, .i32); markKind(&kinds, &freq, s16.b, .i32);
+                        markKind(&kinds, &freq, s16.dst, .i32); written[s16.dst] = true;
                     },
                     else => {},
                 }
             },
             @intFromEnum(Op.mov) => {
-                const staticKind = struct {
-                    fn get(func: *const bc.VerifiedFunction, r: u16) PinKind {
-                        if (r >= 256 or r < func.param_count or r >= func.predecoded.entry_tags.len) return .none;
-                        if (!func.predecoded.is_static_scalar.isSet(r)) return .none;
-                        return switch (func.predecoded.entry_tags[r]) {
-                            .i32 => .i32,
-                            .u32 => .u32,
-                            .f32 => .f32,
-                            .f64 => .f64,
-                            .bool => .bool_v,
-                            else => .none,
-                        };
-                    }
-                }.get;
                 var sk = kinds[ins.a];
-                if (sk == .none) sk = staticKind(f, ins.a);
+                if (sk == .none) sk = staticScalarKind(f, ins.a);
                 if (sk != .none and sk != .conflict and (kinds[ins.dst] == .none or kinds[ins.dst] == sk)) {
-                    markKind(&kinds, &freq, ins.a, sk);
-                    markKind(&kinds, &freq, ins.dst, sk);
-                } else {
-                    kinds[ins.a] = .conflict;
-                    kinds[ins.dst] = .conflict;
-                }
+                    markKind(&kinds, &freq, ins.a, sk); markKind(&kinds, &freq, ins.dst, sk);
+                } else kinds[ins.a] = .conflict; kinds[ins.dst] = .conflict;
                 written[ins.dst] = true;
             },
             @intFromEnum(Op.array_len) => {
-                kinds[ins.a] = .conflict;
-                markKind(&kinds, &freq, ins.dst, .u32);
-                written[ins.dst] = true;
+                kinds[ins.a] = .conflict; markKind(&kinds, &freq, ins.dst, .u32); written[ins.dst] = true;
             },
             @intFromEnum(Op.super_br_if_eq_imm) => {
                 const is_null = (s16.extra & 1) != 0;
@@ -1483,8 +1164,7 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
             regtypes.OP_ARRAY_GET_IC => {
                 kinds[s16.a] = .conflict;
                 const ik: PinKind = if (kinds[s16.b] == .u32 or (kinds[s16.b] == .none and staticScalarKind(f, s16.b) == .u32)) .u32 else .i32;
-                markKind(&kinds, &freq, s16.b, ik);
-                written[s16.dst] = true;
+                markKind(&kinds, &freq, s16.b, ik); written[s16.dst] = true;
             },
             regtypes.OP_ARRAY_SET_IC => {
                 kinds[s16.a] = .conflict;
@@ -1495,20 +1175,15 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
                 kinds[ins.a] = .conflict;
                 if (ins.imm32 == 0) {
                     markArr(&arr_freq, &arr_kind, &arr_mut, ins.a, .arr_i32, true);
-                } else if (ins.imm32 == 1) {
-                    markArr(&arr_freq, &arr_kind, &arr_mut, ins.a, .scratch_i32, true);
-                }
-                markKind(&kinds, &freq, ins.b, .i32);
-                markKind(&kinds, &freq, ins.dst, .i32);
+                } else if (ins.imm32 == 1) markArr(&arr_freq, &arr_kind, &arr_mut, ins.a, .scratch_i32, true);
+                markKind(&kinds, &freq, ins.b, .i32); markKind(&kinds, &freq, ins.dst, .i32);
             },
             regtypes.OP_SCRATCH_GET_SS => {
                 kinds[ins.a] = .conflict;
                 if (ins.imm32 != 0) {
                     const ik: PinKind = if (ins.imm32 == regtypes.SCRATCH_GET_SS_STATIC_U32_IDX) .u32 else .i32;
                     markKind(&kinds, &freq, ins.b, ik);
-                } else {
-                    kinds[ins.b] = .conflict;
-                }
+                } else kinds[ins.b] = .conflict;
                 // Pass 2 below propagates downstream usage of `ins.dst` to `arr_kind[ins.a]`!
                 written[ins.dst] = true;
             },
@@ -1526,39 +1201,82 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
                 } else if (vt_b == @intFromEnum(ValTag.i32) or vt_b == @intFromEnum(ValTag.u32)) {
                     if (intScratchHoistKind(local_scratch_ek[ins.a])) |hk_int| {
                         markArr(&arr_freq, &arr_kind, &arr_mut, ins.a, hk_int, true);
-                    } else {
-                        arr_freq[ins.a] = 0;
-                    }
+                    } else arr_freq[ins.a] = 0;
                     markKind(&kinds, &freq, ins.dst, if (vt_b == @intFromEnum(ValTag.u32)) .u32 else .i32);
-                } else {
-                    kinds[ins.dst] = .conflict;
-                }
+                } else kinds[ins.dst] = .conflict;
             },
             regtypes.OP_FASTCALL_BUILTIN => {
                 const fc_id: u8 = @truncate(@as(u32, @bitCast(ins.imm32)));
                 switch (fc_id) {
-                    @intFromEnum(regtypes.FastCallId.math_sqrt),
-                    @intFromEnum(regtypes.FastCallId.math_abs),
+                    @intFromEnum(regtypes.FastCallId.math_sqrt), @intFromEnum(regtypes.FastCallId.math_abs),
+                    => { markKind(&kinds, &freq, ins.a, .f64); markKind(&kinds, &freq, ins.dst, .f64); },
+                    @intFromEnum(regtypes.FastCallId.math_min), @intFromEnum(regtypes.FastCallId.math_max),
                     => {
-                        markKind(&kinds, &freq, ins.a, .f64);
+                        markKind(&kinds, &freq, ins.a, .f64); markKind(&kinds, &freq, ins.a + 1, .f64);
                         markKind(&kinds, &freq, ins.dst, .f64);
                     },
                     @intFromEnum(regtypes.FastCallId.math_imul) => {
-                        markKind(&kinds, &freq, ins.a, .i32);
-                        markKind(&kinds, &freq, ins.a + 1, .i32);
+                        markKind(&kinds, &freq, ins.a, .i32); markKind(&kinds, &freq, ins.a + 1, .i32);
                         markKind(&kinds, &freq, ins.dst, .i32);
                     },
                     @intFromEnum(regtypes.FastCallId.math_clz32) => {
-                        markKind(&kinds, &freq, ins.a, .i32);
-                        markKind(&kinds, &freq, ins.dst, .i32);
+                        markKind(&kinds, &freq, ins.a, .i32); markKind(&kinds, &freq, ins.dst, .i32);
                     },
                     @intFromEnum(regtypes.FastCallId.math_fround) => {
-                        kinds[ins.a] = .conflict;
-                        markKind(&kinds, &freq, ins.dst, .f32);
+                        kinds[ins.a] = .conflict; markKind(&kinds, &freq, ins.dst, .f32);
+                    },
+                    @intFromEnum(regtypes.FastCallId.vec2f) => {
+                        markKind(&kinds, &freq, ins.a, .f32); markKind(&kinds, &freq, ins.a + 1, .f32);
+                        kinds[ins.dst] = .conflict;
+                    },
+                    @intFromEnum(regtypes.FastCallId.vec_scale) => {
+                        kinds[ins.a] = .conflict; markKind(&kinds, &freq, ins.a + 1, .f32); kinds[ins.dst] = .conflict;
                     },
                     else => kinds[ins.dst] = .conflict,
                 }
                 written[ins.dst] = true;
+            },
+            @intFromEnum(Op.byte_op) => {
+                const bm = rt_mod.binary_codec;
+                const bop: u16 = @truncate(@as(u32, @bitCast(s16.imm32)));
+                const is_write = switch (bop) {
+                    bm.BYTE_OP_WRITE_U8, bm.BYTE_OP_WRITE_I8, bm.BYTE_OP_WRITE_U16_LE, bm.BYTE_OP_WRITE_U16_BE,
+                    bm.BYTE_OP_WRITE_I16_LE, bm.BYTE_OP_WRITE_I16_BE, bm.BYTE_OP_WRITE_I32_LE, bm.BYTE_OP_WRITE_I32_BE,
+                    bm.BYTE_OP_WRITE_U32_LE, bm.BYTE_OP_WRITE_U32_BE, bm.BYTE_OP_WRITE_F32_LE, bm.BYTE_OP_WRITE_F32_BE,
+                    => true,
+                    else => false,
+                };
+                if (s16.a < 256) {
+                    kinds[s16.a] = .conflict;
+                    cursor_freq[s16.a] +|= 1;
+                    if (is_write) cursor_mut[s16.a] = true;
+                }
+                const is_f32 = (bop == bm.BYTE_OP_READ_F32_LE or bop == bm.BYTE_OP_READ_F32_BE or
+                    bop == bm.BYTE_OP_WRITE_F32_LE or bop == bm.BYTE_OP_WRITE_F32_BE);
+                const is_signed = (bop == bm.BYTE_OP_READ_I8 or bop == bm.BYTE_OP_READ_I16_LE or
+                    bop == bm.BYTE_OP_READ_I16_BE or bop == bm.BYTE_OP_READ_I32_LE or bop == bm.BYTE_OP_READ_I32_BE);
+                if (is_write) {
+                    if (s16.b < 256) {
+                        if (is_f32) {
+                            markKind(&kinds, &freq, s16.b, .f32);
+                        } else if (kinds[s16.b] == .u32 or (kinds[s16.b] == .none and staticScalarKind(f, s16.b) == .u32)) {
+                            markKind(&kinds, &freq, s16.b, .u32);
+                        } else if (kinds[s16.b] == .i32 or (kinds[s16.b] == .none and staticScalarKind(f, s16.b) == .i32)) {
+                            markKind(&kinds, &freq, s16.b, .i32);
+                        } else kinds[s16.b] = .conflict;
+                    }
+                } else if (s16.dst < 256) {
+                    markKind(&kinds, &freq, s16.dst, if (is_f32) .f32 else if (is_signed) .i32 else .u32);
+                    written[s16.dst] = true;
+                }
+            },
+            @intFromEnum(Op.str_view_byte_at) => {
+                kinds[ins.a] = .conflict; markKind(&kinds, &freq, ins.b, .i32); markKind(&kinds, &freq, ins.dst, .u32);
+                written[ins.dst] = true;
+            },
+            @intFromEnum(Op.array_push) => {
+                kinds[ins.a] = .conflict; kinds[ins.b] = .conflict;
+                if (ins.dst != NO_REG8) { markKind(&kinds, &freq, ins.dst, .u32); written[ins.dst] = true; }
             },
             @intFromEnum(Op.super_br_if_cmp_i32), @intFromEnum(Op.super_fuel_br_if_cmp) => {
                 const ck: super_mod.CmpKind = @enumFromInt(@as(u8, @truncate(s16.extra & 0xFF)));
@@ -1569,46 +1287,32 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
                     .lt_f64, .le_f64, .gt_f64, .ge_f64 => .f64,
                     else => .conflict,
                 };
-                markKind(&kinds, &freq, s16.a, pk);
-                markKind(&kinds, &freq, s16.b, pk);
-                if (s16.dst != 0xFFFF) {
-                    kinds[s16.dst] = .conflict;
-                    written[s16.dst] = true;
-                }
+                markKind(&kinds, &freq, s16.a, pk); markKind(&kinds, &freq, s16.b, pk);
+                if (s16.dst != 0xFFFF) { kinds[s16.dst] = .conflict; written[s16.dst] = true; }
             },
             @intFromEnum(Op.math_unary) => {
                 const mop: u32 = @bitCast(s16.imm32);
                 if (mop == @intFromEnum(bc.MathUnaryOp.clz32)) {
-                    markKind(&kinds, &freq, s16.a, .i32);
-                    markKind(&kinds, &freq, s16.dst, .i32);
-                } else {
-                    markKind(&kinds, &freq, s16.a, .f64);
-                    markKind(&kinds, &freq, s16.dst, .f64);
-                }
+                    markKind(&kinds, &freq, s16.a, .i32); markKind(&kinds, &freq, s16.dst, .i32);
+                } else markKind(&kinds, &freq, s16.a, .f64); markKind(&kinds, &freq, s16.dst, .f64);
                 written[s16.dst] = true;
             },
             @intFromEnum(Op.math_binary) => {
-                markKind(&kinds, &freq, s16.a, .i32);
-                markKind(&kinds, &freq, s16.b, .i32);
-                markKind(&kinds, &freq, s16.dst, .i32);
-                written[s16.dst] = true;
+                markKind(&kinds, &freq, s16.a, .i32); markKind(&kinds, &freq, s16.b, .i32);
+                markKind(&kinds, &freq, s16.dst, .i32); written[s16.dst] = true;
             },
             @intFromEnum(Op.conv_scalar) => {
                 const conv: bc.ConvCode = @enumFromInt(@as(u32, @intCast(s16.imm32)));
-                if (conv == .checked_to_f64) {
-                    markKind(&kinds, &freq, s16.dst, .f64);
-                } else if (conv == .checked_to_f32) {
-                    markKind(&kinds, &freq, s16.dst, .f32);
-                } else {
-                    markKind(&kinds, &freq, s16.dst, .i32);
+                switch (conv) {
+                    .checked_to_f64 => markKind(&kinds, &freq, s16.dst, .f64),
+                    .checked_to_f32, .bits_u32_to_f32, .bits_i32_to_f32 => markKind(&kinds, &freq, s16.dst, .f32),
+                    .checked_to_u32, .wrap_to_u8, .wrap_to_u16, .wrap_to_u32, .bits_f32_to_u32 => markKind(&kinds, &freq, s16.dst, .u32),
+                    else => markKind(&kinds, &freq, s16.dst, .i32),
                 }
                 written[s16.dst] = true;
             },
             else => {
-                if (ins.dst != NO_REG8) {
-                    kinds[ins.dst] = .conflict;
-                    written[ins.dst] = true;
-                }
+                if (ins.dst != NO_REG8) { kinds[ins.dst] = .conflict; written[ins.dst] = true; }
             },
         }
     }
@@ -1620,123 +1324,45 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
     while (pc2 <= loop.latch_pc) : (pc2 += 1) {
         const ins = ops[pc2];
         const s16 = f.predecoded.fused_stream[pc2];
-        if (ins.op == regtypes.OP_SCRATCH_GET_SS) {
-            const dk = kinds[ins.dst];
-            if (dk == .f32) {
-                markArr(&arr_freq, &arr_kind, &arr_mut, ins.a, .scratch_f32, false);
-                freq[ins.dst] +|= 1;
-            } else if (dk == .f64) {
-                markArr(&arr_freq, &arr_kind, &arr_mut, ins.a, .scratch_f64, false);
-                freq[ins.dst] +|= 1;
-            } else if (dk == .i32 or dk == .u32) {
-                if (intScratchHoistKind(local_scratch_ek[ins.a])) |hk_int| {
-                    markArr(&arr_freq, &arr_kind, &arr_mut, ins.a, hk_int, false);
-                }
-                freq[ins.dst] +|= 1;
-            } else if (dk == .bool_v) {
-                markArr(&arr_freq, &arr_kind, &arr_mut, ins.a, .scratch_bool, false);
-                freq[ins.dst] +|= 1;
-            } else if (dk == .none) {
-                kinds[ins.dst] = .conflict;
-            }
-        } else if (ins.op == @intFromEnum(Op.scratch_span_get)) {
-            var dk = kinds[s16.dst];
-            if (dk == .none and s16.dst >= f.param_count and s16.dst < f.predecoded.entry_tags.len and f.predecoded.is_static_scalar.isSet(s16.dst)) {
-                dk = switch (f.predecoded.entry_tags[s16.dst]) {
-                    .f32 => .f32,
-                    .f64 => .f64,
-                    .i32 => .i32,
-                    .u32 => .u32,
-                    .bool => .bool_v,
-                    else => .none,
-                };
-            }
-            if (dk == .f32) {
-                markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, .scratch_f32, false);
-                freq[s16.dst] +|= 1;
-            } else if (dk == .f64) {
-                markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, .scratch_f64, false);
-                freq[s16.dst] +|= 1;
-            } else if (dk == .i32 or dk == .u32) {
-                if (intScratchHoistKind(local_scratch_ek[s16.a])) |hk_int| {
-                    markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, hk_int, false);
-                }
-                freq[s16.dst] +|= 1;
-            } else if (dk == .bool_v) {
-                markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, .scratch_bool, false);
-                freq[s16.dst] +|= 1;
-            } else if (dk == .none) {
-                kinds[s16.dst] = .conflict;
-            }
+        if (ins.op == regtypes.OP_SCRATCH_GET_SS or ins.op == @intFromEnum(Op.scratch_span_get)) {
+            const arr_r: u16 = if (ins.op == regtypes.OP_SCRATCH_GET_SS) ins.a else s16.a;
+            const dst_r: u16 = if (ins.op == regtypes.OP_SCRATCH_GET_SS) ins.dst else s16.dst;
+            var dk = kinds[dst_r];
+            if (dk == .none and ins.op == @intFromEnum(Op.scratch_span_get)) dk = staticScalarKind(f, dst_r);
+            if (dk == .f32) { markArr(&arr_freq, &arr_kind, &arr_mut, arr_r, .scratch_f32, false); freq[dst_r] +|= 1; }
+            else if (dk == .f64) { markArr(&arr_freq, &arr_kind, &arr_mut, arr_r, .scratch_f64, false); freq[dst_r] +|= 1; }
+            else if (dk == .i32 or dk == .u32) {
+                if (intScratchHoistKind(local_scratch_ek[arr_r])) |hk_int| markArr(&arr_freq, &arr_kind, &arr_mut, arr_r, hk_int, false);
+                freq[dst_r] +|= 1;
+            } else if (dk == .bool_v) { markArr(&arr_freq, &arr_kind, &arr_mut, arr_r, .scratch_bool, false); freq[dst_r] +|= 1; }
+            else if (dk == .none) kinds[dst_r] = .conflict;
         } else if (ins.op == @intFromEnum(Op.scratch_span_set)) {
             if (s16.extra == super_mod.SCRATCH_SET_EXTRA_IMM_INT) {
-                if (intScratchHoistKind(local_scratch_ek[s16.a])) |hk_int| {
-                    markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, hk_int, true);
-                } else if (arr_kind[s16.a] != .none) {
-                    arr_mut[s16.a] = true;
-                }
+                if (intScratchHoistKind(local_scratch_ek[s16.a])) |hk_int| markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, hk_int, true)
+                else if (s16.a < 256) arr_mut[s16.a] = true;
             } else {
                 var vk = kinds[s16.dst];
-                if (vk == .none and s16.dst >= f.param_count and s16.dst < f.predecoded.entry_tags.len and f.predecoded.is_static_scalar.isSet(s16.dst)) {
-                    vk = switch (f.predecoded.entry_tags[s16.dst]) {
-                        .f32 => .f32,
-                        .f64 => .f64,
-                        .i32 => .i32,
-                        .u32 => .u32,
-                        .bool => .bool_v,
-                        else => .none,
-                    };
-                }
-                if (vk == .f32) {
-                    markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, .scratch_f32, true);
-                } else if (vk == .f64) {
-                    markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, .scratch_f64, true);
-                } else if (vk == .i32 or vk == .u32) {
-                    if (intScratchHoistKind(local_scratch_ek[s16.a])) |hk_int| {
-                        markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, hk_int, true);
-                    }
-                } else if (vk == .bool_v) {
-                    markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, .scratch_bool, true);
-                }
+                if (vk == .none) vk = staticScalarKind(f, s16.dst);
+                if (vk == .f32) markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, .scratch_f32, true)
+                else if (vk == .f64) markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, .scratch_f64, true)
+                else if (vk == .i32 or vk == .u32) {
+                    if (intScratchHoistKind(local_scratch_ek[s16.a])) |hk_int| markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, hk_int, true);
+                } else if (vk == .bool_v) markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, .scratch_bool, true);
             }
         } else if (ins.op == regtypes.OP_ARRAY_GET_IC) {
             const dk = kinds[s16.dst];
-            if (dk == .f32) {
-                markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, .arr_or_scratch_f32, false);
-                freq[s16.dst] +|= 1;
-            } else if (dk == .f64) {
-                markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, .arr_or_scratch_f64, false);
-                freq[s16.dst] +|= 1;
-            } else if (dk == .i32 or dk == .u32) {
-                markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, .arr_or_scratch_i32, false);
-                freq[s16.dst] +|= 1;
-            } else if (dk == .bool_v) {
-                markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, .arr_or_scratch_bool, false);
-                freq[s16.dst] +|= 1;
-            } else if (dk == .none) {
-                kinds[s16.dst] = .conflict;
-            }
+            if (dk == .f32) { markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, .arr_or_scratch_f32, false); freq[s16.dst] +|= 1; }
+            else if (dk == .f64) { markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, .arr_or_scratch_f64, false); freq[s16.dst] +|= 1; }
+            else if (dk == .i32 or dk == .u32) { markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, .arr_or_scratch_i32, false); freq[s16.dst] +|= 1; }
+            else if (dk == .bool_v) { markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, .arr_or_scratch_bool, false); freq[s16.dst] +|= 1; }
+            else if (dk == .none) kinds[s16.dst] = .conflict;
         } else if (ins.op == regtypes.OP_ARRAY_SET_IC) {
             var vk = kinds[s16.dst];
-            if (vk == .none and s16.dst >= f.param_count and s16.dst < f.predecoded.entry_tags.len and f.predecoded.is_static_scalar.isSet(s16.dst)) {
-                vk = switch (f.predecoded.entry_tags[s16.dst]) {
-                    .i32 => .i32,
-                    .u32 => .u32,
-                    .f32 => .f32,
-                    .f64 => .f64,
-                    .bool => .bool_v,
-                    else => .none,
-                };
-            }
-            if (vk == .f32) {
-                markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, .arr_or_scratch_f32, true);
-            } else if (vk == .f64) {
-                markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, .arr_or_scratch_f64, true);
-            } else if (vk == .i32 or vk == .u32) {
-                markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, .arr_or_scratch_i32, true);
-            } else if (vk == .bool_v) {
-                markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, .arr_or_scratch_bool, true);
-            }
+            if (vk == .none) vk = staticScalarKind(f, s16.dst);
+            if (vk == .f32) markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, .arr_or_scratch_f32, true)
+            else if (vk == .f64) markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, .arr_or_scratch_f64, true)
+            else if (vk == .i32 or vk == .u32) markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, .arr_or_scratch_i32, true)
+            else if (vk == .bool_v) markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, .arr_or_scratch_bool, true);
         }
     }
     if (plan.uses_vregs) {
@@ -1771,9 +1397,7 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
                     }
                     if (dvt == @intFromEnum(ValTag.mat4f)) {
                         inline for (0..4) |k| plan.markDirtyVreg(dv + @as(u8, k));
-                    } else {
-                        plan.markDirtyVreg(dv);
-                    }
+                    } else plan.markDirtyVreg(dv);
                     plan.recordPack(@intCast(ins.dst), dv, dvt);
                 }
             }
@@ -1784,40 +1408,79 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
 
     // Invalidate any hoist candidate written inside the loop.
     for (0..256) |r| {
-        if (written[r]) arr_freq[r] = 0;
+        if (written[r]) { arr_freq[r] = 0; cursor_freq[r] = 0; }
     }
 
-    // Pick top-2 hoist candidates: #1 in (%r10 = data_ptr, %r11 = len), #2 in (%xmm14 = data_ptr2, %xmm15 = len2).
+    // Pick top-8 hoist candidates into `plan.hoists[0..hoist_len]`, backed by `LoopFrameState.hoist_ptrs[8]`/`hoist_lens[8]`.
+    // Slot 0 also mirrors into `plan.hoist_*` and stays cached in (%r10 = data_ptr, %r11 = len) when `hoist_len == 1`.
     if (plan.uses_vregs) {
         plan.hoist_kind = .vregs_base;
     } else {
-        var best_arr_freq: u32 = 0;
-        var best_arr_reg: u8 = NO_REG8;
-        for (0..256) |r| {
-            if (arr_freq[r] > best_arr_freq and arr_kind[r] != .none) {
-                best_arr_freq = arr_freq[r];
-                best_arr_reg = @intCast(r);
-            }
-        }
-        if (best_arr_reg != NO_REG8) {
-            plan.hoist_kind = arr_kind[best_arr_reg];
-            plan.hoist_reg = best_arr_reg;
-            plan.hoist_mut = arr_mut[best_arr_reg];
-            // Pick 2nd invariant array/span (must be used >= 2 times to amortize preheader check!).
-            var best2_freq: u32 = 1;
-            var best2_reg: u8 = NO_REG8;
+        // First hoist up to 2 ByteCursors (each takes 2 slots: view_ptr/view_len and slot_ptr).
+        var cursors_added: usize = 0;
+        while (cursors_added < 2 and plan.hoist_len + 2 <= MAX_HOIST_SLOTS) : (cursors_added += 1) {
+            var best_cf: u32 = 0;
+            var best_cr: i32 = -1;
             for (0..256) |r| {
-                if (r == best_arr_reg) continue;
-                if (arr_freq[r] > best2_freq and arr_kind[r] != .none and arr_kind[r] != .vregs_base) {
-                    best2_freq = arr_freq[r];
-                    best2_reg = @intCast(r);
+                if (cursor_freq[r] > best_cf and plan.cursor_view_slot[r] < 0) {
+                    best_cf = cursor_freq[r];
+                    best_cr = @intCast(r);
                 }
             }
-            if (best2_reg != NO_REG8) {
-                plan.hoist2_kind = arr_kind[best2_reg];
-                plan.hoist2_reg = best2_reg;
-                plan.hoist2_mut = arr_mut[best2_reg];
+            if (best_cr < 0) break;
+            const cru: u8 = @intCast(best_cr);
+            const vs: u8 = plan.hoist_len;
+            const ss: u8 = vs + 1;
+            plan.hoists[vs] = .{
+                .kind = if (cursor_mut[cru]) .byte_cursor_view_rw else .byte_cursor_view_ro,
+                .reg = cru,
+                .mut = cursor_mut[cru],
+                .freq = best_cf,
+                .pair_slot = ss,
+            };
+            plan.hoists[ss] = .{
+                .kind = .byte_cursor_slot,
+                .reg = cru,
+                .mut = cursor_mut[cru],
+                .freq = best_cf,
+                .pair_slot = vs,
+            };
+            plan.cursor_view_slot[cru] = @intCast(vs);
+            plan.cursor_ptr_slot[cru] = @intCast(ss);
+            plan.hoist_len += 2;
+        }
+        // Fill remaining hoist slots with top invariant arrays / managed spans / scratch spans.
+        while (plan.hoist_len < MAX_HOIST_SLOTS) {
+            var best_af: u32 = 0;
+            var best_ar: i32 = -1;
+            for (0..256) |r| {
+                if (plan.hoist_slot_map[r] >= 0) continue;
+                if (arr_freq[r] > best_af and arr_kind[r] != .none and arr_kind[r] != .vregs_base) {
+                    best_af = arr_freq[r];
+                    best_ar = @intCast(r);
+                }
             }
+            if (best_ar < 0) break;
+            const aru: u8 = @intCast(best_ar);
+            const slot: u8 = plan.hoist_len;
+            plan.hoists[slot] = .{
+                .kind = arr_kind[aru],
+                .reg = aru,
+                .mut = arr_mut[aru],
+                .freq = best_af,
+            };
+            plan.hoist_slot_map[aru] = @intCast(slot);
+            plan.hoist_len += 1;
+        }
+        if (plan.hoist_len >= 1) {
+            plan.hoist_kind = plan.hoists[0].kind;
+            plan.hoist_reg = plan.hoists[0].reg;
+            plan.hoist_mut = plan.hoists[0].mut;
+        }
+        if (plan.hoist_len >= 2) {
+            plan.hoist2_kind = plan.hoists[1].kind;
+            plan.hoist2_reg = plan.hoists[1].reg;
+            plan.hoist2_mut = plan.hoists[1].mut;
         }
     }
     // Verify OP_MOV_SS / Op.mov kind consistency across the full loop (fix #608 #2).
@@ -1829,14 +1492,8 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
             const mins = ops[mpc];
             if (mins.op == regtypes.OP_MOV_SS or mins.op == @intFromEnum(Op.mov)) {
                 if (kinds[mins.a] != kinds[mins.dst] or kinds[mins.a] == .none or kinds[mins.a] == .conflict) {
-                    if (kinds[mins.a] != .conflict) {
-                        kinds[mins.a] = .conflict;
-                        mov_changed = true;
-                    }
-                    if (kinds[mins.dst] != .conflict) {
-                        kinds[mins.dst] = .conflict;
-                        mov_changed = true;
-                    }
+                    if (kinds[mins.a] != .conflict) { kinds[mins.a] = .conflict; mov_changed = true; }
+                    if (kinds[mins.dst] != .conflict) { kinds[mins.dst] = .conflict; mov_changed = true; }
                 }
             }
         }
@@ -1847,25 +1504,25 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
     while (pc2 <= loop.latch_pc) : (pc2 += 1) {
         const ins = ops[pc2];
         if (ins.op == regtypes.OP_SCRATCH_GET_SS) {
-            const ok1 = (plan.hoist_reg == ins.a and
-                (plan.hoist_kind == .scratch_f32 or plan.hoist_kind == .scratch_i32 or plan.hoist_kind == .scratch_f64 or plan.hoist_kind == .scratch_u8 or plan.hoist_kind == .scratch_bool));
-            const ok2 = (plan.hoist2_reg == ins.a and
-                (plan.hoist2_kind == .scratch_f32 or plan.hoist2_kind == .scratch_i32 or plan.hoist2_kind == .scratch_f64 or plan.hoist2_kind == .scratch_u8 or plan.hoist2_kind == .scratch_bool));
-            if (!ok1 and !ok2) kinds[ins.dst] = .conflict;
+            const ok = if (plan.findHoist(ins.a)) |s| switch (plan.hoists[s].kind) {
+                .scratch_f32, .scratch_i32, .scratch_f64, .scratch_u8, .scratch_bool => true,
+                else => false,
+            } else false;
+            if (!ok) kinds[ins.dst] = .conflict;
         } else if (ins.op == @intFromEnum(Op.scratch_span_get)) {
             const s16 = f.predecoded.fused_stream[pc2];
-            const ok1 = (plan.hoist_reg == s16.a and
-                (plan.hoist_kind == .scratch_f32 or plan.hoist_kind == .scratch_i32 or plan.hoist_kind == .scratch_f64 or plan.hoist_kind == .scratch_u8 or plan.hoist_kind == .scratch_bool));
-            const ok2 = (plan.hoist2_reg == s16.a and
-                (plan.hoist2_kind == .scratch_f32 or plan.hoist2_kind == .scratch_i32 or plan.hoist2_kind == .scratch_f64 or plan.hoist2_kind == .scratch_u8 or plan.hoist2_kind == .scratch_bool));
-            if (!ok1 and !ok2) kinds[s16.dst] = .conflict;
+            const ok = if (plan.findHoist(s16.a)) |s| switch (plan.hoists[s].kind) {
+                .scratch_f32, .scratch_i32, .scratch_f64, .scratch_u8, .scratch_bool => true,
+                else => false,
+            } else false;
+            if (!ok) kinds[s16.dst] = .conflict;
         } else if (ins.op == regtypes.OP_ARRAY_GET_IC) {
             const s16 = f.predecoded.fused_stream[pc2];
-            const ok1 = (plan.hoist_reg == s16.a and
-                (plan.hoist_kind == .arr_or_scratch_i32 or plan.hoist_kind == .arr_or_scratch_f32 or plan.hoist_kind == .arr_or_scratch_f64 or plan.hoist_kind == .arr_or_scratch_bool));
-            const ok2 = (plan.hoist2_reg == s16.a and
-                (plan.hoist2_kind == .arr_or_scratch_i32 or plan.hoist2_kind == .arr_or_scratch_f32 or plan.hoist2_kind == .arr_or_scratch_f64 or plan.hoist2_kind == .arr_or_scratch_bool));
-            if (!ok1 and !ok2) kinds[s16.dst] = .conflict;
+            const ok = if (plan.findHoist(s16.a)) |s| switch (plan.hoists[s].kind) {
+                .arr_or_scratch_i32, .arr_or_scratch_f32, .arr_or_scratch_f64, .arr_or_scratch_bool => true,
+                else => false,
+            } else false;
+            if (!ok) kinds[s16.dst] = .conflict;
         }
     }
 
@@ -1882,9 +1539,7 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
     var li_pc = loop.hdr_pc;
     var li_written: [256]bool = @splat(false);
     while (li_pc <= loop.latch_pc) : (li_pc += 1) {
-        if (li_pc != loop.hdr_pc and li_pc < is_tgt.len and is_tgt[li_pc]) {
-            @memset(&li_written, false);
-        }
+        if (li_pc != loop.hdr_pc and li_pc < is_tgt.len and is_tgt[li_pc]) @memset(&li_written, false);
         const lins = ops[li_pc];
         const ls16 = f.predecoded.fused_stream[li_pc];
         // Read operands (a, b, and extra/dst when read) before marking dst written.
@@ -1898,20 +1553,25 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
             if (ls16.op != @intFromEnum(Op.neg_f32)) markRead(&live_in, &li_written, ls16.b);
         } else if (lins.op == @intFromEnum(Op.scratch_span_get)) {
             markRead(&live_in, &li_written, ls16.a);
-            if ((ls16.extra & super_mod.SCRATCH_GET_EXTRA_CONST_IDX) == 0) {
-                markRead(&live_in, &li_written, ls16.b);
-            }
+            if ((ls16.extra & super_mod.SCRATCH_GET_EXTRA_CONST_IDX) == 0) { markRead(&live_in, &li_written, ls16.b); }
         } else if (lins.op == @intFromEnum(Op.scratch_span_set)) {
             markRead(&live_in, &li_written, ls16.a);
             markRead(&live_in, &li_written, ls16.b);
-            if (ls16.extra != super_mod.SCRATCH_SET_EXTRA_IMM_INT) {
-                markRead(&live_in, &li_written, ls16.dst);
-            }
+            if (ls16.extra != super_mod.SCRATCH_SET_EXTRA_IMM_INT) markRead(&live_in, &li_written, ls16.dst);
         } else if (lins.op == regtypes.OP_WARM_PURE_SIDECAR) {
             markRead(&live_in, &li_written, ls16.a);
             if (ls16.op != @intFromEnum(Op.bit_not) and ls16.op != @intFromEnum(Op.int_wrap)) {
                 markRead(&live_in, &li_written, ls16.b);
             }
+        } else if (lins.op == regtypes.OP_FASTCALL_BUILTIN or lins.op == @intFromEnum(Op.vec_op)) {
+            var ai: u16 = 0;
+            const argc: u16 = if (lins.b <= 4) lins.b else 0;
+            while (ai < argc) : (ai += 1) {
+                markRead(&live_in, &li_written, @as(u16, lins.a) + ai);
+            }
+        } else if (lins.op == @intFromEnum(Op.byte_op)) {
+            markRead(&live_in, &li_written, ls16.a);
+            markRead(&live_in, &li_written, ls16.b);
         } else if (lins.op == @intFromEnum(Op.super_field_get_ic_arith) or
             lins.op == @intFromEnum(Op.super_br_if_cmp_i32) or
             lins.op == @intFromEnum(Op.super_fuel_br_if_cmp) or
@@ -1921,12 +1581,13 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
             lins.op == regtypes.OP_SUPER_LOCAL_ARITH_MOV_SS or
             lins.op == regtypes.OP_SUPER_ARITH2_SS or
             lins.op == regtypes.OP_ARRAY_GET_IC or
-            lins.op == regtypes.OP_ARRAY_SET_IC)
+            lins.op == regtypes.OP_ARRAY_SET_IC or
+            lins.op == @intFromEnum(Op.super_for_inc_lt_backedge))
         {
             markRead(&live_in, &li_written, ls16.a);
             markRead(&live_in, &li_written, ls16.b);
             if (lins.op == regtypes.OP_SUPER_ARITH2_SS) markRead(&live_in, &li_written, @intCast(@as(u32, @bitCast(ls16.imm32)) & 0xFF));
-            if (lins.op == regtypes.OP_ARRAY_SET_IC) markRead(&live_in, &li_written, ls16.dst);
+            if (lins.op == regtypes.OP_ARRAY_SET_IC or lins.op == @intFromEnum(Op.super_for_inc_lt_backedge)) markRead(&live_in, &li_written, ls16.dst);
         } else {
             if (lins.op != regtypes.OP_CONST_I32_SS and lins.op != regtypes.OP_CONST_U32_SS and
                 lins.op != regtypes.OP_CONST_BOOL_SS and lins.op != regtypes.OP_CONST_F32_SS and
@@ -1960,67 +1621,59 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
         if (lins.op == regtypes.OP_COLD_SIDECAR or lins.op == regtypes.OP_WARM_PURE_SIDECAR or lins.op == @intFromEnum(Op.scratch_span_get)) {
             if (ls16.dst < 256) li_written[ls16.dst] = true;
         } else switch (lins.op) {
-            @intFromEnum(Op.nop),
-            @intFromEnum(Op.fuel),
-            @intFromEnum(Op.br),
-            @intFromEnum(Op.cond_br),
-            @intFromEnum(Op.gc_safepoint),
-            @intFromEnum(Op.super_br_if_eq_imm),
-            @intFromEnum(Op.macro_branch_loop),
-            regtypes.OP_BR_IF_NULL_FAST,
-            regtypes.OP_BR_IF_NOT_NULL_FAST,
-            regtypes.OP_BR_IF_LT_I32_FAST,
-            regtypes.OP_BR_IF_LE_I32_FAST,
-            regtypes.OP_BR_IF_EQ_I32_FAST,
-            regtypes.OP_BR_IF_NE_I32_FAST,
-            regtypes.OP_FUEL_BR_IF_LT_I32_FAST,
-            regtypes.OP_FUEL_BR_IF_LE_I32_FAST,
-            regtypes.OP_FUEL_BR_IF_EQ_I32_FAST,
-            regtypes.OP_FUEL_BR_IF_NE_I32_FAST,
-            regtypes.OP_BR_IF_LT_U32_FAST,
-            regtypes.OP_BR_IF_LE_U32_FAST,
-            regtypes.OP_FUEL_BR_IF_LT_U32_FAST,
-            regtypes.OP_FUEL_BR_IF_LE_U32_FAST,
-            regtypes.OP_BR_IF_LT_F64_SS,
-            regtypes.OP_BR_IF_NLT_F64_SS,
-            regtypes.OP_FUEL_BR_IF_LT_F64_SS,
-            regtypes.OP_FUEL_BR_IF_NLT_F64_SS,
-            regtypes.OP_BR_IF_LE_F64_SS,
-            regtypes.OP_BR_IF_NLE_F64_SS,
-            regtypes.OP_FUEL_BR_IF_LE_F64_SS,
-            regtypes.OP_FUEL_BR_IF_NLE_F64_SS,
-            regtypes.OP_BR_IF_LT_F32_SS,
-            regtypes.OP_BR_IF_NLT_F32_SS,
-            regtypes.OP_FUEL_BR_IF_LT_F32_SS,
-            regtypes.OP_FUEL_BR_IF_NLT_F32_SS,
-            regtypes.OP_BR_IF_LE_F32_SS,
-            regtypes.OP_BR_IF_NLE_F32_SS,
-            regtypes.OP_FUEL_BR_IF_LE_F32_SS,
-            regtypes.OP_FUEL_BR_IF_NLE_F32_SS,
-            regtypes.OP_ARRAY_SET_I32_IC_SS,
-            regtypes.OP_ARRAY_SET_F64_IC_SS,
-            regtypes.OP_ARRAY_SET_BOOL_IC_SS,
-            regtypes.OP_SCRATCH_SET_SS,
-            regtypes.OP_FIELD_SET_COMPACT_SCALAR,
-            regtypes.OP_FIELD_SET_COMPACT_REF,
-            regtypes.OP_ARRAY_SET_IC,
-            regtypes.OP_ARRAY_SWAP_I32_IC,
+            @intFromEnum(Op.nop), @intFromEnum(Op.fuel), @intFromEnum(Op.br), @intFromEnum(Op.cond_br),
+            @intFromEnum(Op.gc_safepoint), @intFromEnum(Op.super_br_if_eq_imm), @intFromEnum(Op.macro_branch_loop),
+            regtypes.OP_BR_IF_NULL_FAST, regtypes.OP_BR_IF_NOT_NULL_FAST, regtypes.OP_BR_IF_LT_I32_FAST,
+            regtypes.OP_BR_IF_LE_I32_FAST, regtypes.OP_BR_IF_EQ_I32_FAST, regtypes.OP_BR_IF_NE_I32_FAST,
+            regtypes.OP_FUEL_BR_IF_LT_I32_FAST, regtypes.OP_FUEL_BR_IF_LE_I32_FAST, regtypes.OP_FUEL_BR_IF_EQ_I32_FAST,
+            regtypes.OP_FUEL_BR_IF_NE_I32_FAST, regtypes.OP_BR_IF_LT_U32_FAST, regtypes.OP_BR_IF_LE_U32_FAST,
+            regtypes.OP_FUEL_BR_IF_LT_U32_FAST, regtypes.OP_FUEL_BR_IF_LE_U32_FAST, regtypes.OP_BR_IF_LT_F64_SS,
+            regtypes.OP_BR_IF_NLT_F64_SS, regtypes.OP_FUEL_BR_IF_LT_F64_SS, regtypes.OP_FUEL_BR_IF_NLT_F64_SS,
+            regtypes.OP_BR_IF_LE_F64_SS, regtypes.OP_BR_IF_NLE_F64_SS, regtypes.OP_FUEL_BR_IF_LE_F64_SS,
+            regtypes.OP_FUEL_BR_IF_NLE_F64_SS, regtypes.OP_BR_IF_LT_F32_SS, regtypes.OP_BR_IF_NLT_F32_SS,
+            regtypes.OP_FUEL_BR_IF_LT_F32_SS, regtypes.OP_FUEL_BR_IF_NLT_F32_SS, regtypes.OP_BR_IF_LE_F32_SS,
+            regtypes.OP_BR_IF_NLE_F32_SS, regtypes.OP_FUEL_BR_IF_LE_F32_SS, regtypes.OP_FUEL_BR_IF_NLE_F32_SS,
+            regtypes.OP_ARRAY_SET_I32_IC_SS, regtypes.OP_ARRAY_SET_F64_IC_SS, regtypes.OP_ARRAY_SET_BOOL_IC_SS,
+            regtypes.OP_SCRATCH_SET_SS, regtypes.OP_FIELD_SET_COMPACT_SCALAR, regtypes.OP_FIELD_SET_COMPACT_REF,
+            regtypes.OP_ARRAY_SET_IC, regtypes.OP_ARRAY_SWAP_I32_IC,
             => {},
             @intFromEnum(Op.super_br_if_cmp_i32), @intFromEnum(Op.super_fuel_br_if_cmp) => {
                 if (ls16.dst < 256) li_written[ls16.dst] = true;
             },
-            @intFromEnum(Op.super_field_get_ic_arith) => {
-                if (ls16.dst < 256) li_written[ls16.dst] = true;
-            },
-            else => {
-                if (lins.dst != NO_REG8) li_written[lins.dst] = true;
-            },
+            @intFromEnum(Op.super_field_get_ic_arith) => { if (ls16.dst < 256) li_written[ls16.dst] = true; },
+            @intFromEnum(Op.byte_op) => { if (ls16.dst < 256) li_written[ls16.dst] = true; },
+            else => { if (lins.dst != NO_REG8) li_written[lins.dst] = true; },
         }
     }
 
+    const prio = detectBulkControlRegs(f, loop);
     const max_gprs: usize = if (plan.uses_cl_shift) 4 else if (plan.hoist_kind != .none) 5 else 6;
     var gpr_used: [256]bool = @splat(false);
     var gpr_pool_idx: usize = 0;
+    // First reserve GPR slots for bulk-loop control regs (idx, bound, stride) even when freq == 1!
+    for ([3]u16{ prio.idx, prio.bound, prio.stride }) |pr| {
+        if (pr >= 256 or gpr_used[pr] or plan.gpr_len >= max_gprs) continue;
+        if (!kinds[pr].isGpr() or f.predecoded.may_hold_ref.isSet(pr)) continue;
+        if (!live_in[pr] and !isStaticOk(f, @intCast(pr), kinds[pr])) continue;
+        while (gpr_pool_idx < LOOP_GPR_POOL.len) {
+            const phys = LOOP_GPR_POOL[gpr_pool_idx];
+            gpr_pool_idx += 1;
+            if (plan.uses_cl_shift and phys == R_CL_SCRATCH) continue;
+            const ru: u8 = @intCast(pr);
+            gpr_used[ru] = true;
+            plan.gpr_slot[ru] = @intCast(plan.gpr_len);
+            const li = live_in[ru];
+            plan.gprs[plan.gpr_len] = .{
+                .bc_reg = ru,
+                .phys = phys,
+                .kind = kinds[ru],
+                .live_in = li,
+                .needs_guard = li and !isStaticOk(f, ru, kinds[ru]),
+            };
+            plan.gpr_len += 1;
+            break;
+        }
+    }
     while (plan.gpr_len < max_gprs and gpr_pool_idx < LOOP_GPR_POOL.len) {
         const phys = LOOP_GPR_POOL[gpr_pool_idx];
         gpr_pool_idx += 1;
@@ -2032,10 +1685,7 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
             // P2-1: Never pin ref-capable or unguarded non-static dynamic regs (0-trip flush corrupts 64-bit values).
             if (f.predecoded.may_hold_ref.isSet(r)) continue;
             if (!live_in[r] and !isStaticOk(f, @intCast(r), kinds[r])) continue;
-            if (freq[r] > best_f) {
-                best_f = freq[r];
-                best_r = @intCast(r);
-            }
+            if (freq[r] > best_f) { best_f = freq[r]; best_r = @intCast(r); }
         }
         if (best_r < 0) break;
         const ru: u8 = @intCast(best_r);
@@ -2063,10 +1713,7 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
             // P2-1: Never pin ref-capable or unguarded non-static dynamic regs (0-trip flush corrupts 64-bit values).
             if (f.predecoded.may_hold_ref.isSet(r)) continue;
             if (!live_in[r] and !isStaticOk(f, @intCast(r), kinds[r])) continue;
-            if (freq[r] > best_f) {
-                best_f = freq[r];
-                best_r = @intCast(r);
-            }
+            if (freq[r] > best_f) { best_f = freq[r]; best_r = @intCast(r); }
         }
         if (best_r < 0) break;
         const ru: u8 = @intCast(best_r);
@@ -2085,13 +1732,10 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
 
     // Require at least 1 pinned register or hoist to justify preheader setup.
     if (plan.gpr_len == 0 and plan.xmm_len == 0 and plan.hoist_kind == .none) return null;
-    // Mark all written pinned regs dirty conservatively so EVERY loop-exit/cold-exit flush is 100% sound.
+            // Mark all written pinned regs dirty conservatively so EVERY loop-exit/cold-exit flush is 100% sound.
     for (0..plan.gpr_len) |gi| {
         const g = &plan.gprs[gi];
-        if (written[g.bc_reg]) {
-            g.dirty = true;
-            plan.dirty_gpr_mask |= (@as(u16, 1) << @intCast(g.phys));
-        }
+        if (written[g.bc_reg]) { g.dirty = true; plan.dirty_gpr_mask |= (@as(u16, 1) << @intCast(g.phys)); }
     }
     for (0..plan.xmm_len) |xi| {
         const x = &plan.xmms[xi];
@@ -2101,5 +1745,753 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
             // Conservative: mark unwashed only if written by a float op below (updated per-op during emit)!
         }
     }
+    plan.bulk = analyzeBulkLoop(f, loop, &plan, is_tgt);
     return plan;
+}
+
+fn detectBulkControlRegs(f: *const bc.VerifiedFunction, loop: NaturalLoop) struct { idx: u16 = 0xFFFF, bound: u16 = 0xFFFF, stride: u16 = 0xFFFF } {
+    if (loop.latch_pc < loop.hdr_pc) return .{};
+    const ops = f.predecoded.inst8_stream;
+    if (loop.latch_pc >= ops.len) return .{};
+    const latch_ins = ops[loop.latch_pc];
+    const latch_s16 = f.predecoded.fused_stream[loop.latch_pc];
+    if (latch_ins.op == regtypes.OP_SUPER_FOR_INC1_LT_I32_SS) {
+        return .{ .idx = latch_ins.dst, .bound = latch_ins.a };
+    }
+    if (latch_ins.op == regtypes.OP_FOR_INC_STRIDE_LT_I32_SS or latch_ins.op == regtypes.OP_FUEL_FOR_INC_STRIDE_LT_I32_SS) {
+        return .{ .idx = latch_ins.dst, .bound = latch_ins.a, .stride = latch_ins.b };
+    }
+    if (latch_ins.op == @intFromEnum(Op.super_for_inc_lt_backedge) or latch_ins.op == regtypes.OP_SUPER_FOR_INC_LT_BACKEDGE_SS or latch_ins.op == regtypes.OP_SUPER_FOR_INC_IMM_BACKEDGE_SS) {
+        const is_imm = latch_ins.op == regtypes.OP_SUPER_FOR_INC_IMM_BACKEDGE_SS;
+        const is_sreg = latch_ins.op == @intFromEnum(Op.super_for_inc_lt_backedge) and ((@as(u32, @bitCast(latch_s16.imm32)) & super_mod.STRIDE_REG_BIT) != 0);
+        return .{ .idx = latch_s16.dst, .bound = if (is_imm) 0xFFFF else latch_s16.a, .stride = if (is_sreg) latch_s16.b else 0xFFFF };
+    }
+    if (latch_ins.op == @intFromEnum(Op.macro_branch_loop) and
+        @as(bc.MacroBranchLoop, @enumFromInt(bc.unpackMacroSub(latch_s16.imm32))) == .fuel_inc_lt_br_i32)
+    {
+        return .{ .idx = latch_s16.a, .bound = latch_s16.b };
+    }
+    if (latch_ins.op == @intFromEnum(Op.br) and latch_ins.imm32 == @as(i32, @intCast(loop.hdr_pc)) and loop.latch_pc >= loop.hdr_pc + 2) {
+        var hpc = loop.hdr_pc;
+        if (ops[hpc].op == @intFromEnum(Op.fuel)) hpc += 1;
+        var hc_reg: u16 = 0xFFFF;
+        if (hpc < loop.latch_pc and (ops[hpc].op == regtypes.OP_CONST_I32_SS or ops[hpc].op == regtypes.OP_CONST_U32_SS)) {
+            hc_reg = ops[hpc].dst;
+            hpc += 1;
+        }
+        if (hpc >= loop.latch_pc) return .{};
+        const ci = ops[hpc];
+        const cs = f.predecoded.fused_stream[hpc];
+        var idx: u16 = 0xFFFF;
+        var bound: u16 = 0xFFFF;
+        var stride: u16 = 0xFFFF;
+        switch (ci.op) {
+            regtypes.OP_BR_IF_LT_I32_FAST, regtypes.OP_BR_IF_LE_I32_FAST,
+            regtypes.OP_FUEL_BR_IF_LT_I32_FAST, regtypes.OP_FUEL_BR_IF_LE_I32_FAST,
+            regtypes.OP_BR_IF_LT_U32_FAST, regtypes.OP_BR_IF_LE_U32_FAST,
+            regtypes.OP_FUEL_BR_IF_LT_U32_FAST, regtypes.OP_FUEL_BR_IF_LE_U32_FAST,
+            => {
+                idx = ci.b;
+                bound = if (ci.a == hc_reg) 0xFFFF else ci.a;
+            },
+            @intFromEnum(Op.super_fuel_br_if_cmp), @intFromEnum(Op.super_br_if_cmp_i32) => {
+                if (cs.dst == 0xFFFF) { idx = cs.a; bound = if (cs.b == hc_reg) 0xFFFF else cs.b; }
+            },
+            else => return .{},
+        }
+        var ipc = loop.latch_pc - 1;
+        if (ipc > hpc and ops[ipc].op == @intFromEnum(Op.int_wrap) and ops[ipc].imm32 == -32 and ops[ipc].dst == idx) ipc -= 1;
+        if (ipc > hpc) {
+            const ii = ops[ipc];
+            const is16 = f.predecoded.fused_stream[ipc];
+            if (ii.op == regtypes.OP_ADD_I32_SS) {
+                stride = if (ii.a == idx) ii.b else if (ii.b == idx) ii.a else 0xFFFF;
+            } else if (ii.op == regtypes.OP_SUPER_LOCAL_ARITH_MOV_SS and @as(ArithKind, @enumFromInt(@as(u8, @truncate(is16.extra)))) == .add_i32) {
+                stride = if (is16.a == idx) is16.b else if (is16.b == idx) is16.a else 0xFFFF;
+            }
+        }
+        return .{ .idx = idx, .bound = bound, .stride = stride };
+    }
+    return .{};
+}
+
+pub fn analyzeBulkLoop(
+    f: *const bc.VerifiedFunction,
+    loop: NaturalLoop,
+    plan: *const LoopPinPlan,
+    is_tgt: []const bool,
+) ?BulkLoopPlan {
+    if (loop.latch_pc < loop.hdr_pc) return null;
+    const ops = f.predecoded.inst8_stream;
+    const blocks = f.predecoded.fused_blocks;
+    if (loop.latch_pc >= ops.len or loop.hdr_pc >= blocks.len) return null;
+
+    var bp = BulkLoopPlan{};
+    const hdr_ins = ops[loop.hdr_pc];
+    const hdr_s16 = f.predecoded.fused_stream[loop.hdr_pc];
+    const latch_ins = ops[loop.latch_pc];
+    const latch_s16 = f.predecoded.fused_stream[loop.latch_pc];
+
+    // 1. Match loop termination shape (bottom-tested counted OR top-tested while/for).
+    if (plan.hoist_kind == .vregs_base) return null;
+    if (latch_ins.op == regtypes.OP_SUPER_FOR_INC1_LT_I32_SS and
+        latch_ins.imm32 == @as(i32, @intCast(loop.hdr_pc)) and
+        loop.latch_pc + 1 < ops.len)
+    {
+        bp.shape = .bottom_inc1_lt;
+        bp.idx_reg = latch_ins.dst;
+        bp.bound_reg = latch_ins.a;
+        bp.stride_imm = 1;
+        bp.stride_is_imm = true;
+        bp.is_u32 = false;
+        bp.is_le = false;
+        bp.body_start_pc = @intCast(loop.hdr_pc);
+        bp.exit_pc = @intCast(loop.latch_pc + 1);
+        bp.hdr_fuel = 0;
+        bp.body_fuel = 1;
+        bp.hdr_phys = 0;
+        bp.body_phys = blocks[loop.hdr_pc].phys_cost;
+    } else if ((latch_ins.op == regtypes.OP_FOR_INC_STRIDE_LT_I32_SS or
+        latch_ins.op == regtypes.OP_FUEL_FOR_INC_STRIDE_LT_I32_SS) and
+        latch_ins.imm32 == @as(i32, @intCast(loop.hdr_pc)) and
+        ((latch_s16.extra >> 31) & 1) == 0 and
+        ((latch_s16.extra >> 16) & 0x3FFF) == loop.latch_pc + 1)
+    {
+        bp.shape = .bottom_inc_stride;
+        bp.idx_reg = latch_ins.dst;
+        bp.bound_reg = latch_ins.a;
+        bp.stride_reg = latch_ins.b;
+        bp.stride_is_imm = false;
+        bp.is_u32 = false;
+        bp.is_le = ((latch_s16.extra >> 14) & 1) != 0;
+        bp.body_start_pc = @intCast(loop.hdr_pc);
+        bp.exit_pc = @intCast(loop.latch_pc + 1);
+        bp.hdr_fuel = 0;
+        bp.body_fuel = if (latch_ins.op == regtypes.OP_FUEL_FOR_INC_STRIDE_LT_I32_SS) 1 else 0;
+        bp.hdr_phys = 0;
+        bp.body_phys = blocks[loop.hdr_pc].phys_cost;
+    } else if ((latch_ins.op == @intFromEnum(Op.super_for_inc_lt_backedge) or
+        latch_ins.op == regtypes.OP_SUPER_FOR_INC_LT_BACKEDGE_SS or
+        latch_ins.op == regtypes.OP_SUPER_FOR_INC_IMM_BACKEDGE_SS) and
+        (@as(u32, @bitCast(latch_s16.imm32)) & 0x3FFF) == loop.hdr_pc and
+        ((latch_s16.extra >> 31) & 1) == 0 and
+        ((latch_s16.extra >> 16) & 0x3FFF) == loop.latch_pc + 1)
+    {
+        const is_sreg = latch_ins.op == @intFromEnum(Op.super_for_inc_lt_backedge) and
+            ((@as(u32, @bitCast(latch_s16.imm32)) & super_mod.STRIDE_REG_BIT) != 0);
+        const is_imm = latch_ins.op == regtypes.OP_SUPER_FOR_INC_IMM_BACKEDGE_SS;
+        const is_u32 = !is_sreg and ((latch_s16.extra >> 30) & 1) != 0;
+        if (!is_sreg) {
+            const step_i32: i32 = @as(i16, @bitCast(latch_s16.b));
+            if (step_i32 <= 0) return null;
+            bp.stride_imm = step_i32;
+            bp.stride_is_imm = true;
+            bp.shape = .bottom_inc_imm;
+        } else {
+            bp.stride_reg = @intCast(latch_s16.b);
+            bp.stride_is_imm = false;
+            bp.shape = .bottom_inc_stride;
+        }
+        bp.idx_reg = @intCast(latch_s16.dst);
+        bp.bound_is_imm = is_imm;
+        if (is_imm) {
+            bp.bound_imm = if (is_u32) @bitCast(@as(u32, latch_s16.a)) else @as(i32, @as(i16, @bitCast(latch_s16.a)));
+        } else bp.bound_reg = @intCast(latch_s16.a);
+        bp.is_u32 = is_u32;
+        bp.is_le = ((latch_s16.extra >> 14) & 1) != 0;
+        bp.body_start_pc = @intCast(loop.hdr_pc);
+        bp.exit_pc = @intCast(loop.latch_pc + 1);
+        bp.hdr_fuel = 0;
+        bp.body_fuel = if (((latch_s16.extra >> 15) & 1) != 0) 1 else 0;
+        bp.hdr_phys = 0;
+        bp.body_phys = blocks[loop.hdr_pc].phys_cost;
+    } else if (latch_ins.op == @intFromEnum(Op.macro_branch_loop) and
+        @as(bc.MacroBranchLoop, @enumFromInt(bc.unpackMacroSub(latch_s16.imm32))) == .fuel_inc_lt_br_i32 and
+        latch_s16.dst == loop.hdr_pc and
+        loop.latch_pc + 1 < ops.len)
+    {
+        const step_i32: i32 = bc.unpackMacroImm29(latch_s16.imm32);
+        if (step_i32 <= 0) return null;
+        bp.shape = .bottom_macro_inc_lt;
+        bp.idx_reg = @intCast(latch_s16.a);
+        bp.bound_reg = @intCast(latch_s16.b);
+        bp.stride_imm = step_i32;
+        bp.stride_is_imm = true;
+        bp.is_u32 = false;
+        bp.is_le = false;
+        bp.body_start_pc = @intCast(loop.hdr_pc);
+        bp.exit_pc = @intCast(loop.latch_pc + 1);
+        bp.hdr_fuel = 0;
+        bp.body_fuel = 1;
+        bp.hdr_phys = 0;
+        bp.body_phys = blocks[loop.hdr_pc].phys_cost;
+    } else if (latch_ins.op == @intFromEnum(Op.br) and latch_ins.imm32 == @as(i32, @intCast(loop.hdr_pc)) and loop.latch_pc >= loop.hdr_pc + 2) {
+        // Shape E: top-tested while/for loop (`[fuel;] [const bound;] br_if_exit -> exit_pc; body; idx += step; [int_wrap;] br -> hdr_pc`).
+        var hpc = loop.hdr_pc;
+        var hfuel: u32 = 0;
+        if (hdr_ins.op == @intFromEnum(Op.fuel)) {
+            hfuel = 1;
+            hpc += 1;
+        }
+        var hdr_const_reg: u16 = 0xFFFF;
+        var hdr_const_val: i32 = 0;
+        if (hpc < loop.latch_pc and (ops[hpc].op == regtypes.OP_CONST_I32_SS or ops[hpc].op == regtypes.OP_CONST_U32_SS)) {
+            hdr_const_reg = ops[hpc].dst;
+            hdr_const_val = ops[hpc].imm32;
+            hpc += 1;
+        }
+        if (hpc >= loop.latch_pc) return null;
+        const cmp_ins = ops[hpc];
+        const cmp_s16 = f.predecoded.fused_stream[hpc];
+        // Parse exit-on-condition: when loop continues, condition is `<` or `<=` (signed/unsigned).
+        var ok_hdr = false;
+        switch (cmp_ins.op) {
+            regtypes.OP_BR_IF_LT_I32_FAST, regtypes.OP_BR_IF_LE_I32_FAST,
+            regtypes.OP_FUEL_BR_IF_LT_I32_FAST, regtypes.OP_FUEL_BR_IF_LE_I32_FAST,
+            regtypes.OP_BR_IF_LT_U32_FAST, regtypes.OP_BR_IF_LE_U32_FAST,
+            regtypes.OP_FUEL_BR_IF_LT_U32_FAST, regtypes.OP_FUEL_BR_IF_LE_U32_FAST,
+            => {
+                if (cmp_ins.op == regtypes.OP_FUEL_BR_IF_LT_I32_FAST or cmp_ins.op == regtypes.OP_FUEL_BR_IF_LE_I32_FAST or
+                    cmp_ins.op == regtypes.OP_FUEL_BR_IF_LT_U32_FAST or cmp_ins.op == regtypes.OP_FUEL_BR_IF_LE_U32_FAST)
+                {
+                    hfuel += 1;
+                }
+                if (cmp_ins.imm32 == @as(i32, @intCast(loop.latch_pc + 1))) {
+                    // `predecode` swaps operands so `a < b -> exit` means continue while `b <= a`
+                    // and `a <= b -> exit` means continue while `b < a`.
+                    bp.idx_reg = cmp_ins.b;
+                    bp.is_u32 = (cmp_ins.op == regtypes.OP_BR_IF_LT_U32_FAST or cmp_ins.op == regtypes.OP_BR_IF_LE_U32_FAST or
+                        cmp_ins.op == regtypes.OP_FUEL_BR_IF_LT_U32_FAST or cmp_ins.op == regtypes.OP_FUEL_BR_IF_LE_U32_FAST);
+                    bp.is_le = (cmp_ins.op == regtypes.OP_BR_IF_LT_I32_FAST or cmp_ins.op == regtypes.OP_FUEL_BR_IF_LT_I32_FAST or
+                        cmp_ins.op == regtypes.OP_BR_IF_LT_U32_FAST or cmp_ins.op == regtypes.OP_FUEL_BR_IF_LT_U32_FAST);
+                    if (cmp_ins.a == hdr_const_reg) {
+                        bp.bound_is_imm = true;
+                        bp.bound_imm = hdr_const_val;
+                    } else bp.bound_reg = cmp_ins.a;
+                    ok_hdr = true;
+                }
+            },
+            @intFromEnum(Op.super_fuel_br_if_cmp), @intFromEnum(Op.super_br_if_cmp_i32) => {
+                if (cmp_ins.op == @intFromEnum(Op.super_fuel_br_if_cmp)) hfuel += 1;
+                if (cmp_s16.dst == 0xFFFF and cmp_s16.imm32 == @as(i32, @intCast(loop.latch_pc + 1))) {
+                    const ck: super_mod.CmpKind = @enumFromInt(@as(u8, @truncate(cmp_s16.extra & 0xFF)));
+                    const inv = ((cmp_s16.extra >> 8) & 1) != 0;
+                    if (inv) {
+                        switch (ck) {
+                            .lt_i32, .le_i32, .lt_u32, .le_u32 => {
+                                bp.idx_reg = @intCast(cmp_s16.a);
+                                bp.is_u32 = (ck == .lt_u32 or ck == .le_u32);
+                                bp.is_le = (ck == .le_i32 or ck == .le_u32);
+                                if (cmp_s16.b == hdr_const_reg) {
+                                    bp.bound_is_imm = true;
+                                    bp.bound_imm = hdr_const_val;
+                                } else bp.bound_reg = @intCast(cmp_s16.b);
+                                ok_hdr = true;
+                            },
+                            else => {},
+                        }
+                    } else {
+                        switch (ck) {
+                            .ge_i32, .gt_i32, .ge_u32, .gt_u32 => {
+                                bp.idx_reg = @intCast(cmp_s16.a);
+                                bp.is_u32 = (ck == .ge_u32 or ck == .gt_u32);
+                                bp.is_le = (ck == .gt_i32 or ck == .gt_u32);
+                                if (cmp_s16.b == hdr_const_reg) {
+                                    bp.bound_is_imm = true;
+                                    bp.bound_imm = hdr_const_val;
+                                } else bp.bound_reg = @intCast(cmp_s16.b);
+                                ok_hdr = true;
+                            },
+                            else => {},
+                        }
+                    }
+                }
+            },
+            else => {},
+        }
+        if (hdr_const_reg != 0xFFFF and !bp.bound_is_imm) return null;
+        if (!ok_hdr) return null;
+        // Identify latch increment right before `br -> hdr_pc`.
+        var inc_pc = loop.latch_pc - 1;
+        var has_wrap_u32 = false;
+        if (inc_pc > hpc and ops[inc_pc].op == @intFromEnum(Op.int_wrap) and
+            ops[inc_pc].imm32 == -32 and ops[inc_pc].dst == bp.idx_reg)
+        {
+            has_wrap_u32 = true;
+            inc_pc -= 1;
+        }
+        if (inc_pc <= hpc) return null;
+        const inc_ins = ops[inc_pc];
+        const inc_src_dst = if (has_wrap_u32) ops[inc_pc + 1].a else bp.idx_reg;
+        if (inc_ins.dst != inc_src_dst) return null;
+        if (inc_ins.op == regtypes.OP_ADD_I32_IMM_SS or inc_ins.op == regtypes.OP_SUPER_ADD_I32_IMM_SS) {
+            if (inc_ins.a != bp.idx_reg or inc_ins.imm32 <= 0) return null;
+            bp.stride_is_imm = true;
+            bp.stride_imm = inc_ins.imm32;
+        } else if (inc_ins.op == regtypes.OP_ADD_I32_SS) {
+            if (inc_ins.a == bp.idx_reg) {
+                bp.stride_is_imm = false;
+                bp.stride_reg = inc_ins.b;
+            } else if (inc_ins.b == bp.idx_reg) {
+                bp.stride_is_imm = false;
+                bp.stride_reg = inc_ins.a;
+            } else return null;
+        } else if (inc_ins.op == regtypes.OP_SUPER_LOCAL_ARITH_MOV_SS) {
+            const is16 = f.predecoded.fused_stream[inc_pc];
+            const ak: ArithKind = @enumFromInt(@as(u8, @truncate(is16.extra)));
+            const chk_u32 = (is16.extra & super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT) != 0;
+            if (ak != .add_i32 or chk_u32) return null;
+            if (is16.a == bp.idx_reg) {
+                bp.stride_is_imm = false;
+                bp.stride_reg = @intCast(is16.b);
+            } else if (is16.b == bp.idx_reg) {
+                bp.stride_is_imm = false;
+                bp.stride_reg = @intCast(is16.a);
+            } else return null;
+        } else return null;
+        bp.shape = .top_while;
+        bp.hdr_end_pc = @intCast(hpc);
+        bp.body_start_pc = @intCast(hpc + 1);
+        bp.exit_pc = @intCast(loop.latch_pc + 1);
+        bp.hdr_fuel = hfuel;
+        bp.body_fuel = 0;
+        bp.hdr_phys = blocks[loop.hdr_pc].phys_cost;
+        bp.body_phys = blocks[bp.body_start_pc].phys_cost;
+        if (hdr_const_reg != 0xFFFF) {
+            if (hdr_const_reg >= 256 or hdr_const_reg == bp.idx_reg or (!bp.stride_is_imm and hdr_const_reg == bp.stride_reg)) return null;
+            const hc_pc = if (hdr_ins.op == @intFromEnum(Op.fuel)) loop.hdr_pc + 1 else loop.hdr_pc;
+            bp.hdr_const_reg = @intCast(hdr_const_reg);
+            bp.hdr_const_val = hdr_const_val;
+            bp.hdr_const_is_u32 = ops[hc_pc].op == regtypes.OP_CONST_U32_SS;
+        }
+        _ = hdr_s16;
+    } else return null;
+
+    // Require pinned GPR for `idx_reg` and (when reg) `bound_reg` & `stride_reg`.
+    if (plan.getGpr(bp.idx_reg) == null) return null;
+    if (!bp.bound_is_imm and plan.getGpr(bp.bound_reg) == null) return null;
+    if (!bp.stride_is_imm and plan.getGpr(bp.stride_reg) == null) return null;
+    if (bp.idx_reg == bp.bound_reg) return null;
+    if (!bp.stride_is_imm and bp.stride_reg == bp.idx_reg) return null;
+    if (bp.exit_pc >= ops.len or bp.exit_pc >= blocks.len) return null;
+
+    // 2. Verify body is 100% branch-free, trap-free, and track affine index expressions for bounds hoisting.
+    const isCtl = struct {
+        fn hit(b: *const BulkLoopPlan, r: u16) bool {
+            return r == b.idx_reg or (!b.bound_is_imm and r == b.bound_reg) or (!b.stride_is_imm and r == b.stride_reg) or (b.hdr_const_reg != NO_REG8 and r == b.hdr_const_reg);
+        }
+    }.hit;
+    const Affine = struct { valid: bool = false, scale: i32 = 0, disp: i32 = 0 };
+    var aff: [256]Affine = @splat(.{});
+    var cval: [256]struct { valid: bool = false, val: i32 = 0 } = @splat(.{});
+    var always_tag: [256]u8 = @splat(0);
+    const setTag = struct { fn s(tbl: *[256]u8, r: u16, t: u8) void { if (r < 256) tbl[r] = t; } }.s;
+    const isIntTag = struct {
+        fn ok(p: *const LoopPinPlan, tbl: *const [256]u8, r: u16) bool {
+            if (p.getGpr(r)) |g| return g.kind == .i32 or g.kind == .u32;
+            return r < 256 and (tbl[r] == @intFromEnum(ValTag.i32) or tbl[r] == @intFromEnum(ValTag.u32));
+        }
+    }.ok;
+    aff[bp.idx_reg] = .{ .valid = true, .scale = 1, .disp = 0 };
+    setTag(&always_tag, bp.idx_reg, if (bp.is_u32) @intFromEnum(ValTag.u32) else @intFromEnum(ValTag.i32));
+    if (!bp.bound_is_imm) setTag(&always_tag, bp.bound_reg, if (bp.is_u32) @intFromEnum(ValTag.u32) else @intFromEnum(ValTag.i32));
+    if (!bp.stride_is_imm) setTag(&always_tag, bp.stride_reg, @intFromEnum(ValTag.i32));
+    if (bp.hdr_const_reg != NO_REG8) {
+        cval[bp.hdr_const_reg] = .{ .valid = true, .val = bp.hdr_const_val };
+        setTag(&always_tag, bp.hdr_const_reg, if (bp.hdr_const_is_u32) @intFromEnum(ValTag.u32) else @intFromEnum(ValTag.i32));
+    }
+    const recordRef = struct {
+        fn add(b: *BulkLoopPlan, reg: u16, slot: u8, scale: i32, disp: i32, is_write: bool) bool {
+            if (b.ref_len >= b.refs.len) return false;
+            b.refs[b.ref_len] = .{ .reg = @intCast(reg), .hoist_slot = slot, .scale = scale, .disp = disp, .is_write = is_write };
+            b.ref_len += 1;
+            return true;
+        }
+    }.add;
+
+    var pc: usize = bp.body_start_pc;
+    const scan_end: usize = loop.latch_pc;
+    while (pc < scan_end) : (pc += 1) {
+        if (pc != bp.body_start_pc and pc < is_tgt.len and is_tgt[pc]) return null;
+        if (bp.shape == .top_while) {
+            const skip_tail_wrap = ops[loop.latch_pc - 1].op == @intFromEnum(Op.int_wrap) and
+                ops[loop.latch_pc - 1].imm32 == -32 and ops[loop.latch_pc - 1].dst == bp.idx_reg;
+            const inc_pc_w = if (skip_tail_wrap) loop.latch_pc - 2 else loop.latch_pc - 1;
+            if (pc == inc_pc_w or (skip_tail_wrap and pc == loop.latch_pc - 1)) continue;
+        }
+        const ins = ops[pc];
+        const s16 = f.predecoded.fused_stream[pc];
+        const keep_u32 = ins.op == regtypes.OP_CONST_U32_SS or ins.op == regtypes.OP_CONST_I32_SS or
+            ins.op == regtypes.OP_CONST_F32_SS or ins.op == regtypes.OP_CONST_F64_SS or
+            ins.op == regtypes.OP_CONST_BOOL_SS or ins.op == regtypes.OP_MOV_SS or
+            ins.op == @intFromEnum(Op.conv_scalar) or ins.op == @intFromEnum(Op.byte_op) or
+            ins.op == @intFromEnum(Op.nop) or ins.op == @intFromEnum(Op.fuel) or
+            ins.op == @intFromEnum(Op.scratch_span_set) or ins.op == regtypes.OP_SCRATCH_SET_SS or
+            ins.op == regtypes.OP_ARRAY_SET_I32_IC_SS or ins.op == regtypes.OP_ARRAY_SET_F64_IC_SS or
+            ins.op == regtypes.OP_ARRAY_SET_BOOL_IC_SS or ins.op == regtypes.OP_ARRAY_SET_IC;
+        if (!keep_u32) {
+            if (ins.op == regtypes.OP_COLD_SIDECAR or ins.op == regtypes.OP_WARM_PURE_SIDECAR or ins.op == @intFromEnum(Op.scratch_span_get)) {
+                setTag(&always_tag, s16.dst, 0);
+            } else setTag(&always_tag, ins.dst, 0);
+        }
+        switch (ins.op) {
+            @intFromEnum(Op.nop) => {},
+            @intFromEnum(Op.fuel) => bp.body_fuel += 1,
+            regtypes.OP_CONST_I32_SS, regtypes.OP_CONST_U32_SS => {
+                if (isCtl(&bp, ins.dst)) return null;
+                cval[ins.dst] = .{ .valid = true, .val = ins.imm32 }; aff[ins.dst] = .{};
+                setTag(&always_tag, ins.dst, if (ins.op == regtypes.OP_CONST_U32_SS) @intFromEnum(ValTag.u32) else @intFromEnum(ValTag.i32));
+            },
+            regtypes.OP_CONST_F32_SS, regtypes.OP_CONST_F64_SS, regtypes.OP_CONST_BOOL_SS => {
+                if (isCtl(&bp, ins.dst)) return null;
+                cval[ins.dst] = .{}; aff[ins.dst] = .{};
+                setTag(&always_tag, ins.dst, if (ins.op == regtypes.OP_CONST_F32_SS) @intFromEnum(ValTag.f32) else if (ins.op == regtypes.OP_CONST_F64_SS) @intFromEnum(ValTag.f64) else @intFromEnum(ValTag.bool));
+            },
+            regtypes.OP_MOV_SS => {
+                if (isCtl(&bp, ins.dst) or (plan.getGpr(ins.a) == null and plan.getXmm(ins.a) == null and always_tag[ins.a] == 0)) return null;
+                cval[ins.dst] = cval[ins.a]; aff[ins.dst] = aff[ins.a]; always_tag[ins.dst] = always_tag[ins.a];
+            },
+            regtypes.OP_ADD_I32_IMM_SS, regtypes.OP_SUB_I32_IMM_SS, regtypes.OP_MUL_I32_IMM_SS,
+            regtypes.OP_SUPER_ADD_I32_IMM_SS, regtypes.OP_SUPER_SUB_MUL_I32_IMM_SS => {
+                if (ins.op == regtypes.OP_SUPER_ADD_I32_IMM_SS or ins.op == regtypes.OP_SUPER_SUB_MUL_I32_IMM_SS) {
+                    if ((s16.extra & super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT) != 0) return null;
+                }
+                if (isCtl(&bp, ins.dst)) {
+                    if (bp.shape == .top_while and pc + 1 == loop.latch_pc and ins.dst == bp.idx_reg) continue;
+                    return null;
+                }
+                if (!isIntTag(plan, &always_tag, ins.a)) return null;
+                setTag(&always_tag, ins.dst, @intFromEnum(ValTag.i32));
+                const a_aff = aff[ins.a];
+                const is_add = ins.op == regtypes.OP_ADD_I32_IMM_SS or ins.op == regtypes.OP_SUPER_ADD_I32_IMM_SS;
+                const is_sub = ins.op == regtypes.OP_SUB_I32_IMM_SS or (ins.op == regtypes.OP_SUPER_SUB_MUL_I32_IMM_SS and (s16.extra & 3) == 0);
+                const is_mul = ins.op == regtypes.OP_MUL_I32_IMM_SS or (ins.op == regtypes.OP_SUPER_SUB_MUL_I32_IMM_SS and (s16.extra & 3) == 2);
+                if (a_aff.valid and is_add) {
+                    const nd = std.math.add(i32, a_aff.disp, ins.imm32) catch return null;
+                    aff[ins.dst] = .{ .valid = true, .scale = a_aff.scale, .disp = nd };
+                } else if (a_aff.valid and is_sub and (ins.op != regtypes.OP_SUB_I32_IMM_SS or ins.b == 0)) {
+                    const nd = std.math.sub(i32, a_aff.disp, ins.imm32) catch return null;
+                    aff[ins.dst] = .{ .valid = true, .scale = a_aff.scale, .disp = nd };
+                } else if (a_aff.valid and is_mul) {
+                    const ns = std.math.mul(i32, a_aff.scale, ins.imm32) catch return null;
+                    const nd = std.math.mul(i32, a_aff.disp, ins.imm32) catch return null;
+                    aff[ins.dst] = .{ .valid = true, .scale = ns, .disp = nd };
+                } else {
+                    aff[ins.dst] = .{};
+                }
+                cval[ins.dst] = .{};
+            },
+            regtypes.OP_ADD_I32_SS, regtypes.OP_SUB_I32_SS, regtypes.OP_MUL_I32_SS => {
+                if (isCtl(&bp, ins.dst)) {
+                    if (bp.shape == .top_while and (pc + 1 == loop.latch_pc or pc + 2 == loop.latch_pc) and ins.dst == bp.idx_reg) continue;
+                    return null;
+                }
+                if (!isIntTag(plan, &always_tag, ins.a) or !isIntTag(plan, &always_tag, ins.b)) return null;
+                setTag(&always_tag, ins.dst, @intFromEnum(ValTag.i32));
+                const aa = aff[ins.a];
+                const ab = aff[ins.b];
+                const ca = cval[ins.a];
+                const cb_v = cval[ins.b];
+                if (ins.op == regtypes.OP_ADD_I32_SS and aa.valid and cb_v.valid) {
+                    const nd = std.math.add(i32, aa.disp, cb_v.val) catch return null;
+                    aff[ins.dst] = .{ .valid = true, .scale = aa.scale, .disp = nd };
+                } else if (ins.op == regtypes.OP_ADD_I32_SS and ab.valid and ca.valid) {
+                    const nd = std.math.add(i32, ab.disp, ca.val) catch return null;
+                    aff[ins.dst] = .{ .valid = true, .scale = ab.scale, .disp = nd };
+                } else if (ins.op == regtypes.OP_SUB_I32_SS and aa.valid and cb_v.valid) {
+                    const nd = std.math.sub(i32, aa.disp, cb_v.val) catch return null;
+                    aff[ins.dst] = .{ .valid = true, .scale = aa.scale, .disp = nd };
+                } else if (ins.op == regtypes.OP_MUL_I32_SS and aa.valid and cb_v.valid) {
+                    const ns = std.math.mul(i32, aa.scale, cb_v.val) catch return null;
+                    const nd = std.math.mul(i32, aa.disp, cb_v.val) catch return null;
+                    aff[ins.dst] = .{ .valid = true, .scale = ns, .disp = nd };
+                } else if (ins.op == regtypes.OP_MUL_I32_SS and ab.valid and ca.valid) {
+                    const ns = std.math.mul(i32, ab.scale, ca.val) catch return null;
+                    const nd = std.math.mul(i32, ab.disp, ca.val) catch return null;
+                    aff[ins.dst] = .{ .valid = true, .scale = ns, .disp = nd };
+                } else {
+                    aff[ins.dst] = .{};
+                }
+                cval[ins.dst] = .{};
+            },
+            regtypes.OP_SHL_I32_SS, regtypes.OP_SHR_I32_SS, regtypes.OP_USHR_I32_SS => {
+                if (!isIntTag(plan, &always_tag, ins.a) or !isIntTag(plan, &always_tag, ins.b)) return null;
+                const lim: i32 = if (ins.imm32 > 0) ins.imm32 else 32;
+                if (!cval[ins.b].valid or cval[ins.b].val < 0 or cval[ins.b].val >= lim) return null;
+                if (isCtl(&bp, ins.dst)) return null;
+                aff[ins.dst] = .{};
+                cval[ins.dst] = .{};
+                setTag(&always_tag, ins.dst, @intFromEnum(ValTag.i32));
+            },
+            regtypes.OP_BIT_AND_I32_SS, regtypes.OP_BIT_OR_I32_SS, regtypes.OP_BIT_XOR_I32_SS,
+            regtypes.OP_NEG_I32_SS, regtypes.OP_BOOL_NOT_SS,
+            regtypes.OP_LT_I32_SS, regtypes.OP_LE_I32_SS, regtypes.OP_GT_I32_SS, regtypes.OP_GE_I32_SS,
+            regtypes.OP_SUPER_LOCAL_ARITH_MOV_SS, regtypes.OP_SUPER_ARITH2_SS,
+            regtypes.OP_MACRO_ARITH_I32_SS => {
+                if (ins.op == regtypes.OP_SUPER_LOCAL_ARITH_MOV_SS and (s16.extra & super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT) != 0) return null;
+                if (ins.op == regtypes.OP_MACRO_ARITH_I32_SS and @as(bc.MacroArithI32, @enumFromInt(bc.unpackMacroSub(ins.imm32))) == .shl_add_i32) return null;
+                if (isCtl(&bp, ins.dst)) {
+                    if (ins.op == regtypes.OP_SUPER_LOCAL_ARITH_MOV_SS and bp.shape == .top_while and (pc + 1 == loop.latch_pc or pc + 2 == loop.latch_pc) and ins.dst == bp.idx_reg) continue;
+                    return null;
+                }
+                aff[ins.dst] = .{};
+                cval[ins.dst] = .{};
+            },
+            @intFromEnum(Op.int_wrap) => {
+                if (plan.getGpr(ins.a) == null) return null;
+                if (ins.imm32 == -32 or ins.imm32 == 32) {
+                    if (bp.shape == .top_while and pc + 1 == loop.latch_pc and ins.dst == bp.idx_reg) continue;
+                    aff[ins.dst] = aff[ins.a];
+                } else aff[ins.dst] = .{};
+                if (isCtl(&bp, ins.dst)) return null;
+                cval[ins.dst] = cval[ins.a];
+            },
+            regtypes.OP_ADD_F64_SS, regtypes.OP_SUB_F64_SS, regtypes.OP_MUL_F64_SS, regtypes.OP_DIV_F64_SS,
+            regtypes.OP_NEG_F64_SS, regtypes.OP_FMUL_FADD_F64_SS, regtypes.OP_FMUL_FSUB_F64_SS,
+            regtypes.OP_ADD_F32_SS, regtypes.OP_SUB_F32_SS, regtypes.OP_MUL_F32_SS, regtypes.OP_DIV_F32_SS,
+            regtypes.OP_FMUL_FADD_F32_SS, regtypes.OP_FMUL_FSUB_F32_SS,
+            regtypes.OP_LT_F64_SS, regtypes.OP_LE_F64_SS, regtypes.OP_GT_F64_SS, regtypes.OP_GE_F64_SS => {
+                if (isCtl(&bp, ins.dst)) return null;
+                aff[ins.dst] = .{};
+                cval[ins.dst] = .{};
+                setTag(&always_tag, ins.dst, switch (ins.op) {
+                    regtypes.OP_ADD_F32_SS, regtypes.OP_SUB_F32_SS, regtypes.OP_MUL_F32_SS, regtypes.OP_DIV_F32_SS, regtypes.OP_FMUL_FADD_F32_SS, regtypes.OP_FMUL_FSUB_F32_SS => @intFromEnum(ValTag.f32),
+                    regtypes.OP_LT_F64_SS, regtypes.OP_LE_F64_SS, regtypes.OP_GT_F64_SS, regtypes.OP_GE_F64_SS => @intFromEnum(ValTag.bool),
+                    else => @intFromEnum(ValTag.f64),
+                });
+            },
+            regtypes.OP_COLD_SIDECAR => {
+                switch (s16.op) {
+                    @intFromEnum(Op.neg_f32), @intFromEnum(Op.lt_f32), @intFromEnum(Op.le_f32), @intFromEnum(Op.gt_f32), @intFromEnum(Op.ge_f32),
+                    @intFromEnum(Op.le_f64), @intFromEnum(Op.gt_f64), @intFromEnum(Op.ge_f64) => {
+                        if (plan.getXmm(s16.a) == null) return null;
+                        if (s16.op != @intFromEnum(Op.neg_f32) and plan.getXmm(s16.b) == null) return null;
+                    },
+                    else => return null,
+                }
+                if (isCtl(&bp, s16.dst)) return null;
+                if (s16.dst < 256) { aff[s16.dst] = .{}; cval[s16.dst] = .{}; }
+            },
+            regtypes.OP_WARM_PURE_SIDECAR => {
+                if (isCtl(&bp, s16.dst)) return null;
+                switch (s16.op) {
+                    @intFromEnum(Op.bit_and), @intFromEnum(Op.bit_or), @intFromEnum(Op.bit_xor), @intFromEnum(Op.math_binary) => {
+                        if (!isIntTag(plan, &always_tag, s16.a) or !isIntTag(plan, &always_tag, s16.b)) return null;
+                        setTag(&always_tag, s16.dst, @intFromEnum(ValTag.i32));
+                    },
+                    @intFromEnum(Op.bit_not) => {
+                        if (!isIntTag(plan, &always_tag, s16.a)) return null;
+                        setTag(&always_tag, s16.dst, @intFromEnum(ValTag.i32));
+                    },
+                    @intFromEnum(Op.int_wrap) => {
+                        if (!isIntTag(plan, &always_tag, s16.a)) return null;
+                        setTag(&always_tag, s16.dst, if (s16.imm32 < 0) @intFromEnum(ValTag.u32) else @intFromEnum(ValTag.i32));
+                    },
+                    @intFromEnum(Op.shl_i32), @intFromEnum(Op.shr_i32), @intFromEnum(Op.ushr_i32) => {
+                        if (!isIntTag(plan, &always_tag, s16.a) or !isIntTag(plan, &always_tag, s16.b)) return null;
+                        const lim: i32 = if (s16.imm32 > 0) s16.imm32 else 32;
+                        if (!cval[s16.b].valid or cval[s16.b].val < 0 or cval[s16.b].val >= lim) return null;
+                        setTag(&always_tag, s16.dst, @intFromEnum(ValTag.i32));
+                    },
+                    else => return null,
+                }
+                if (s16.dst < 256) {
+                    aff[s16.dst] = if (s16.op == @intFromEnum(Op.int_wrap) and (s16.imm32 == -32 or s16.imm32 == 32)) aff[s16.a] else .{};
+                    cval[s16.dst] = .{};
+                }
+            },
+            @intFromEnum(Op.math_unary) => {
+                if (isCtl(&bp, s16.dst)) return null;
+                const mop: u32 = @bitCast(s16.imm32);
+                if (mop == @intFromEnum(bc.MathUnaryOp.clz32)) {
+                    if (plan.getGpr(s16.a) == null) return null;
+                } else if (mop == @intFromEnum(bc.MathUnaryOp.sqrt) or mop == @intFromEnum(bc.MathUnaryOp.abs)) {
+                    if (plan.getXmm(s16.a) == null) return null;
+                } else return null;
+                if (s16.dst < 256) { aff[s16.dst] = .{}; cval[s16.dst] = .{}; }
+            },
+            @intFromEnum(Op.math_binary) => {
+                if (isCtl(&bp, s16.dst)) return null;
+                if (@as(u32, @bitCast(s16.imm32)) != @intFromEnum(bc.MathBinaryOp.imul)) return null;
+                if (plan.getGpr(s16.a) == null or plan.getGpr(s16.b) == null) return null;
+                if (s16.dst < 256) { aff[s16.dst] = .{}; cval[s16.dst] = .{}; }
+            },
+            @intFromEnum(Op.conv_scalar) => {
+                if (isCtl(&bp, s16.dst)) return null;
+                const conv: bc.ConvCode = @enumFromInt(@as(u32, @intCast(s16.imm32)));
+                switch (conv) {
+                    .wrap_to_i8, .wrap_to_i16, .wrap_to_i32, .wrap_to_u8, .wrap_to_u16, .wrap_to_u32 => {
+                        if (!isIntTag(plan, &always_tag, s16.a)) return null;
+                    },
+                    .bits_f32_to_u32, .bits_f32_to_i32 => {
+                        if (plan.getXmm(s16.a) == null and always_tag[s16.a] != @intFromEnum(ValTag.f32)) return null;
+                    },
+                    .bits_u32_to_f32, .bits_i32_to_f32 => {
+                        if (!isIntTag(plan, &always_tag, s16.a)) return null;
+                    },
+                    .checked_to_f64 => {
+                        const ga = plan.getGpr(s16.a); const at = always_tag[s16.a];
+                        if ((ga == null or (ga.?.kind != .i32 and ga.?.kind != .u32)) and plan.getXmm(s16.a) == null and
+                            at != @intFromEnum(ValTag.i32) and at != @intFromEnum(ValTag.u32) and at != @intFromEnum(ValTag.f32) and at != @intFromEnum(ValTag.f64)) return null;
+                    },
+                    .checked_to_f32 => {
+                        const ga = plan.getGpr(s16.a); const xa = plan.getXmm(s16.a); const at = always_tag[s16.a];
+                        if ((ga == null or (ga.?.kind != .i32 and ga.?.kind != .u32)) and (xa == null or xa.?.kind != .f32) and
+                            at != @intFromEnum(ValTag.f32) and at != @intFromEnum(ValTag.i32) and at != @intFromEnum(ValTag.u32)) return null;
+                    },
+                    .checked_to_u32 => {
+                        const ga = plan.getGpr(s16.a);
+                        if (always_tag[s16.a] != @intFromEnum(ValTag.u32) and (ga == null or ga.?.kind != .u32)) return null;
+                    },
+                    else => return null,
+                }
+                if (s16.dst < 256) {
+                    aff[s16.dst] = .{};
+                    cval[s16.dst] = .{};
+                    always_tag[s16.dst] = switch (conv) {
+                        .wrap_to_u8, .wrap_to_u16, .wrap_to_u32, .bits_f32_to_u32, .checked_to_u32 => @intFromEnum(ValTag.u32),
+                        .wrap_to_i8, .wrap_to_i16, .wrap_to_i32, .bits_f32_to_i32 => @intFromEnum(ValTag.i32),
+                        .bits_u32_to_f32, .bits_i32_to_f32, .checked_to_f32 => @intFromEnum(ValTag.f32),
+                        .checked_to_f64 => @intFromEnum(ValTag.f64),
+                        else => 0,
+                    };
+                }
+            },
+            regtypes.OP_ARRAY_GET_I32_IC_SS, regtypes.OP_ARRAY_GET_F64_IC_SS, regtypes.OP_ARRAY_GET_BOOL_IC_SS,
+            regtypes.OP_SCRATCH_GET_SS => {
+                if (isCtl(&bp, ins.dst)) return null;
+                const hs = plan.findHoist(ins.a) orelse return null;
+                const hk = plan.hoists[hs].kind;
+                const hk_ok = switch (ins.op) {
+                    regtypes.OP_ARRAY_GET_I32_IC_SS => hk == .arr_i32,
+                    regtypes.OP_ARRAY_GET_F64_IC_SS => hk == .arr_f64,
+                    regtypes.OP_ARRAY_GET_BOOL_IC_SS => hk == .arr_bool,
+                    else => isHoistScratchDirect(hk),
+                };
+                if (!hk_ok) return null;
+                const ia = aff[ins.b];
+                if (!ia.valid or !recordRef(&bp, ins.a, hs, ia.scale, ia.disp, false)) return null;
+                aff[ins.dst] = .{}; cval[ins.dst] = .{};
+            },
+            regtypes.OP_ARRAY_SET_I32_IC_SS, regtypes.OP_ARRAY_SET_F64_IC_SS, regtypes.OP_ARRAY_SET_BOOL_IC_SS, regtypes.OP_SCRATCH_SET_SS => {
+                const hs = plan.findHoist(ins.a) orelse return null;
+                const hk = plan.hoists[hs].kind;
+                const hk_ok = plan.hoists[hs].mut and switch (ins.op) {
+                    regtypes.OP_ARRAY_SET_I32_IC_SS => hk == .arr_i32,
+                    regtypes.OP_ARRAY_SET_F64_IC_SS => hk == .arr_f64,
+                    regtypes.OP_ARRAY_SET_BOOL_IC_SS => hk == .arr_bool,
+                    else => isHoistScratchDirect(hk),
+                };
+                if (!hk_ok) return null;
+                const ia = aff[ins.b];
+                if (!ia.valid or !recordRef(&bp, ins.a, hs, ia.scale, ia.disp, true)) return null;
+            },
+            @intFromEnum(Op.scratch_span_get) => {
+                if (isCtl(&bp, s16.dst)) return null;
+                const hs = plan.findHoist(s16.a) orelse return null;
+                if (hoistMatchesScratch(plan.hoists[hs].kind) == null) return null;
+                const const_idx = (s16.extra & super_mod.SCRATCH_GET_EXTRA_CONST_IDX) != 0;
+                if (const_idx) { if (!recordRef(&bp, s16.a, hs, 0, s16.imm32, false)) return null; }
+                else { const ia = aff[s16.b]; if (!ia.valid or !recordRef(&bp, s16.a, hs, ia.scale, ia.disp, false)) return null; }
+                if (s16.dst < 256) { aff[s16.dst] = .{}; cval[s16.dst] = .{}; }
+            },
+            @intFromEnum(Op.scratch_span_set) => {
+                const hs = plan.findHoist(s16.a) orelse return null;
+                const hk_s = hoistMatchesScratch(plan.hoists[hs].kind) orelse return null;
+                if (!plan.hoists[hs].mut) return null;
+                const is_imm = s16.extra == super_mod.SCRATCH_SET_EXTRA_IMM_INT;
+                if (!is_imm and s16.extra != 0 and s16.extra != super_mod.SCRATCH_SET_EXTRA_FUSED_IDX) return null;
+                const ia = aff[s16.b];
+                if (!ia.valid or !recordRef(&bp, s16.a, hs, ia.scale, ia.disp, true)) return null;
+                if (is_imm) {
+                    if (hk_s != .scratch_bool and hk_s != .scratch_u8 and hk_s != .scratch_i32) return null;
+                } else {
+                    const hk = plan.hoists[hs].kind;
+                    const vk_ok = switch (hk) {
+                        .scratch_f64 => if (plan.getXmm(s16.dst)) |x| x.kind == .f64 else false,
+                        .scratch_f32 => if (plan.getXmm(s16.dst)) |x| x.kind == .f32 else false,
+                        .scratch_bool => if (plan.getGpr(s16.dst)) |g| g.kind == .bool_v else false,
+                        .scratch_i32 => if (plan.getGpr(s16.dst)) |g| g.kind == .i32 else false,
+                        .scratch_u8 => if (plan.getGpr(s16.dst)) |g| (g.kind == .u32 or g.kind == .i32) else false,
+                        else => false,
+                    };
+                    if (!vk_ok) return null;
+                }
+            },
+            regtypes.OP_ARRAY_GET_IC => {
+                if (isCtl(&bp, s16.dst)) return null;
+                const hs = plan.findHoist(s16.a) orelse return null;
+                if (hoistMatchesArray(plan.hoists[hs].kind) == null) return null;
+                const ia = aff[s16.b];
+                if (!ia.valid or !recordRef(&bp, s16.a, hs, ia.scale, ia.disp, false)) return null;
+                if (s16.dst < 256) { aff[s16.dst] = .{}; cval[s16.dst] = .{}; }
+            },
+            regtypes.OP_ARRAY_SET_IC => {
+                const hs = plan.findHoist(s16.a) orelse return null;
+                if (!plan.hoists[hs].mut or hoistMatchesArray(plan.hoists[hs].kind) == null) return null;
+                const ia = aff[s16.b];
+                if (!ia.valid or !recordRef(&bp, s16.a, hs, ia.scale, ia.disp, true)) return null;
+                const hk = plan.hoists[hs].kind;
+                const vk_ok = switch (hk) {
+                    .arr_or_scratch_f64 => if (plan.getXmm(s16.dst)) |x| x.kind == .f64 else false,
+                    .arr_or_scratch_f32 => if (plan.getXmm(s16.dst)) |x| x.kind == .f32 else false,
+                    .arr_or_scratch_bool => if (plan.getGpr(s16.dst)) |g| g.kind == .bool_v else false,
+                    .arr_or_scratch_i32 => if (plan.getGpr(s16.dst)) |g| g.kind == .i32 else false,
+                    else => false,
+                };
+                if (!vk_ok) return null;
+            },
+            regtypes.OP_FASTCALL_BUILTIN => {
+                const fc_id: u8 = @truncate(@as(u32, @bitCast(ins.imm32)));
+                bp.has_fastcall = true;
+                switch (fc_id) {
+                    @intFromEnum(regtypes.FastCallId.math_sqrt), @intFromEnum(regtypes.FastCallId.math_abs) => if (plan.getXmm(ins.a) == null) return null,
+                    @intFromEnum(regtypes.FastCallId.math_min), @intFromEnum(regtypes.FastCallId.math_max), @intFromEnum(regtypes.FastCallId.vec2f) => if (plan.getXmm(ins.a) == null or plan.getXmm(ins.a + 1) == null) return null,
+                    @intFromEnum(regtypes.FastCallId.math_imul) => if (plan.getGpr(ins.a) == null or plan.getGpr(ins.a + 1) == null) return null,
+                    @intFromEnum(regtypes.FastCallId.math_clz32) => if (plan.getGpr(ins.a) == null) return null,
+                    @intFromEnum(regtypes.FastCallId.math_fround) => {
+                        if (plan.getXmm(ins.a) == null) { const ga = plan.getGpr(ins.a) orelse return null; if (ga.kind != .i32) return null; }
+                    },
+                    else => return null,
+                }
+                if (isCtl(&bp, ins.dst)) return null;
+                aff[ins.dst] = .{}; cval[ins.dst] = .{};
+            },
+            @intFromEnum(Op.byte_op) => {
+                if (s16.dst != 0xFFFF and isCtl(&bp, s16.dst)) return null;
+                const ci = plan.findCursorView(s16.a) orelse return null;
+                const bm = rt_mod.binary_codec;
+                const bop: u16 = @truncate(@as(u32, @bitCast(s16.imm32)));
+                const is_write = switch (bop) {
+                    bm.BYTE_OP_WRITE_U8, bm.BYTE_OP_WRITE_I8, bm.BYTE_OP_WRITE_U16_LE, bm.BYTE_OP_WRITE_U16_BE, bm.BYTE_OP_WRITE_I16_LE, bm.BYTE_OP_WRITE_I16_BE, bm.BYTE_OP_WRITE_I32_LE, bm.BYTE_OP_WRITE_I32_BE, bm.BYTE_OP_WRITE_U32_LE, bm.BYTE_OP_WRITE_U32_BE, bm.BYTE_OP_WRITE_F32_LE, bm.BYTE_OP_WRITE_F32_BE => true,
+                    else => false,
+                };
+                if (is_write) {
+                    if (bop == bm.BYTE_OP_WRITE_F32_LE or bop == bm.BYTE_OP_WRITE_F32_BE) {
+                        if ((plan.getXmm(s16.b) orelse return null).kind != .f32) return null;
+                    } else { const gb = plan.getGpr(s16.b) orelse return null; if (gb.kind != .i32 and gb.kind != .u32) return null; }
+                }
+                const w: u32 = switch (bop) {
+                    bm.BYTE_OP_READ_U8, bm.BYTE_OP_READ_I8, bm.BYTE_OP_WRITE_U8, bm.BYTE_OP_WRITE_I8 => 1,
+                    bm.BYTE_OP_READ_U16_LE, bm.BYTE_OP_READ_U16_BE, bm.BYTE_OP_READ_I16_LE, bm.BYTE_OP_READ_I16_BE, bm.BYTE_OP_WRITE_U16_LE, bm.BYTE_OP_WRITE_U16_BE, bm.BYTE_OP_WRITE_I16_LE, bm.BYTE_OP_WRITE_I16_BE => 2,
+                    bm.BYTE_OP_READ_I32_LE, bm.BYTE_OP_READ_I32_BE, bm.BYTE_OP_READ_U32_LE, bm.BYTE_OP_READ_U32_BE, bm.BYTE_OP_READ_F32_LE, bm.BYTE_OP_READ_F32_BE, bm.BYTE_OP_WRITE_I32_LE, bm.BYTE_OP_WRITE_I32_BE, bm.BYTE_OP_WRITE_U32_LE, bm.BYTE_OP_WRITE_U32_BE, bm.BYTE_OP_WRITE_F32_LE, bm.BYTE_OP_WRITE_F32_BE => 4,
+                    else => return null,
+                };
+                bp.cursor_slot[ci.view_slot] = ci.slot_slot;
+                bp.cursor_bytes[ci.view_slot] += w;
+                if (s16.dst < 256) {
+                    aff[s16.dst] = .{}; cval[s16.dst] = .{};
+                    always_tag[s16.dst] = if (is_write) 0 else switch (bop) {
+                        bm.BYTE_OP_READ_F32_LE, bm.BYTE_OP_READ_F32_BE => @intFromEnum(ValTag.f32),
+                        bm.BYTE_OP_READ_U8, bm.BYTE_OP_READ_U16_LE, bm.BYTE_OP_READ_U16_BE, bm.BYTE_OP_READ_U32_LE, bm.BYTE_OP_READ_U32_BE => @intFromEnum(ValTag.u32),
+                        bm.BYTE_OP_READ_I8, bm.BYTE_OP_READ_I16_LE, bm.BYTE_OP_READ_I16_BE, bm.BYTE_OP_READ_I32_LE, bm.BYTE_OP_READ_I32_BE => @intFromEnum(ValTag.i32),
+                        else => 0,
+                    };
+                }
+            },
+            else => return null,
+        }
+    }
+    if (bp.body_phys == 0) return null;
+    return bp;
 }

@@ -17,6 +17,7 @@ const interp = @import("interpreter.zig");
 const dispatch_fast = @import("dispatch-fast.zig");
 const sx = @import("stencil-x64.zig");
 const oop_mod = @import("stencil-x64-oop.zig");
+const loop_emit = @import("stencil-x64-loop-emit.zig");
 
 const VmInstance = interp.VmInstance;
 const Op = types.Op;
@@ -32,38 +33,16 @@ const TailDispatchFn = dispatch_fast.TailDispatchFn;
 const TAIL_CC = dispatch_fast.TAIL_CC;
 const StencilCodeBuf = sx.StencilCodeBuf;
 const BlockCache = sx.BlockCache;
-const IslandSlot = sx.IslandSlot;
 const HotHookCheckInfo = sx.HotHookCheckInfo;
-const PinKind = sx.PinKind;
-const PinnedGpr = sx.PinnedGpr;
-const PinnedXmm = sx.PinnedXmm;
-const FlushPlan = sx.FlushPlan;
-const ColdTrailerKey = sx.ColdTrailerKey;
-const ColdExitFixup = sx.ColdExitFixup;
-const BcJumpFixup = sx.BcJumpFixup;
-const SelfAddrFixup = sx.SelfAddrFixup;
-const next_pc_u16 = sx.next_pc_u16;
-const probeHotHookLayout = sx.probeHotHookLayout;
 const probeHostHookLayout = sx.probeHostHookLayout;
-const ISLAND_BYTES = sx.ISLAND_BYTES;
-const SLAB_DEFAULT_BYTES = sx.SLAB_DEFAULT_BYTES;
-const LOOP_GPR_POOL = sx.LOOP_GPR_POOL;
-const LOOP_XMM_POOL = sx.LOOP_XMM_POOL;
 const R_RAX = sx.R_RAX;
 const R_CL_SCRATCH = sx.R_CL_SCRATCH;
-const R_RCX_TMP = sx.R_RCX_TMP;
-const R_RDX = sx.R_RDX;
-const R_RBX = sx.R_RBX;
-const R_RSI = sx.R_RSI;
 const R_FS = sx.R_FS;
-const R_R8 = sx.R_R8;
 const R_R9 = sx.R_R9;
 const R_R10 = sx.R_R10;
 const R_R11 = sx.R_R11;
-const R_IP = sx.R_IP;
 const R_VALS = sx.R_VALS;
 const R_TAGS = sx.R_TAGS;
-const R_FUEL = sx.R_FUEL;
 const CC_E = sx.CC_E;
 const CC_NE = sx.CC_NE;
 const CC_B = sx.CC_B;
@@ -77,29 +56,7 @@ const CC_G = sx.CC_G;
 const OFF_FS_PHYS_OPS = sx.OFF_FS_PHYS_OPS;
 const OFF_FS_PHYS_LIMIT = sx.OFF_FS_PHYS_LIMIT;
 const OFF_FS_VM = sx.OFF_FS_VM;
-const OFF_FS_ENTRY_CF_SP = sx.OFF_FS_ENTRY_CF_SP;
-const OFF_FS_DEPTH_LIMIT = sx.OFF_FS_DEPTH_LIMIT;
-const OFF_FS_CUR_MOD = sx.OFF_FS_CUR_MOD;
-const OFF_FS_CUR_FUNC = sx.OFF_FS_CUR_FUNC;
-const OFF_FS_CUR_FN_IDX = sx.OFF_FS_CUR_FN_IDX;
-const OFF_FS_OPS_BASE = sx.OFF_FS_OPS_BASE;
-const OFF_FS_SIDE16_BASE = sx.OFF_FS_SIDE16_BASE;
-const OFF_FS_ARRAY_ICS = sx.OFF_FS_ARRAY_ICS;
-const OFF_FS_BLOCKS = sx.OFF_FS_BLOCKS;
-const OFF_FS_CUR_BASE_SP = sx.OFF_FS_CUR_BASE_SP;
-const OFF_FS_CUR_FRAME_IDX = sx.OFF_FS_CUR_FRAME_IDX;
-const OFF_FS_CUR_REG_COUNT = sx.OFF_FS_CUR_REG_COUNT;
-const OFF_FS_SCALARS = sx.OFF_FS_SCALARS;
-const OFF_FS_TAGS = sx.OFF_FS_TAGS;
-const OFF_FS_VREGS = sx.OFF_FS_VREGS;
-const OFF_FS_VREGS_EVER_ACTIVE = sx.OFF_FS_VREGS_EVER_ACTIVE;
-const OFF_FS_CUR_VREG_BASE = sx.OFF_FS_CUR_VREG_BASE;
-const OFF_FS_CUR_VREG_STRIDE = sx.OFF_FS_CUR_VREG_STRIDE;
-const OFF_FS_CUR_MASK = sx.OFF_FS_CUR_MASK;
 const OFF_FS_CUR_PURE = sx.OFF_FS_CUR_PURE;
-const OFF_FS_BLK_START = sx.OFF_FS_BLK_START;
-const OFF_FS_BLK_COST = sx.OFF_FS_BLK_COST;
-const OFF_FS_FUEL_ENABLED = sx.OFF_FS_FUEL_ENABLED;
 const OFF_FS_SC_EPOCH = sx.OFF_FS_SC_EPOCH;
 const OFF_FS_NURSERY_CUR = sx.OFF_FS_NURSERY_CUR;
 const OFF_FS_EFF_NURSERY_LIMIT = sx.OFF_FS_EFF_NURSERY_LIMIT;
@@ -107,30 +64,7 @@ const OFF_FS_YOUNG_PTR = sx.OFF_FS_YOUNG_PTR;
 const OFF_FS_YOUNG_LEN = sx.OFF_FS_YOUNG_LEN;
 const OFF_FS_FAST_ALLOC_COUNT = sx.OFF_FS_FAST_ALLOC_COUNT;
 const OFF_FS_MAJOR_MARKING = sx.OFF_FS_MAJOR_MARKING;
-const OFF_FS_DEOPT_TGT_PC = sx.OFF_FS_DEOPT_TGT_PC;
-const OFF_FS_CALLEE_MOD = sx.OFF_FS_CALLEE_MOD;
-const OFF_FS_CALLEE_IDX = sx.OFF_FS_CALLEE_IDX;
-const OFF_FS_HOT_SLOT = sx.OFF_FS_HOT_SLOT;
-const OFF_FS_ARG_BASE = sx.OFF_FS_ARG_BASE;
-const OFF_FS_ARGC = sx.OFF_FS_ARGC;
-const OFF_FS_DST = sx.OFF_FS_DST;
-const OFF_FS_OVERLAP = sx.OFF_FS_OVERLAP;
-const OFF_FS_PREPEND_ENV = sx.OFF_FS_PREPEND_ENV;
-const OFF_FS_ENV_OBJ = sx.OFF_FS_ENV_OBJ;
-const OFF_FS_RET_RAW = sx.OFF_FS_RET_RAW;
-const OFF_FS_RET_TAG = sx.OFF_FS_RET_TAG;
-const OFF_FS_STENCIL_RET = sx.OFF_FS_STENCIL_RET;
-const OFF_FS_STENCIL_SAVE_R9 = sx.OFF_FS_STENCIL_SAVE_R9;
-const OFF_FS_STENCIL_HOIST1_PTR = sx.OFF_FS_STENCIL_HOIST1_PTR;
-const OFF_FS_STENCIL_HOIST1_LEN = sx.OFF_FS_STENCIL_HOIST1_LEN;
-const OFF_FS_STENCIL_HOIST2_PTR = sx.OFF_FS_STENCIL_HOIST2_PTR;
-const OFF_FS_STENCIL_HOIST2_LEN = sx.OFF_FS_STENCIL_HOIST2_LEN;
-const OFF_VM_DEPTH = sx.OFF_VM_DEPTH;
 const OFF_VM_RT = sx.OFF_VM_RT;
-const OFF_VM_HOT_HOOK = sx.OFF_VM_HOT_HOOK;
-const OFF_VM_HOST_HOOK = sx.OFF_VM_HOST_HOOK;
-const OFF_VM_CODE_EPOCH = sx.OFF_VM_CODE_EPOCH;
-const OFF_VM_HOT_PATCHES = sx.OFF_VM_HOT_PATCHES;
 const OFF_VM_SCRATCH_CACHE = sx.OFF_VM_SCRATCH_CACHE;
 const OFF_RT_GC_NEXT_ID = sx.OFF_RT_GC_NEXT_ID;
 const OFF_RT_BC_SLOTS_PTR = sx.OFF_RT_BC_SLOTS_PTR;
@@ -140,97 +74,24 @@ const OFF_BCS_BACKING = sx.OFF_BCS_BACKING;
 const OFF_BCS_IS_WRITER = sx.OFF_BCS_IS_WRITER;
 const OFF_BCS_OFFSET = sx.OFF_BCS_OFFSET;
 const OFF_BCS_SCRATCH_HANDLE = sx.OFF_BCS_SCRATCH_HANDLE;
-const OFF_VM_REG_SCALARS_PTR = sx.OFF_VM_REG_SCALARS_PTR;
-const OFF_VM_REG_SCALARS_LEN = sx.OFF_VM_REG_SCALARS_LEN;
-const OFF_VM_REG_TAGS_PTR = sx.OFF_VM_REG_TAGS_PTR;
-const OFF_VM_REG_SP = sx.OFF_VM_REG_SP;
-const OFF_VM_REG_FRAMES_PTR = sx.OFF_VM_REG_FRAMES_PTR;
-const OFF_VM_REG_FRAMES_LEN = sx.OFF_VM_REG_FRAMES_LEN;
-const OFF_VM_REG_FRAMES_CAP = sx.OFF_VM_REG_FRAMES_CAP;
-const OFF_AF_BASE = sx.OFF_AF_BASE;
-const OFF_AF_MASK = sx.OFF_AF_MASK;
-const OFF_AF_OVERFLOW = sx.OFF_AF_OVERFLOW;
-const OFF_AF_REG_COUNT = sx.OFF_AF_REG_COUNT;
-const OFF_AF_INLINE_MASK_IDX = sx.OFF_AF_INLINE_MASK_IDX;
-const OFF_AF_PURE = sx.OFF_AF_PURE;
-const OFF_AF_IS_OVERFLOW = sx.OFF_AF_IS_OVERFLOW;
-const OFF_AF_VREG_BASE = sx.OFF_AF_VREG_BASE;
-const OFF_AF_VREG_STRIDE = sx.OFF_AF_VREG_STRIDE;
-const OFF_VM_CF_FRAMES = sx.OFF_VM_CF_FRAMES;
-const OFF_VM_CF_FRAMES_LEN = sx.OFF_VM_CF_FRAMES_LEN;
-const OFF_VM_CF_VT_ICS = sx.OFF_VM_CF_VT_ICS;
-const OFF_VM_CF_VT_ICS_LEN = sx.OFF_VM_CF_VT_ICS_LEN;
-const OFF_VM_CF_SP = sx.OFF_VM_CF_SP;
-const OFF_VT_EXP_TID = sx.OFF_VT_EXP_TID;
-const OFF_VT_EPOCH = sx.OFF_VT_EPOCH;
-const OFF_VT_FN_IDX = sx.OFF_VT_FN_IDX;
-const OFF_VT_ALT_COUNT = sx.OFF_VT_ALT_COUNT;
-const OFF_VT_ALT_TIDS = sx.OFF_VT_ALT_TIDS;
-const OFF_VT_ALT_FN_IDXS = sx.OFF_VT_ALT_FN_IDXS;
-const OFF_VM_BORROWS_LEN = sx.OFF_VM_BORROWS_LEN;
-const OFF_VM_BVS_LEN = sx.OFF_VM_BVS_LEN;
 const OFF_SCE_HANDLE = sx.OFF_SCE_HANDLE;
 const OFF_SCE_EPOCH = sx.OFF_SCE_EPOCH;
 const OFF_SCE_VIEW_PTR = sx.OFF_SCE_VIEW_PTR;
 const OFF_SCE_VIEW_LEN = sx.OFF_SCE_VIEW_LEN;
 const OFF_SCE_VIEW_KIND = sx.OFF_SCE_VIEW_KIND;
 const OFF_SCE_VIEW_MUT = sx.OFF_SCE_VIEW_MUT;
-const OFF_CF_CALLER_MOD = sx.OFF_CF_CALLER_MOD;
-const OFF_CF_CALLER_FUNC = sx.OFF_CF_CALLER_FUNC;
-const OFF_CF_CALLER_FN_IDX = sx.OFF_CF_CALLER_FN_IDX;
-const OFF_CF_RETURN_IP = sx.OFF_CF_RETURN_IP;
-const OFF_CF_CALL_PC = sx.OFF_CF_CALL_PC;
-const OFF_CF_DST_REG = sx.OFF_CF_DST_REG;
-const OFF_CF_CALLER_BASE_SP = sx.OFF_CF_CALLER_BASE_SP;
-const OFF_CF_CALLER_SCALARS = sx.OFF_CF_CALLER_SCALARS;
-const OFF_CF_CALLER_TAGS = sx.OFF_CF_CALLER_TAGS;
-const OFF_CF_CALLER_REG_CNT = sx.OFF_CF_CALLER_REG_CNT;
-const OFF_CF_CALLER_FRAME_IDX = sx.OFF_CF_CALLER_FRAME_IDX;
-const OFF_CF_CALLER_PURE = sx.OFF_CF_CALLER_PURE;
-const OFF_CF_SP_RESTORE = sx.OFF_CF_SP_RESTORE;
-const OFF_CF_BORROW_MARK = sx.OFF_CF_BORROW_MARK;
-const OFF_CF_BV_MARK = sx.OFF_CF_BV_MARK;
-const OFF_CF_HOT_SLOT = sx.OFF_CF_HOT_SLOT;
-const OFF_CF_WAS_OVERLAPPED = sx.OFF_CF_WAS_OVERLAPPED;
-const OFF_CF_PUSHED_AF = sx.OFF_CF_PUSHED_AF;
-const OFF_CF_STENCIL_RET = sx.OFF_CF_STENCIL_RET;
-const OFF_CF_STENCIL_EPOCH = sx.OFF_CF_STENCIL_EPOCH;
 const OFF_OBJ_ID = sx.OFF_OBJ_ID;
-const OFF_OBJ_TYPE_ID = sx.OFF_OBJ_TYPE_ID;
 const OFF_OBJ_KIND = sx.OFF_OBJ_KIND;
 const OFF_OBJ_GEN = sx.OFF_OBJ_GEN;
-const OFF_OBJ_AGE = sx.OFF_OBJ_AGE;
 const OFF_OBJ_COLOR = sx.OFF_OBJ_COLOR;
-const OFF_OBJ_IN_REM_SET = sx.OFF_OBJ_IN_REM_SET;
 const OFF_OBJ_ALLOC_MODE = sx.OFF_OBJ_ALLOC_MODE;
-const OFF_OBJ_DETACHED = sx.OFF_OBJ_DETACHED;
-const OFF_OBJ_IN_HB_LIST = sx.OFF_OBJ_IN_HB_LIST;
 const OFF_OBJ_AUX_U32 = sx.OFF_OBJ_AUX_U32;
 const OFF_OBJ_AUX_U32_2 = sx.OFF_OBJ_AUX_U32_2;
-const OFF_OBJ_AUX_U64 = sx.OFF_OBJ_AUX_U64;
 const OFF_OBJ_BYTES_PTR = sx.OFF_OBJ_BYTES_PTR;
 const OFF_OBJ_BYTES_LEN = sx.OFF_OBJ_BYTES_LEN;
 const OFF_OBJ_SCALARS_PTR = sx.OFF_OBJ_SCALARS_PTR;
-const OFF_OBJ_SCALARS_LEN = sx.OFF_OBJ_SCALARS_LEN;
 const OFF_OBJ_EDGES_PTR = sx.OFF_OBJ_EDGES_PTR;
-const OFF_OBJ_EDGES_LEN = sx.OFF_OBJ_EDGES_LEN;
 const OFF_OBJ_APPROX_BYTES = sx.OFF_OBJ_APPROX_BYTES;
-const OFF_OBJ_BLOCK_BYTES = sx.OFF_OBJ_BLOCK_BYTES;
-const OFF_OBJ_FWD_PTR = sx.OFF_OBJ_FWD_PTR;
-const OFF_FN_REG_COUNT = sx.OFF_FN_REG_COUNT;
-const OFF_FN_PARAM_COUNT = sx.OFF_FN_PARAM_COUNT;
-const OFF_FN_PRE = sx.OFF_FN_PRE;
-const OFF_FN_INST8_PTR = sx.OFF_FN_INST8_PTR;
-const OFF_FN_FUSED_PTR = sx.OFF_FN_FUSED_PTR;
-const OFF_FN_AIC_PTR = sx.OFF_FN_AIC_PTR;
-const OFF_FN_BLK_PTR = sx.OFF_FN_BLK_PTR;
-const OFF_FN_MAY_HOLD_REF = sx.OFF_FN_MAY_HOLD_REF;
-const OFF_FN_CALL_READY_MASK = sx.OFF_FN_CALL_READY_MASK;
-const OFF_FN_ENTRY_TAGS_PTR = sx.OFF_FN_ENTRY_TAGS_PTR;
-const OFF_FN_PURE_FRAME = sx.OFF_FN_PURE_FRAME;
-const OFF_FN_CAN_ELIDE_AF = sx.OFF_FN_CAN_ELIDE_AF;
-const OFF_FN_VREG_STRIDE = sx.OFF_FN_VREG_STRIDE;
-const OFF_FN_HAS_UNINIT_NONPARAM = sx.OFF_FN_HAS_UNINIT_NONPARAM;
 const emitCallIntraSite = oop_mod.emitCallIntraSite;
 
 pub fn stencilEmitInst(
@@ -2005,6 +1866,123 @@ pub fn stencilEmitInst(
             try cb.emitColdJmp(alloc, pc, bs, bc_cost, .set_has_slow);
             return true;
         },
+        @intFromEnum(Op.const_str) => {
+            const s_idx: usize = @intCast(ins.imm32);
+            if (s_idx < mod.const_pool_str.len and !func.predecoded.is_pure_scalar_frame and func.predecoded.may_hold_ref.isSet(ins.dst)) {
+                const units = mod.const_pool_str[s_idx];
+                const is_ascii = blk: {
+                    if (units.len < 2 or units.len > 64) break :blk false;
+                    for (units) |u| {
+                        if (u >= 128) break :blk false;
+                    }
+                    break :blk true;
+                };
+                if (is_ascii) {
+                    const hdr_size: usize = comptime std.mem.alignForward(usize, @sizeOf(gc_mod.GcObject), 8);
+                    const layout_total: usize = comptime std.mem.alignForward(usize, hdr_size + 64, 8);
+                    _ = layout_total;
+                    const total_bytes: usize = std.mem.alignForward(usize, hdr_size + units.len, 8);
+                    cb.cmpMem8Imm8(R_FS, OFF_FS_CUR_PURE, 0);
+                    try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .dispatch_bridge);
+                    cb.cmpMem8Imm8(R_FS, OFF_FS_MAJOR_MARKING, 0);
+                    try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .dispatch_bridge);
+                    cb.loadR64(R_RAX, R_FS, OFF_FS_NURSERY_CUR);
+                    cb.leaR64(R_R9, R_RAX, @intCast(total_bytes));
+                    cb.cmpR64Mem(R_R9, R_FS, OFF_FS_EFF_NURSERY_LIMIT);
+                    try cb.emitColdJcc(alloc, CC_A, pc, bs, bc_cost, .dispatch_bridge);
+                    // Zero-fill header.
+                    cb.xorR32R32(R_R10, R_R10);
+                    cb.movR64R64(R_R11, R_RAX);
+                    const z_top = cb.pos;
+                    cb.storeR64(R_R11, 0, R_R10);
+                    cb.aluR64Imm(0, R_R11, 8);
+                    cb.cmpR64R64(R_R11, R_R9);
+                    cb.b(0x72);
+                    const z_rel8: i8 = @intCast(@as(isize, @intCast(z_top)) - @as(isize, @intCast(cb.pos + 1)));
+                    cb.b(@bitCast(z_rel8));
+                    // Copy ASCII payload bytes in 8-byte chunks.
+                    var off_b: usize = 0;
+                    while (off_b < units.len) : (off_b += 8) {
+                        var word: u64 = 0;
+                        const end_b = @min(off_b + 8, units.len);
+                        for (off_b..end_b) |bi| {
+                            word |= @as(u64, @truncate(units[bi])) << @intCast((bi - off_b) * 8);
+                        }
+                        cb.movImm64(R_R10, word);
+                        cb.storeR64(R_RAX, @intCast(hdr_size + off_b), R_R10);
+                    }
+                    // Assign unique id from `vm.rt.gc.next_id`.
+                    cb.loadR64(R_R10, R_FS, OFF_FS_VM);
+                    cb.loadR64(R_R10, R_R10, OFF_VM_RT);
+                    cb.loadR64(R_R11, R_R10, OFF_RT_GC_NEXT_ID);
+                    cb.storeR64(R_RAX, OFF_OBJ_ID, R_R11);
+                    cb.aluR64Imm(0, R_R11, 1);
+                    cb.storeR64(R_R10, OFF_RT_GC_NEXT_ID, R_R11);
+                    // Populate GcObject fields matching `allocStringU16`.
+                    cb.storeImm8(R_RAX, OFF_OBJ_KIND, @intFromEnum(gc_mod.ObjectKind.string_obj));
+                    cb.storeImm8(R_RAX, OFF_OBJ_GEN, @intFromEnum(gc_mod.Generation.young));
+                    cb.storeImm8(R_RAX, OFF_OBJ_COLOR, @intFromEnum(gc_mod.MarkColor.white));
+                    cb.storeImm8(R_RAX, OFF_OBJ_ALLOC_MODE, @intFromEnum(gc_mod.AllocMode.nursery));
+                    cb.storeImm32_64(R_RAX, OFF_OBJ_SCALARS_PTR, 8);
+                    cb.storeImm32_64(R_RAX, OFF_OBJ_EDGES_PTR, 8);
+                    cb.leaR64(R_R10, R_RAX, @intCast(hdr_size));
+                    cb.storeR64(R_RAX, OFF_OBJ_BYTES_PTR, R_R10);
+                    cb.storeImm32_64(R_RAX, OFF_OBJ_BYTES_LEN, @intCast(units.len));
+                    cb.storeImm32_32(R_RAX, OFF_OBJ_AUX_U32, @intCast(units.len));
+                    cb.storeImm32_32(R_RAX, OFF_OBJ_AUX_U32_2, 1);
+                    cb.storeImm32_64(R_RAX, OFF_OBJ_APPROX_BYTES, @intCast(total_bytes));
+                    // Commit nursery bump + young list append + fast_alloc_count.
+                    cb.storeR64(R_FS, OFF_FS_NURSERY_CUR, R_R9);
+                    cb.loadR64(R_R9, R_FS, OFF_FS_YOUNG_PTR);
+                    cb.loadR64(R_R10, R_FS, OFF_FS_YOUNG_LEN);
+                    cb.storeIdxR64(R_R9, R_R10, R_RAX);
+                    cb.aluR64Imm(0, R_R10, 1);
+                    cb.storeR64(R_FS, OFF_FS_YOUNG_LEN, R_R10);
+                    cb.loadR32(R_R10, R_FS, OFF_FS_FAST_ALLOC_COUNT);
+                    cb.aluR32Imm(0, R_R10, 1);
+                    cb.storeR32(R_FS, OFF_FS_FAST_ALLOC_COUNT, R_R10);
+                    cb.storeR64(R_VALS, ddst, R_RAX);
+                    cb.storeImm8(R_TAGS, @intCast(ins.dst), @intFromEnum(ValTag.string));
+                    bcache.clear();
+                    return false;
+                }
+            }
+            try cb.emitColdJmp(alloc, pc, bs, bc_cost, .dispatch_bridge);
+            return true;
+        },
+        @intFromEnum(Op.vec_op) => {
+            const op_u: u32 = @bitCast(ins.imm32);
+            const base_op: u8 = @truncate(op_u & 0xFF);
+            const vkind: u8 = @truncate((op_u >> 8) & 0xFF);
+            if ((op_u & regtypes.VEC_IMM_VREG_PACKED) == 0 and vkind == rt_mod.vec_math.VEC_KIND_VEC2F) {
+                if (base_op == rt_mod.vec_math.VEC_OP_SCALE and ins.b >= 2) {
+                    cb.cmpMem8Imm8(R_TAGS, @intCast(ins.a), @intFromEnum(ValTag.vec2f));
+                    try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .dispatch_bridge);
+                    cb.cmpMem8Imm8(R_TAGS, @intCast(ins.a + 1), @intFromEnum(ValTag.f32));
+                    try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .dispatch_bridge);
+                    loop_emit.emitLoadVec2Low(cb, 0, R_VALS, da);
+                    cb.sseSsMem(0x10, 1, R_VALS, da + 8);
+                    cb.shufPsRR(1, 1, 0x00);
+                    cb.ssePsRR(0x59, 0, 1);
+                    cb.canonVec4XmmInPlace(0);
+                    loop_emit.emitStoreVec2Low(cb, R_VALS, ddst, 0);
+                    if ((op_u & regtypes.VEC_IMM_STATIC_DST) == 0) cb.storeImm8(R_TAGS, @intCast(ins.dst), @intFromEnum(ValTag.vec2f));
+                    return false;
+                }
+                if (base_op == rt_mod.vec_math.VEC_OP_CLAMP and ins.b >= 3) {
+                    cb.cmpMem8Imm8(R_TAGS, @intCast(ins.a), @intFromEnum(ValTag.vec2f));
+                    try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .dispatch_bridge);
+                    cb.cmpMem8Imm8(R_TAGS, @intCast(ins.a + 1), @intFromEnum(ValTag.vec2f));
+                    try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .dispatch_bridge);
+                    cb.cmpMem8Imm8(R_TAGS, @intCast(ins.a + 2), @intFromEnum(ValTag.vec2f));
+                    try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .dispatch_bridge);
+                    loop_emit.emitVec2fClampRegs(cb, R_R9, da, da + 8, da + 16, ddst);
+                    if ((op_u & regtypes.VEC_IMM_STATIC_DST) == 0) cb.storeImm8(R_TAGS, @intCast(ins.dst), @intFromEnum(ValTag.vec2f));
+                    return false;
+                }
+            }
+            return oop_mod.emitOopOrHeapInst(cb, alloc, mod, epoch, hook_info, fn_idx, func, pc, bs, bc_cost, ins, fn_eligible, bcache);
+        },
         @intFromEnum(Op.byte_op) => {
             const bc_mod = rt_mod.binary_codec;
             const s16 = func.predecoded.fused_stream[pc];
@@ -2056,7 +2034,7 @@ pub fn stencilEmitInst(
                 cb.shrR64Imm8(R_R9, 32); // gen
                 cb.testR32R32(R_R9, R_R9);
                 try cb.emitColdJcc(alloc, CC_E, pc, bs, bc_cost, .byte_op_slow);
-                cb.movR32R32(R_RAX, R_RAX); // idx (zero-ext)
+                cb.b(0x89); cb.b(0xC0); // mov %eax, %eax (zero-ext handle idx)
                 cb.loadR64(R_R10, R_FS, OFF_FS_VM);
                 cb.loadR64(R_R11, R_R10, OFF_VM_RT);
                 cb.cmpR64Mem(R_RAX, R_R11, OFF_RT_BC_SLOTS_LEN);
@@ -2319,6 +2297,48 @@ pub fn stencilEmitInst(
                     cb.storeImm8(R_TAGS, @intCast(ins.dst), @intFromEnum(ValTag.vec2f));
                     return false;
                 },
+                @intFromEnum(regtypes.FastCallId.math_min),
+                @intFromEnum(regtypes.FastCallId.math_max),
+                => if (ins.b >= 2) {
+                    try emitHostCheck(cb, alloc, host_info, pc, bs, bc_cost);
+                    cb.cmpMem8Imm8(R_TAGS, @intCast(ins.a), @intFromEnum(ValTag.f64));
+                    try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .fastcall_builtin);
+                    cb.cmpMem8Imm8(R_TAGS, @intCast(ins.a + 1), @intFromEnum(ValTag.f64));
+                    try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .fastcall_builtin);
+                    cb.sseSdMem(0x10, 0, R_VALS, da);
+                    cb.sseSdMem(0x10, 1, R_VALS, da + 8);
+                    loop_emit.emitJsMinMaxF64Xmm01(cb, fc_id == @intFromEnum(regtypes.FastCallId.math_max));
+                    cb.sseSdStore(R_VALS, ddst, 0);
+                    cb.storeImm8(R_TAGS, @intCast(ins.dst), @intFromEnum(ValTag.f64));
+                    return false;
+                },
+                @intFromEnum(regtypes.FastCallId.vec_scale) => if (ins.b >= 2) {
+                    try emitHostCheck(cb, alloc, host_info, pc, bs, bc_cost);
+                    cb.cmpMem8Imm8(R_TAGS, @intCast(ins.a), @intFromEnum(ValTag.vec2f));
+                    try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .fastcall_builtin);
+                    cb.cmpMem8Imm8(R_TAGS, @intCast(ins.a + 1), @intFromEnum(ValTag.f32));
+                    try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .fastcall_builtin);
+                    loop_emit.emitLoadVec2Low(cb, 0, R_VALS, da);
+                    cb.sseSsMem(0x10, 1, R_VALS, da + 8);
+                    cb.shufPsRR(1, 1, 0x00);
+                    cb.ssePsRR(0x59, 0, 1);
+                    cb.canonVec4XmmInPlace(0);
+                    loop_emit.emitStoreVec2Low(cb, R_VALS, ddst, 0);
+                    cb.storeImm8(R_TAGS, @intCast(ins.dst), @intFromEnum(ValTag.vec2f));
+                    return false;
+                },
+                @intFromEnum(regtypes.FastCallId.vec_clamp) => if (ins.b >= 3) {
+                    try emitHostCheck(cb, alloc, host_info, pc, bs, bc_cost);
+                    cb.cmpMem8Imm8(R_TAGS, @intCast(ins.a), @intFromEnum(ValTag.vec2f));
+                    try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .fastcall_builtin);
+                    cb.cmpMem8Imm8(R_TAGS, @intCast(ins.a + 1), @intFromEnum(ValTag.vec2f));
+                    try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .fastcall_builtin);
+                    cb.cmpMem8Imm8(R_TAGS, @intCast(ins.a + 2), @intFromEnum(ValTag.vec2f));
+                    try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .fastcall_builtin);
+                    loop_emit.emitVec2fClampRegs(cb, R_R9, da, da + 8, da + 16, ddst);
+                    cb.storeImm8(R_TAGS, @intCast(ins.dst), @intFromEnum(ValTag.vec2f));
+                    return false;
+                },
                 else => {},
             }
             try cb.emitColdJmp(alloc, pc, bs, bc_cost, .fastcall_builtin);
@@ -2333,4 +2353,144 @@ pub fn stencilEmitInst(
         },
         else => return oop_mod.emitOopOrHeapInst(cb, alloc, mod, epoch, hook_info, fn_idx, func, pc, bs, bc_cost, ins, fn_eligible, bcache),
     }
+}
+
+test "Track A: strict Math.min/max NaN and -0.0 parity in Stencil" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+    const vm_eval = @import("eval-bridge.zig");
+    const ops_min = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .math_binary, .dst = 2, .a = 0, .b = 1, .imm32 = @intFromEnum(bc.MathBinaryOp.min) },
+        .{ .op = .ret, .a = 2 },
+    };
+    const ops_max = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .math_binary, .dst = 2, .a = 0, .b = 1, .imm32 = @intFromEnum(bc.MathBinaryOp.max) },
+        .{ .op = .ret, .a = 2 },
+    };
+    var fid_min: [32]u8 = @splat(0); fid_min[0] = 205;
+    var fid_max: [32]u8 = @splat(0); fid_max[0] = 206;
+    const bytes = try bc.encodeModule(alloc, .{ .module_id = @splat(0xA1), .abi_hash = @splat(0xA2), .static_schema_hash = @splat(0xA3), .functions = &.{ .{ .function_id = fid_min, .param_count = 2, .reg_count = 3, .ops = &ops_min }, .{ .function_id = fid_max, .param_count = 2, .reg_count = 3, .ops = &ops_max } } });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xA2)));
+    defer mod.deinit();
+    const neg_z = TypedVal{ .tag = .f64, .payload = 0x8000_0000_0000_0000 };
+    const pos_z = TypedVal{ .tag = .f64, .payload = 0 };
+    const one = TypedVal{ .tag = .f64, .payload = @bitCast(@as(f64, 1.0)) };
+    const qnan = TypedVal{ .tag = .f64, .payload = 0x7FF8_0000_0000_0000 };
+    for ([_][2]TypedVal{ .{ neg_z, pos_z }, .{ pos_z, neg_z }, .{ qnan, one }, .{ one, qnan } }) |args| {
+        for ([_][32]u8{ fid_min, fid_max }) |fid| {
+            const r_ref = vm_eval.eval_bytecode(rt, &mod, fid, &args, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = true, .enable_stencil = false });
+            const r_st = vm_eval.eval_bytecode(rt, &mod, fid, &args, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = true, .enable_stencil = sx.STENCIL_ENABLED_PLATFORM });
+            try std.testing.expectEqual(r_ref.value.payload, r_st.value.payload);
+        }
+    }
+}
+
+test "Track A: #795 bulk-loop hdr_const_reg, ctl overwrite, markArr conflict, and cursor alias" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+    const vm_eval = @import("eval-bridge.zig");
+    const lplan = @import("stencil-x64-loop-plan.zig");
+    const bm = rt_mod.binary_codec;
+    const sp = try rt.arena.allocScratchHandle(values.SCRATCH_ELEM_I32, 4, true);
+    const sp_raw = try rt.arena.scratchHandleRawBytesMut(sp);
+    inline for (.{ 10, 20, 30, 40 }, 0..) |v, i| std.mem.writeInt(i32, sp_raw[i * 4 ..][0..4], v, .little);
+    const ops_hc = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, .{ .op = .const_i32, .dst = 1, .imm32 = 0 }, .{ .op = .const_i32, .dst = 2, .imm32 = 0 }, .{ .op = .const_i32, .dst = 6, .imm32 = 1 },
+        .{ .op = .fuel, .a = 2 }, .{ .op = .const_i32, .dst = 3, .imm32 = 4 },
+        .{ .op = .lt_i32, .dst = 4, .a = 1, .b = 3 }, .{ .op = .cond_br, .a = 4, .imm32 = 9 }, .{ .op = .br, .imm32 = 13 },
+        .{ .op = .scratch_span_get, .dst = 5, .a = 0, .b = 1 }, .{ .op = .add_i32, .dst = 2, .a = 2, .b = 5 },
+        .{ .op = .add_i32, .dst = 1, .a = 1, .b = 6 }, .{ .op = .br, .imm32 = 4 },
+        .{ .op = .add_i32, .dst = 2, .a = 2, .b = 3 }, .{ .op = .ret, .a = 2 },
+    };
+    const ops_ov = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, .{ .op = .const_i32, .dst = 1, .imm32 = 0 }, .{ .op = .const_i32, .dst = 2, .imm32 = 0 }, .{ .op = .const_i32, .dst = 5, .imm32 = 1 },
+        .{ .op = .fuel, .a = 2 }, .{ .op = .const_i32, .dst = 3, .imm32 = 4 },
+        .{ .op = .lt_i32, .dst = 4, .a = 1, .b = 3 }, .{ .op = .cond_br, .a = 4, .imm32 = 9 }, .{ .op = .br, .imm32 = 12 },
+        .{ .op = .scratch_span_get, .dst = 1, .a = 0, .b = 1 }, .{ .op = .add_i32, .dst = 2, .a = 2, .b = 5 }, .{ .op = .br, .imm32 = 4 },
+        .{ .op = .ret, .a = 2 },
+    };
+    const ops_mc = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, .{ .op = .const_i32, .dst = 1, .imm32 = 0 }, .{ .op = .const_i32, .dst = 7, .imm32 = 1 }, .{ .op = .fuel, .a = 2 },
+        .{ .op = .scratch_span_get, .dst = 2, .a = 0, .b = 1 }, .{ .op = .array_get, .dst = 3, .a = 0, .b = 1 },
+        .{ .op = .scratch_span_get, .dst = 4, .a = 0, .b = 1 }, .{ .op = .add_i32, .dst = 1, .a = 1, .b = 7 },
+        .{ .op = .const_i32, .dst = 5, .imm32 = 2 }, .{ .op = .lt_i32, .dst = 6, .a = 1, .b = 5 },
+        .{ .op = .cond_br, .a = 6, .imm32 = 3 }, .{ .op = .ret, .a = 2 },
+    };
+    const ops_ca = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, .{ .op = .byte_view_new, .dst = 1, .a = 0, .b = 0 }, .{ .op = .mov, .dst = 2, .a = 1 },
+        .{ .op = .const_i32, .dst = 3, .imm32 = 0 }, .{ .op = .const_i32, .dst = 4, .imm32 = 0 }, .{ .op = .const_i32, .dst = 9, .imm32 = 1 },
+        .{ .op = .fuel, .a = 2 }, .{ .op = .const_i32, .dst = 5, .imm32 = 4 },
+        .{ .op = .lt_i32, .dst = 6, .a = 3, .b = 5 }, .{ .op = .cond_br, .a = 6, .imm32 = 11 }, .{ .op = .br, .imm32 = 17 },
+        .{ .op = .byte_op, .dst = 7, .a = 1, .b = 0xFFFF, .imm32 = bm.BYTE_OP_READ_U8 },
+        .{ .op = .byte_op, .dst = 8, .a = 2, .b = 0xFFFF, .imm32 = bm.BYTE_OP_READ_U8 },
+        .{ .op = .add_i32, .dst = 4, .a = 4, .b = 7 }, .{ .op = .add_i32, .dst = 4, .a = 4, .b = 8 },
+        .{ .op = .add_i32, .dst = 3, .a = 3, .b = 9 }, .{ .op = .br, .imm32 = 6 },
+        .{ .op = .byte_view_release, .a = 1 }, .{ .op = .ret, .a = 4 },
+    };
+    var f0: [32]u8 = @splat(0); f0[0] = 211; var f1: [32]u8 = @splat(0); f1[0] = 212;
+    var f2: [32]u8 = @splat(0); f2[0] = 213; var f3: [32]u8 = @splat(0); f3[0] = 214;
+    const bytes = try bc.encodeModule(alloc, .{ .module_id = @splat(0xB1), .abi_hash = @splat(0xB2), .static_schema_hash = @splat(0xB3), .functions = &.{
+        .{ .function_id = f0, .param_count = 1, .reg_count = 7, .ops = &ops_hc }, .{ .function_id = f1, .param_count = 1, .reg_count = 6, .ops = &ops_ov },
+        .{ .function_id = f2, .param_count = 1, .reg_count = 8, .ops = &ops_mc }, .{ .function_id = f3, .param_count = 1, .reg_count = 10, .ops = &ops_ca },
+    } });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xB2)));
+    defer mod.deinit();
+    const sarg = [_]TypedVal{.{ .tag = .scratch_span, .payload = sp }};
+    const r0_ref = vm_eval.eval_bytecode(rt, &mod, f0, &sarg, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = true, .enable_stencil = false });
+    const r0_st = vm_eval.eval_bytecode(rt, &mod, f0, &sarg, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = true, .enable_stencil = sx.STENCIL_ENABLED_PLATFORM });
+    try std.testing.expectEqual(@as(i32, 104), r0_st.value.asI32());
+    try std.testing.expectEqual(r0_ref.fuel_consumed, r0_st.fuel_consumed);
+    const r1_ref = vm_eval.eval_bytecode(rt, &mod, f1, &sarg, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = true, .enable_stencil = false });
+    const r1_st = vm_eval.eval_bytecode(rt, &mod, f1, &sarg, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = true, .enable_stencil = sx.STENCIL_ENABLED_PLATFORM });
+    try std.testing.expectEqual(r1_ref.value.payload, r1_st.value.payload);
+    try std.testing.expectEqual(r1_ref.fuel_consumed, r1_st.fuel_consumed);
+    const mc_fn = &mod.functions[2];
+    const loops = try lplan.findInnermostLoops(alloc, mc_fn); defer alloc.free(loops);
+    if (loops.len > 0) { if (lplan.buildLoopPinPlan(mc_fn, loops[0], &.{})) |p| try std.testing.expect(p.findHoist(0) == null); }
+    const bsp = try rt.arena.allocScratchHandle(values.SCRATCH_ELEM_U8, 6, true);
+    @memcpy((try rt.arena.scratchHandleRawBytesMut(bsp))[0..6], &[_]u8{ 1, 2, 3, 4, 5, 6 });
+    const barg = [_]TypedVal{.{ .tag = .scratch_span, .payload = bsp }};
+    const r3_ref = vm_eval.eval_bytecode(rt, &mod, f3, &barg, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = true, .enable_stencil = false });
+    const r3_st = vm_eval.eval_bytecode(rt, &mod, f3, &barg, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = true, .enable_stencil = sx.STENCIL_ENABLED_PLATFORM });
+    try std.testing.expectEqual(r3_ref.status, r3_st.status);
+    try std.testing.expectEqual(types.OutcomeStatus.trap, r3_st.status);
+}
+
+test "Track A: #795 conv_scalar bits_u32_to_f32 raw NaN and fastcall sqrt propagation" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+    const vm_eval = @import("eval-bridge.zig");
+    const ops_nan = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, .{ .op = .const_i32, .dst = 1, .imm32 = 0 }, .{ .op = .const_i32, .dst = 2, .imm32 = 2 }, .{ .op = .const_f32, .dst = 3, .imm32 = 0 }, .{ .op = .const_i32, .dst = 6, .imm32 = 1 },
+        .{ .op = .fuel, .a = 2 }, .{ .op = .conv_scalar, .dst = 3, .a = 0, .imm32 = @intFromEnum(bc.ConvCode.bits_u32_to_f32) },
+        .{ .op = .mov, .dst = 4, .a = 3 }, .{ .op = .add_i32, .dst = 1, .a = 1, .b = 6 },
+        .{ .op = .lt_i32, .dst = 5, .a = 1, .b = 2 }, .{ .op = .cond_br, .a = 5, .imm32 = 5 }, .{ .op = .ret, .a = 4 },
+    };
+    const ops_sq = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, .{ .op = .const_i32, .dst = 1, .imm32 = 0 }, .{ .op = .const_i32, .dst = 2, .imm32 = 2 }, .{ .op = .const_i32, .dst = 6, .imm32 = 1 },
+        .{ .op = .fuel, .a = 2 }, .{ .op = .math_unary, .dst = 3, .a = 0, .imm32 = @intFromEnum(bc.MathUnaryOp.sqrt) },
+        .{ .op = .mov, .dst = 4, .a = 3 }, .{ .op = .add_i32, .dst = 1, .a = 1, .b = 6 },
+        .{ .op = .lt_i32, .dst = 5, .a = 1, .b = 2 }, .{ .op = .cond_br, .a = 5, .imm32 = 4 }, .{ .op = .ret, .a = 4 },
+    };
+    var f0: [32]u8 = @splat(0); f0[0] = 215; var f1: [32]u8 = @splat(0); f1[0] = 216;
+    const bytes = try bc.encodeModule(alloc, .{ .module_id = @splat(0xC1), .abi_hash = @splat(0xC2), .static_schema_hash = @splat(0xC3), .functions = &.{
+        .{ .function_id = f0, .param_count = 1, .reg_count = 7, .ops = &ops_nan }, .{ .function_id = f1, .param_count = 1, .reg_count = 7, .ops = &ops_sq },
+    } });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xC2)));
+    defer mod.deinit();
+    const raw_nan = [_]TypedVal{.{ .tag = .u32, .payload = 0x7FC0_0042 }};
+    const r0_st = vm_eval.eval_bytecode(rt, &mod, f0, &raw_nan, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = true, .enable_stencil = sx.STENCIL_ENABLED_PLATFORM });
+    try std.testing.expectEqual(@as(u64, 0x7FC0_0042), r0_st.value.payload);
+    const neg_one = [_]TypedVal{.{ .tag = .f64, .payload = @bitCast(@as(f64, -1.0)) }};
+    const r1_ref = vm_eval.eval_bytecode(rt, &mod, f1, &neg_one, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = true, .enable_stencil = false });
+    const r1_st = vm_eval.eval_bytecode(rt, &mod, f1, &neg_one, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = true, .enable_stencil = sx.STENCIL_ENABLED_PLATFORM });
+    try std.testing.expectEqual(r1_ref.value.payload, r1_st.value.payload);
 }
