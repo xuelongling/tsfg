@@ -1,6 +1,6 @@
 <!-- SPDX-License-Identifier: MIT -->
 
-# tsfg.tmeta 1.4.0 (`.tmeta`)
+# tsfg.tmeta 1.5.0 (`.tmeta`)
 
 `tsfg.tmeta` is the unified canonical metadata envelope consumed by the Zig
 Runtime, ECS/Query scheduler, hot-reload controller, ECS schema migrator, and
@@ -63,3 +63,18 @@ developer tooling.
    - `fixed_blob` classifies ECS SoA byte-slab columns backing
      `FixedArray<T, N>` fields exceeding `32` scalar leaves and unboxed
      `@value` tagged-union payloads (`1 <= N <= 65536`).
+7. **Function-Level Semantic Hashes & Unboxed Entrypoints (`functionHashes`, `1.5.0`, ECP 2026-0019)**:
+   - Optional `functionHashes[]` reflection section records normalized 64-bit
+     `semanticHash` digests and optional `__tsfg_ub_*` bridge descriptors per
+     R05 bytecode payload function: required `fnIndex` (unique non-negative
+     integer), `name` (non-empty string), and `semanticHash` (16 lowercase hex
+     chars, `^[0-9a-f]{16}$`); optional `unboxedSymbol` (non-empty string),
+     `scalarArgCount` (non-negative integer), `vregArgCount` (non-negative
+     integer), and `vregRetSlots` (`0`, `1`, or `4`).
+   - Ordered canonically by `fnIndex` ascending. When present and non-empty,
+     `functionHashes` is included in `payload` and in the RF-01
+     `reflectionDigest` projection (`{abiHash,components,[coroutines],[functionHashes],functions,queries,target,types}`).
+   - `compiler/protocols.mjs`, `runtime/protocols.zig`, and
+     `tooling/tsfgc/pkg-tmeta-policy.zig` validate all fields fail-closed while
+     leaving `tsfg.r05-bytecode` `3.1.0`, `tsfg.hir` `0.15.0`, and `tsfg.abi`
+     `1.4.0` unchanged.

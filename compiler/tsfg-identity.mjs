@@ -311,6 +311,9 @@ export function reflectionDigest(tmetaCore) {
     ...(Array.isArray(tmetaCore.coroutines) && tmetaCore.coroutines.length > 0
       ? { coroutines: tmetaCore.coroutines }
       : {}),
+    ...(Array.isArray(tmetaCore.functionHashes) && tmetaCore.functionHashes.length > 0
+      ? { functionHashes: tmetaCore.functionHashes }
+      : {}),
     functions: tmetaCore.functions,
     queries: tmetaCore.queries,
     target: tmetaCore.target,

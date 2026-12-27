@@ -1025,10 +1025,11 @@ pub fn buildCanonicalTmetaEnvelopeFromCoreWithReflectionAlloc(
         try coroutines.appendCanonicalCoroutinesJson(&coros_buf, a, extracted_coros);
         coros_field = coros_buf.items;
     }
+    const fn_hashes_field = if (core_tmeta_bytes.len > 0) buildCanonicalFunctionHashesFieldAlloc(a, core_tmeta_bytes) catch "" else "";
 
     const core_json = try a.print(
-        "{{\"abiHash\":\"{s}\",\"components\":{s}{s},\"functions\":[],\"queries\":{s},\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":{d},\"target\":\"{s}\",\"triple\":\"{s}\"}},\"types\":{s}}}",
-        .{ abi_hash, comp_json.items, coros_field, queries_json.items, abi_spec.llvm_data_layout, abi_spec.pointer_bits, abi_spec.target, abi_spec.triple, types_json.items },
+        "{{\"abiHash\":\"{s}\",\"components\":{s}{s}{s},\"functions\":[],\"queries\":{s},\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":{d},\"target\":\"{s}\",\"triple\":\"{s}\"}},\"types\":{s}}}",
+        .{ abi_hash, comp_json.items, coros_field, fn_hashes_field, queries_json.items, abi_spec.llvm_data_layout, abi_spec.pointer_bits, abi_spec.target, abi_spec.triple, types_json.items },
     );
     const refl = rt.r04_identity.reflectionDigestFromCanonical(core_json);
     const input_id = rt.r04_identity.sha256Parts(&.{ "input:", project_name });
@@ -1036,8 +1037,8 @@ pub fn buildCanonicalTmetaEnvelopeFromCoreWithReflectionAlloc(
     var pay: std.ArrayList(u8) = .empty;
     try pay.print(
         a,
-        "{{\"abiHash\":\"{s}\",\"components\":{s},\"contractSetId\":\"{s}\"{s},\"functions\":[],\"inputIdentity\":\"{s}\",\"queries\":{s},\"reflectionDigest\":\"{s}\",\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":{d},\"target\":\"{s}\",\"triple\":\"{s}\"}},\"types\":{s}}}",
-        .{ abi_hash, comp_json.items, rt.r04_identity.CURRENT_CONTRACT_SET_ID, coros_field, input_id, queries_json.items, refl, abi_spec.llvm_data_layout, abi_spec.pointer_bits, abi_spec.target, abi_spec.triple, types_json.items },
+        "{{\"abiHash\":\"{s}\",\"components\":{s},\"contractSetId\":\"{s}\"{s}{s},\"functions\":[],\"inputIdentity\":\"{s}\",\"queries\":{s},\"reflectionDigest\":\"{s}\",\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":{d},\"target\":\"{s}\",\"triple\":\"{s}\"}},\"types\":{s}}}",
+        .{ abi_hash, comp_json.items, rt.r04_identity.CURRENT_CONTRACT_SET_ID, coros_field, fn_hashes_field, input_id, queries_json.items, refl, abi_spec.llvm_data_layout, abi_spec.pointer_bits, abi_spec.target, abi_spec.triple, types_json.items },
     );
 
     const p_hash = rt.r04_identity.payloadHash("tsfg.tmeta", "1", pay.items);
@@ -1139,4 +1140,58 @@ test "S6 pkg-tmeta-policy preserves complete component/struct types, validates l
     try std.testing.expect(std.mem.indexOf(u8, env_stripped, "\\\"f0\\\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, env_stripped, "\\\"stripped\\\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, env_stripped, "publicHeader") != null);
+}
+
+const FnHashEntry = struct { fn_index: u32, name: []const u8, scalar_arg_count: ?u32 = null, semantic_hash: []const u8, unboxed_symbol: ?[]const u8 = null, vreg_arg_count: ?u32 = null, vreg_ret_slots: ?u8 = null };
+fn jsonOptU32(o: std.json.ObjectMap, key: []const u8) !?u32 {
+    const v = o.get(key) orelse return null;
+    return if (v == .integer and v.integer >= 0 and v.integer <= std.math.maxInt(u32)) @intCast(v.integer) else error.InvalidFunctionHash;
+}
+
+fn buildCanonicalFunctionHashesFieldAlloc(a: std.mem.Allocator, core_tmeta_bytes: []const u8) ![]const u8 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, core_tmeta_bytes, .{});
+    const arr = if (parsed.value == .object) (parsed.value.object.get("functionHashes") orelse return "") else return "";
+    if (arr != .array or arr.array.items.len == 0) return "";
+    var list: std.ArrayList(FnHashEntry) = .empty;
+    for (arr.array.items) |item| {
+        if (item != .object) return error.InvalidFunctionHash;
+        const o = item.object;
+        const fn_idx = (try jsonOptU32(o, "fnIndex")) orelse return error.InvalidFunctionHash;
+        const name = jsonOptStr(o, "name") orelse return error.InvalidFunctionHash;
+        const sem = jsonOptStr(o, "semanticHash") orelse return error.InvalidFunctionHash;
+        if (name.len == 0 or sem.len != 16) return error.InvalidFunctionHash;
+        for (sem) |c| if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) return error.InvalidFunctionHash;
+        var e: FnHashEntry = .{ .fn_index = fn_idx, .name = name, .semantic_hash = sem,
+            .scalar_arg_count = try jsonOptU32(o, "scalarArgCount"), .vreg_arg_count = try jsonOptU32(o, "vregArgCount") };
+        if (o.get("unboxedSymbol")) |v| e.unboxed_symbol = if (v == .string and v.string.len > 0) v.string else return error.InvalidFunctionHash;
+        if (o.get("vregRetSlots")) |v| e.vreg_ret_slots = if (v == .integer and (v.integer == 0 or v.integer == 1 or v.integer == 4)) @intCast(v.integer) else return error.InvalidFunctionHash;
+        for (list.items) |prev| if (prev.fn_index == e.fn_index) return error.InvalidFunctionHash;
+        try list.append(a, e);
+    }
+    std.mem.sort(FnHashEntry, list.items, {}, struct { fn lt(_: void, x: FnHashEntry, y: FnHashEntry) bool { return x.fn_index < y.fn_index; } }.lt);
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, ",\"functionHashes\":[");
+    for (list.items, 0..) |e, i| {
+        if (i > 0) try out.append(a, ',');
+        try out.print(a, "{{\"fnIndex\":{d},\"name\":", .{e.fn_index});
+        try ju.appendJsonString(&out, a, e.name);
+        if (e.scalar_arg_count) |sc| try out.print(a, ",\"scalarArgCount\":{d}", .{sc});
+        try out.print(a, ",\"semanticHash\":\"{s}\"", .{e.semantic_hash});
+        if (e.unboxed_symbol) |sym| { try out.appendSlice(a, ",\"unboxedSymbol\":"); try ju.appendJsonString(&out, a, sym); }
+        if (e.vreg_arg_count) |vc| try out.print(a, ",\"vregArgCount\":{d}", .{vc});
+        if (e.vreg_ret_slots) |vr| try out.print(a, ",\"vregRetSlots\":{d}", .{vr});
+        try out.append(a, '}');
+    }
+    try out.append(a, ']');
+    return out.items;
+}
+
+test "tmeta 1.5.0 emits canonical functionHashes sorted by fnIndex" {
+    const a = std.testing.allocator;
+    const ah = "sha256:0000000000000000000000000000000000000000000000000000000000000002";
+    const core = "{\"functionHashes\":[{\"fnIndex\":2,\"name\":\"b\",\"semanticHash\":\"fedcba9876543210\",\"unboxedSymbol\":\"__tsfg_ub_b\",\"scalarArgCount\":1,\"vregArgCount\":2,\"vregRetSlots\":1},{\"fnIndex\":0,\"name\":\"a\",\"semanticHash\":\"0123456789abcdef\"}],\"ecsSystems\":[]}";
+    const env = try buildCanonicalTmetaEnvelopeFromCoreAlloc(a, "fh_demo", ah, core, rt.r04_identity.TARGET_NAME);
+    defer a.free(env);
+    try rt.r04_protocols.validateTmetaEnvelope(a, env, ah);
+    try std.testing.expect(std.mem.indexOf(u8, env, "\\\"functionHashes\\\":[{\\\"fnIndex\\\":0,") != null and std.mem.indexOf(u8, env, "\\\"unboxedSymbol\\\":\\\"__tsfg_ub_b\\\"") != null);
 }

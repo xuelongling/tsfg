@@ -54,6 +54,8 @@ const VALID_SERVICE_OPS = new Set([
 const VALID_SERVICE_STATUSES = new Set(['error', 'ok', 'rejected']);
 const VALID_REFLECTION_MODES = new Set(['full', 'stripped']);
 const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+const SEMANTIC_HASH_RE = /^[0-9a-f]{16}$/;
+const VALID_VREG_RET_SLOTS = new Set([0, 1, 4]);
 
 function isAbiTypeEntry(t) {
   return Boolean(
@@ -172,10 +174,25 @@ export function emitTmetaArtifact(spec, opts = {}) {
       .sort((a, b) => a.stepFnId.localeCompare(b.stepFnId))
     : null;
 
+  const functionHashes = Array.isArray(spec.functionHashes) && spec.functionHashes.length > 0
+    ? [...spec.functionHashes]
+      .map((fh) => ({
+        fnIndex: fh.fnIndex,
+        name: fh.name,
+        ...(fh.scalarArgCount !== undefined ? { scalarArgCount: fh.scalarArgCount } : {}),
+        semanticHash: fh.semanticHash,
+        ...(fh.unboxedSymbol !== undefined ? { unboxedSymbol: fh.unboxedSymbol } : {}),
+        ...(fh.vregArgCount !== undefined ? { vregArgCount: fh.vregArgCount } : {}),
+        ...(fh.vregRetSlots !== undefined ? { vregRetSlots: fh.vregRetSlots } : {}),
+      }))
+      .sort((a, b) => a.fnIndex - b.fnIndex)
+    : null;
+
   const core = {
     abiHash: spec.abiHash,
     components,
     ...(coroutines ? { coroutines } : {}),
+    ...(functionHashes ? { functionHashes } : {}),
     functions,
     queries,
     target,
@@ -186,6 +203,7 @@ export function emitTmetaArtifact(spec, opts = {}) {
     components,
     contractSetId: spec.contractSetId ?? contractSetId(),
     ...(coroutines ? { coroutines } : {}),
+    ...(functionHashes ? { functionHashes } : {}),
     functions,
     inputIdentity: spec.inputIdentity,
     queries,
@@ -240,10 +258,39 @@ export function validateTmetaArtifact(bytes, expected = {}) {
       }
     }
   }
+  if (payload.functionHashes !== undefined) {
+    if (!Array.isArray(payload.functionHashes)) {
+      throw new TypeError('r04-tmeta-fnhash-invalid: functionHashes must be an array');
+    }
+    const seenFnIndices = new Set();
+    for (const fh of payload.functionHashes) {
+      if (!fh || typeof fh !== 'object' || Array.isArray(fh) ||
+          !Number.isInteger(fh.fnIndex) || fh.fnIndex < 0 ||
+          typeof fh.name !== 'string' || fh.name.length === 0 ||
+          typeof fh.semanticHash !== 'string' || !SEMANTIC_HASH_RE.test(fh.semanticHash)) {
+        throw new TypeError('r04-tmeta-fnhash-invalid: malformed functionHash entry');
+      }
+      if (fh.unboxedSymbol !== undefined && (typeof fh.unboxedSymbol !== 'string' || fh.unboxedSymbol.length === 0)) {
+        throw new TypeError('r04-tmeta-fnhash-invalid: unboxedSymbol must be a non-empty string');
+      }
+      if (fh.scalarArgCount !== undefined && (!Number.isInteger(fh.scalarArgCount) || fh.scalarArgCount < 0)) {
+        throw new TypeError('r04-tmeta-fnhash-invalid: scalarArgCount must be a non-negative integer');
+      }
+      if (fh.vregArgCount !== undefined && (!Number.isInteger(fh.vregArgCount) || fh.vregArgCount < 0)) {
+        throw new TypeError('r04-tmeta-fnhash-invalid: vregArgCount must be a non-negative integer');
+      }
+      if (fh.vregRetSlots !== undefined && !VALID_VREG_RET_SLOTS.has(fh.vregRetSlots)) {
+        throw new TypeError('r04-tmeta-fnhash-invalid: vregRetSlots must be 0, 1, or 4');
+      }
+      if (seenFnIndices.has(fh.fnIndex)) throw new TypeError(`r04-tmeta-fnhash-dup-fn: ${fh.fnIndex}`);
+      seenFnIndices.add(fh.fnIndex);
+    }
+  }
   const recomputed = reflectionDigest({
     abiHash: payload.abiHash,
     components: payload.components,
     ...(payload.coroutines !== undefined ? { coroutines: payload.coroutines } : {}),
+    ...(payload.functionHashes !== undefined ? { functionHashes: payload.functionHashes } : {}),
     functions: payload.functions,
     queries: payload.queries,
     target: payload.target,

@@ -92,11 +92,30 @@ pub const TmetaCoroutine = struct {
     suspendPoints: []const TmetaSuspendPoint,
 };
 
+pub const TmetaFunctionHash = struct {
+    fnIndex: u32,
+    name: []const u8,
+    scalarArgCount: ?u32 = null,
+    semanticHash: []const u8,
+    unboxedSymbol: ?[]const u8 = null,
+    vregArgCount: ?u32 = null,
+    vregRetSlots: ?u8 = null,
+};
+
+fn isValidSemanticHash16(text: []const u8) bool {
+    if (text.len != 16) return false;
+    for (text) |c| {
+        if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) return false;
+    }
+    return true;
+}
+
 pub const TmetaPayload = struct {
     abiHash: []const u8,
     components: []const []const u8,
     contractSetId: []const u8,
     coroutines: ?[]const TmetaCoroutine = null,
+    functionHashes: ?[]const TmetaFunctionHash = null,
     functions: []const TmetaFunction,
     inputIdentity: []const u8,
     reflectionDigest: []const u8,
@@ -151,6 +170,16 @@ pub fn validateTmetaEnvelope(allocator: std.mem.Allocator, bytes: []const u8, ex
                         if (std.mem.eql(u8, prev.name, ls.name)) return error.MalformedJson;
                     }
                 }
+            }
+        }
+    }
+    if (p.functionHashes) |fn_hashes| {
+        for (fn_hashes, 0..) |fh, fi| {
+            if (fh.name.len == 0 or !isValidSemanticHash16(fh.semanticHash)) return error.MalformedJson;
+            if (fh.unboxedSymbol) |sym| if (sym.len == 0) return error.MalformedJson;
+            if (fh.vregRetSlots) |slots| if (slots != 0 and slots != 1 and slots != 4) return error.MalformedJson;
+            for (fn_hashes[0..fi]) |prev| {
+                if (prev.fnIndex == fh.fnIndex) return error.MalformedJson;
             }
         }
     }
@@ -768,4 +797,46 @@ test "validateNativePatch enforces wasm32-web format/callconv/tierAdapter cross-
     const lin_bad_cc_env = try buildEnvelope(alloc, lin_bad_cc_p);
     defer alloc.free(lin_bad_cc_env);
     try std.testing.expectError(error.UnsupportedCallingConvention, validateNativePatch(alloc, lin_bad_cc_env, null));
+}
+
+test "validateTmetaEnvelope accepts valid functionHashes (1.5.0) and rejects malformed entries" {
+    const alloc = std.testing.allocator;
+    const d = id.sha256Parts(&.{"tmeta-fnhash-test"});
+    const buildEnv = struct {
+        fn make(a: std.mem.Allocator, digest: []const u8, fn_hashes_json: []const u8) ![]u8 {
+            const payload = try a.print(
+                "{{\"abiHash\":\"{s}\",\"components\":[],\"contractSetId\":\"{s}\",\"functionHashes\":{s},\"functions\":[],\"inputIdentity\":\"{s}\",\"queries\":[],\"reflectionDigest\":\"{s}\",\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":64,\"target\":\"windows-x86_64-msvc\",\"triple\":\"x86_64-pc-windows-msvc\"}},\"types\":[]}}",
+                .{ digest, id.CURRENT_CONTRACT_SET_ID, fn_hashes_json, digest, digest, id.WINDOWS_X64_DATALAYOUT },
+            );
+            defer a.free(payload);
+            const ph = id.payloadHash("tsfg.tmeta", "1", payload);
+            const env_json = try std.json.Stringify.valueAlloc(a, id.RawEnvelope{
+                .family = "tsfg.tmeta",
+                .payload = payload,
+                .payloadHash = &ph,
+                .schemaHash = id.SCHEMA_TMETA,
+                .version = 1,
+            }, .{});
+            defer a.free(env_json);
+            return a.print("{s}\n", .{env_json});
+        }
+    }.make;
+
+    const ok_env = try buildEnv(alloc, &d, "[{\"fnIndex\":0,\"name\":\"add\",\"semanticHash\":\"0123456789abcdef\"},{\"fnIndex\":1,\"name\":\"mulVec\",\"scalarArgCount\":2,\"semanticHash\":\"fedcba9876543210\",\"unboxedSymbol\":\"__tsfg_ub_mulVec\",\"vregArgCount\":1,\"vregRetSlots\":4}]");
+    defer alloc.free(ok_env);
+    try validateTmetaEnvelope(alloc, ok_env, &d);
+
+    const bad_cases = [_][]const u8{
+        "[{\"fnIndex\":0,\"name\":\"\",\"semanticHash\":\"0123456789abcdef\"}]",
+        "[{\"fnIndex\":0,\"name\":\"a\",\"semanticHash\":\"0123456789ABCDEF\"}]",
+        "[{\"fnIndex\":0,\"name\":\"a\",\"semanticHash\":\"012345\"}]",
+        "[{\"fnIndex\":0,\"name\":\"a\",\"semanticHash\":\"0123456789abcdef\",\"unboxedSymbol\":\"\"}]",
+        "[{\"fnIndex\":0,\"name\":\"a\",\"semanticHash\":\"0123456789abcdef\",\"vregRetSlots\":2}]",
+        "[{\"fnIndex\":0,\"name\":\"a\",\"semanticHash\":\"0123456789abcdef\"},{\"fnIndex\":0,\"name\":\"b\",\"semanticHash\":\"fedcba9876543210\"}]",
+    };
+    for (bad_cases) |bad| {
+        const bad_env = try buildEnv(alloc, &d, bad);
+        defer alloc.free(bad_env);
+        try std.testing.expectError(error.MalformedJson, validateTmetaEnvelope(alloc, bad_env, &d));
+    }
 }
