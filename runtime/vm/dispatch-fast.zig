@@ -980,7 +980,24 @@ fn execStateReturn(ip_in: [*]const Inst8, vals_in: [*]u64, tags_in: [*]ValTag, f
     const is_wide_ret = reg_file_mod.isWideVecTag(rtag);
     if (self.call_frames.sp == fs.entry_cf_sp) {
         if (is_wide_ret and reg_file_mod.isInlineVregRaw(rraw)) {
-            rraw = self.reg_file.materializeInlineVecToStore(&self.rt.vec_store, rtag, rraw) catch 0;
+            var copied_unboxed = false;
+            if (self.unboxed_ret_depth == self.depth and self.depth != 0) {
+                if (self.unboxed_ret_vreg) |dst_v| {
+                    const src_abs = reg_file_mod.inlineVregAbsIdx(rraw);
+                    const n = reg_file_mod.vregSlotCountForTag(rtag);
+                    if (n > 0 and n <= self.unboxed_ret_vreg_cap and src_abs + n <= self.reg_file.vregs.len) {
+                        const dst_many: [*]align(16) [4]f32 = @ptrCast(dst_v);
+                        var k: usize = 0;
+                        while (k < n) : (k += 1) dst_many[k] = self.reg_file.vregs[src_abs + k];
+                        self.unboxed_ret_vreg_written = @intCast(n);
+                        rraw = 0;
+                        copied_unboxed = true;
+                    }
+                }
+            }
+            if (!copied_unboxed) {
+                rraw = self.reg_file.materializeInlineVecToStore(&self.rt.vec_store, rtag, rraw) catch 0;
+            }
         }
         helpers.flushVmNurseryCursor(self, fs);
         syncFuel(self, &fs.fuel_snap, fuel_rem);

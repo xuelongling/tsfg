@@ -113,6 +113,11 @@ pub const VmInstance = struct {
     inline_vec_ret_depth: u32 = 0,
     inline_vec_ret_abs: usize = 0,
     inline_vec_ret_consumed: bool = false,
+    /// Side-channel target for zero-marshaling `AOT -> VM` unboxed wide-vector returns (0 `vec_store` allocs).
+    unboxed_ret_depth: u32 = 0,
+    unboxed_ret_vreg: ?*align(16) [4]f32 = null,
+    unboxed_ret_vreg_cap: u8 = 0,
+    unboxed_ret_vreg_written: u8 = 0,
     /// Monotonic engine-wide function cell base allocated by `CrossTierRegistry` for this VM module.
     cell_base: u32 = 0,
     has_engine_cell_base: bool = false,
@@ -418,6 +423,164 @@ pub const VmInstance = struct {
         return debug_exec.callFunctionInModuleReentrant(self, target_mod, target_fn_idx, arguments, limits, out_str_utf8);
     }
 
+    /// Fast compact result returned by `callFunctionInModuleUnboxedFast` (avoids copying
+    /// the 160-byte `ExecutionOutcome.trap_frames` array on steady-state unboxed calls).
+    pub const UnboxedCallStatus = struct {
+        status: types.OutcomeStatus,
+        fuel_remaining: u64,
+    };
+
+    pub fn buildFailedOutcome(self: *VmInstance) ExecutionOutcome {
+        return debug_exec.finishCallOutcome(self, TypedVal.undef(), null, null);
+    }
+
+    /// Zero-marshaling re-entrant `AOT -> VM` invocation returning a 16-byte status (no `trap_frames` copy on ok).
+    pub fn callFunctionInModuleUnboxedFast(
+        self: *VmInstance,
+        target_mod: *const bc.VerifiedModule,
+        target_fn_idx: u32,
+        scalars_base: ?[*]const u64,
+        scalar_count: usize,
+        vregs_base: ?[*]const [4]f32,
+        vreg_count: usize,
+        param_tags: ?[*]const ValTag,
+        param_ref_mask: u64,
+        out_scalar: ?*u64,
+        out_vreg: ?*align(16) [4]f32,
+        out_vreg_cap: u8,
+        limits: RequestLimits,
+        out_failed: ?*ExecutionOutcome,
+    ) UnboxedCallStatus {
+        if (target_fn_idx >= target_mod.functions.len) {
+            return .{
+                .status = .invalid_request,
+                .fuel_remaining = if (self.depth == 0) limits.semantic_fuel else self.fuel,
+            };
+        }
+        const func = &target_mod.functions[target_fn_idx];
+        const was_reentrant = self.depth > 0;
+        const saved_failed = self.failed;
+        const saved_fail_outcome: ExecutionOutcome = if (was_reentrant and saved_failed) self.fail_outcome else undefined;
+        const saved_exc_active = self.exc_active;
+        const saved_exc_val: TypedVal = if (was_reentrant and saved_exc_active) self.exc_val else undefined;
+        const saved_base_stack = self.base_call_stack_len;
+        const saved_ub_depth = self.unboxed_ret_depth;
+        const saved_ub_vreg = self.unboxed_ret_vreg;
+        const saved_ub_cap = self.unboxed_ret_vreg_cap;
+        const saved_ub_written = self.unboxed_ret_vreg_written;
+        if (!was_reentrant) {
+            self.base_call_stack_len = 0;
+            self.limits = limits;
+            self.pgo_profiler = limits.pgo_profiler;
+            self.fuel = limits.semantic_fuel;
+            self.fuel_consumed = 0;
+            self.phys_ops = 0;
+            self.call_stack_len = 0;
+            self.cur_frame_pushed = false;
+            if (self.exc_active) {
+                self.exc_active = false;
+                self.exc_val = TypedVal.undef();
+            }
+            if (self.failed) {
+                self.failed = false;
+                self.fail_outcome = .{ .status = .ok };
+            }
+        } else {
+            self.base_call_stack_len = self.call_stack_len;
+            self.failed = false;
+            self.exc_active = false;
+        }
+        self.unboxed_ret_depth = self.depth + 1;
+        self.unboxed_ret_vreg = out_vreg;
+        self.unboxed_ret_vreg_cap = out_vreg_cap;
+        self.unboxed_ret_vreg_written = 0;
+
+        const cargs = CallArgs{
+            .unboxed_slice = .{
+                .scalars = scalars_base,
+                .scalar_count = scalar_count,
+                .vregs = vregs_base,
+                .vreg_count = vreg_count,
+                .param_count = func.param_count,
+                .vreg_map = func.predecoded.vreg_map,
+                .param_tags = param_tags,
+                .param_ref_mask = param_ref_mask,
+                .fallback_ref_mask = func.ref_reg_mask,
+            },
+        };
+        const rv = self.execFunctionInModuleArgs(target_mod, target_fn_idx, cargs);
+        const st: types.OutcomeStatus = if (self.failed)
+            self.fail_outcome.status
+        else if (self.exc_active)
+            .managed_exception
+        else
+            .ok;
+        if (st == .ok) {
+            if (out_scalar) |os| {
+                if (rv.tag.isManagedRef()) {
+                    os.* = reg_file_mod.rawFromPtr(rv.obj_ptr);
+                } else if (self.unboxed_ret_vreg_written == 0) {
+                    os.* = rv.payload;
+                } else {
+                    os.* = 0;
+                }
+            }
+        } else if (out_failed) |fo| {
+            fo.* = debug_exec.finishCallOutcome(self, rv, null, null);
+        }
+        const rem = self.fuel;
+        self.unboxed_ret_depth = saved_ub_depth;
+        self.unboxed_ret_vreg = saved_ub_vreg;
+        self.unboxed_ret_vreg_cap = saved_ub_cap;
+        self.unboxed_ret_vreg_written = saved_ub_written;
+        if (was_reentrant) {
+            self.base_call_stack_len = saved_base_stack;
+            self.failed = saved_failed;
+            if (saved_failed) self.fail_outcome = saved_fail_outcome;
+            self.exc_active = saved_exc_active;
+            if (saved_exc_active) self.exc_val = saved_exc_val;
+        }
+        return .{ .status = st, .fuel_remaining = rem };
+    }
+
+    /// Zero-marshaling re-entrant `AOT -> VM` invocation reading unboxed `(scalars_base, vregs_base)`
+    /// directly into callee `VmRegFile` and writing scalar / 16B wide-vector return straight out
+    /// (`0` `TsfgVal` boxings, `0` `rt.vec_store` allocations, moving-GC safe).
+    pub fn callFunctionInModuleUnboxed(
+        self: *VmInstance,
+        target_mod: *const bc.VerifiedModule,
+        target_fn_idx: u32,
+        scalars_base: ?[*]const u64,
+        scalar_count: usize,
+        vregs_base: ?[*]const [4]f32,
+        vreg_count: usize,
+        param_tags: ?[*]const ValTag,
+        param_ref_mask: u64,
+        out_scalar: ?*u64,
+        out_vreg: ?*align(16) [4]f32,
+        out_vreg_cap: u8,
+        limits: RequestLimits,
+    ) ExecutionOutcome {
+        var failed_out: ExecutionOutcome = undefined;
+        const res = self.callFunctionInModuleUnboxedFast(
+            target_mod,
+            target_fn_idx,
+            scalars_base,
+            scalar_count,
+            vregs_base,
+            vreg_count,
+            param_tags,
+            param_ref_mask,
+            out_scalar,
+            out_vreg,
+            out_vreg_cap,
+            limits,
+            &failed_out,
+        );
+        if (res.status == .ok) return .{ .status = .ok, .fuel_remaining = res.fuel_remaining };
+        return failed_out;
+    }
+
     pub fn allocString(self: *VmInstance, units: []const u16) !TypedVal {
         const obj = try self.rt.allocStringU16(units);
         return TypedVal.fromStringObj(obj);
@@ -699,15 +862,28 @@ pub const VmInstance = struct {
                 };
             }
             self.reg_file.vreg_sp = needed_v;
-            self.reg_file.copyOrUnboxVectorArgs(
-                &self.rt.vec_store,
-                frame_scalars,
-                frame_tags,
-                copy_res.copied,
-                frame_vreg_base,
-                func.predecoded.vreg_map,
-                func.predecoded.vreg_param_mask,
-            );
+            switch (call_args) {
+                .unboxed_slice => |us| self.reg_file.copyUnboxedVectorArgsIntoFrame(
+                    frame_scalars,
+                    frame_tags,
+                    copy_res.copied,
+                    frame_vreg_base,
+                    frame_vreg_stride,
+                    func.predecoded.vreg_map,
+                    us.vregs,
+                    us.vreg_count,
+                    us.param_tags,
+                ),
+                else => self.reg_file.copyOrUnboxVectorArgs(
+                    &self.rt.vec_store,
+                    frame_scalars,
+                    frame_tags,
+                    copy_res.copied,
+                    frame_vreg_base,
+                    func.predecoded.vreg_map,
+                    func.predecoded.vreg_param_mask,
+                ),
+            }
         }
 
         const frame_idx = self.reg_file.frames.items.len;
@@ -844,17 +1020,30 @@ pub const VmInstance = struct {
                 if (ins.a == 0xFFFF) return .{ .ret = TypedVal.undef() };
                 const rtag = frame.readTag(ins.a);
                 const rraw = frame.readRaw(ins.a);
-                if (self.inline_vec_ret_depth == self.depth and self.depth != 0 and
-                    reg_file_mod.isWideVecTag(rtag) and reg_file_mod.isInlineVregRaw(rraw))
-                {
-                    const src_abs = reg_file_mod.inlineVregAbsIdx(rraw);
-                    const dst_abs = self.inline_vec_ret_abs;
-                    const n = reg_file_mod.vregSlotCountForTag(rtag);
-                    if (src_abs + n <= self.reg_file.vregs.len and dst_abs + n <= self.reg_file.vregs.len) {
-                        var k: usize = 0;
-                        while (k < n) : (k += 1) self.reg_file.vregs[dst_abs + k] = self.reg_file.vregs[src_abs + k];
-                        self.inline_vec_ret_consumed = true;
-                        return .{ .ret = .{ .tag = rtag, .payload = reg_file_mod.packInlineVregRaw(dst_abs), .obj_ptr = null } };
+                if (reg_file_mod.isWideVecTag(rtag) and reg_file_mod.isInlineVregRaw(rraw)) {
+                    if (self.unboxed_ret_depth == self.depth and self.depth != 0) {
+                        if (self.unboxed_ret_vreg) |dst_v| {
+                            const src_abs = reg_file_mod.inlineVregAbsIdx(rraw);
+                            const n = reg_file_mod.vregSlotCountForTag(rtag);
+                            if (n > 0 and n <= self.unboxed_ret_vreg_cap and src_abs + n <= self.reg_file.vregs.len) {
+                                const dst_many: [*]align(16) [4]f32 = @ptrCast(dst_v);
+                                var k: usize = 0;
+                                while (k < n) : (k += 1) dst_many[k] = self.reg_file.vregs[src_abs + k];
+                                self.unboxed_ret_vreg_written = @intCast(n);
+                                return .{ .ret = .{ .tag = rtag, .payload = 0, .obj_ptr = null } };
+                            }
+                        }
+                    }
+                    if (self.inline_vec_ret_depth == self.depth and self.depth != 0) {
+                        const src_abs = reg_file_mod.inlineVregAbsIdx(rraw);
+                        const dst_abs = self.inline_vec_ret_abs;
+                        const n = reg_file_mod.vregSlotCountForTag(rtag);
+                        if (src_abs + n <= self.reg_file.vregs.len and dst_abs + n <= self.reg_file.vregs.len) {
+                            var k: usize = 0;
+                            while (k < n) : (k += 1) self.reg_file.vregs[dst_abs + k] = self.reg_file.vregs[src_abs + k];
+                            self.inline_vec_ret_consumed = true;
+                            return .{ .ret = .{ .tag = rtag, .payload = reg_file_mod.packInlineVregRaw(dst_abs), .obj_ptr = null } };
+                        }
                     }
                 }
                 return .{ .ret = frame.toTypedVal(ins.a) };

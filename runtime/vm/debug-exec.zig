@@ -16,7 +16,7 @@ const DebugLocalSnapshot = types.DebugLocalSnapshot;
 const RequestLimits = types.RequestLimits;
 const ExecutionOutcome = types.ExecutionOutcome;
 
-fn finishCallOutcome(
+pub fn finishCallOutcome(
     self: *VmInstance,
     rv: TypedVal,
     gc_delta: ?u64,

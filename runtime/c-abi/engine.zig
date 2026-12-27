@@ -35,6 +35,10 @@ pub const TsfgArenaMark = core_rt.ArenaMark;
 pub const TsfgScratchSpan = core_rt.ScratchSpan;
 
 pub const TsfgHotNativeFn = core_rt.TsfgHotNativeFn;
+pub const TsfgUnboxedNativeFn = core_rt.TsfgUnboxedNativeFn;
+pub const TsfgAotFnMetaEntry = core_rt.TsfgAotFnMetaEntry;
+pub const HybridAotFnCandidate = hot_reload.cross_tier.HybridAotFnCandidate;
+pub const HybridBindReport = hot_reload.cross_tier.HybridBindReport;
 pub const TsfgHotExportEntry = core_rt.TsfgHotExportEntry;
 pub const TsfgHotModuleDesc = core_rt.TsfgHotModuleDesc;
 pub const TsfgStaticHotModuleBind = core_rt.TsfgStaticHotModuleBind;
@@ -578,6 +582,27 @@ pub const TsfgEngine = struct {
 
     pub fn exportChromeTraceJsonAlloc(self: *TsfgEngine, allocator: std.mem.Allocator) ![]u8 {
         return self.rt.trace.toChromeTraceJsonAlloc(allocator);
+    }
+
+    pub fn bindHybridPatchBySemanticHash(
+        self: *TsfgEngine,
+        vm_mod: *const bytecode.VerifiedModule,
+        vm_inst: *vm.VmInstance,
+        aot_candidates: []const HybridAotFnCandidate,
+        tmeta_hashes: ?[]const @import("../protocols.zig").TmetaFunctionHash,
+        cell_base_opt: ?u32,
+        code_version: u64,
+    ) !HybridBindReport {
+        return hot_reload.cross_tier.bindHybridPatchBySemanticHash(
+            &self.hot,
+            &self.cross_tier,
+            vm_mod,
+            vm_inst,
+            aot_candidates,
+            tmeta_hashes,
+            cell_base_opt,
+            code_version,
+        );
     }
 };
 

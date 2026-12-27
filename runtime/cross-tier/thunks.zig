@@ -19,6 +19,7 @@ const c_eng = @import("../c-abi/engine.zig");
 
 pub const TsfgVal = core_rt.TsfgVal;
 pub const TsfgHotNativeFn = core_rt.TsfgHotNativeFn;
+pub const TsfgUnboxedNativeFn = core_rt.TsfgUnboxedNativeFn;
 pub const CrossTierFnCell = reg_mod.CrossTierFnCell;
 pub const TsfgEngine = c_eng.TsfgEngine;
 
@@ -554,6 +555,370 @@ pub fn vmToVmThunk(
         },
         .invalid_request => .{ .handled = true, .trapped = true, .trap_code = "r01-t-invalid-handle" },
     };
+}
+
+inline fn syncNurseryIfDirty(gc_inst: *gc.GenGc) void {
+    if (gc_inst.nursery.cursor != gc_inst.nursery_synced_cursor or
+        gc_inst.region.cur_ptr != gc_inst.region.mark_ptr or
+        gc_inst.stats.young_count != gc_inst.young.items.len)
+    {
+        gc_inst.flushAotNurseryAccounting();
+        gc_inst.refreshAotNurseryLimit();
+    }
+}
+
+noinline fn callAotUnboxedFallbackCold(
+    eng: *TsfgEngine,
+    vm_inst: *vm.VmInstance,
+    cell: CrossTierFnCell,
+    out_scalar: ?*u64,
+    out_vreg: ?*align(16) [4]f32,
+    env_obj: ?*gc.GcObject,
+    fallback_args: ?[]const vm.TypedVal,
+    fallback_out: ?*vm.TypedVal,
+) vm.HotDispatchResult {
+    const args_slice: []const vm.TypedVal = fallback_args orelse &.{};
+    const res = vmToAotThunk(eng, vm_inst, cell, env_obj, args_slice);
+    if (res.handled and !res.trapped and !res.threw) {
+        if (fallback_out) |fo| fo.* = res.value;
+        if (out_scalar) |os| {
+            if (res.value.tag.isManagedRef()) {
+                os.* = if (res.value.obj_ptr) |p| @intFromPtr(p) else 0;
+            } else {
+                os.* = res.value.payload;
+            }
+        }
+        if (out_vreg) |ov| {
+            if (reg_isWideVecTag(res.value.tag) and cell.vreg_ret_slots > 0) {
+                const dst_many: [*]align(16) [4]f32 = @ptrCast(ov);
+                switch (res.value.tag) {
+                    .vec3f => if (eng.rt.vec_store.loadVec3(res.value.payload) catch null) |v| {
+                        dst_many[0] = .{ v.x, v.y, v.z, 0.0 };
+                    },
+                    .vec4f => if (eng.rt.vec_store.loadVec4(res.value.payload) catch null) |v| {
+                        dst_many[0] = .{ v.x, v.y, v.z, v.w };
+                    },
+                    .quatf => if (eng.rt.vec_store.loadQuat(res.value.payload) catch null) |q| {
+                        dst_many[0] = .{ q.x, q.y, q.z, q.w };
+                    },
+                    .mat4f => if (cell.vreg_ret_slots >= 4) {
+                        if (eng.rt.vec_store.loadMat4(res.value.payload) catch null) |m| {
+                            dst_many[0] = .{ m.c0.x, m.c0.y, m.c0.z, m.c0.w };
+                            dst_many[1] = .{ m.c1.x, m.c1.y, m.c1.z, m.c1.w };
+                            dst_many[2] = .{ m.c2.x, m.c2.y, m.c2.z, m.c2.w };
+                            dst_many[3] = .{ m.c3.x, m.c3.y, m.c3.z, m.c3.w };
+                        }
+                    },
+                    else => {},
+                }
+            }
+        }
+    }
+    return res;
+}
+
+noinline fn handleUnboxedAotErrorCold(
+    eng: *TsfgEngine,
+    rc: i32,
+    was_outer: bool,
+    prev_trap: i32,
+    prev_has_exc: bool,
+    prev_exc_val: TsfgVal,
+) vm.HotDispatchResult {
+    const tr = eng.aot.trap_code;
+    if (tr != c_eng.TRAP_NONE) {
+        if (was_outer) {
+            eng.aot.trap_code = c_eng.TRAP_NONE;
+            if (eng.aot.has_exc) {
+                eng.aot.has_exc = false;
+                eng.aot.exc_val = TsfgVal.undef();
+            }
+        }
+        return .{ .handled = true, .trapped = true, .trap_code = c_eng.trapCodeToName(tr) };
+    }
+    if (eng.aot.has_exc) {
+        const exc = eng.aot.exc_val;
+        eng.aot.has_exc = false;
+        eng.aot.exc_val = TsfgVal.undef();
+        if (!was_outer) eng.aot.trap_code = prev_trap;
+        return .{ .handled = true, .threw = true, .exc_val = vm.TypedVal.fromTsfgVal(exc) };
+    }
+    if (!was_outer) {
+        eng.aot.trap_code = prev_trap;
+        eng.aot.has_exc = prev_has_exc;
+        eng.aot.exc_val = prev_exc_val;
+    }
+    return .{ .handled = true, .trapped = true, .trap_code = c_eng.trapCodeToName(rc) };
+}
+
+/// Zero-marshaling `VM -> AOT` unboxed bridge taking `*const CrossTierFnCell` (zero 96B struct copy)
+/// and invoking `__tsfg_ub_*` directly over caller `(scalars_base, vregs_base)` with `0` `TsfgVal`
+/// boxings and `0` `rt.vec_store` allocations.
+pub inline fn callAotUnboxedCellPtrFromVm(
+    eng: *TsfgEngine,
+    vm_inst: *vm.VmInstance,
+    cell: *const CrossTierFnCell,
+    scalars_base: ?[*]const u64,
+    vregs_base: ?[*]const [4]f32,
+    out_scalar: ?*u64,
+    out_vreg: ?*align(16) [4]f32,
+    env_obj: ?*gc.GcObject,
+    fallback_args: ?[]const vm.TypedVal,
+    fallback_out: ?*vm.TypedVal,
+) vm.HotDispatchResult {
+    if (cell.tier != .aot or !cell.active) {
+        @branchHint(.cold);
+        return .{ .handled = true, .trapped = true, .trap_code = "r01-t-invalid-handle" };
+    }
+    const ub_fn = cell.unboxed_fn orelse {
+        @branchHint(.cold);
+        return callAotUnboxedFallbackCold(eng, vm_inst, cell.*, out_scalar, out_vreg, env_obj, fallback_args, fallback_out);
+    };
+
+    const rem_depth = vm_inst.limits.call_depth -| vm_inst.depth;
+    if (rem_depth == 0 or eng.aot.cur_depth >= eng.aot.max_depth) {
+        @branchHint(.cold);
+        return .{ .handled = true, .trapped = true, .trap_code = "r01-t-depth" };
+    }
+
+    const globals_mod = @import("module-globals.zig");
+    const need_scope = (cell.global_block_idx >= globals_mod.VM_BLOCK_IDX_MIN and
+        cell.global_block_idx <= globals_mod.VM_BLOCK_IDX_MAX) or
+        (eng.aot.active_static_global_block_idx != 0);
+    const scope_opt: ?StaticAotScopeGuard = if (need_scope) StaticAotScopeGuard.enter(eng, cell.*) else null;
+    defer if (scope_opt) |s| s.leave();
+
+    const prev_max_depth = eng.aot.max_depth;
+    const prev_trap = eng.aot.trap_code;
+    const prev_has_exc = eng.aot.has_exc;
+    const was_outer = (eng.aot.cur_depth == 0);
+    const prev_exc_val: TsfgVal = if (!was_outer and prev_has_exc) eng.aot.exc_val else undefined;
+
+    eng.aot.fuel = vm_inst.fuel;
+    eng.aot.max_depth = @min(prev_max_depth, eng.aot.cur_depth +| rem_depth);
+    if (prev_trap != c_eng.TRAP_NONE) eng.aot.trap_code = c_eng.TRAP_NONE;
+    if (prev_has_exc) {
+        eng.aot.has_exc = false;
+        eng.aot.exc_val = TsfgVal.undef();
+    }
+    eng.aot.cur_depth += 1;
+
+    const ret_slots: u8 = cell.vreg_ret_slots;
+    var tmp_vregs: [4][4]f32 align(16) = undefined;
+    const write_vreg = (ret_slots > 0 and out_vreg != null);
+    const out_vreg_arg: ?*align(16) [4]f32 = if (write_vreg) &tmp_vregs[0] else null;
+
+    const rc = ub_fn(eng, scalars_base, vregs_base, out_scalar, out_vreg_arg);
+    vm_inst.fuel = eng.aot.fuel;
+    eng.aot.cur_depth -= 1;
+    eng.aot.max_depth = prev_max_depth;
+
+    if (rc != 0 or eng.aot.trap_code != c_eng.TRAP_NONE or eng.aot.has_exc) {
+        @branchHint(.cold);
+        syncNurseryIfDirty(&eng.rt.gc);
+        return handleUnboxedAotErrorCold(eng, rc, was_outer, prev_trap, prev_has_exc, prev_exc_val);
+    }
+    if (!was_outer) {
+        if (prev_trap != c_eng.TRAP_NONE) eng.aot.trap_code = prev_trap;
+        if (prev_has_exc) {
+            eng.aot.has_exc = true;
+            eng.aot.exc_val = prev_exc_val;
+        }
+    }
+    if (write_vreg) {
+        if (ret_slots == 1) {
+            out_vreg.?.* = tmp_vregs[0];
+        } else {
+            const dst_many: [*]align(16) [4]f32 = @ptrCast(out_vreg.?);
+            var k: usize = 0;
+            while (k < ret_slots) : (k += 1) dst_many[k] = tmp_vregs[k];
+        }
+    }
+    return .{ .handled = true };
+}
+
+/// Zero-marshaling `VM -> AOT` unboxed bridge invoking `__tsfg_ub_*` directly over caller
+/// `(scalars_base, vregs_base)` with `0` `TsfgVal` boxings and `0` `rt.vec_store` allocations.
+/// Caller `VmRegFile` remains GC-rooted via `VmInstance.visitVmRoots` (`RefBitSet`), and wide
+/// vector returns stage into a 16B-aligned stack buffer so re-entrant `AOT -> VM` `vregs` growth
+/// can never dangle `out_vreg`. Falls back seamlessly to boxed `vmToAotThunk` when `unboxed_fn == null`.
+pub fn callAotUnboxedFromVm(
+    eng: *TsfgEngine,
+    vm_inst: *vm.VmInstance,
+    cell: CrossTierFnCell,
+    scalars_base: ?[*]const u64,
+    vregs_base: ?[*]const [4]f32,
+    out_scalar: ?*u64,
+    out_vreg: ?*align(16) [4]f32,
+    env_obj: ?*gc.GcObject,
+    fallback_args: ?[]const vm.TypedVal,
+    fallback_out: ?*vm.TypedVal,
+) vm.HotDispatchResult {
+    return callAotUnboxedCellPtrFromVm(
+        eng,
+        vm_inst,
+        &cell,
+        scalars_base,
+        vregs_base,
+        out_scalar,
+        out_vreg,
+        env_obj,
+        fallback_args,
+        fallback_out,
+    );
+}
+
+inline fn reg_isWideVecTag(tag: vm.ValTag) bool {
+    return switch (tag) {
+        .vec3f, .vec4f, .quatf, .mat4f => true,
+        else => false,
+    };
+}
+
+/// Zero-marshaling `AOT -> VM` unboxed entry thunk reading caller `(scalars_base, vregs_base)`
+/// directly into callee `VmRegFile` and returning scalar / 16B wide-vector slots straight out
+/// (`0` `TsfgVal` boxings, `0` `rt.vec_store` allocations, moving-GC safe via `RefBitSet`).
+pub fn callVmUnboxedFromAot(
+    eng: *TsfgEngine,
+    cell: CrossTierFnCell,
+    scalars_base: ?[*]const u64,
+    vregs_base: ?[*]const [4]f32,
+    out_scalar: ?*u64,
+    out_vreg: ?*align(16) [4]f32,
+) i32 {
+    return callVmUnboxedFromAotEx(eng, cell, scalars_base, vregs_base, null, 0, out_scalar, out_vreg);
+}
+
+noinline fn handleUnboxedVmTrapCold(
+    eng: *TsfgEngine,
+    vm_mod: *const bc.VerifiedModule,
+    local_fn_idx: u32,
+    res: *const vm.ExecutionOutcome,
+) i32 {
+    switch (res.status) {
+        .managed_exception => {
+            eng.aot.has_exc = true;
+            eng.aot.exc_val = res.value.toTsfgVal();
+            return 1;
+        },
+        .trap, .execution_abort => {
+            const tc = c_eng.mapTrapNameToCode(res.code, c_eng.TRAP_INVALID_HANDLE);
+            c_eng.recordVmTrapOutcome(&eng.aot, vm_mod, local_fn_idx, res, tc);
+            eng.aot.setTrap(tc);
+            return tc;
+        },
+        .invalid_request => {
+            eng.aot.recordTrapInfo(c_eng.TRAP_INVALID_HANDLE, 0, 0, 0, vm_mod.functions[local_fn_idx].name);
+            eng.aot.setTrap(c_eng.TRAP_INVALID_HANDLE);
+            return c_eng.TRAP_INVALID_HANDLE;
+        },
+        .ok => return 0,
+    }
+}
+
+pub fn callVmUnboxedFromAotEx(
+    eng: *TsfgEngine,
+    cell: CrossTierFnCell,
+    scalars_base: ?[*]const u64,
+    vregs_base: ?[*]const [4]f32,
+    param_tags: ?[*]const vm.ValTag,
+    param_ref_mask: u64,
+    out_scalar: ?*u64,
+    out_vreg: ?*align(16) [4]f32,
+) i32 {
+    if (cell.tier != .vm or !cell.active) {
+        @branchHint(.cold);
+        eng.aot.setTrap(c_eng.TRAP_INVALID_HANDLE);
+        return c_eng.TRAP_INVALID_HANDLE;
+    }
+    const vm_mod = cell.vm_mod orelse {
+        @branchHint(.cold);
+        eng.aot.setTrap(c_eng.TRAP_INVALID_HANDLE);
+        return c_eng.TRAP_INVALID_HANDLE;
+    };
+    const vm_inst = cell.vm_inst orelse {
+        @branchHint(.cold);
+        eng.aot.setTrap(c_eng.TRAP_INVALID_HANDLE);
+        return c_eng.TRAP_INVALID_HANDLE;
+    };
+    if (cell.local_fn_idx >= vm_mod.functions.len) {
+        @branchHint(.cold);
+        eng.aot.setTrap(c_eng.TRAP_INVALID_HANDLE);
+        return c_eng.TRAP_INVALID_HANDLE;
+    }
+
+    const max_d = if (eng.aot.max_depth == 0) @as(u32, 64) else eng.aot.max_depth;
+    const vm_depth: u32 = if (vm_inst.depth == 0 and eng.vm_instances.items.len <= 1 and eng.hot.attached_vm == null)
+        0
+    else
+        c_eng.activeVmDepth(eng, vm_inst);
+    const used_depth = eng.aot.cur_depth +| vm_depth;
+    if (used_depth >= max_d) {
+        @branchHint(.cold);
+        eng.aot.recordTrapInfo(c_eng.TRAP_DEPTH, 0, 0, 0, vm_mod.functions[cell.local_fn_idx].name);
+        eng.aot.setTrap(c_eng.TRAP_DEPTH);
+        return c_eng.TRAP_DEPTH;
+    }
+    const rem_depth = max_d -| used_depth;
+
+    const func = &vm_mod.functions[cell.local_fn_idx];
+    const eff_scalar_count: usize = if (cell.scalar_arg_count > 0 or cell.vreg_arg_count > 0)
+        cell.scalar_arg_count
+    else
+        func.param_count;
+    const eff_vreg_count: usize = if (cell.vreg_arg_count > 0)
+        cell.vreg_arg_count
+    else
+        func.predecoded.vreg_stride;
+    const eff_vreg_ret_cap: u8 = if (cell.vreg_ret_slots > 0)
+        cell.vreg_ret_slots
+    else if (out_vreg != null)
+        1
+    else
+        0;
+
+    const limits = vm.RequestLimits{
+        .semantic_fuel = eng.aot.fuel,
+        .physical_instructions = @max(@as(u64, 10_000_000), eng.aot.fuel *| 64),
+        .call_depth = rem_depth,
+    };
+
+    var saved_vm_max_depth: u32 = 0;
+    const vm_depth_capped = vm_inst.depth > 0;
+    if (vm_depth_capped) {
+        vm_inst.fuel = eng.aot.fuel;
+        saved_vm_max_depth = vm_inst.limits.call_depth;
+        vm_inst.limits.call_depth = @min(saved_vm_max_depth, vm_inst.depth +| rem_depth);
+    }
+
+    var failed_out: vm.ExecutionOutcome = undefined;
+    syncNurseryIfDirty(&eng.rt.gc);
+    const res = vm_inst.callFunctionInModuleUnboxedFast(
+        vm_mod,
+        cell.local_fn_idx,
+        scalars_base,
+        eff_scalar_count,
+        vregs_base,
+        eff_vreg_count,
+        param_tags,
+        param_ref_mask,
+        out_scalar,
+        out_vreg,
+        eff_vreg_ret_cap,
+        limits,
+        &failed_out,
+    );
+    if (vm_depth_capped) {
+        vm_inst.limits.call_depth = saved_vm_max_depth;
+    }
+    syncNurseryIfDirty(&eng.rt.gc);
+    eng.aot.fuel = res.fuel_remaining;
+    if (vm_depth_capped) vm_inst.fuel = eng.aot.fuel;
+    if (res.status != .ok) {
+        @branchHint(.cold);
+        return handleUnboxedVmTrapCold(eng, vm_mod, cell.local_fn_idx, &failed_out);
+    }
+    return 0;
 }
 
 /// Dispatch an engine-wide `CrossTierFnCell` invoked from AOT (`tsfg_rt_call_hot`).

@@ -840,6 +840,51 @@ fn runRunCommandImpl(
                 try ju.writeFileBytes(io, abs_gp, gjson);
             }
         }
+        if (opts.hybrid_aot) {
+            var vmod = rt.bytecode.verifyAndPredecode(allocator, bytes, null) catch return 2;
+            defer vmod.deinit();
+            var matched: u32 = 0;
+            var changed: u32 = 0;
+            if (opts.hybrid_base) |bp| {
+                const abs_bp = try ju.resolvePathAlloc(allocator, io, bp);
+                defer allocator.free(abs_bp);
+                const base_bytes = try ju.readFileAlloc(allocator, io, abs_bp, 8 * 1024 * 1024);
+                defer allocator.free(base_bytes);
+                var bmod = rt.bytecode.verifyAndPredecode(allocator, base_bytes, null) catch return 2;
+                defer bmod.deinit();
+                for (0..vmod.functions.len) |fi| {
+                    const h_new = rt.cross_tier.computeFnSemanticHash(&vmod, @intCast(fi));
+                    const f = &vmod.functions[fi];
+                    const is_match = if (bmod.findFunctionByName(f.name)) |bi|
+                        rt.cross_tier.computeFnSemanticHash(&bmod, bi) == h_new
+                    else if (fi < bmod.functions.len)
+                        rt.cross_tier.computeFnSemanticHash(&bmod, @intCast(fi)) == h_new
+                    else
+                        false;
+                    if (is_match) matched += 1 else changed += 1;
+                }
+            } else {
+                changed = @intCast(vmod.functions.len);
+            }
+            var tmeta_fn_hashes: u32 = 0;
+            if (opts.hybrid_tmeta) |tp| {
+                const abs_tp = try ju.resolvePathAlloc(allocator, io, tp);
+                defer allocator.free(abs_tp);
+                const tm_bytes = try ju.readFileAlloc(allocator, io, abs_tp, 8 * 1024 * 1024);
+                defer allocator.free(tm_bytes);
+                const parsed = rt.hot_reload.cross_tier.parseTmetaFunctionHashesAlloc(allocator, tm_bytes) catch &.{};
+                defer rt.hot_reload.cross_tier.freeTmetaFunctionHashes(allocator, parsed);
+                tmeta_fn_hashes = @intCast(parsed.len);
+            }
+            var note: std.ArrayList(u8) = .empty;
+            defer note.deinit(allocator);
+            try note.print(
+                allocator,
+                "{{\"hybridAot\":true,\"hashMatched\":{d},\"hashChanged\":{d},\"tmetaFunctionHashes\":{d}}}\n",
+                .{ matched, changed, tmeta_fn_hashes },
+            );
+            try ju.writeStderr(io, note.items);
+        }
         const exec = try executeBytecodeInProcessWithPgo(
             allocator,
             io,
