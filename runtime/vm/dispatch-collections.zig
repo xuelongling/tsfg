@@ -306,7 +306,13 @@ pub fn execCollectionOp(
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
                 return .{ .ret = TypedVal.undef() };
             }
-            const got = rt_mod.collection_ops.mapGetGc(&self.rt.gc, m_obj, frame.toTsfgVal(ins.b)) catch {
+            const ktag = frame.readTag(ins.b);
+            const got = (if (ktag == .i32)
+                rt_mod.collection_ops.mapGetI32(m_obj, frame.readI32(ins.b))
+            else if (ktag != .string and ktag.isManagedRef())
+                rt_mod.collection_ops.mapGetRefGc(&self.rt.gc, m_obj, @intFromEnum(ktag), frame.getManagedObj(ins.b))
+            else
+                rt_mod.collection_ops.mapGetGc(&self.rt.gc, m_obj, frame.toTsfgVal(ins.b))) catch {
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
                 return .{ .ret = TypedVal.undef() };
             };
@@ -322,7 +328,14 @@ pub fn execCollectionOp(
                 return .{ .ret = TypedVal.undef() };
             }
             var m_slot: ?*gc_mod.GcObject = m_obj;
-            self.rt.mapSet(&m_slot, frame.toTsfgVal(ins.b), frame.toTsfgVal(ins.dst)) catch |err| {
+            const ktag = frame.readTag(ins.b);
+            const set_res = if (ktag == .i32)
+                self.rt.mapSetI32(&m_slot, frame.readI32(ins.b), frame.toTsfgVal(ins.dst))
+            else if (ktag != .string and ktag.isManagedRef())
+                self.rt.mapSetRef(&m_slot, @intFromEnum(ktag), frame.getManagedObj(ins.b), frame.toTsfgVal(ins.dst))
+            else
+                self.rt.mapSet(&m_slot, frame.toTsfgVal(ins.b), frame.toTsfgVal(ins.dst));
+            set_res catch |err| {
                 if (err == error.OutOfMemory) {
                     self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
                 } else {
@@ -341,7 +354,13 @@ pub fn execCollectionOp(
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
                 return .{ .ret = TypedVal.undef() };
             }
-            const found = rt_mod.collection_ops.mapHasGc(&self.rt.gc, m_obj, frame.toTsfgVal(ins.b)) catch false;
+            const ktag = frame.readTag(ins.b);
+            const found = (if (ktag == .i32)
+                rt_mod.collection_ops.mapHasI32(m_obj, frame.readI32(ins.b))
+            else if (ktag != .string and ktag.isManagedRef())
+                rt_mod.collection_ops.mapHasRefGc(&self.rt.gc, m_obj, @intFromEnum(ktag), frame.getManagedObj(ins.b))
+            else
+                rt_mod.collection_ops.mapHasGc(&self.rt.gc, m_obj, frame.toTsfgVal(ins.b))) catch false;
             frame.writeBool(ins.dst, found);
         },
         .map_delete => {
@@ -405,7 +424,14 @@ pub fn execCollectionOp(
                 return .{ .ret = TypedVal.undef() };
             }
             var s_slot: ?*gc_mod.GcObject = s_obj;
-            self.rt.setAdd(&s_slot, frame.toTsfgVal(ins.b)) catch |err| {
+            const ktag = frame.readTag(ins.b);
+            const add_res = if (ktag == .i32)
+                self.rt.setAddI32(&s_slot, frame.readI32(ins.b))
+            else if (ktag != .string and ktag.isManagedRef())
+                self.rt.setAddRef(&s_slot, @intFromEnum(ktag), frame.getManagedObj(ins.b))
+            else
+                self.rt.setAdd(&s_slot, frame.toTsfgVal(ins.b));
+            add_res catch |err| {
                 if (err == error.OutOfMemory) {
                     self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
                 } else {
@@ -424,7 +450,13 @@ pub fn execCollectionOp(
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
                 return .{ .ret = TypedVal.undef() };
             }
-            const found = rt_mod.collection_ops.setHasGc(&self.rt.gc, s_obj, frame.toTsfgVal(ins.b)) catch false;
+            const ktag = frame.readTag(ins.b);
+            const found = (if (ktag == .i32)
+                rt_mod.collection_ops.setHasI32(s_obj, frame.readI32(ins.b))
+            else if (ktag != .string and ktag.isManagedRef())
+                rt_mod.collection_ops.setHasRefGc(&self.rt.gc, s_obj, @intFromEnum(ktag), frame.getManagedObj(ins.b))
+            else
+                rt_mod.collection_ops.setHasGc(&self.rt.gc, s_obj, frame.toTsfgVal(ins.b))) catch false;
             frame.writeBool(ins.dst, found);
         },
         .set_delete => {

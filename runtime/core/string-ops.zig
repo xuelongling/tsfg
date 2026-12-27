@@ -155,23 +155,27 @@ pub fn stringEquals(a: *const GcObject, b: *const GcObject) bool {
     const ab = a.bytes;
     const bb = b.bytes;
     if (ab.len != bb.len) return false;
+    const len = ab.len;
     var i: usize = 0;
-    const Vec32 = @Vector(32, u8);
-    while (i + 32 <= ab.len) : (i += 32) {
-        const va: Vec32 = ab[i..][0..32].*;
-        const vb: Vec32 = bb[i..][0..32].*;
-        if (@reduce(.Or, va != vb)) return false;
+    // SSE2 16-byte chunk compare (x86-64-v2 safe: zero AVX/VEX/FMA).
+    if (len >= 16) {
+        const Vec16 = @Vector(16, u8);
+        while (i + 16 <= len) : (i += 16) {
+            const va: Vec16 = ab[i..][0..16].*;
+            const vb: Vec16 = bb[i..][0..16].*;
+            const ne_mask: u16 = @bitCast(va != vb);
+            if (ne_mask != 0) return false;
+        }
     }
-    const Vec16 = @Vector(16, u8);
-    while (i + 16 <= ab.len) : (i += 16) {
-        const va: Vec16 = ab[i..][0..16].*;
-        const vb: Vec16 = bb[i..][0..16].*;
-        if (@reduce(.Or, va != vb)) return false;
-    }
-    while (i + 8 <= ab.len) : (i += 8) {
+    if (i + 8 <= len) {
         if (std.mem.readInt(u64, ab[i..][0..8], .little) != std.mem.readInt(u64, bb[i..][0..8], .little)) return false;
+        i += 8;
     }
-    while (i < ab.len) : (i += 1) {
+    if (i + 4 <= len) {
+        if (std.mem.readInt(u32, ab[i..][0..4], .little) != std.mem.readInt(u32, bb[i..][0..4], .little)) return false;
+        i += 4;
+    }
+    while (i < len) : (i += 1) {
         if (ab[i] != bb[i]) return false;
     }
     return true;
@@ -414,16 +418,27 @@ pub fn allocStringU16(rt: *R06Runtime, units: []const u16) RuntimeError!*GcObjec
 pub fn allocStringUtf8(rt: *R06Runtime, utf8: []const u8) RuntimeError!*GcObject {
     if (utf8.len == 0) return @constCast(&IMMUTABLE_EMPTY_STR);
     if (utf8.len == 1 and utf8[0] < 128) return @constCast(&IMMUTABLE_ASCII_CHARS[utf8[0]]);
-    if (!std.unicode.utf8ValidateSlice(utf8)) return error.InvalidUtf8;
-    var u16_len: u32 = 0;
-    var pos: usize = 0;
-    while (pos < utf8.len) {
-        const step = decodeWtf8Step(utf8, pos);
-        u16_len += step.u16_units;
-        pos += step.byte_len;
+    // Single-pass SSE2 ASCII check avoids double-scanning UTF-8 validation + WTF-8 code unit counting.
+    const ascii_end = StringView.consumeAsciiPrefixSimd(utf8);
+    var u16_len: u32 = @intCast(ascii_end);
+    if (ascii_end == utf8.len) {
+        if (rt.gc.allocNurseryBytesFast(.string_obj, utf8)) |out_obj| {
+            out_obj.aux_u32 = u16_len;
+            out_obj.aux_u32_2 = 1;
+            out_obj.aux_u64 = 0; // lazy hash computed on first `stringHash`
+            return out_obj;
+        }
+    } else {
+        if (!std.unicode.utf8ValidateSlice(utf8[ascii_end..])) return error.InvalidUtf8;
+        var pos: usize = ascii_end;
+        while (pos < utf8.len) {
+            const step = decodeWtf8Step(utf8, pos);
+            u16_len += step.u16_units;
+            pos += step.byte_len;
+        }
     }
     const obj = try rt.gc.allocFull(0, .string_obj, 0, 0, utf8.len);
-    if (utf8.len > 0) @memcpy(obj.bytes, utf8);
+    @memcpy(obj.bytes, utf8);
     obj.aux_u32 = u16_len;
     obj.aux_u32_2 = 1;
     obj.aux_u64 = 0; // lazy hash computed on first `stringHash`
@@ -588,15 +603,6 @@ pub fn stringSlice(rt: *R06Runtime, s_slot: *?*GcObject, start_i32: i32, end_i32
     rt.gc.pushRootFrame(&frame);
     defer rt.gc.popRootFrame(&frame);
 
-    if (slice_u16_len == 0) {
-        const empty_obj = try rt.gc.allocFull(0, .string_obj, 0, 0, 0);
-        s_slot.* = pin[0].ptr;
-        empty_obj.aux_u32 = 0;
-        empty_obj.aux_u32_2 = 1;
-        empty_obj.aux_u64 = 0;
-        return empty_obj;
-    }
-
     // Fast ASCII path
     if (s0.bytes.len == s0.aux_u32) {
         const out_obj = try rt.gc.allocFull(0, .string_obj, 0, 0, slice_u16_len);
@@ -643,6 +649,30 @@ pub fn stringSlice(rt: *R06Runtime, s_slot: *?*GcObject, start_i32: i32, end_i32
     return res;
 }
 
+inline fn convertAsciiCase(dst: []u8, src: []const u8, to_upper: bool) void {
+    var i: usize = 0;
+    if (src.len >= 16) {
+        const Vec16 = @Vector(16, u8);
+        const lo: Vec16 = @splat(if (to_upper) 'a' else 'A');
+        const hi: Vec16 = @splat(if (to_upper) 'z' else 'Z');
+        const delta: Vec16 = @splat(32);
+        const zero: Vec16 = @splat(0);
+        while (i + 16 <= src.len) : (i += 16) {
+            const v: Vec16 = src[i..][0..16].*;
+            const in_range = (v >= lo) & (v <= hi);
+            const adj = @select(u8, in_range, delta, zero);
+            dst[i..][0..16].* = if (to_upper) v -% adj else v +% adj;
+        }
+    }
+    while (i < src.len) : (i += 1) {
+        const b = src[i];
+        dst[i] = if (to_upper)
+            (if (b >= 'a' and b <= 'z') b - 32 else b)
+        else
+            (if (b >= 'A' and b <= 'Z') b + 32 else b);
+    }
+}
+
 /// Converts a canonical WTF-8 `string_obj` to uppercase or lowercase (ASCII + Latin-1 simple mapping),
 /// preserving all non-cased code points and lone surrogates losslessly.
 pub fn stringCaseConvert(rt: *R06Runtime, s_slot: *?*GcObject, to_upper: bool) RuntimeError!*GcObject {
@@ -652,12 +682,7 @@ pub fn stringCaseConvert(rt: *R06Runtime, s_slot: *?*GcObject, to_upper: bool) R
     // Fast ASCII path (zero-RootFrame nursery allocation + lazy hash).
     if (s0.bytes.len == s0.aux_u32) {
         if (rt.gc.allocNurseryFullFast(0, .string_obj, 0, 0, s0.bytes.len)) |out_obj| {
-            for (s0.bytes, 0..) |b, i| {
-                out_obj.bytes[i] = if (to_upper)
-                    (if (b >= 'a' and b <= 'z') b - 32 else b)
-                else
-                    (if (b >= 'A' and b <= 'Z') b + 32 else b);
-            }
+            convertAsciiCase(out_obj.bytes, s0.bytes, to_upper);
             out_obj.aux_u32 = s0.aux_u32;
             out_obj.aux_u32_2 = 1;
             out_obj.aux_u64 = 0;
@@ -675,12 +700,7 @@ pub fn stringCaseConvert(rt: *R06Runtime, s_slot: *?*GcObject, to_upper: bool) R
         const out_obj = try rt.gc.allocFull(0, .string_obj, 0, 0, s0.bytes.len);
         const s = pin[0].ptr.?;
         s_slot.* = s;
-        for (s.bytes, 0..) |b, i| {
-            out_obj.bytes[i] = if (to_upper)
-                (if (b >= 'a' and b <= 'z') b - 32 else b)
-            else
-                (if (b >= 'A' and b <= 'Z') b + 32 else b);
-        }
+        convertAsciiCase(out_obj.bytes, s.bytes, to_upper);
         out_obj.aux_u32 = s.aux_u32;
         out_obj.aux_u32_2 = 1;
         out_obj.aux_u64 = 0;
@@ -800,6 +820,82 @@ pub fn stringCopyUtf8Lossy(str_obj: *const GcObject, out_buf: ?[*]u8, out_cap: u
     }
     if (out_cap > total) dst[total] = 0;
     return total;
+}
+
+test "string-ops SSE2 stringEquals tail lengths 0..33 and non-ASCII UTF-8" {
+    const rt = try R06Runtime.create(std.testing.allocator, 4 * 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    const base_ascii = "abcdefghijklmnopqrstuvwxyz0123456789";
+    var mut_buf: [64]u8 = undefined;
+    for (0..34) |len| {
+        const a = try allocStringUtf8(rt, base_ascii[0..len]);
+        const b = try allocStringUtf8(rt, base_ascii[0..len]);
+        try std.testing.expectEqual(@as(u32, 1), a.aux_u32_2);
+        if (len >= 2) try std.testing.expectEqual(@as(u64, 0), a.aux_u64); // lazy hash
+        try std.testing.expect(stringEquals(a, b));
+        if (len > 0) {
+            @memcpy(mut_buf[0..len], base_ascii[0..len]);
+            for (0..len) |pos| {
+                const orig = mut_buf[pos];
+                mut_buf[pos] = orig ^ 0x01;
+                const c = try allocStringUtf8(rt, mut_buf[0..len]);
+                try std.testing.expect(!stringEquals(a, c));
+                mut_buf[pos] = orig;
+            }
+        }
+    }
+
+    // Non-ASCII UTF-8 (\u{0080}, \u{0800}, \u{10000}+) validation, u16 length, and equality.
+    const su1 = try allocStringUtf8(rt, "caf\u{00E9}-\u{0800}-\u{1F680}-tail0123456789");
+    const su2 = try allocStringUtf8(rt, "caf\u{00E9}-\u{0800}-\u{1F680}-tail0123456789");
+    const su3 = try allocStringUtf8(rt, "caf\u{00E9}-\u{0800}-\u{1F681}-tail0123456789");
+    try std.testing.expectEqual(@as(u32, 1), su1.aux_u32_2);
+    try std.testing.expectEqual(@as(u64, 0), su1.aux_u64);
+    try std.testing.expectEqual(@as(u32, 24), su1.aux_u32);
+    try std.testing.expect(stringEquals(su1, su2));
+    try std.testing.expect(!stringEquals(su1, su3));
+
+    // Invalid UTF-8 rejected.
+    try std.testing.expectError(error.InvalidUtf8, allocStringUtf8(rt, &.{ 'o', 'k', 0xFF, 'x' }));
+    try std.testing.expectError(error.InvalidUtf8, allocStringUtf8(rt, "0123456789abcdef\xC0\xAF"));
+}
+
+test "string-ops stringSlice empty/single/tails 0..33 and SSE2 stringCaseConvert" {
+    const rt = try R06Runtime.create(std.testing.allocator, 4 * 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    const full_src = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789!";
+    var s_slot: ?*GcObject = try allocStringUtf8(rt, full_src);
+    // Empty slice returns immutable empty string.
+    const empty_sl = try stringSlice(rt, &s_slot, 5, 5);
+    try std.testing.expectEqual(@as(usize, 0), empty_sl.bytes.len);
+    try std.testing.expectEqual(@as(u32, 1), empty_sl.aux_u32_2);
+    // Full slice returns same object.
+    try std.testing.expectEqual(s_slot.?, try stringSlice(rt, &s_slot, 0, @intCast(full_src.len)));
+    // Lengths 1..33
+    for (1..34) |len| {
+        const sl = try stringSlice(rt, &s_slot, 1, @intCast(1 + len));
+        try std.testing.expectEqualSlices(u8, full_src[1 .. 1 + len], sl.bytes);
+        try std.testing.expectEqual(@as(u32, 1), sl.aux_u32_2);
+    }
+
+    // SSE2 case conversion across lengths 0..33
+    const expected_up = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!";
+    const expected_lo = "abcdefghijklmnopqrstuvwxyz0123456789!";
+    for (0..34) |len| {
+        var sub_slot: ?*GcObject = try allocStringUtf8(rt, full_src[0..len]);
+        const up = try stringCaseConvert(rt, &sub_slot, true);
+        const lo = try stringCaseConvert(rt, &sub_slot, false);
+        try std.testing.expectEqualSlices(u8, expected_up[0..len], up.bytes);
+        try std.testing.expectEqualSlices(u8, expected_lo[0..len], lo.bytes);
+        try std.testing.expectEqual(@as(u32, 1), up.aux_u32_2);
+        try std.testing.expectEqual(@as(u32, 1), lo.aux_u32_2);
+    }
+    // Non-ASCII Latin-1 simple case mapping
+    var l1_slot: ?*GcObject = try allocStringUtf8(rt, "\u{00E9}\u{00F1}z");
+    const l1_up = try stringCaseConvert(rt, &l1_slot, true);
+    try std.testing.expectEqualSlices(u8, "\u{00C9}\u{00D1}Z", l1_up.bytes);
 }
 
 // ------------------------------------------------------------------------
