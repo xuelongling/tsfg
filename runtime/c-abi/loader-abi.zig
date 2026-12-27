@@ -396,6 +396,7 @@ pub fn collectHybridAotCandidatesFromModule(
                 .fn_id = e.fn_index,
                 .fn_name = if (e.name) |np| std.mem.span(np) else "",
                 .semantic_hash = e.semantic_hash,
+                .hash_is_hir_domain = true,
                 .aot_fn_ptr = e.boxed_fn,
                 .unboxed_fn = e.unboxed_fn,
                 .scalar_arg_count = e.scalar_arg_count,

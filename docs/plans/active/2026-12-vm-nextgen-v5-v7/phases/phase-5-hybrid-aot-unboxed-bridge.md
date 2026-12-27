@@ -35,7 +35,7 @@
 - [x] 在 `compiler/core-ir/` 实现只读 64 位 `fnSemanticHash` 计算并写入 `.tmeta` 与 `tsfg_aot_fn_meta_table`（`5cd12c9a8c489cd7ee7bd39cebf09357707c1af3`，merge `6bb60b2122d34da86613a12997b67cdb43f1f7cb`）。
 - [x] 实现 `TsfgUnboxedNativeFn` 与 `TsfgAotFnMetaEntry`（`48 B` 64 位 / `40 B` `wasm32`）零装箱直调桥（支持标量、`Vec2f` 内联、`Vec3f..Mat4f` `vregs[]` 16B 对齐槽、`CompactObj8` 与热宿主 `hot-dll` ABI 降级，`5cd12c9a` + `9f6af42a`）。
 - [x] 扩展 `runtime/hot-reload/cross-tier.zig`、`runtime/c-abi/loader-abi.zig`、`runtime/vm/call-frames.zig`、`runtime/vm/stencil-x64.zig` 与 `tooling/tsfgc/cmd-compile-run.zig` 支持 `--hybrid-aot`/`--hybrid-lib`/`--hybrid-tmeta`/`--hybrid-base` 与 `--stencil` 实时差分分流（`9f6af42afbdb8736c7058457f10da3f29caa1e16`，merge `e46c19c66d6c7dcf690b508cbc697344bbb8ff8c`）。
-- [x] 入库守门微基准 `tests/bench/native-extra/cross_tier_vec_pingpong.zig`（排除出 `eng/build-inputs.json`，`100,000` 次往返 `Vec3f`/`Quatf`/`CompactObj8*`）。
+- [x] 入库守门微基准 `tests/bench/native-extra/cross-tier-vec-pingpong.zig`（排除出 `eng/build-inputs.json`，`100,000` 次往返 `Vec3f`/`Quatf`/`CompactObj8*`）。
 - [x] 完成 `95%` 未改 + `5%` 热改整帧集成基准与独立审验（`#676`）。
 
 ## 4. 验收门禁与实测结果
@@ -48,4 +48,4 @@
 - [x] `TsfgUnboxedNativeFn` 与 `TsfgAotFnMetaEntry` ABI：
   - `TsfgUnboxedNativeFn`: `callconv(.c) i32 (eng: *anyopaque, scalars_base: ?[*]const u64, vregs_base: ?[*]const [4]f32, out_scalar: ?*u64, out_vreg: ?*align(16) [4]f32)`（`0` 成功，非 `0` 匹配 `TsfgEngine` trap/异常/fuel；`vregRetSlots in {0, 1, 4}`；`Vec2f` 内联 `64-bit`）。
   - `TsfgAotFnMetaEntry`: `semantic_hash@0`, `fn_index@8`, `scalar_arg_count@12`, `vreg_arg_count@14`, `vreg_ret_slots@16`, `flags@17`, `name@24`, `boxed_fn@32`, `unboxed_fn@40`（64 位 `48 B` / `wasm32` `40 B`）。
-- [x] SDK 重打包：`E:\tsfg-build\sdk\tsfg-sdk-windows-x64`（`74` 文件 / `109,730,745 B`，`sdkDigest: sha256:fbede49070717e48fdcd7212e9e61d96218ab100391d97fcbcce496d1dbf9c61`），`E:\tsfg-build\sdk\tsfg-aot-toolchain-windows-x64`（`3,198` 文件 / `463,844,017 B`）；`mlir-sdk/bin`、`core-ir-unified/bin`、`runtime`、`runtime-release-fast`、`runtime-linux-x64-fast`、`tsfgc` 全部 `HASH_MISMATCH=0`。
+- [x] SDK 重打包：`<TSFG_BUILD_ROOT>/sdk/tsfg-sdk-windows-x64`（`74` 文件 / `109,730,745 B`，`sdkDigest: sha256:fbede49070717e48fdcd7212e9e61d96218ab100391d97fcbcce496d1dbf9c61`），`<TSFG_BUILD_ROOT>/sdk/tsfg-aot-toolchain-windows-x64`（`3,198` 文件 / `463,844,017 B`）；`mlir-sdk/bin`、`core-ir-unified/bin`、`runtime`、`runtime-release-fast`、`runtime-linux-x64-fast`、`tsfgc` 全部 `HASH_MISMATCH=0`。

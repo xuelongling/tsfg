@@ -1622,3 +1622,87 @@ test "P5 live VM call_direct/call_hot unboxed dispatch, is_native_cell_fn, unbox
     try std.testing.expectEqual(vm.OutcomeStatus.ok, res_vm.status);
     try std.testing.expectEqual(@as(i32, 42), res_vm.value.asI32());
 }
+
+test "Wave 6: HybridAotFnCandidate HIR-domain guard and sibling .tmeta auto-discovery" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const eng = try TsfgEngine.create(alloc, 4 * 1024 * 1024, 65536, 1, TEST_SCHEMA);
+    defer eng.destroy();
+
+    const base_bytes = try encodeP5VecModule(alloc, 0, "vecKernel", null, false, 10);
+    defer alloc.free(base_bytes);
+    const inst = try eng.loadBytecodeInstance(base_bytes, null);
+    const r05_h0 = rt.cross_tier.computeFnSemanticHash(inst.mod, 0);
+    const hir_h0: u64 = 0xfeed_face_cafe_beef;
+
+    // 1. Native `tsfg_aot_fn_meta_table` candidate (`hash_is_hir_domain = true`) without `.tmeta` MUST fail closed!
+    const hir_cands_r05_collision = [_]rt.HybridAotFnCandidate{.{
+        .fn_id = 0,
+        .fn_name = "vecKernel",
+        .semantic_hash = r05_h0,
+        .hash_is_hir_domain = true,
+        .aot_fn_ptr = &p5BoxedFallbackAdd,
+        .unboxed_fn = &p5UnboxedRotateAndRead,
+        .scalar_arg_count = 1,
+        .vreg_arg_count = 2,
+        .vreg_ret_slots = 1,
+        .param_count = 3,
+    }};
+    try std.testing.expectError(
+        error.HybridTmetaRequiredForNativeLib,
+        eng.bindHybridPatchBySemanticHash(inst.mod, inst, &hir_cands_r05_collision, null, 0x3000_0000, 2),
+    );
+
+    // 2. Partial `.tmeta` missing `fnIndex: 0` MUST NOT compare R05 hash against an HIR-domain candidate!
+    const partial_tm_json = try alloc.print(
+        "{{\"functionHashes\":[{{\"fnIndex\":1,\"name\":\"gameplayRule\",\"scalarArgCount\":1,\"semanticHash\":\"{s}\",\"vregArgCount\":0,\"vregRetSlots\":0}}]}}",
+        .{rt.cross_tier.formatSemanticHashHex(0x1111_2222_3333_4444)},
+    );
+    defer alloc.free(partial_tm_json);
+    const partial_tm = try rt.hot_reload.cross_tier.parseTmetaFunctionHashesAlloc(alloc, partial_tm_json);
+    defer rt.hot_reload.cross_tier.freeTmetaFunctionHashes(alloc, partial_tm);
+    const rep_partial = try eng.bindHybridPatchBySemanticHash(inst.mod, inst, &hir_cands_r05_collision, partial_tm, 0x3000_0000, 3);
+    try std.testing.expectEqual(@as(u32, 0), rep_partial.aot_kept);
+    try std.testing.expectEqual(@as(u32, @intCast(inst.mod.functions.len)), rep_partial.vm_routed);
+
+    // 3. Sibling `<stem>.tmeta` auto-discovery path derivation + matching HIR hash yields `aot_kept > 0`!
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const sib_path = try rt.hot_reload.cross_tier.deriveSiblingTmetaPathAlloc(alloc, "mod_dir/vec_kernel.dll");
+    defer alloc.free(sib_path);
+    try std.testing.expectEqualStrings("mod_dir/vec_kernel.tmeta", sib_path);
+    const sib_win = try rt.hot_reload.cross_tier.deriveSiblingTmetaPathAlloc(alloc, "mod_dir\\v1.2\\vec_kernel.so");
+    defer alloc.free(sib_win);
+    try std.testing.expectEqualStrings("mod_dir\\v1.2\\vec_kernel.tmeta", sib_win);
+    const sib_nodot = try rt.hot_reload.cross_tier.deriveSiblingTmetaPathAlloc(alloc, "dir.v1/vec_kernel");
+    defer alloc.free(sib_nodot);
+    try std.testing.expectEqualStrings("dir.v1/vec_kernel.tmeta", sib_nodot);
+
+    const tmeta_json = try alloc.print(
+        "{{\"functionHashes\":[{{\"fnIndex\":0,\"name\":\"vecKernel\",\"scalarArgCount\":1,\"semanticHash\":\"{s}\",\"vregArgCount\":2,\"vregRetSlots\":1}}]}}",
+        .{rt.cross_tier.formatSemanticHashHex(hir_h0)},
+    );
+    defer alloc.free(tmeta_json);
+    try tmp.dir.writeFile(io, .{ .sub_path = "vec_kernel.tmeta", .data = tmeta_json });
+    const tm_bytes = try tmp.dir.readFileAlloc(io, "vec_kernel.tmeta", alloc, .limited(64 * 1024));
+    defer alloc.free(tm_bytes);
+    const parsed_tm = try rt.hot_reload.cross_tier.parseTmetaFunctionHashesAlloc(alloc, tm_bytes);
+    defer rt.hot_reload.cross_tier.freeTmetaFunctionHashes(alloc, parsed_tm);
+
+    const hir_cands_match = [_]rt.HybridAotFnCandidate{.{
+        .fn_id = 0,
+        .fn_name = "vecKernel",
+        .semantic_hash = hir_h0,
+        .hash_is_hir_domain = true,
+        .aot_fn_ptr = &p5BoxedFallbackAdd,
+        .unboxed_fn = &p5UnboxedRotateAndRead,
+        .scalar_arg_count = 1,
+        .vreg_arg_count = 2,
+        .vreg_ret_slots = 1,
+        .param_count = 3,
+    }};
+    const rep_ok = try eng.bindHybridPatchBySemanticHash(inst.mod, inst, &hir_cands_match, parsed_tm, 0x3000_0000, 4);
+    try std.testing.expectEqual(@as(u32, 1), rep_ok.aot_kept);
+    try std.testing.expectEqual(@as(u32, 1), rep_ok.unboxed_count);
+    try std.testing.expectEqual(rt.cross_tier.TierKind.aot, eng.cross_tier.lookup(0x3000_0000).?.tier);
+}

@@ -1087,6 +1087,7 @@ pub const HybridAotFnCandidate = struct {
     fn_id: u32,
     fn_name: []const u8 = "",
     semantic_hash: u64,
+    hash_is_hir_domain: bool = false,
     aot_fn_ptr: ?rt_mod.TsfgHotNativeFn = null,
     unboxed_fn: ?rt_mod.TsfgUnboxedNativeFn = null,
     scalar_arg_count: u16 = 0,
@@ -1097,6 +1098,16 @@ pub const HybridAotFnCandidate = struct {
     global_block_idx: u32 = 0,
     module_id: u32 = 0,
 };
+
+pub fn deriveSiblingTmetaPathAlloc(allocator: std.mem.Allocator, file_path: []const u8) ![]u8 {
+    const last_sep = std.mem.lastIndexOfAny(u8, file_path, "/\\");
+    const last_dot = std.mem.lastIndexOfScalar(u8, file_path, '.');
+    const stem = if (last_dot) |d|
+        (if (last_sep == null or d > last_sep.?) file_path[0..d] else file_path)
+    else
+        file_path;
+    return std.fmt.allocPrint(allocator, "{s}.tmeta", .{stem});
+}
 
 pub const HybridBindReport = struct {
     aot_kept: u32 = 0,
@@ -1190,12 +1201,14 @@ fn findMatchingAotCandidate(
     fn_idx: u32,
     fn_name: []const u8,
     bc_hash: u64,
+    bc_is_hir_domain: bool,
     tmeta_entry: ?proto.TmetaFunctionHash,
 ) ?HybridAotFnCandidate {
     if (bc_hash == 0) return null;
     for (candidates) |cand| {
         if (cand.aot_fn_ptr == null and cand.unboxed_fn == null) continue;
         if (!ct_registry.isValidVregRetSlots(cand.vreg_ret_slots)) continue;
+        if (cand.hash_is_hir_domain and !bc_is_hir_domain) continue;
         if (cand.semantic_hash != bc_hash) continue;
         // Require matching name when both sides provide names (prevents cross-name hash aliasing).
         if (cand.fn_name.len > 0 and fn_name.len > 0) {
@@ -1238,6 +1251,11 @@ pub fn bindHybridPatchBySemanticHash(
     cell_base_opt: ?u32,
     code_version: u64,
 ) !HybridBindReport {
+    if (tmeta_hashes == null) {
+        for (aot_candidates) |cand| {
+            if (cand.hash_is_hir_domain) return error.HybridTmetaRequiredForNativeLib;
+        }
+    }
     var report = HybridBindReport{};
     const cell_base: u32 = cell_base_opt orelse if (vm_inst.has_engine_cell_base) vm_inst.cell_base else 0;
     const gblock_idx: u32 = if (vm_inst.shared_globals) |sg| sg.block_idx else 0;
@@ -1247,12 +1265,11 @@ pub fn bindHybridPatchBySemanticHash(
         const f = &vm_mod.functions[local_idx];
         const cell_id = cell_base + local_idx;
         const tm_opt = findTmetaEntry(tmeta_hashes, local_idx, f.name);
-        const bc_hash: u64 = if (tm_opt) |tm|
-            (ct_registry.parseSemanticHashHex(tm.semanticHash) orelse ct_registry.computeFnSemanticHash(vm_mod, local_idx))
-        else
-            ct_registry.computeFnSemanticHash(vm_mod, local_idx);
+        const tm_hash_opt: ?u64 = if (tm_opt) |tm| ct_registry.parseSemanticHashHex(tm.semanticHash) else null;
+        const bc_hash: u64 = tm_hash_opt orelse ct_registry.computeFnSemanticHash(vm_mod, local_idx);
+        const bc_is_hir_domain: bool = tm_hash_opt != null;
 
-        if (findMatchingAotCandidate(aot_candidates, local_idx, f.name, bc_hash, tm_opt)) |cand| {
+        if (findMatchingAotCandidate(aot_candidates, local_idx, f.name, bc_hash, bc_is_hir_domain, tm_opt)) |cand| {
             const eff_pcount: u16 = if (cand.param_count > 0) cand.param_count else f.param_count;
             const eff_gblk: u32 = if (cand.global_block_idx != 0) cand.global_block_idx else gblock_idx;
             const inferred_ret: ?vm.ValTag = if (cand.vreg_ret_slots == 4)

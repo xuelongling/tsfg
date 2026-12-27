@@ -40,7 +40,7 @@
 - [x] 新增 `runtime/vm/dispatch-tile-simd.zig`（全部公共入口 `noinline`），实现 `TileReg[16]`（`512 B` × `16`，`align(64)`）、`execMicroTile`、`u64` 条件掩码与 `< 32` 短块熔断（`resolveTileEntryChunk` 仅跳过 `.vcol_chain`）。
 - [x] 实现零 JIT 整批计数排序空间网格原语（`boids_step_tick` / `boids_step_tick_scratch`）并接入 `game-ecs-boids` 热路径。
 - [x] 精确实现 `prescanDivZeroI32`（零前缀双写）、燃料不足、尾块 `< 64`、惰性 `+qNaN` 清洗（保留 `-0.0`）与顺序 `0..tile_n-1` 浮点归约契约。
-- [x] 入库守门微基准 **`ecs-fragmented-sub32`**（`tests/bench/native-extra/ecs_fragmented_sub32.zig`，排除出 `eng/build-inputs.json`）。
+- [x] 入库守门微基准 **`ecs-fragmented-sub32`**（`tests/bench/native-extra/ecs-fragmented-sub32.zig`，排除出 `eng/build-inputs.json`）。
 - [x] 复测 `100k x 60f ECS SoA`、`game-ecs-boids`、`clbg-spectral-norm`、`suites-tsfg/` `ScratchSpan` 与 23 项纯解释/Stencil 基准并记录对比。
 
 ## 4. 验收门禁与回退边界

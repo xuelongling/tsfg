@@ -888,6 +888,19 @@ fn runRunCommandImpl(
                 const tm_bytes = try ju.readFileAlloc(allocator, io, abs_tp, 8 * 1024 * 1024);
                 defer allocator.free(tm_bytes);
                 tmeta_hashes_opt = rt.hot_reload.cross_tier.parseTmetaFunctionHashesAlloc(allocator, tm_bytes) catch null;
+            } else if (opts.hybrid_lib) |lp| {
+                const abs_lp = try ju.resolvePathAlloc(allocator, io, lp);
+                defer allocator.free(abs_lp);
+                const probes = [_][]const u8{ abs_lp, abs_input };
+                for (probes) |probe_src| {
+                    const cand_path = try rt.hot_reload.cross_tier.deriveSiblingTmetaPathAlloc(allocator, probe_src);
+                    defer allocator.free(cand_path);
+                    if (!ju.fileExists(io, cand_path)) continue;
+                    const tm_bytes = try ju.readFileAlloc(allocator, io, cand_path, 8 * 1024 * 1024);
+                    defer allocator.free(tm_bytes);
+                    tmeta_hashes_opt = rt.hot_reload.cross_tier.parseTmetaFunctionHashesAlloc(allocator, tm_bytes) catch null;
+                    break;
+                }
             }
 
             var hybrid_lib_handle: ?*anyopaque = null;
@@ -917,14 +930,22 @@ fn runRunCommandImpl(
 
             var hybrid_report: rt.HybridBindReport = .{};
             if (aot_candidates.items.len > 0 or hybrid_lib_handle != null) {
-                hybrid_report = try eng.bindHybridPatchBySemanticHash(
+                hybrid_report = eng.bindHybridPatchBySemanticHash(
                     inst.mod,
                     inst,
                     aot_candidates.items,
                     tmeta_hashes_opt,
                     null,
                     inst.mod.code_version,
-                );
+                ) catch |err| {
+                    if (err == error.HybridTmetaRequiredForNativeLib) {
+                        const em = try allocator.print("r09-hybrid-tmeta-required: --hybrid-lib '{s}' exports HIR-domain fnSemanticHash metadata; pass --hybrid-tmeta <file.tmeta> or place a sibling <stem>.tmeta beside the library or bytecode\n", .{opts.hybrid_lib orelse ""});
+                        defer allocator.free(em);
+                        try ju.writeStderr(io, em);
+                        return 2;
+                    }
+                    return err;
+                };
             } else {
                 hybrid_report.vm_routed = @intCast(inst.mod.functions.len);
             }

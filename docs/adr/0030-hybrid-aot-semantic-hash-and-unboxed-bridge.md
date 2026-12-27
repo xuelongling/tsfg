@@ -1,8 +1,8 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 ---
 status: accepted
 ---
-
-<!-- SPDX-License-Identifier: MIT -->
 
 # 函数级归一化语义哈希混合 AOT 调度与无装箱跨层直调桥
 

@@ -149,6 +149,7 @@ pub const VmInstance = struct {
     last_call_fn_idx: u32 = 0xFFFF_FFFF,
     pgo_profiler: ?*profiler_pgo.PgoProfiler = null,
     pgo_deopt: profiler_pgo.PgoDeoptState = .{},
+    mid_block_deopts: u64 = 0,
     stencil_cache: dispatch_fast.StencilCache = .{},
     stencil_depth: u32 = 0,
     active_stencil_fs: ?*dispatch_fast.LoopFrameState = null,

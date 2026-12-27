@@ -878,6 +878,16 @@ pub fn main(init: std.process.Init) !void {
                 const tm_bytes = try std.Io.Dir.cwd().readFileAlloc(io, tp, allocator, .limited(8 * 1024 * 1024));
                 defer allocator.free(tm_bytes);
                 tmeta_hashes_opt = try hr.cross_tier.parseTmetaFunctionHashesAlloc(allocator, tm_bytes);
+            } else if (hybrid_lib_path) |lp| {
+                const probes = [_][]const u8{ lp, args[2] };
+                for (probes) |probe_src| {
+                    const cand_path = try hr.cross_tier.deriveSiblingTmetaPathAlloc(allocator, probe_src);
+                    defer allocator.free(cand_path);
+                    const tm_bytes = std.Io.Dir.cwd().readFileAlloc(io, cand_path, allocator, .limited(8 * 1024 * 1024)) catch continue;
+                    defer allocator.free(tm_bytes);
+                    tmeta_hashes_opt = try hr.cross_tier.parseTmetaFunctionHashesAlloc(allocator, tm_bytes);
+                    break;
+                }
             }
 
             var aot_candidates: std.ArrayList(engine.HybridAotFnCandidate) = .empty;
@@ -911,14 +921,20 @@ pub fn main(init: std.process.Init) !void {
             }
 
             if (aot_candidates.items.len > 0 or hybrid_lib_handle != null) {
-                hybrid_report = try eng.bindHybridPatchBySemanticHash(
+                hybrid_report = eng.bindHybridPatchBySemanticHash(
                     inst.mod,
                     inst,
                     aot_candidates.items,
                     tmeta_hashes_opt,
                     null,
                     inst.mod.code_version,
-                );
+                ) catch |err| {
+                    if (err == error.HybridTmetaRequiredForNativeLib) {
+                        std.debug.print("tsfg-runtime: --hybrid-lib '{s}' exports HIR-domain fnSemanticHash metadata; pass --hybrid-tmeta <file.tmeta> or place a sibling <stem>.tmeta beside the library or bytecode\n", .{hybrid_lib_path orelse ""});
+                        std.process.exit(6);
+                    }
+                    return err;
+                };
             } else {
                 hybrid_report.vm_routed = @intCast(inst.mod.functions.len);
             }

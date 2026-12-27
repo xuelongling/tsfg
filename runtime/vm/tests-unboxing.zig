@@ -3649,3 +3649,137 @@ test "Phase 2 verifier regressions: VecStore pin-on-escape, scalar-callee vreg s
     try std.testing.expectEqual(@as(u32, @bitCast(q_ref.z)), @as(u32, @bitCast(q_got[2])));
     try std.testing.expectEqual(@as(u32, @bitCast(q_ref.w)), @as(u32, @bitCast(q_got[3])));
 }
+
+test "Wave 6: OP_ARRAY_SWAP_I32_IC imm32=0/2/3 array & fallback zero-deopt parity" {
+    const alloc = std.testing.allocator;
+    const regtypes = @import("predecode-regtypes.zig");
+    const rt = try rt_mod.R06Runtime.create(alloc, 2 * 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    // fn 0: i32[] swap (`imm32 == 0`) -> [10, 20, 30] -> [30, 20, 10] -> 3010
+    const fn_i32_swap = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 0, .imm32 = 10 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 20 },
+        .{ .op = .const_i32, .dst = 2, .imm32 = 30 },
+        .{ .op = .array_new, .dst = 3, .a = 0, .b = 3, .imm32 = 6 },
+        .{ .op = .const_i32, .dst = 4, .imm32 = 0 },
+        .{ .op = .const_i32, .dst = 5, .imm32 = 2 },
+        .{ .op = .array_get, .dst = 6, .a = 3, .b = 4 },
+        .{ .op = .array_get, .dst = 7, .a = 3, .b = 5 },
+        .{ .op = .array_set, .a = 3, .b = 4, .dst = 7 },
+        .{ .op = .array_set, .a = 3, .b = 5, .dst = 6 },
+        .{ .op = .array_get, .dst = 8, .a = 3, .b = 4 },
+        .{ .op = .array_get, .dst = 9, .a = 3, .b = 5 },
+        .{ .op = .const_i32, .dst = 10, .imm32 = 100 },
+        .{ .op = .mul_i32, .dst = 11, .a = 8, .b = 10 },
+        .{ .op = .add_i32, .dst = 12, .a = 11, .b = 9 },
+        .{ .op = .ret, .a = 12 },
+    };
+
+    // fn 1: f64[] swap (`imm32 == 2`) -> [1.5, 4.5] -> [4.5, 1.5] -> 4.5
+    const fn_f64_swap = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_f64, .dst = 0, .imm32 = 0 },
+        .{ .op = .const_f64, .dst = 1, .imm32 = 1 },
+        .{ .op = .array_new, .dst = 2, .a = 0, .b = 2, .imm32 = 11 },
+        .{ .op = .const_i32, .dst = 3, .imm32 = 0 },
+        .{ .op = .const_i32, .dst = 4, .imm32 = 1 },
+        .{ .op = .array_get, .dst = 5, .a = 2, .b = 3 },
+        .{ .op = .array_get, .dst = 6, .a = 2, .b = 4 },
+        .{ .op = .array_set, .a = 2, .b = 3, .dst = 6 },
+        .{ .op = .array_set, .a = 2, .b = 4, .dst = 5 },
+        .{ .op = .array_get, .dst = 7, .a = 2, .b = 3 },
+        .{ .op = .ret, .a = 7 },
+    };
+
+    // fn 2: param i32[] swap (unknown `local_arr_kinds` -> `imm32 == 3`)
+    const fn_param_swap = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 0 },
+        .{ .op = .const_i32, .dst = 2, .imm32 = 2 },
+        .{ .op = .array_get, .dst = 3, .a = 0, .b = 1 },
+        .{ .op = .array_get, .dst = 4, .a = 0, .b = 2 },
+        .{ .op = .array_set, .a = 0, .b = 1, .dst = 4 },
+        .{ .op = .array_set, .a = 0, .b = 2, .dst = 3 },
+        .{ .op = .array_get, .dst = 5, .a = 0, .b = 1 },
+        .{ .op = .ret, .a = 5 },
+    };
+
+    // fn 3: caller passing i32[] [11, 22, 33] to fn 2 -> 33
+    const fn_param_caller = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 0, .imm32 = 11 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 22 },
+        .{ .op = .const_i32, .dst = 2, .imm32 = 33 },
+        .{ .op = .array_new, .dst = 3, .a = 0, .b = 3, .imm32 = 6 },
+        .{ .op = .call_direct, .dst = 4, .a = 3, .b = 1, .imm32 = 2 },
+        .{ .op = .ret, .a = 4 },
+    };
+
+    const f64_pool = [_]u64{ @bitCast(@as(f64, 1.5)), @bitCast(@as(f64, 4.5)) };
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = @splat(0xF6),
+        .abi_hash = @splat(0x01),
+        .static_schema_hash = @splat(0x02),
+        .const_pool_f64 = &f64_pool,
+        .functions = &.{
+            .{ .function_id = makeFnId(60), .param_count = 0, .reg_count = 13, .ops = &fn_i32_swap },
+            .{ .function_id = makeFnId(61), .param_count = 0, .reg_count = 8, .ops = &fn_f64_swap },
+            .{ .function_id = makeFnId(62), .param_count = 1, .reg_count = 6, .ops = &fn_param_swap },
+            .{ .function_id = makeFnId(63), .param_count = 0, .reg_count = 5, .ops = &fn_param_caller },
+        },
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0x01)));
+    defer mod.deinit();
+
+    var saw_imm0 = false;
+    for (mod.functions[0].predecoded.inst8_stream) |i8_ins| {
+        if (i8_ins.op == regtypes.OP_ARRAY_SWAP_I32_IC and i8_ins.imm32 == 0) saw_imm0 = true;
+    }
+    try std.testing.expect(saw_imm0);
+
+    var saw_imm2 = false;
+    for (mod.functions[1].predecoded.inst8_stream) |i8_ins| {
+        if (i8_ins.op == regtypes.OP_ARRAY_SWAP_I32_IC and i8_ins.imm32 == 2) saw_imm2 = true;
+    }
+    try std.testing.expect(saw_imm2);
+
+    var saw_imm3 = false;
+    for (mod.functions[2].predecoded.inst8_stream) |i8_ins| {
+        if (i8_ins.op == regtypes.OP_ARRAY_SWAP_I32_IC and i8_ins.imm32 == 3) saw_imm3 = true;
+    }
+    try std.testing.expect(saw_imm3);
+
+    const inst = try VmInstance.create(rt, &mod, &rt.capabilities, .{ .semantic_fuel = 10_000 });
+    defer inst.destroy();
+
+    const fused_lim = types.RequestLimits{ .semantic_fuel = 10_000, .use_superinstructions = true };
+    const unfused_lim = types.RequestLimits{ .semantic_fuel = 10_000, .use_superinstructions = false };
+
+    inst.mid_block_deopts = 0;
+    const r0_f = inst.callFunction(makeFnId(60), &.{}, fused_lim, null);
+    const r0_u = inst.callFunction(makeFnId(60), &.{}, unfused_lim, null);
+    try std.testing.expectEqual(@as(u64, 0), inst.mid_block_deopts);
+    try std.testing.expectEqual(OutcomeStatus.ok, r0_f.status);
+    try std.testing.expectEqual(@as(i32, 3010), r0_f.value.asI32());
+    try std.testing.expectEqual(r0_u.value.asI32(), r0_f.value.asI32());
+
+    inst.mid_block_deopts = 0;
+    const r1_f = inst.callFunction(makeFnId(61), &.{}, fused_lim, null);
+    const r1_u = inst.callFunction(makeFnId(61), &.{}, unfused_lim, null);
+    try std.testing.expectEqual(@as(u64, 0), inst.mid_block_deopts);
+    try std.testing.expectEqual(OutcomeStatus.ok, r1_f.status);
+    try std.testing.expectEqual(@as(u64, @bitCast(@as(f64, 4.5))), r1_f.value.payload);
+    try std.testing.expectEqual(r1_u.value.payload, r1_f.value.payload);
+
+    inst.mid_block_deopts = 0;
+    const r3_f = inst.callFunction(makeFnId(63), &.{}, fused_lim, null);
+    const r3_u = inst.callFunction(makeFnId(63), &.{}, unfused_lim, null);
+    try std.testing.expectEqual(@as(u64, 0), inst.mid_block_deopts);
+    try std.testing.expectEqual(OutcomeStatus.ok, r3_f.status);
+    try std.testing.expectEqual(@as(i32, 33), r3_f.value.asI32());
+    try std.testing.expectEqual(r3_u.value.asI32(), r3_f.value.asI32());
+}
