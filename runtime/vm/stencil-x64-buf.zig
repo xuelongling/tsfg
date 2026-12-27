@@ -1728,40 +1728,40 @@ pub const StencilCodeBuf = struct {
         self.loadR64(R_RAX, R_FS, sx.OFF_FS_BLK_COST); self.addR64Mem(R_RAX, R_FS, sx.OFF_FS_PHYS_OPS);
         self.storeR64(R_FS, sx.OFF_FS_PHYS_OPS, R_RAX);
 
-        // Seed c_tags[argc .. callee.reg_count - 1] from callee.entry_tags (8 B qwords, byte tail).
+        // Seed c_tags[argc .. callee.reg_count - 1] from callee.entry_tags, zero-filling past entry_tags.len.
         self.loadU16z(R_RCX_TMP, R_FS, sx.OFF_FS_ARGC); self.loadU16z(R_R11, R_RSI, sx.OFF_FN_REG_COUNT);
         self.cmpR32R32(R_RCX_TMP, R_R11);
         const c_tags_done = self.jccRel32(CC_AE);
+        self.movqXmmFromGpr(1, R_R11); // xmm1 (new_sp) is dead after OFF_VM_REG_SP store
+        self.loadR64(R_R10, R_RSI, sx.OFF_FN_ENTRY_TAGS_LEN);
+        self.cmpR64R64(R_R10, R_R11);
+        self.b(0x4D); self.b(0x0F); self.b(0x42); self.b(0xDA); // cmovb %r10, %r11
         self.loadR64(R_RAX, R_RSI, sx.OFF_FN_ENTRY_TAGS_PTR); // src tags
         self.movqGprFromXmm(R_RDX, 3); // dst c_tags
-        // Qword loop while (rcx + 8 <= r11)
         const c_tq_chk = @as(u32, @intCast(self.pos));
         self.leaR64(R_R10, R_RCX_TMP, 8);
         self.cmpR32R32(R_R10, R_R11);
         const c_tq_done = self.jccRel32(CC_A);
         self.loadIdxR64Scale(R_R10, R_RAX, R_RCX_TMP, 0);
-        self.rexOpt(1, R_R10, R_RCX_TMP, R_RDX, true);
-        self.b(0x89);
-        self.modrmSib(R_R10, R_RDX, R_RCX_TMP, 0); // movq %r10, (%rdx, %rcx, 1)
+        self.rexOpt(1, R_R10, R_RCX_TMP, R_RDX, true); self.b(0x89); self.modrmSib(R_R10, R_RDX, R_RCX_TMP, 0);
         self.aluR32Imm(0, R_RCX_TMP, 8);
-        const c_tq_back = self.jmpRel32();
-        {
-            const rel: i64 = @as(i64, c_tq_chk) - (@as(i64, c_tq_back) + 4);
-            std.mem.writeInt(i32, self.buf[c_tq_back..][0..4], @intCast(rel), .little);
-        }
+        self.patchBackRel32(self.jmpRel32(), c_tq_chk);
         self.patchRel32Here(c_tq_done);
         self.cmpR32R32(R_RCX_TMP, R_R11);
         const c_tbyte_skip = self.jccRel32(CC_AE);
         const c_tag_loop = @as(u32, @intCast(self.pos));
         self.loadIdxU8Scale(R_R10, R_RAX, R_RCX_TMP, 0); self.storeIdxU8Scale(R_RDX, R_RCX_TMP, 0, R_R10);
-        self.aluR32Imm(0, R_RCX_TMP, 1);
-        self.cmpR32R32(R_RCX_TMP, R_R11);
-        const c_tback = self.jccRel32(CC_B);
-        {
-            const rel: i64 = @as(i64, c_tag_loop) - (@as(i64, c_tback) + 4);
-            std.mem.writeInt(i32, self.buf[c_tback..][0..4], @intCast(rel), .little);
-        }
-        self.patchRel32Here(c_tbyte_skip); self.patchRel32Here(c_tags_done);
+        self.aluR32Imm(0, R_RCX_TMP, 1); self.cmpR32R32(R_RCX_TMP, R_R11);
+        self.patchBackRel32(self.jccRel32(CC_B), c_tag_loop);
+        self.patchRel32Here(c_tbyte_skip);
+        self.movqGprFromXmm(R_R11, 1); self.cmpR32R32(R_RCX_TMP, R_R11);
+        const c_tzero_skip = self.jccRel32(CC_AE);
+        self.xorR32R32(R_RAX, R_RAX);
+        const c_tz_loop = @as(u32, @intCast(self.pos));
+        self.storeIdxU8Scale(R_RDX, R_RCX_TMP, 0, R_RAX);
+        self.aluR32Imm(0, R_RCX_TMP, 1); self.cmpR32R32(R_RCX_TMP, R_R11);
+        self.patchBackRel32(self.jccRel32(CC_B), c_tz_loop);
+        self.patchRel32Here(c_tzero_skip); self.patchRel32Here(c_tags_done);
         self.loadR64(R_R10, R_FS, sx.OFF_FS_VM);
 
         // Populate VmCallFrame at frames[cf_sp]
@@ -2093,6 +2093,60 @@ pub const StencilCodeBuf = struct {
         }
         self.callRel32Off(self.ras_exit_fast_off);
     }
+    inline fn patchBackRel32(self: *StencilCodeBuf, patch_off: u32, tgt_off: u32) void {
+        if (!self.overflow and patch_off + 4 <= self.buf.len) {
+            std.mem.writeInt(i32, self.buf[patch_off..][0..4], @intCast(@as(i64, tgt_off) - (@as(i64, patch_off) + 4)), .little);
+        }
+    }
+    pub fn emitSeedEntryTags(self: *StencilCodeBuf, base_disp: i32, start: usize, rcnt: usize, entry_tags: []const ValTag) void {
+        if (start >= rcnt) return;
+        const et: []const u8 = @ptrCast(entry_tags);
+        const copy_end: usize = @min(et.len, rcnt);
+        const z_start: usize = @max(start, copy_end);
+        if (rcnt - start <= 48) {
+            var k: usize = start;
+            while (k + 8 <= copy_end) : (k += 8) {
+                const q = std.mem.readInt(u64, et[k..][0..8], .little);
+                if (q == 0) self.storeImm32_64(R_TAGS, base_disp + @as(i32, @intCast(k)), 0) else { self.movImm64(R_RAX, q); self.storeR64(R_TAGS, base_disp + @as(i32, @intCast(k)), R_RAX); }
+            }
+            if (k + 4 <= copy_end) { self.storeImm32_32(R_TAGS, base_disp + @as(i32, @intCast(k)), std.mem.readInt(u32, et[k..][0..4], .little)); k += 4; }
+            while (k < copy_end) : (k += 1) self.storeImm8(R_TAGS, base_disp + @as(i32, @intCast(k)), et[k]);
+            var z: usize = z_start;
+            while (z + 8 <= rcnt) : (z += 8) self.storeImm32_64(R_TAGS, base_disp + @as(i32, @intCast(z)), 0);
+            if (z + 4 <= rcnt) { self.storeImm32_32(R_TAGS, base_disp + @as(i32, @intCast(z)), 0); z += 4; }
+            while (z < rcnt) : (z += 1) self.storeImm8(R_TAGS, base_disp + @as(i32, @intCast(z)), 0);
+            return;
+        }
+        if (start < copy_end) {
+            self.movImm64(R_RAX, @intFromPtr(et.ptr + start)); self.leaR64(R_RDX, R_TAGS, base_disp + @as(i32, @intCast(start)));
+            self.movImm32z(R_RCX_TMP, @intCast(copy_end - start)); self.aluR32Imm(7, R_RCX_TMP, 8);
+            const skip_q = self.jccRel32(CC_B); const qlp: u32 = @intCast(self.pos);
+            self.loadR64(R_R10, R_RAX, 0); self.storeR64(R_RDX, 0, R_R10); self.aluR64Imm(0, R_RAX, 8);
+            self.aluR64Imm(0, R_RDX, 8); self.aluR32Imm(5, R_RCX_TMP, 8); self.aluR32Imm(7, R_RCX_TMP, 8);
+            self.patchBackRel32(self.jccRel32(CC_AE), qlp); self.patchRel32Here(skip_q);
+            self.testR32R32(R_RCX_TMP, R_RCX_TMP); const skip_b = self.jccRel32(CC_E); const blp: u32 = @intCast(self.pos);
+            self.loadU8z(R_R10, R_RAX, 0); self.storeU8(R_RDX, 0, R_R10); self.aluR64Imm(0, R_RAX, 1);
+            self.aluR64Imm(0, R_RDX, 1); self.aluR32Imm(5, R_RCX_TMP, 1);
+            self.patchBackRel32(self.jccRel32(CC_NE), blp); self.patchRel32Here(skip_b);
+        }
+        if (z_start < rcnt) {
+            if (rcnt - z_start <= 48) {
+                var z: usize = z_start;
+                while (z + 8 <= rcnt) : (z += 8) self.storeImm32_64(R_TAGS, base_disp + @as(i32, @intCast(z)), 0);
+                if (z + 4 <= rcnt) { self.storeImm32_32(R_TAGS, base_disp + @as(i32, @intCast(z)), 0); z += 4; }
+                while (z < rcnt) : (z += 1) self.storeImm8(R_TAGS, base_disp + @as(i32, @intCast(z)), 0);
+            } else {
+                self.leaR64(R_RDX, R_TAGS, base_disp + @as(i32, @intCast(z_start))); self.movImm32z(R_RCX_TMP, @intCast(rcnt - z_start));
+                self.xorR32R32(R_RAX, R_RAX); self.aluR32Imm(7, R_RCX_TMP, 8);
+                const skip_zq = self.jccRel32(CC_B); const zqlp: u32 = @intCast(self.pos);
+                self.storeR64(R_RDX, 0, R_RAX); self.aluR64Imm(0, R_RDX, 8); self.aluR32Imm(5, R_RCX_TMP, 8); self.aluR32Imm(7, R_RCX_TMP, 8);
+                self.patchBackRel32(self.jccRel32(CC_AE), zqlp); self.patchRel32Here(skip_zq);
+                self.testR32R32(R_RCX_TMP, R_RCX_TMP); const skip_zb = self.jccRel32(CC_E); const zblp: u32 = @intCast(self.pos);
+                self.storeU8(R_RDX, 0, R_RAX); self.aluR64Imm(0, R_RDX, 1); self.aluR32Imm(5, R_RCX_TMP, 1);
+                self.patchBackRel32(self.jccRel32(CC_NE), zblp); self.patchRel32Here(skip_zb);
+            }
+        }
+    }
     pub fn emitRasProlog(self: *StencilCodeBuf, fi: u32, func: *const bc.VerifiedFunction) void {
         // EXACT 4-byte prolog for Win64 SEH UWOP_ALLOC_SMALL 40: `48 83 EC 28`
         self.b(0x48); self.b(0x83); self.b(0xEC); self.b(40);
@@ -2101,57 +2155,8 @@ pub const StencilCodeBuf = struct {
         self.storeR64(4, 24, R_TAGS);
         // Switch R_VALS (%r13) & R_TAGS (%r14) to callee window (%r10 / %r11)
         self.movR64R64(R_VALS, R_R10); self.movR64R64(R_TAGS, R_R11);
-        // Seed entry_tags[param_count .. reg_count - 1] with unrolled movabs qwords (fallback loop if > 64)
-        const pcnt: usize = func.param_count;
-        const rcnt: usize = func.reg_count;
-        if (pcnt < rcnt and func.predecoded.entry_tags.len >= rcnt) {
-            const et: []const u8 = @ptrCast(func.predecoded.entry_tags);
-            var k: usize = pcnt;
-            if (rcnt - pcnt <= 48) {
-                while (k + 8 <= rcnt) : (k += 8) {
-                    const q = std.mem.readInt(u64, et[k..][0..8], .little);
-                    if (q == 0) {
-                        self.storeImm32_64(R_TAGS, @intCast(k), 0);
-                    } else {
-                        self.movImm64(R_RAX, q); self.storeR64(R_TAGS, @intCast(k), R_RAX);
-                    }
-                }
-                if (k + 4 <= rcnt) {
-                    const d = std.mem.readInt(u32, et[k..][0..4], .little);
-                    self.storeImm32_32(R_TAGS, @intCast(k), d);
-                    k += 4;
-                }
-                while (k < rcnt) : (k += 1) {
-                    self.storeImm8(R_TAGS, @intCast(k), et[k]);
-                }
-            } else {
-                self.movImm64(R_RAX, @intFromPtr(et.ptr + pcnt)); self.leaR64(R_RDX, R_TAGS, @intCast(pcnt));
-                self.movImm32z(R_RCX_TMP, @intCast(rcnt - pcnt));
-                // qword loop
-                self.aluR32Imm(7, R_RCX_TMP, 8);
-                const skip_q = self.jccRel32(CC_B);
-                const qlp = @as(u32, @intCast(self.pos));
-                self.loadR64(R_R10, R_RAX, 0); self.storeR64(R_RDX, 0, R_R10); self.aluR64Imm(0, R_RAX, 8);
-                self.aluR64Imm(0, R_RDX, 8); self.aluR32Imm(5, R_RCX_TMP, 8); self.aluR32Imm(7, R_RCX_TMP, 8);
-                const qb = self.jccRel32(CC_AE);
-                {
-                    const rel: i64 = @as(i64, qlp) - (@as(i64, qb) + 4);
-                    std.mem.writeInt(i32, self.buf[qb..][0..4], @intCast(rel), .little);
-                }
-                self.patchRel32Here(skip_q);
-                self.testR32R32(R_RCX_TMP, R_RCX_TMP);
-                const skip_b = self.jccRel32(CC_E);
-                const blp = @as(u32, @intCast(self.pos));
-                self.loadU8z(R_R10, R_RAX, 0); self.storeU8(R_RDX, 0, R_R10); self.aluR64Imm(0, R_RAX, 1);
-                self.aluR64Imm(0, R_RDX, 1); self.aluR32Imm(5, R_RCX_TMP, 1);
-                const bb = self.jccRel32(CC_NE);
-                {
-                    const rel: i64 = @as(i64, blp) - (@as(i64, bb) + 4);
-                    std.mem.writeInt(i32, self.buf[bb..][0..4], @intCast(rel), .little);
-                }
-                self.patchRel32Here(skip_b);
-            }
-        }
+        // Seed entry_tags[param_count .. reg_count - 1], zero-filling past truncated entry_tags.len.
+        self.emitSeedEntryTags(0, func.param_count, func.reg_count, func.predecoded.entry_tags);
     }
     pub fn emitRasThunks(self: *StencilCodeBuf, alloc: std.mem.Allocator, mod: *const bc.VerifiedModule, epoch: u64, hook_info: HotHookCheckInfo) !void {
         // 1. Leaf entry guard for `vm_resume_ras_root_shared` (%eax = body_off, %r12..%r15/%rdi untouched on bail!)

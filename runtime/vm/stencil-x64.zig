@@ -834,6 +834,7 @@ pub const OFF_FN_BLK_PTR: i32 = OFF_FN_PRE + @offsetOf(predecode.PredecodedFunct
 pub const OFF_FN_MAY_HOLD_REF: i32 = OFF_FN_PRE + @offsetOf(predecode.PredecodedFunction, "may_hold_ref");
 pub const OFF_FN_CALL_READY_MASK: i32 = OFF_FN_PRE + @offsetOf(predecode.PredecodedFunction, "call_ready_ref_mask");
 pub const OFF_FN_ENTRY_TAGS_PTR: i32 = OFF_FN_PRE + @offsetOf(predecode.PredecodedFunction, "entry_tags");
+pub const OFF_FN_ENTRY_TAGS_LEN: i32 = OFF_FN_PRE + @offsetOf(predecode.PredecodedFunction, "entry_tags") + 8;
 pub const OFF_FN_PURE_FRAME: i32 = OFF_FN_PRE + @offsetOf(predecode.PredecodedFunction, "is_pure_scalar_frame");
 pub const OFF_FN_CAN_ELIDE_AF: i32 = OFF_FN_PRE + @offsetOf(predecode.PredecodedFunction, "can_elide_active_frame");
 pub const OFF_FN_VREG_STRIDE: i32 = OFF_FN_PRE + @offsetOf(predecode.PredecodedFunction, "vreg_stride");

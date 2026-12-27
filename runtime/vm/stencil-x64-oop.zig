@@ -491,22 +491,8 @@ fn tryEmitInlineCallee(
         const dr: i32 = base_reg + ak;
         cb.loadR64(R_RAX, R_VALS, sr * 8); cb.storeR64(R_VALS, dr * 8, R_RAX); cb.loadU8z(R_RAX, R_TAGS, sr); cb.storeU8(R_TAGS, dr, R_RAX);
     }
-    // Seed entry_tags[argc .. callee.reg_count]
-    if (argc < callee.reg_count and callee.predecoded.entry_tags.len >= callee.reg_count) {
-        const et: []const u8 = @ptrCast(callee.predecoded.entry_tags);
-        var tk: usize = argc;
-        while (tk + 8 <= callee.reg_count) : (tk += 8) {
-            const q = std.mem.readInt(u64, et[tk..][0..8], .little);
-            if (q == 0) {
-                cb.storeImm32_64(R_TAGS, base_reg + @as(i32, @intCast(tk)), 0); cb.storeImm32_32(R_TAGS, base_reg + @as(i32, @intCast(tk + 4)), 0);
-            } else {
-                cb.movImm64(R_RAX, q); cb.storeR64(R_TAGS, base_reg + @as(i32, @intCast(tk)), R_RAX);
-            }
-        }
-        while (tk < callee.reg_count) : (tk += 1) {
-            cb.storeImm8(R_TAGS, base_reg + @as(i32, @intCast(tk)), et[tk]);
-        }
-    }
+    // Seed entry_tags[argc .. callee.reg_count], zero-filling past truncated entry_tags.len.
+    cb.emitSeedEntryTags(base_reg, argc, callee.reg_count, callee.predecoded.entry_tags);
 
     // Track per-callee checked CompactObj8 receiver & validated array (arr, idx, kind) pairs!
     var checked_compact_tid: [64]u32 = @splat(0);

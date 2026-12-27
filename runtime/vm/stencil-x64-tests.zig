@@ -1232,3 +1232,125 @@ test "Track B (#797-2): bounded callee inline enforces depth_limit via ras_max_d
     try std.testing.expectEqual(types.OutcomeStatus.trap, r_st.status);
     try std.testing.expectEqualStrings(r_un.code, r_st.code);
 }
+
+test "Wave 1 fix (#812-1): overlapping call window with odd arg_base preserves even reg_file.sp" {
+    if (comptime !STENCIL_ENABLED_PLATFORM) return;
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 256);
+    defer rt.destroy();
+    const vm_eval = @import("eval-bridge.zig");
+
+    // `driver` calls `mid` with odd `arg_base = 1` (dead tail after call -> CALL_FLAG_OVERLAP_OK).
+    // `mid` triggers a `guard_fn_id` mismatch into `execUnfusedFrom -> execCallVtableSlow -> execFunctionInModuleArgs`,
+    // which asserts `(base_sp & 1) == 0`.
+    const leaf_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 42 },
+        .{ .op = .ret, .a = 1 },
+    };
+    const mid_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .guard_fn_id, .dst = 2, .a = 0, .b = @intFromEnum(bc.GuardFnMode.vtable_type_id), .imm32 = 999 },
+        .{ .op = .call_vtable, .dst = 2, .a = 0, .b = 1, .imm32 = 0 },
+        .{ .op = .ret, .a = 2 },
+    };
+    const drv_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .new_obj, .dst = 1, .a = 0, .b = 0, .imm32 = 601 },
+        .{ .op = .call_direct, .dst = 0, .a = 1, .b = 1, .imm32 = 1 },
+        .{ .op = .ret, .a = 0 },
+    };
+    var fid0: [32]u8 = @splat(0);
+    var fid1: [32]u8 = @splat(0);
+    var fid2: [32]u8 = @splat(0);
+    fid0[0] = 221;
+    fid1[0] = 222;
+    fid2[0] = 223;
+    const vtbl = [_]u32{0};
+    const bytes = try bc.encodeModule(alloc, .{
+        .module_id = @splat(0xF6),
+        .abi_hash = @splat(0xF2),
+        .static_schema_hash = @splat(0xF3),
+        .type_table = &.{.{ .numeric_type_id = 601, .kind = .class, .scalar_fields = 0, .ref_fields = 0, .vtable_fn_indices = &vtbl }},
+        .functions = &.{
+            .{ .function_id = fid0, .param_count = 1, .reg_count = 3, .ops = &leaf_ops },
+            .{ .function_id = fid1, .param_count = 1, .reg_count = 4, .ops = &mid_ops },
+            .{ .function_id = fid2, .param_count = 0, .reg_count = 6, .ops = &drv_ops },
+        },
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xF2)));
+    defer mod.deinit();
+
+    const r_un = vm_eval.eval_bytecode(rt, &mod, fid2, &.{}, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = false, .enable_stencil = false });
+    const r_st = vm_eval.eval_bytecode(rt, &mod, fid2, &.{}, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = true, .enable_stencil = true });
+    try std.testing.expectEqual(types.OutcomeStatus.ok, r_un.status);
+    try std.testing.expectEqual(types.OutcomeStatus.ok, r_st.status);
+    try std.testing.expectEqual(@as(u64, 42), r_st.value.payload);
+    try std.testing.expectEqual(r_un.fuel_consumed, r_st.fuel_consumed);
+}
+
+test "Wave 1 fix (#812-2): emitRasProlog seeds entry_tags and zeroes tail when entry_tags.len < reg_count" {
+    if (comptime !STENCIL_ENABLED_PLATFORM) return;
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 256);
+    defer rt.destroy();
+    const vm_eval = @import("eval-bridge.zig");
+
+    // Mirrors Permute#permute shape: `reg_count = 58` (`rcnt - pcnt = 56 > 48` loop path),
+    // recursive `OP_MOV_SS` into `r33`, base-case `super_br_if_eq_imm` checking `tags[1] == .i32`.
+    const rec_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 7, .imm32 = 0 },
+        .{ .op = .strict_eq, .dst = 6, .a = 1, .b = 7 },
+        .{ .op = .cond_br, .a = 6, .imm32 = 10 },
+        .{ .op = .const_i32, .dst = 9, .imm32 = 1 },
+        .{ .op = .sub_i32, .dst = 5, .a = 1, .b = 9 },
+        .{ .op = .mov, .dst = 32, .a = 0 },
+        .{ .op = .mov, .dst = 33, .a = 5 },
+        .{ .op = .call_direct, .dst = 10, .a = 32, .b = 2, .imm32 = 0 },
+        .{ .op = .ret, .a = 10 },
+        .{ .op = .const_i32, .dst = 11, .imm32 = 77 },
+        .{ .op = .ret, .a = 11 },
+    };
+    const drv_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 0, .imm32 = 0 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 6 },
+        .{ .op = .call_direct, .dst = 2, .a = 0, .b = 2, .imm32 = 0 },
+        .{ .op = .ret, .a = 2 },
+    };
+    var fid0: [32]u8 = @splat(0);
+    var fid1: [32]u8 = @splat(0);
+    fid0[0] = 224;
+    fid1[0] = 225;
+    const bytes = try bc.encodeModule(alloc, .{
+        .module_id = @splat(0xF7),
+        .abi_hash = @splat(0xF2),
+        .static_schema_hash = @splat(0xF3),
+        .functions = &.{
+            .{ .function_id = fid0, .param_count = 2, .reg_count = 58, .ops = &rec_ops },
+            .{ .function_id = fid1, .param_count = 0, .reg_count = 4, .ops = &drv_ops },
+        },
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xF2)));
+    defer mod.deinit();
+
+    // Force `entry_tags.len < reg_count` (34 < 58) with `r33` still inside `entry_tags`,
+    // exercising both copy loop and tail zero-fill in `emitRasProlog` (`emitSeedEntryTags`).
+    const orig_et = mod.functions[0].predecoded.entry_tags;
+    const trunc_len: usize = @min(@as(usize, 34), orig_et.len);
+    const trunc_et = try alloc.dupe(ValTag, orig_et[0..trunc_len]);
+    defer alloc.free(trunc_et);
+    mod.functions[0].predecoded.entry_tags = trunc_et;
+    defer mod.functions[0].predecoded.entry_tags = orig_et;
+    try std.testing.expect(mod.functions[0].predecoded.entry_tags.len < mod.functions[0].reg_count);
+
+    const r_un = vm_eval.eval_bytecode(rt, &mod, fid1, &.{}, &rt.capabilities, .{ .semantic_fuel = 100, .call_depth = 32, .use_superinstructions = false, .enable_stencil = false });
+    const r_st = vm_eval.eval_bytecode(rt, &mod, fid1, &.{}, &rt.capabilities, .{ .semantic_fuel = 100, .call_depth = 32, .use_superinstructions = true, .enable_stencil = true });
+    try std.testing.expectEqual(types.OutcomeStatus.ok, r_un.status);
+    try std.testing.expectEqual(types.OutcomeStatus.ok, r_st.status);
+    try std.testing.expectEqual(@as(u64, 77), r_st.value.payload);
+    try std.testing.expectEqual(r_un.fuel_consumed, r_st.fuel_consumed);
+}

@@ -721,6 +721,7 @@ fn execStateCallPush(ip_in: [*]const Inst8, vals_in: [*]u64, tags_in: [*]ValTag,
     const callee_vreg_stride = callee_func.predecoded.vreg_stride;
     const sp_before = self.reg_file.sp;
     const can_overlap = callee_vreg_stride == 0 and fs.overlap and !fs.prepend_env and fs.cur_base_sp != OVERFLOW_SP and
+        ((fs.arg_base & 1) == 0) and
         (fs.cur_pure or fs.cur_reg_count <= 64) and
         fs.argc == callee_func.param_count and (fs.cur_base_sp + fs.arg_base + aligned_count <= self.reg_file.scalars.len);
     const callee_base_sp: usize = if (can_overlap) fs.cur_base_sp + fs.arg_base else sp_before;
@@ -5141,6 +5142,7 @@ fn execCallIntraScalarFast(
         }
         const can_overlap = fs.cur_pure and
             ((imm_u & regtypes.CALL_IMM_OVERLAP_BIT) != 0) and
+            ((ins.a & 1) == 0) and
             fs.cur_base_sp != OVERFLOW_SP and
             (fs.cur_base_sp + ins.a + aligned_count <= self.reg_file.scalars.len);
         const callee_base_sp: usize = if (can_overlap) fs.cur_base_sp + ins.a else sp_before;
