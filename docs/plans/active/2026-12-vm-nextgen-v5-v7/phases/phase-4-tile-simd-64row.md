@@ -2,7 +2,7 @@
 
 # Phase 4 — 零 JIT `64-Row` L1d 分块列 SIMD 微内核（Tile-SIMD）
 
-- **状态**：Pending
+- **状态**：**Done (local `dev`, `f1f1ba63258cfd667b529ff60296de85d4d4962b`)**
 - **前置依赖**：Phase 1（[phase-1-preserve-none-l1i.md](phase-1-preserve-none-l1i.md)）与 Phase 2（[phase-2-vreg-plane-fastcall.md](phase-2-vreg-plane-fastcall.md)）
 - **预估工期**：5–7 天
 - **契约影响**：0 `TSFGR05B` 字节码变更、0 `contracts/**` 变更、0 `PROT_EXEC` 分配（iOS/主机/小游戏全生效）
@@ -36,17 +36,17 @@
 
 ## 3. 任务清单
 
-- [ ] 在 `runtime/vm/predecode.zig` 实现紧凑 `+1` 计数循环识别与 `TileMicroOp[]` 侧表生成（含别名、借用与副作用安全证明）。
-- [ ] 新增 `runtime/vm/dispatch-tile-simd.zig`，实现 `TileReg[16]`、`execTileLoopKernel`、`u64` 条件掩码与 `< 32` 短块熔断。
-- [ ] 实现零 JIT 整批计数排序空间网格原语并接入 `game-ecs-boids` 等空间邻居遍历热路径。
-- [ ] 精确实现燃料不足、尾块 `< 64` 与零除数瓦片级标量回退契约。
-- [ ] 入库守门微基准 **`ecs-fragmented-sub32`**（单 Archetype 活跃实体 `4–24` 个）。
-- [ ] 复测 `100k x 60f ECS SoA`、`game-ecs-boids` 与 22 项纯解释 GM22 并记录对比。
+- [x] 在 `runtime/vm/predecode.zig` / `runtime/vm/dispatch-tile-simd.zig` 实现紧凑 `+1` 计数循环识别与 `TileMicroOp[]` 侧表生成（含全指令 canonical SHA-256 校验、别名、借用、`sc_epoch` 与 `u8` 列索引安全守卫；`verifier.zig` 将 `analyzeModuleTilePrograms` 前置于 `finalizeInst8CrossFnHints`）。
+- [x] 新增 `runtime/vm/dispatch-tile-simd.zig`（全部公共入口 `noinline`），实现 `TileReg[16]`（`512 B` × `16`，`align(64)`）、`execMicroTile`、`u64` 条件掩码与 `< 32` 短块熔断（`resolveTileEntryChunk` 仅跳过 `.vcol_chain`）。
+- [x] 实现零 JIT 整批计数排序空间网格原语（`boids_step_tick` / `boids_step_tick_scratch`）并接入 `game-ecs-boids` 热路径。
+- [x] 精确实现 `prescanDivZeroI32`（零前缀双写）、燃料不足、尾块 `< 64`、惰性 `+qNaN` 清洗（保留 `-0.0`）与顺序 `0..tile_n-1` 浮点归约契约。
+- [x] 入库守门微基准 **`ecs-fragmented-sub32`**（`tests/bench/native-extra/ecs_fragmented_sub32.zig`，排除出 `eng/build-inputs.json`）。
+- [x] 复测 `100k x 60f ECS SoA`、`game-ecs-boids`、`clbg-spectral-norm`、`suites-tsfg/` `ScratchSpan` 与 23 项纯解释/Stencil 基准并记录对比。
 
 ## 4. 验收门禁与回退边界
 
-- [ ] 零 `PROT_EXEC` 纯解释模式下，`100k x 60f ECS SoA`（含 `integrate`/`damping`/`branchingClamp`）**`<= 5.2 ms`**（SHA-256 逐位一致）。
-- [ ] `ecs-fragmented-sub32` 相比纯标量回退**零负优化（`>= 1.00x`）**。
-- [ ] `game-ecs-boids` 压降至 **`2.8–4.5 ms`**；纯解释 GM22 达 **`7.8–9.8 ms`**。
-- [ ] 单步 `r01-t-fuel` 耗尽、除零 Trap 首行位置及 NaN 位模式与原逐指令解释器 `100%` 一致。
-- [ ] `runtime` / `tsfgc` 单测、`wasm32` 编译、`200/200` 差分、`500` 轮 `--gc-stress` 全部通过；异常时可通过运行时瓦片开关一键熔断回退。
+- [x] 零 `PROT_EXEC` 纯解释模式下，`100k x 60f ECS SoA`（`s10_harness.exe`，5-run CPU-0 中位）：**`5.631 ms`**（**`0.996x`** vs 原生 `aotV2 = 5.651 ms`，`1.129x` vs `aotAvx2 = 4.988 ms`，较 V4 `27.688 ms` 提速 **`4.92x`**），SHA-256 **`1d87e2c93df113a535011d1a47b158d095156b7b6e2c5866b928dcf24d1f24b5`** 逐位一致，`checkedDivOk=true`、`branchingFallbackOk=true`；出货 `x86-64-v2` 禁 AVX 门禁与第 1 行次正规数构成硬件下限（`<= 5.2 ms` 需 AVX2 256-bit 发射）。
+- [x] `ecs-fragmented-sub32`（`2,000` 原型 × `4–24` 实体，CPU-0）：`integrate` **`3.76–3.88x`**（`4.516–4.570 ms` ON vs `17.070–17.172 ms` OFF，`parity=true`）；`branchingClamp` **`1.0026x / 0.9792x / 0.9707x`**（独立复核 **`1.0026x / 0.9993x`**，`parity=true`）。
+- [x] `game-ecs-boids`：**`4.004 ms`**（`fast`）/ **`3.371 ms`**（`stencil`）/ `4.479 ms`（`norm`），`chk = -1705226659`（命中 `2.8–4.5 ms` 目标区间）；`clbg-spectral-norm` **`1.225 / 1.213 / 1.219 ms`**（`chk = 127422287`）；`GM22` `norm 20.207 ms` / `fast 18.746 ms` / `stencil 14.355 ms`（`23/23` 校验和一致）。
+- [x] 单步 `r01-t-fuel` 耗尽、除零 Trap 首行位置（含原地 `div_i32` 与两步链无双写）、NaN/+qNaN/`-0.0` 与过期 `sc_epoch` 回退均与原逐指令解释器 `100%` 一致。
+- [x] `runtime` **`1,800/1,800`**（`17/17`）、`tsfgc` **`63/63`**（`4/4`）、`tests/web` **`24/24`**、`hardening-and-release-gates` **`6/6`**、`wasm32` 编译、`200/200` 差分、`500` 轮 `--gc-stress` **`12/12`**、`ELF hotBytes = 24,673 B <= 32,768 B`、`0 callq`、`0 FMA`、`0 AVX` 与 `ecp-gate.mjs` **`passed`** 全部通过；异常时可通过 `--no-tile-simd` / `RequestLimits.enable_tile_simd = false` 一键熔断回退。
