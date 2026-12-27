@@ -154,13 +154,21 @@ fn emitRasDynamicCall(
     cb.self_fixups.items[fet_fix].exact_off = cb.fast_entry_table_off; cb.loadIdxR32Scale(R_RBX, R_RSI, R_RAX, 2); cb.aluR32Imm(7, R_RBX, -1); try cb.emitRasMissJcc(alloc, CC_E, miss_fix);
     cb.movR64R64(R_RDX, R_RAX); cb.imulR64Imm(R_RDX, R_RDX, @sizeOf(bc.VerifiedFunction)); cb.movImm64(R_RSI, @intFromPtr(mod.functions.ptr)); cb.addR64R64(R_RSI, R_RDX);
     cb.loadU16z(R_RCX_TMP, R_RSI, sx.OFF_FN_PARAM_COUNT); cb.aluR32Imm(7, R_RCX_TMP, @intCast(argc)); try cb.emitRasMissJcc(alloc, CC_NE, miss_fix);
-    if (callerAcceptsRef(func, dst)) {
-        cb.cmpMem8Imm8(R_RSI, sx.OFF_FN_PURE_FRAME, 0); const non_pure_ok = cb.jccRel32(CC_E);
-        if (!func.predecoded.is_pure_scalar_frame and argc > 0) try cb.emitRasMissJmp(alloc, miss_fix);
-        cb.patchRel32Here(non_pure_ok);
-    } else {
-        cb.cmpMem8Imm8(R_RSI, sx.OFF_FN_PURE_FRAME, 0); try cb.emitRasMissJcc(alloc, CC_E, miss_fix);
-        if (!func.predecoded.is_pure_scalar_frame and argc > 0) try cb.emitRasMissJmp(alloc, miss_fix);
+    if (!callerAcceptsRef(func, dst)) { cb.cmpMem8Imm8(R_RSI, sx.OFF_FN_PURE_FRAME, 0); try cb.emitRasMissJcc(alloc, CC_E, miss_fix); }
+    if (!func.predecoded.is_pure_scalar_frame and argc > 0) {
+        var k: u16 = 0;
+        while (k < argc) : (k += 1) {
+            const creg = arg_base + k;
+            if (creg >= 64 or func.predecoded.call_ready_ref_mask.isSet(creg)) {
+                cb.loadR64(R_RDX, R_VALS, @as(i32, creg) * 8); cb.testR64R64(R_RDX, R_RDX); const ok_z = cb.jccRel32(CC_E);
+                cb.loadU8z(R_RDX, R_TAGS, @intCast(creg)); cb.aluR32Imm(7, R_RDX, 15); const ok_hi = cb.jccRel32(CC_A);
+                cb.movImm32z(R_RCX_TMP, 0xC3E0); cb.btR32R32(R_RCX_TMP, R_RDX); const ok_nr = cb.jccRel32(CC_AE);
+                cb.cmpMem8Imm8(R_RSI, sx.OFF_FN_PURE_FRAME, 0); try cb.emitRasMissJcc(alloc, CC_NE, miss_fix);
+                cb.testMem64Imm32(R_RSI, sx.OFF_FN_CALL_READY_MASK + @as(i32, (k / 32) * 4), @as(u32, 1) << @intCast(k & 31));
+                try cb.emitRasMissJcc(alloc, CC_E, miss_fix);
+                cb.patchRel32Here(ok_z); cb.patchRel32Here(ok_hi); cb.patchRel32Here(ok_nr);
+            }
+        }
     }
     cb.loadR32(R_RCX_TMP, R_FS, sx.OFF_FS_RAS_DEPTH); cb.cmpR32Mem(R_RCX_TMP, R_FS, sx.OFF_FS_RAS_MAX_DEPTH); try cb.emitRasMissJcc(alloc, CC_AE, miss_fix); cb.leaR64(R_R10, R_VALS, caller_aligned * 8);
     if (cb.ras_step_shift == 0) {
@@ -443,6 +451,7 @@ fn tryEmitInlineCallee(
     defer bail_jmps.deinit(alloc);
 
     // Pre-entry checks (zero mutations yet -> clean bail to direct RAS call!)
+    cb.loadR32(R_RAX, R_FS, sx.OFF_FS_RAS_DEPTH); cb.cmpR32Mem(R_RAX, R_FS, sx.OFF_FS_RAS_MAX_DEPTH); try bail_jmps.append(alloc, cb.jccRel32(CC_AE));
     if (worst_fuel > 0) {
         cb.cmpMem8Imm8(R_FS, sx.OFF_FS_FUEL_ENABLED, 0); const skip_f = cb.jccRel32(CC_E); cb.movImm32z(R_RAX, @intCast(worst_fuel)); cb.cmpR64R64(R_FUEL, R_RAX); try bail_jmps.append(alloc, cb.jccRel32(CC_B)); cb.patchRel32Here(skip_f);
     }
@@ -2439,9 +2448,10 @@ pub fn emitOopOrHeapInst(
                             cb.storeImm8(R_TAGS, @intCast(ins.dst), cl.sig.tag_byte);
                         }
                     } else if (cl.sig.is_edge != 0) {
+                        cb.cmpMem8Imm8(R_FS, sx.OFF_FS_MAJOR_MARKING, 0); try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .write_barrier_slow);
                         cb.loadU8z(R_RAX, R_TAGS, @intCast(ins.dst)); cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.@"null"));
-                        const is_n = cb.jccRel32(CC_E); cb.aluR32Imm(7, R_RAX, cl.sig.tag_byte); try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, miss_slot); cb.loadR64(R_R11, R_VALS, ddst); cb.testMem8Imm8(R_R10, 2, 0x01);
-                        try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .write_barrier_slow); cb.cmpMem8Imm8(R_FS, sx.OFF_FS_MAJOR_MARKING, 0); try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .write_barrier_slow);
+                        const is_n = cb.jccRel32(CC_E); cb.aluR32Imm(7, R_RAX, cl.sig.tag_byte); try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, miss_slot);
+                        cb.loadR64(R_R11, R_VALS, ddst); cb.testMem8Imm8(R_R10, 2, 0x01); try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .write_barrier_slow);
                         const have_c = cb.jmpRel32(); cb.patchRel32Here(is_n); cb.xorR32R32(R_R11, R_R11); cb.patchRel32Here(have_c); cb.storeR64(R_R10, woff_disp, R_R11);
                     } else {
                         cb.cmpMem8Imm8(R_TAGS, @intCast(ins.dst), cl.sig.tag_byte); try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, miss_slot);

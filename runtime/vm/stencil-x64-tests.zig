@@ -1051,3 +1051,184 @@ test "Track B: bounded callee inline exactFuel / exactFuel-1 and super_br_if_cmp
     try std.testing.expectEqual(types.OutcomeStatus.trap, r_tr.status);
     try std.testing.expectEqualStrings("r01-t-fuel", r_tr.code);
 }
+
+test "Track B (#797-1): polymorphic CompactObj8 null edge clear triggers SATB write barrier" {
+    if (comptime !STENCIL_ENABLED_PLATFORM) return;
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 4 * 1024 * 1024, 256);
+    defer rt.destroy();
+    const vm_eval = @import("eval-bridge.zig");
+
+    // Helper creates CompactObj8 instances of types 501 & 502 and links edge 0 so predecode emits 2 isomorphic descs.
+    const mk_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .new_obj, .dst = 0, .a = 0, .b = 1, .imm32 = 501 },
+        .{ .op = .new_obj, .dst = 1, .a = 0, .b = 1, .imm32 = 502 },
+        .{ .op = .const_null, .dst = 2 },
+        .{ .op = .field_set, .dst = 2, .a = 1, .b = 0 },
+        .{ .op = .field_set, .dst = 1, .a = 0, .b = 0 },
+        .{ .op = .ret, .a = 0 },
+    };
+    const ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, // 0
+        .{ .op = .const_null, .dst = 1 }, // 1
+        .{ .op = .field_set, .dst = 1, .a = 0, .b = 0 }, // 2: obj.edge0 = null (must hit SATB barrier!)
+        .{ .op = .field_get, .dst = 2, .a = 0, .b = 0 }, // 3
+        .{ .op = .strict_eq, .dst = 3, .a = 2, .b = 1, .imm32 = 0 }, // 4
+        .{ .op = .ret, .a = 3 }, // 5
+    };
+    var fid_mk: [32]u8 = @splat(0);
+    var fid: [32]u8 = @splat(0);
+    fid_mk[0] = 207;
+    fid[0] = 208;
+    const bytes = try bc.encodeModule(alloc, .{
+        .module_id = @splat(0xF1),
+        .abi_hash = @splat(0xF2),
+        .static_schema_hash = @splat(0xF3),
+        .type_table = &.{
+            .{ .numeric_type_id = 501, .kind = .class, .scalar_fields = 0, .ref_fields = 1 },
+            .{ .numeric_type_id = 502, .kind = .class, .scalar_fields = 0, .ref_fields = 1 },
+        },
+        .functions = &.{
+            .{ .function_id = fid_mk, .param_count = 0, .reg_count = 3, .ops = &mk_ops },
+            .{ .function_id = fid, .param_count = 1, .reg_count = 5, .ops = &ops },
+        },
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xF2)));
+    defer mod.deinit();
+    try std.testing.expectEqual(@as(usize, 2), mod.compact_descs.len);
+
+    const r_mk = vm_eval.eval_bytecode(rt, &mod, fid_mk, &.{}, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = true, .enable_stencil = false });
+    try std.testing.expectEqual(types.OutcomeStatus.ok, r_mk.status);
+    var parent = r_mk.value.obj_ptr.?;
+    try std.testing.expect(parent.isCompact8());
+    var child = parent.asCompact8().getEdgesConst()[0].?;
+    var roots = [_]gc_mod.RootSlot{
+        .{ .kind = .live_ref, .ptr = parent },
+        .{ .kind = .live_ref, .ptr = child },
+    };
+    var rf = gc_mod.RootFrame{ .slots = &roots };
+    rt.gc.pushRootFrame(&rf);
+    {
+        defer rt.gc.popRootFrame(&rf);
+        try rt.gc.collectMinor();
+        try rt.gc.collectMinor();
+    }
+    parent = roots[0].ptr.?;
+    child = roots[1].ptr.?;
+    try std.testing.expect(parent.isCompact8());
+    try std.testing.expectEqual(gc_mod.Generation.old, child.getGeneration());
+    child.setColor(.white);
+    rt.gc.major_marking_active = true;
+    defer {
+        rt.gc.major_marking_active = false;
+        rt.gc.gray_stack.clearRetainingCapacity();
+    }
+    const args = [_]types.TypedVal{types.TypedVal.fromManaged(.ref, parent)};
+    const r_st = vm_eval.eval_bytecode(rt, &mod, fid, &args, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = true, .enable_stencil = true });
+    try std.testing.expectEqual(types.OutcomeStatus.ok, r_st.status);
+    try std.testing.expectEqual(types.ValTag.bool, r_st.value.tag);
+    try std.testing.expect(r_st.value.payload != 0);
+    try std.testing.expectEqual(@as(?*gc_mod.GcObject, null), parent.asCompact8().getEdgesConst()[0]);
+    try std.testing.expectEqual(gc_mod.MarkColor.gray, child.getColor());
+}
+
+test "Track B (#797-4): BlockCache invalidates dst on strict_eq/conv_scalar overwrite in same block" {
+    if (comptime !STENCIL_ENABLED_PLATFORM) return;
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 4 * 1024 * 1024, 256);
+    defer rt.destroy();
+    const vm_eval = @import("eval-bridge.zig");
+
+    // Same basic block: allocate CompactObj8(510), read r0.f0 (populates bcache[r0]), overwrite r0 via strict_eq/conv_scalar, then read r0.f0 again!
+    const ops_eq = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, // 0
+        .{ .op = .new_obj, .dst = 0, .a = 1, .b = 0, .imm32 = 510 }, // 1
+        .{ .op = .const_i32, .dst = 3, .imm32 = 42 }, // 2
+        .{ .op = .field_set, .dst = 3, .a = 0, .b = 0 }, // 3: initializes f0 & populates bcache[r0]
+        .{ .op = .field_get, .dst = 1, .a = 0, .b = 0 }, // 4: bcache hit on r0
+        .{ .op = .strict_eq, .dst = 0, .a = 0, .b = 0, .imm32 = 0 }, // 5: overwrites r0 with bool(true)!
+        .{ .op = .field_get, .dst = 2, .a = 0, .b = 0 }, // 6: must NOT dereference bool(1) as CompactObj8!
+        .{ .op = .ret, .a = 2 }, // 7
+    };
+    const ops_conv = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, // 0
+        .{ .op = .new_obj, .dst = 0, .a = 1, .b = 0, .imm32 = 510 }, // 1
+        .{ .op = .const_i32, .dst = 3, .imm32 = 7 }, // 2
+        .{ .op = .field_set, .dst = 3, .a = 0, .b = 0 }, // 3: initializes f0 & populates bcache[r0]
+        .{ .op = .field_get, .dst = 1, .a = 0, .b = 0 }, // 4: bcache hit on r0
+        .{ .op = .conv_scalar, .dst = 0, .a = 3, .imm32 = @intFromEnum(bc.ConvCode.wrap_to_u8) }, // 5: overwrites r0 with u32(7)!
+        .{ .op = .field_get, .dst = 2, .a = 0, .b = 0 }, // 6: must NOT dereference u32(7) as CompactObj8!
+        .{ .op = .ret, .a = 2 }, // 7
+    };
+    var fid0: [32]u8 = @splat(0);
+    var fid1: [32]u8 = @splat(0);
+    fid0[0] = 209;
+    fid1[0] = 210;
+    const bytes = try bc.encodeModule(alloc, .{
+        .module_id = @splat(0xF4),
+        .abi_hash = @splat(0xF2),
+        .static_schema_hash = @splat(0xF3),
+        .type_table = &.{.{ .numeric_type_id = 510, .kind = .class, .scalar_fields = 1, .ref_fields = 0 }},
+        .functions = &.{
+            .{ .function_id = fid0, .param_count = 0, .reg_count = 4, .ops = &ops_eq },
+            .{ .function_id = fid1, .param_count = 0, .reg_count = 4, .ops = &ops_conv },
+        },
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xF2)));
+    defer mod.deinit();
+    try std.testing.expectEqual(@as(usize, 1), mod.compact_descs.len);
+
+    for ([_][32]u8{ fid0, fid1 }) |fid| {
+        const r_un = vm_eval.eval_bytecode(rt, &mod, fid, &.{}, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = false, .enable_stencil = false });
+        const r_st = vm_eval.eval_bytecode(rt, &mod, fid, &.{}, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = true, .enable_stencil = true });
+        try std.testing.expectEqual(types.OutcomeStatus.trap, r_un.status);
+        try std.testing.expectEqual(r_un.status, r_st.status);
+        try std.testing.expectEqualStrings(r_un.code, r_st.code);
+    }
+}
+
+test "Track B (#797-2): bounded callee inline enforces depth_limit via ras_max_depth" {
+    if (comptime !STENCIL_ENABLED_PLATFORM) return;
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 256);
+    defer rt.destroy();
+    const vm_eval = @import("eval-bridge.zig");
+
+    const leaf_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 1 },
+        .{ .op = .add_i32, .dst = 2, .a = 0, .b = 1 },
+        .{ .op = .ret, .a = 2 },
+    };
+    const drv_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 0, .imm32 = 41 },
+        .{ .op = .call_direct, .dst = 1, .a = 0, .b = 1, .imm32 = 0 },
+        .{ .op = .ret, .a = 1 },
+    };
+    var fid0: [32]u8 = @splat(0);
+    var fid1: [32]u8 = @splat(0);
+    fid0[0] = 211;
+    fid1[0] = 212;
+    const bytes = try bc.encodeModule(alloc, .{
+        .module_id = @splat(0xF5),
+        .abi_hash = @splat(0xF2),
+        .static_schema_hash = @splat(0xF3),
+        .functions = &.{
+            .{ .function_id = fid0, .param_count = 1, .reg_count = 4, .ops = &leaf_ops },
+            .{ .function_id = fid1, .param_count = 0, .reg_count = 4, .ops = &drv_ops },
+        },
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xF2)));
+    defer mod.deinit();
+
+    const r_un = vm_eval.eval_bytecode(rt, &mod, fid1, &.{}, &rt.capabilities, .{ .semantic_fuel = 100, .call_depth = 1, .use_superinstructions = false, .enable_stencil = false });
+    const r_st = vm_eval.eval_bytecode(rt, &mod, fid1, &.{}, &rt.capabilities, .{ .semantic_fuel = 100, .call_depth = 1, .use_superinstructions = true, .enable_stencil = true });
+    try std.testing.expectEqual(types.OutcomeStatus.trap, r_un.status);
+    try std.testing.expectEqual(types.OutcomeStatus.trap, r_st.status);
+    try std.testing.expectEqualStrings(r_un.code, r_st.code);
+}

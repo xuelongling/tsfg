@@ -2186,11 +2186,13 @@ pub const StencilCodeBuf = struct {
         self.loadR32(R_RDX, R_R10, sx.OFF_VM_DEPTH); self.subR32R32(R_RCX_TMP, R_RDX);
         const k_zero1 = self.jccRel32(CC_BE);
         self.loadR64(R_RDX, R_R10, sx.OFF_VM_CF_FRAMES_LEN);
-        self.b(0x49); self.b(0x2B); self.b(0x92);
-        self.i32le(sx.OFF_VM_CF_SP); // sub sx.OFF_VM_CF_SP(%r10), %rdx
+        self.b(0x49); self.b(0x2B); self.b(0x92); self.i32le(sx.OFF_VM_CF_SP); // sub cf_sp, %rdx
         const k_zero2 = self.jccRel32(CC_BE);
-        self.cmpR64R64(R_RDX, R_RCX_TMP);
-        self.cmovccR32R32(0x42, R_RCX_TMP, R_RDX); // cmovb %edx, %ecx
+        self.cmpR64R64(R_RDX, R_RCX_TMP); self.cmovccR32R32(0x42, R_RCX_TMP, R_RDX); // cmovb %edx, %ecx
+        self.loadR64(R_RDX, R_R10, sx.OFF_VM_REG_FRAMES_CAP);
+        self.b(0x49); self.b(0x2B); self.b(0x92); self.i32le(sx.OFF_VM_REG_FRAMES_LEN); // sub frames.len, %rdx
+        const k_zero_af = self.jccRel32(CC_BE);
+        self.cmpR64R64(R_RDX, R_RCX_TMP); self.cmovccR32R32(0x42, R_RCX_TMP, R_RDX); // cmovb %edx, %ecx
         var k_zero3: u32 = 0;
         if (self.ras_step_shift != 0) {
             const byte_shift: u8 = self.ras_step_shift + 3;
@@ -2214,7 +2216,7 @@ pub const StencilCodeBuf = struct {
         const k_zero5 = self.jccRel32(CC_E);
         self.aluR32Imm(0, R_RCX_TMP, 1);
         const k_set = self.jmpRel32();
-        self.patchRel32Here(k_zero1); self.patchRel32Here(k_zero2);
+        self.patchRel32Here(k_zero1); self.patchRel32Here(k_zero2); self.patchRel32Here(k_zero_af);
         if (self.ras_step_shift != 0) self.patchRel32Here(k_zero3);
         self.patchRel32Here(k_zero5);
         self.xorR32R32(R_RCX_TMP, R_RCX_TMP);

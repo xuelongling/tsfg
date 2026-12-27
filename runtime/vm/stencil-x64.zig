@@ -1050,6 +1050,9 @@ pub const BlockCache = struct {
         @memset(&self.obj_tid_shape, 0);
         self.has_any = false;
     }
+    pub inline fn invalidate(self: *BlockCache, reg: u8) void {
+        self.obj_tid_shape[reg] = 0;
+    }
     pub inline fn checkOrRecordCompact(self: *BlockCache, obj_reg: u8, tid_and_shape: u32) bool {
         const key = tid_and_shape | 0x0080_0000;
         if (self.obj_tid_shape[obj_reg] == key) return true;
@@ -1488,15 +1491,11 @@ fn prevOpCanCallFallthrough(opc: u8) bool {
 }
 
 fn tryEmitConvScalarFast(
-    cb: *StencilCodeBuf,
-    alloc: std.mem.Allocator,
-    func: *const bc.VerifiedFunction,
-    pc: usize,
-    bs: u16,
-    bc_cost: u16,
-    ins: Inst8,
+    cb: *StencilCodeBuf, alloc: std.mem.Allocator, func: *const bc.VerifiedFunction,
+    pc: usize, bs: u16, bc_cost: u16, ins: Inst8, bcache: *BlockCache,
 ) !bool {
     if (ins.op == @intFromEnum(Op.strict_eq)) {
+        bcache.invalidate(ins.dst);
         const invert = ins.imm32 != 0;
         const da: i32 = @as(i32, ins.a) * 8;
         const db: i32 = @as(i32, ins.b) * 8;
@@ -1575,6 +1574,7 @@ fn tryEmitConvScalarFast(
             cb.loadR64(R_R9, R_R11, g_base + OFF_TV_OBJ);
             cb.patchRel32Here(have_v);
             cb.storeR64(R_VALS, ddst, R_R9); cb.storeU8(R_TAGS, @intCast(s16.dst), R_RAX);
+            if (s16.dst < 256) bcache.invalidate(@intCast(s16.dst));
             return true;
         }
         return false;
@@ -1587,10 +1587,17 @@ fn tryEmitConvScalarFast(
         cb.loadR32(R_RAX, R_VALS, da); cb.testR32R32(R_RAX, R_RAX);
         try cb.emitColdJcc(alloc, 0x88, pc, bs, bc_cost, .cold_pure); // js
         cb.storeR64(R_VALS, ddst, R_RAX);
+        if (s16.dst < 256) bcache.invalidate(@intCast(s16.dst));
         return true;
     }
     const static_dst = (s16.extra != 0);
     const conv: bc.ConvCode = @enumFromInt(@as(u32, @intCast(s16.imm32)));
+    switch (conv) {
+        .wrap_to_i8, .wrap_to_i16, .wrap_to_i32, .bits_f32_to_i32, .wrap_to_u8, .wrap_to_u16, .wrap_to_u32, .bits_f32_to_u32, .bits_u32_to_f32, .bits_i32_to_f32, .checked_to_f32, .checked_to_i32, .checked_to_u32 => {
+            if (s16.dst < 256) bcache.invalidate(@intCast(s16.dst));
+        },
+        else => {},
+    }
     switch (conv) {
         .wrap_to_i8 => {
             cb.loadR32(R_RAX, R_VALS, da);
@@ -1965,7 +1972,7 @@ fn stencilCompileModule(
                     std.math.maxInt(u64)
                 else
                     (@as(u64, cur_blk_start) << 48) | (@as(u64, cur_blk_cost) << 32) | @as(u64, @as(u32, @intCast(cb.pos)));
-                prev_ended = if (try tryEmitConvScalarFast(&cb, ta, f, pc, cur_blk_start, cur_blk_cost, ops[pc])) false else try stencilEmitInst(&cb, ta, mod, epoch, hook_info, @intCast(fi), f, pc, cur_blk_start, cur_blk_cost, ops[pc], all_pc_offsets, fn_eligible, &bcache);
+                prev_ended = if (try tryEmitConvScalarFast(&cb, ta, f, pc, cur_blk_start, cur_blk_cost, ops[pc], &bcache)) false else try stencilEmitInst(&cb, ta, mod, epoch, hook_info, @intCast(fi), f, pc, cur_blk_start, cur_blk_cost, ops[pc], all_pc_offsets, fn_eligible, &bcache);
                 if (cb.overflow) break;
                 pc += 1;
             }
@@ -2065,7 +2072,7 @@ fn stencilCompileModule(
                     else
                         (@as(u64, cur_blk_start) << 48) | (@as(u64, cur_blk_cost) << 32) | @as(u64, @as(u32, @intCast(cb.pos)));
                     if (bcache.has_any) resumable[pc] = false;
-                    prev_ended = if (try tryEmitConvScalarFast(&cb, ta, f, pc, cur_blk_start, cur_blk_cost, ops[pc])) false else try stencilEmitInst(&cb, ta, mod, epoch, hook_info, @intCast(fi), f, pc, cur_blk_start, cur_blk_cost, ops[pc], all_pc_offsets, fn_eligible, &bcache);
+                    prev_ended = if (try tryEmitConvScalarFast(&cb, ta, f, pc, cur_blk_start, cur_blk_cost, ops[pc], &bcache)) false else try stencilEmitInst(&cb, ta, mod, epoch, hook_info, @intCast(fi), f, pc, cur_blk_start, cur_blk_cost, ops[pc], all_pc_offsets, fn_eligible, &bcache);
                     if (cb.overflow) break;
                     pc += 1;
                 }
