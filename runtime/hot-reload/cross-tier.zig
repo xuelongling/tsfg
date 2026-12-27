@@ -1109,6 +1109,30 @@ pub fn deriveSiblingTmetaPathAlloc(allocator: std.mem.Allocator, file_path: []co
     return std.fmt.allocPrint(allocator, "{s}.tmeta", .{stem});
 }
 
+pub fn loadSiblingTmetaHashesFromDirAlloc(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    bytecode_path: []const u8,
+) !?[]proto.TmetaFunctionHash {
+    const cand_path = try deriveSiblingTmetaPathAlloc(allocator, bytecode_path);
+    defer allocator.free(cand_path);
+    const tm_bytes = dir.readFileAlloc(io, cand_path, allocator, .limited(8 * 1024 * 1024)) catch return null;
+    defer allocator.free(tm_bytes);
+    return try parseTmetaFunctionHashesAlloc(allocator, tm_bytes);
+}
+
+/// Auto-discover sibling `<stem>.tmeta` ONLY beside the candidate `<bytecode>` file
+/// (NEVER beside `--hybrid-lib`, whose `tsfg_aot_fn_meta_table` already embeds the old
+/// shipped library's HIR hashes).
+pub fn loadCandidateSiblingTmetaHashesAlloc(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    bytecode_path: []const u8,
+) !?[]proto.TmetaFunctionHash {
+    return loadSiblingTmetaHashesFromDirAlloc(allocator, io, std.Io.Dir.cwd(), bytecode_path);
+}
+
 pub const HybridBindReport = struct {
     aot_kept: u32 = 0,
     vm_routed: u32 = 0,

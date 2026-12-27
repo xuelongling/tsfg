@@ -1705,4 +1705,41 @@ test "Wave 6: HybridAotFnCandidate HIR-domain guard and sibling .tmeta auto-disc
     try std.testing.expectEqual(@as(u32, 1), rep_ok.aot_kept);
     try std.testing.expectEqual(@as(u32, 1), rep_ok.unboxed_count);
     try std.testing.expectEqual(rt.cross_tier.TierKind.aot, eng.cross_tier.lookup(0x3000_0000).?.tier);
+
+    // 4. Cross-dir regression: `dist-v1/{mod.dll,mod.tmeta}` vs `dist-v2/{mod.tbc,mod.tmeta}`
+    //    AND `raw/v2.tbc` (no `raw/v2.tmeta`). Candidate auto-discovery MUST only probe beside
+    //    the candidate bytecode (`dist-v2/mod.tbc` / `raw/v2.tbc`), NEVER beside `dist-v1/mod.dll`!
+    try tmp.dir.createDirPath(io, "dist-v1");
+    try tmp.dir.createDirPath(io, "dist-v2");
+    try tmp.dir.createDirPath(io, "raw");
+    const v1_tm_json = try alloc.print(
+        "{{\"functionHashes\":[{{\"fnIndex\":0,\"name\":\"vecKernel\",\"scalarArgCount\":1,\"semanticHash\":\"{s}\",\"vregArgCount\":2,\"vregRetSlots\":1}}]}}",
+        .{rt.cross_tier.formatSemanticHashHex(hir_h0)},
+    );
+    defer alloc.free(v1_tm_json);
+    const v2_h0: u64 = 0xaaaa_bbbb_cccc_dddd;
+    const v2_tm_json = try alloc.print(
+        "{{\"functionHashes\":[{{\"fnIndex\":0,\"name\":\"vecKernel\",\"scalarArgCount\":1,\"semanticHash\":\"{s}\",\"vregArgCount\":2,\"vregRetSlots\":1}}]}}",
+        .{rt.cross_tier.formatSemanticHashHex(v2_h0)},
+    );
+    defer alloc.free(v2_tm_json);
+    try tmp.dir.writeFile(io, .{ .sub_path = "dist-v1/mod.dll", .data = "fake-dll" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "dist-v1/mod.tmeta", .data = v1_tm_json });
+    try tmp.dir.writeFile(io, .{ .sub_path = "dist-v2/mod.tbc", .data = "fake-tbc" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "dist-v2/mod.tmeta", .data = v2_tm_json });
+    try tmp.dir.writeFile(io, .{ .sub_path = "raw/v2.tbc", .data = "fake-tbc" });
+
+    const v2_tm = (try rt.hot_reload.cross_tier.loadSiblingTmetaHashesFromDirAlloc(alloc, io, tmp.dir, "dist-v2/mod.tbc")).?;
+    defer rt.hot_reload.cross_tier.freeTmetaFunctionHashes(alloc, v2_tm);
+    const rep_v2 = try eng.bindHybridPatchBySemanticHash(inst.mod, inst, &hir_cands_match, v2_tm, 0x3000_0000, 5);
+    // `dist-v2/mod.tmeta` differs from `dist-v1` candidate `hir_h0`, so fn0 MUST route to VM (never poisoned by `dist-v1/mod.tmeta`).
+    try std.testing.expectEqual(@as(u32, 0), rep_v2.aot_kept);
+    try std.testing.expectEqual(@as(u32, @intCast(inst.mod.functions.len)), rep_v2.vm_routed);
+
+    const raw_tm = try rt.hot_reload.cross_tier.loadSiblingTmetaHashesFromDirAlloc(alloc, io, tmp.dir, "raw/v2.tbc");
+    try std.testing.expectEqual(@as(?[]rt.r04_protocols.TmetaFunctionHash, null), raw_tm);
+    try std.testing.expectError(
+        error.HybridTmetaRequiredForNativeLib,
+        eng.bindHybridPatchBySemanticHash(inst.mod, inst, &hir_cands_match, raw_tm, 0x3000_0000, 6),
+    );
 }
