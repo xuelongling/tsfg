@@ -3635,4 +3635,17 @@ test "Phase 2 verifier regressions: VecStore pin-on-escape, scalar-callee vreg s
         const r_bad = vm_eval.eval_bytecode(rt, &mod, makeFnId(26), &.{}, &rt.capabilities, lim);
         try std.testing.expectEqual(OutcomeStatus.trap, r_bad.status);
     }
+
+    // 5. Non-identity quatMulArr vs reference quatMul bit-exact IEEE-754 parity
+    const qa = [4]f32{ 0.37139067, -0.55708605, 0.74278135, 0.13245323 };
+    const qb = [4]f32{ -0.21821789, 0.87287156, -0.10910895, 0.42257713 };
+    const q_ref = vec_math.quatMul(
+        .{ .x = qa[0], .y = qa[1], .z = qa[2], .w = qa[3] },
+        .{ .x = qb[0], .y = qb[1], .z = qb[2], .w = qb[3] },
+    );
+    const q_got = vec_math.quatMulArr(qa, qb);
+    try std.testing.expectEqual(@as(u32, @bitCast(q_ref.x)), @as(u32, @bitCast(q_got[0])));
+    try std.testing.expectEqual(@as(u32, @bitCast(q_ref.y)), @as(u32, @bitCast(q_got[1])));
+    try std.testing.expectEqual(@as(u32, @bitCast(q_ref.z)), @as(u32, @bitCast(q_got[2])));
+    try std.testing.expectEqual(@as(u32, @bitCast(q_ref.w)), @as(u32, @bitCast(q_got[3])));
 }

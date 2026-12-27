@@ -1203,20 +1203,14 @@ pub inline fn v3NormalizeArr(v: [4]f32) [4]f32 {
 
 pub inline fn quatMulArr(a: [4]f32, b: [4]f32) [4]f32 {
     @setFloatMode(.strict);
-    const aw: V4f = @splat(a[3]);
-    const ax: V4f = @splat(a[0]);
-    const ay: V4f = @splat(a[1]);
-    const az: V4f = @splat(a[2]);
-    const bv: V4f = b;
-    const b_wzyx: V4f = .{ b[3], b[2], b[1], b[0] };
-    const b_zwxy: V4f = .{ b[2], b[3], b[0], b[1] };
-    const b_yxwz: V4f = .{ b[1], b[0], b[3], b[2] };
-    const sx: V4f = .{ 1.0, -1.0, 1.0, -1.0 };
-    const sy: V4f = .{ 1.0, 1.0, -1.0, -1.0 };
-    const sz: V4f = .{ -1.0, 1.0, 1.0, -1.0 };
-    const t0: V4f = aw * bv + (ax * b_wzyx) * sx;
-    const t1: V4f = (ay * b_zwxy) * sy + (az * b_yxwz) * sz;
-    return canonF32V4(t0 + t1);
+    const p0: V4f = @as(V4f, @splat(a[3])) * @as(V4f, b);
+    const p1: V4f = V4f{ a[0], a[1], a[2], a[0] } * V4f{ b[3], b[3], b[3], b[0] };
+    const p2: V4f = V4f{ a[1], a[2], a[0], a[1] } * V4f{ b[2], b[0], b[1], b[1] };
+    const p3: V4f = V4f{ a[2], a[0], a[1], a[2] } * V4f{ b[1], b[2], b[0], b[2] };
+    const w_lane: @Vector(4, bool) = .{ false, false, false, true };
+    const s01: V4f = @select(f32, w_lane, p0 - p1, p0 + p1);
+    const d23: V4f = @select(f32, w_lane, p2 + p3, p2 - p3);
+    return canonF32V4(@select(f32, w_lane, s01 - d23, s01 + d23));
 }
 
 pub inline fn quatRotateVec3Arr(q: [4]f32, v: [4]f32) [4]f32 {

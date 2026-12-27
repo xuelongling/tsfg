@@ -9405,7 +9405,7 @@ fn stencilEmitInst(
                         }
                     };
                     if (base_op == rt_mod.vec_math.VEC_OP_MAT4_TRANSFORM_VEC4 and ins.b >= 2 and a0v != NO_REG8 and a1v != NO_REG8 and
-                        (dv < a0v or dv >= a0v + 4))
+                        (dv < a0v or @as(u16, dv) >= @as(u16, a0v) + 4))
                     {
                         cb.cmpMem8Imm8(R_TAGS, @intCast(ins.a), @intFromEnum(ValTag.mat4f));
                         try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .vec_op_vreg);
@@ -9487,9 +9487,9 @@ fn stencilEmitInst(
                         Sse.packDst(cb, dv, ddst, ins.dst, op_u, .vec3f);
                         return false;
                     } else if (base_op == rt_mod.vec_math.VEC_OP_MAT4F_TRS and ins.b >= 3 and a0v != NO_REG8 and a1v != NO_REG8 and a2v != NO_REG8 and
-                        (dv + 4 <= a0v or dv >= a0v + 1) and
-                        (dv + 4 <= a1v or dv >= a1v + 1) and
-                        (dv + 4 <= a2v or dv >= a2v + 1))
+                        (@as(u16, dv) + 4 <= a0v or @as(u16, dv) >= @as(u16, a0v) + 1) and
+                        (@as(u16, dv) + 4 <= a1v or @as(u16, dv) >= @as(u16, a1v) + 1) and
+                        (@as(u16, dv) + 4 <= a2v or @as(u16, dv) >= @as(u16, a2v) + 1))
                     {
                         cb.cmpMem8Imm8(R_TAGS, @intCast(ins.a), @intFromEnum(ValTag.vec3f));
                         try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .vec_op_vreg);
