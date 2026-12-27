@@ -1252,4 +1252,515 @@ std::vector<uint16_t> utf8ToUtf16(llvm::StringRef s) {
   return out;
 }
 
+uint32_t wideVecVregSlotsForType(llvm::StringRef rawType) {
+  llvm::StringRef t = rawType.trim();
+  t.consume_front("ro:");
+  if (t == "Vec3f" || t == "Vec4f" || t == "Quatf") return 1u;
+  if (t == "Mat4f") return 4u;
+  return 0u;
+}
+
+static bool isSingleNullOrRefUnion(llvm::StringRef rawType, bool &outNullable) {
+  outNullable = false;
+  llvm::StringRef t = rawType.trim();
+  if (t.empty() || t == "any" || t == "unknown") return false;
+  if (!isUnionType(t)) return true;
+  bool sawNull = false;
+  llvm::StringRef nonNullArm;
+  int depth = 0;
+  size_t start = 0;
+  for (size_t i = 0; i <= t.size(); ++i) {
+    if (i < t.size()) {
+      char c = t[i];
+      if (c == '<' || c == '(' || c == '[') depth++;
+      else if (c == '>') {
+        if (!(i > 0 && t[i - 1] == '-')) depth--;
+      } else if (c == ')' || c == ']') depth--;
+      else if (c != '|' || depth != 0) continue;
+    }
+    llvm::StringRef arm = t.slice(start, i).trim();
+    start = i + 1;
+    if (arm.empty()) continue;
+    if (arm == "null") {
+      sawNull = true;
+    } else if (arm == "undefined" || arm == "void" || arm == "any" || arm == "unknown") {
+      return false;
+    } else if (nonNullArm.empty()) {
+      nonNullArm = arm;
+    } else {
+      return false;
+    }
+  }
+  if (!sawNull || nonNullArm.empty()) return false;
+  llvm::StringRef clean = nonNullArm;
+  clean.consume_front("ro:");
+  if (isScalarType(clean) || isVecMathType(clean) || isScratchSpanType(clean) ||
+      isByteReaderType(clean) || isByteWriterType(clean)) {
+    return false;
+  }
+  outNullable = true;
+  return true;
+}
+
+FnUnboxedBridgeMeta classifyFnUnboxedBridge(const HirProgram &prog, uint32_t fnIdx,
+                                            bool expectsEnv, llvm::StringRef staticPrefix) {
+  FnUnboxedBridgeMeta meta;
+  if (fnIdx >= prog.functions.size()) return meta;
+  const HirFunction &fn = prog.functions[fnIdx];
+  if (fn.kind != "function" && fn.kind != "static_method") return meta;
+  if (fn.ecsSystem.has_value() || fn.gpuKernel.has_value()) return meta;
+  if (fn.isInterpreted() || fn.isCoroutine()) return meta;
+  if (expectsEnv || fn.needsEnv || !fn.captures.empty()) return meta;
+  if (fn.params.size() > 16) return meta;
+
+  uint32_t scalarCount = 0;
+  uint32_t vregCount = 0;
+  for (const auto &p : fn.params) {
+    bool nullable = false;
+    if (!isSingleNullOrRefUnion(p.type, nullable)) return meta;
+    uint32_t vs = wideVecVregSlotsForType(p.type);
+    if (vs > 0u) {
+      vregCount += vs;
+    } else {
+      scalarCount += 1u;
+    }
+  }
+
+  uint32_t retVregSlots = 0;
+  llvm::StringRef retTy = llvm::StringRef(fn.returnType).trim();
+  if (retTy != "void" && retTy != "undefined") {
+    bool retNullable = false;
+    if (!isSingleNullOrRefUnion(retTy, retNullable)) return meta;
+    retVregSlots = wideVecVregSlotsForType(retTy);
+  }
+
+  meta.eligible = true;
+  meta.scalarArgCount = scalarCount;
+  meta.vregArgCount = vregCount;
+  meta.vregRetSlots = retVregSlots;
+  meta.unboxedSymbol = staticPrefix.empty()
+                           ? ("__tsfg_ub_fn_" + std::to_string(fnIdx))
+                           : (staticPrefix.str() + "ub_fn_" + std::to_string(fnIdx));
+  return meta;
+}
+
+namespace {
+
+struct FnSemHasher {
+  const HirProgram &prog;
+  std::string buf;
+  std::vector<std::map<std::string, uint32_t>> varScopes;
+  std::vector<std::map<std::string, uint32_t>> labelScopes;
+  uint32_t nextVarId = 0;
+  uint32_t nextLabelId = 0;
+  std::set<std::string> refTypeLayouts;
+
+  explicit FnSemHasher(const HirProgram &p) : prog(p) {
+    buf.reserve(2048);
+    static constexpr const char kDomain[] = "tsfg.fn-sem.v1";
+    buf.append(kDomain, sizeof(kDomain)); // includes trailing NUL
+    varScopes.emplace_back();
+    labelScopes.emplace_back();
+  }
+
+  void putByte(uint8_t b) { buf.push_back(static_cast<char>(b)); }
+  void putBool(bool v) { putByte(v ? 1u : 0u); }
+  void putU32(uint32_t v) {
+    for (int i = 0; i < 4; ++i) putByte(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+  }
+  void putI32(int32_t v) { putU32(static_cast<uint32_t>(v)); }
+  void putU64(uint64_t v) {
+    for (int i = 0; i < 8; ++i) putByte(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+  }
+  void putStr(llvm::StringRef s) {
+    putU32(static_cast<uint32_t>(s.size()));
+    buf.append(s.data(), s.size());
+  }
+
+  void recordTypeRef(llvm::StringRef raw) {
+    llvm::StringRef t = raw.trim();
+    if (t.empty()) return;
+    t.consume_front("ro:");
+    if (const HirTypeDecl *td = prog.findType(t)) {
+      if (!td->layoutHash.empty()) {
+        refTypeLayouts.insert(td->id + "=" + td->layoutHash);
+      } else {
+        refTypeLayouts.insert(td->id + ":fields=" + std::to_string(td->fields.size()));
+      }
+      return;
+    }
+    size_t lt = t.find('<');
+    if (lt != llvm::StringRef::npos && t.ends_with(">")) {
+      recordTypeRef(t.slice(0, lt));
+      recordTypeRef(t.slice(lt + 1, t.size() - 1));
+      return;
+    }
+    if (t.ends_with("[]")) {
+      recordTypeRef(t.drop_back(2));
+      return;
+    }
+    if (t.find('|') != llvm::StringRef::npos) {
+      int depth = 0;
+      size_t start = 0;
+      for (size_t i = 0; i <= t.size(); ++i) {
+        if (i < t.size()) {
+          char c = t[i];
+          if (c == '<' || c == '(' || c == '[') depth++;
+          else if (c == '>') {
+            if (!(i > 0 && t[i - 1] == '-')) depth--;
+          } else if (c == ')' || c == ']') depth--;
+          else if (c != '|' || depth != 0) continue;
+        }
+        recordTypeRef(t.slice(start, i));
+        start = i + 1;
+      }
+    }
+  }
+
+  void putType(llvm::StringRef t) {
+    llvm::StringRef trimmed = t.trim();
+    putStr(trimmed);
+    recordTypeRef(trimmed);
+  }
+
+  uint32_t bindVar(const std::string &name) {
+    if (name.empty()) return 0xFFFFFFFFu;
+    uint32_t id = nextVarId++;
+    varScopes.back()[name] = id;
+    return id;
+  }
+
+  void putVarRef(const std::string &name) {
+    for (auto it = varScopes.rbegin(); it != varScopes.rend(); ++it) {
+      auto fit = it->find(name);
+      if (fit != it->end()) {
+        putByte('V');
+        putU32(fit->second);
+        return;
+      }
+    }
+    putByte('U');
+    putStr(name);
+  }
+
+  uint32_t bindLabel(const std::string &label) {
+    if (label.empty()) return 0xFFFFFFFFu;
+    uint32_t id = nextLabelId++;
+    labelScopes.back()[label] = id;
+    return id;
+  }
+
+  void putLabelRef(const std::string &label) {
+    if (label.empty()) {
+      putByte(0);
+      return;
+    }
+    for (auto it = labelScopes.rbegin(); it != labelScopes.rend(); ++it) {
+      auto fit = it->find(label);
+      if (fit != it->end()) {
+        putByte('L');
+        putU32(fit->second);
+        return;
+      }
+    }
+    putByte('N');
+    putStr(label);
+  }
+
+  void hashExpr(const HirExpr *e) {
+    if (!e) {
+      putByte(0);
+      return;
+    }
+    putByte(1);
+    putStr(e->kind);
+    putType(e->type);
+    putStr(e->op);
+    // Alpha-normalize local variable references & loop label targets; keep member/property names.
+    if (e->kind == "local" || e->kind == "var_ref") {
+      putVarRef(e->name);
+    } else if (e->kind == "scratch_scope") {
+      putU32(0);
+    } else {
+      putStr(e->name);
+    }
+    putStr(e->target);
+    putStr(e->intVal);
+    if (!e->floatBits.empty()) {
+      putByte('B');
+      std::string lowerBits = llvm::StringRef(e->floatBits).lower();
+      putStr(lowerBits);
+    } else if (!e->floatVal.empty()) {
+      putByte('F');
+      putStr(e->floatVal);
+    } else {
+      putByte('0');
+    }
+    putBool(e->boolVal);
+    if (!e->codeUnits.empty()) {
+      putByte('U');
+      putU32(static_cast<uint32_t>(e->codeUnits.size()));
+      for (uint16_t cu : e->codeUnits) {
+        putByte(static_cast<uint8_t>(cu & 0xFFu));
+        putByte(static_cast<uint8_t>((cu >> 8) & 0xFFu));
+      }
+    } else {
+      putByte('S');
+      putStr(e->strVal);
+    }
+    putI32(e->envDepth);
+    putI32(e->envSlot);
+    putI32(e->fieldIndex);
+    putI32(e->vtableSlot);
+    putType(e->ownerType);
+    putBool(e->prefix);
+    putBool(e->optional);
+    putBool(e->delegate);
+    putStr(e->convKind);
+    putU32(static_cast<uint32_t>(e->typeArgs.size()));
+    for (const auto &ta : e->typeArgs) putType(ta);
+    hashExpr(e->left.get());
+    hashExpr(e->right.get());
+    hashExpr(e->cond.get());
+    hashExpr(e->thenExpr.get());
+    hashExpr(e->elseExpr.get());
+    hashExpr(e->receiver.get());
+    putU32(static_cast<uint32_t>(e->args.size()));
+    for (const auto &a : e->args) hashExpr(a.get());
+    putU32(static_cast<uint32_t>(e->props.size()));
+    for (const auto &p : e->props) {
+      putStr(p.key);
+      putBool(p.spread);
+      hashExpr(p.value.get());
+    }
+  }
+
+  void hashStmts(const std::vector<HirStmt> &stmts) {
+    putU32(static_cast<uint32_t>(stmts.size()));
+    for (const auto &s : stmts) hashStmt(s);
+  }
+
+  void hashStmt(const HirStmt &s) {
+    putStr(s.kind);
+    putType(s.type);
+    putBool(s.mutableVar);
+    putBool(s.captured);
+    putI32(s.envSlot);
+    putBool(s.freshEnv);
+    putBool(s.hasCatch);
+
+    if (s.kind == "break" || s.kind == "continue") {
+      putLabelRef(s.label);
+    } else if (!s.label.empty()) {
+      labelScopes.emplace_back();
+      putU32(bindLabel(s.label));
+    } else {
+      putByte(0);
+    }
+
+    const bool pushBlockScope = (s.kind == "block" || s.kind == "for" || s.kind == "for_of" ||
+                                 s.kind == "while" || s.kind == "do_while" || s.kind == "if" ||
+                                 s.kind == "switch" || s.kind == "try" || s.kind == "scratch_scope" ||
+                                 s.kind == "ecs_for_query");
+    if (pushBlockScope) varScopes.emplace_back();
+
+    // Evaluate initializer expression before binding new var name (JS/TS TDZ ordering).
+    hashExpr(s.expr.get());
+    if (s.init) {
+      putByte(1);
+      hashStmt(*s.init);
+    } else {
+      putByte(0);
+    }
+
+    if (s.kind == "var" || s.kind == "scratch_scope") {
+      putU32(bindVar(s.name));
+    } else if (s.kind == "coro_label") {
+      putStr(s.name);
+    } else {
+      putByte(0);
+    }
+
+    hashExpr(s.cond.get());
+    hashExpr(s.update.get());
+    hashStmts(s.thenStmts);
+    hashStmts(s.elseStmts);
+    putU32(static_cast<uint32_t>(s.iterVars.size()));
+    for (size_t i = 0; i < s.iterVars.size(); ++i) {
+      putU32(bindVar(s.iterVars[i]));
+      if (i < s.iterTypes.size()) putType(s.iterTypes[i]);
+      else putStr("");
+    }
+    hashStmts(s.body);
+    putU32(static_cast<uint32_t>(s.cases.size()));
+    for (const auto &c : s.cases) {
+      hashExpr(c.test.get());
+      hashStmts(c.body);
+    }
+    if (s.hasCatch) {
+      varScopes.emplace_back();
+      putU32(bindVar(s.catchVar));
+      putType(s.catchType);
+      hashStmts(s.catchBody);
+      varScopes.pop_back();
+    }
+    hashStmts(s.finallyBody);
+
+    if (pushBlockScope) varScopes.pop_back();
+    if (s.kind != "break" && s.kind != "continue" && !s.label.empty()) labelScopes.pop_back();
+  }
+
+  std::string finalize(const HirFunction &fn) {
+    putStr(fn.kind);
+    putBool(fn.isAbi);
+    putBool(fn.isGenerator);
+    putBool(fn.needsEnv);
+    putType(fn.returnType);
+
+    std::vector<std::string> sortedMarkers = fn.markers;
+    std::sort(sortedMarkers.begin(), sortedMarkers.end());
+    putU32(static_cast<uint32_t>(sortedMarkers.size()));
+    for (const auto &m : sortedMarkers) putStr(m);
+
+    std::vector<std::string> sortedEffects = fn.effects;
+    std::sort(sortedEffects.begin(), sortedEffects.end());
+    putU32(static_cast<uint32_t>(sortedEffects.size()));
+    for (const auto &ef : sortedEffects) putStr(ef);
+
+    putU32(static_cast<uint32_t>(fn.params.size()));
+    for (const auto &p : fn.params) {
+      putU32(bindVar(p.name));
+      putType(p.type);
+      putBool(p.optional);
+      putBool(p.captured);
+      putI32(p.envSlot);
+      putBool(p.netSync);
+      putBool(p.hasNetBits);
+      putU32(p.netBits);
+      putBool(p.hasNetQuantize);
+      hashExpr(p.defaultVal.get());
+    }
+
+    putU32(static_cast<uint32_t>(fn.captures.size()));
+    for (const auto &c : fn.captures) {
+      putType(c.type);
+      putI32(c.slotIndex);
+      putBool(c.mutableVar);
+      putI32(c.depth);
+    }
+
+    putU32(static_cast<uint32_t>(fn.ownEnvSlots.size()));
+    for (const auto &c : fn.ownEnvSlots) {
+      putType(c.type);
+      putI32(c.slotIndex);
+      putBool(c.mutableVar);
+      putI32(c.depth);
+    }
+
+    if (fn.ecsSystem) {
+      putByte(1);
+      const auto &es = *fn.ecsSystem;
+      putU32(static_cast<uint32_t>(es.accesses.size()));
+      for (const auto &a : es.accesses) {
+        putI32(a.paramIndex);
+        putStr(a.component);
+        putStr(a.componentId);
+        putStr(a.access);
+        recordTypeRef(a.componentId.empty() ? a.component : a.componentId);
+      }
+      putU32(static_cast<uint32_t>(es.withComponents.size()));
+      for (const auto &f : es.withComponents) { putStr(f.component); putStr(f.componentId); }
+      putU32(static_cast<uint32_t>(es.withoutComponents.size()));
+      for (const auto &f : es.withoutComponents) { putStr(f.component); putStr(f.componentId); }
+      putU32(static_cast<uint32_t>(es.changedComponents.size()));
+      for (const auto &f : es.changedComponents) { putStr(f.component); putStr(f.componentId); }
+      putBool(es.rollbackSafe);
+    } else {
+      putByte(0);
+    }
+
+    if (fn.gpuKernel) {
+      putByte(1);
+      const auto &gk = *fn.gpuKernel;
+      putI32(gk.workgroupSize);
+      putI32(gk.workgroupDims[0]);
+      putI32(gk.workgroupDims[1]);
+      putI32(gk.workgroupDims[2]);
+      putU32(static_cast<uint32_t>(gk.bindings.size()));
+      for (const auto &b : gk.bindings) {
+        putI32(b.paramIndex);
+        putI32(b.binding);
+        putStr(b.addressSpace);
+        putType(b.elementType);
+      }
+      putI32(gk.totalSharedBytes);
+    } else {
+      putByte(0);
+    }
+
+    if (fn.fnMeta) {
+      putByte(1);
+      const auto &fm = *fn.fnMeta;
+      putBool(fm.isCoroutine);
+      putBool(fm.isValueCoroutine);
+      putBool(fm.rollbackSafe);
+    } else {
+      putByte(0);
+    }
+
+    hashStmts(fn.body);
+
+    putU32(static_cast<uint32_t>(refTypeLayouts.size()));
+    for (const auto &lt : refTypeLayouts) putStr(lt);
+
+    return sha256Hex(buf).substr(0, 16);
+  }
+};
+
+} // namespace
+
+std::string computeFnSemanticHash(const HirProgram &prog, const HirFunction &fn) {
+  FnSemHasher hasher(prog);
+  return hasher.finalize(fn);
+}
+
+uint64_t fnSemanticHashHexToU64(llvm::StringRef hex16) {
+  uint64_t out = 0;
+  for (size_t i = 0; i < hex16.size() && i < 16; ++i) {
+    int nib = hexNibble(hex16[i]);
+    if (nib < 0) return 0;
+    out = (out << 4) | static_cast<uint64_t>(nib);
+  }
+  return out;
+}
+
+llvm::json::Array buildFunctionHashesJson(const HirProgram &prog,
+                                          const std::vector<bool> &expectsEnvMask,
+                                          llvm::StringRef staticPrefix) {
+  llvm::json::Array arr;
+  arr.reserve(prog.functions.size());
+  for (size_t i = 0; i < prog.functions.size(); ++i) {
+    const auto &hf = prog.functions[i];
+    const bool expectsEnv = (i < expectsEnvMask.size()) ? expectsEnvMask[i] : false;
+    const std::string semHash =
+        (hf.semanticHash.size() == 16) ? hf.semanticHash : computeFnSemanticHash(prog, hf);
+    const std::string entryName = !hf.name.empty() ? hf.name : ("fn_" + std::to_string(i));
+    const auto ub = classifyFnUnboxedBridge(prog, static_cast<uint32_t>(i), expectsEnv, staticPrefix);
+    llvm::json::Object obj;
+    obj["fnIndex"] = static_cast<int64_t>(i);
+    obj["name"] = entryName;
+    if (ub.eligible) {
+      obj["scalarArgCount"] = static_cast<int64_t>(ub.scalarArgCount);
+    }
+    obj["semanticHash"] = semHash;
+    if (ub.eligible) {
+      obj["unboxedSymbol"] = ub.unboxedSymbol;
+      obj["vregArgCount"] = static_cast<int64_t>(ub.vregArgCount);
+      obj["vregRetSlots"] = static_cast<int64_t>(ub.vregRetSlots);
+    }
+    arr.push_back(std::move(obj));
+  }
+  return arr;
+}
+
 } // namespace tsfg::unified

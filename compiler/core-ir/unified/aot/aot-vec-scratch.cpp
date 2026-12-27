@@ -1380,6 +1380,107 @@ bool tryLowerUnboxedVecFieldGet(FnLowerer &fl, const HirExpr *e, BoxedVal &outVa
   return false;
 }
 
+void bindDirectUnboxedVecParam(FnLowerer &fl, LexicalBindingId bid, mlir::Value vregsBasePtr,
+                               uint32_t vregOffset, uint32_t vSlots, llvm::StringRef paramTy,
+                               bool paramImm, LocalSlot fallbackSlot) {
+  auto &mb = fl.mb;
+  mlir::Type v4Ty = getV4F32Ty(mb);
+  mlir::Value zeroF = mlir::arith::ConstantFloatOp::create(
+      mb.b, fl.loc(), llvm::cast<mlir::FloatType>(mb.f32Ty), llvm::APFloat(0.0f));
+  mlir::Value zeroV4 = buildV4F32(fl, zeroF, zeroF, zeroF, zeroF);
+  auto nonNull = mlir::arith::CmpIOp::create(mb.b, fl.loc(), mlir::arith::CmpIPredicate::ne,
+                                             mb.ptrToPay(vregsBasePtr), mb.cI64(0));
+
+  auto loadSlotOrZero = [&](uint32_t slotIdx) -> mlir::Value {
+    auto *ldB = fl.createBlock();
+    auto *zB = fl.createBlock();
+    auto *mgB = fl.createBlock();
+    mgB->addArgument(v4Ty, fl.loc());
+    mlir::cf::CondBranchOp::create(mb.b, fl.loc(), nonNull, ldB, zB);
+    mb.b.setInsertionPointToStart(ldB);
+    auto sp = mlir::LLVM::GEPOp::create(mb.b, fl.loc(), mb.ptrTy, v4Ty, vregsBasePtr,
+                                        llvm::ArrayRef<mlir::LLVM::GEPArg>{static_cast<int32_t>(slotIdx)});
+    mlir::Value lv = mlir::LLVM::LoadOp::create(mb.b, fl.loc(), v4Ty, sp, /*alignment=*/16);
+    mlir::cf::BranchOp::create(mb.b, fl.loc(), mgB, mlir::ValueRange{lv});
+    mb.b.setInsertionPointToStart(zB);
+    mlir::cf::BranchOp::create(mb.b, fl.loc(), mgB, mlir::ValueRange{zeroV4});
+    mb.b.setInsertionPointToStart(mgB);
+    return mgB->getArgument(0);
+  };
+
+  if (vSlots == 1) {
+    mlir::Value v4 = loadSlotOrZero(vregOffset);
+    if (paramTy == "Vec3f") {
+      v4 = mlir::LLVM::InsertElementOp::create(mb.b, fl.loc(), v4, zeroF, mb.cI32(3));
+    }
+    if (paramImm && bid != kInvalidBindingId) {
+      fl.activeUnboxedVec4[bid] = v4;
+    } else {
+      fl.storeSlot(fallbackSlot, packV4ToBoxed(fl, v4, paramTy));
+    }
+    return;
+  }
+  if (vSlots == 4) {
+    std::vector<mlir::Value> cols(4);
+    for (uint32_t c = 0; c < 4; ++c) cols[c] = loadSlotOrZero(vregOffset + c);
+    if (paramImm && bid != kInvalidBindingId) {
+      fl.activeUnboxedMat4[bid] = std::move(cols);
+    } else {
+      fl.storeSlot(fallbackSlot, packMat4ToBoxed(fl, cols));
+    }
+  }
+}
+
+void evalAndStoreDirectUnboxedVecReturn(FnLowerer &fl, const HirExpr *expr,
+                                        mlir::Value outVregAlloca, uint32_t vregRetSlots,
+                                        llvm::StringRef retTy) {
+  auto &mb = fl.mb;
+  mlir::Type v4Ty = getV4F32Ty(mb);
+  mlir::Value zeroF = mlir::arith::ConstantFloatOp::create(
+      mb.b, fl.loc(), llvm::cast<mlir::FloatType>(mb.f32Ty), llvm::APFloat(0.0f));
+  if (vregRetSlots == 1) {
+    mlir::Value v4;
+    if (!tryEvalUnboxedVec4Expr(fl, expr, v4)) {
+      if (fl.isTerminated()) return;
+      BoxedVal rv = fl.lowerExpr(expr);
+      if (fl.isTerminated()) return;
+      v4 = unpackBoxedToV4(fl, rv, retTy);
+      if (fl.isTerminated()) return;
+    }
+    if (fl.isTerminated()) return;
+    mlir::Value cv = buildV4F32(
+        fl,
+        canonScalarF32Val(fl, extractLaneF32(fl, v4, 0)),
+        canonScalarF32Val(fl, extractLaneF32(fl, v4, 1)),
+        canonScalarF32Val(fl, extractLaneF32(fl, v4, 2)),
+        retTy == "Vec3f" ? zeroF : canonScalarF32Val(fl, extractLaneF32(fl, v4, 3)));
+    mlir::LLVM::StoreOp::create(mb.b, fl.loc(), cv, outVregAlloca, /*alignment=*/16);
+    return;
+  }
+  if (vregRetSlots == 4) {
+    std::vector<mlir::Value> cols;
+    if (!tryEvalUnboxedMat4Expr(fl, expr, cols)) {
+      if (fl.isTerminated()) return;
+      BoxedVal rv = fl.lowerExpr(expr);
+      if (fl.isTerminated()) return;
+      cols = unpackBoxedToMat4(fl, rv);
+      if (fl.isTerminated()) return;
+    }
+    if (fl.isTerminated() || cols.size() < 4) return;
+    for (int c = 0; c < 4; ++c) {
+      mlir::Value cv = buildV4F32(
+          fl,
+          canonScalarF32Val(fl, extractLaneF32(fl, cols[c], 0)),
+          canonScalarF32Val(fl, extractLaneF32(fl, cols[c], 1)),
+          canonScalarF32Val(fl, extractLaneF32(fl, cols[c], 2)),
+          canonScalarF32Val(fl, extractLaneF32(fl, cols[c], 3)));
+      auto cp = mlir::LLVM::GEPOp::create(mb.b, fl.loc(), mb.ptrTy, v4Ty, outVregAlloca,
+                                          llvm::ArrayRef<mlir::LLVM::GEPArg>{c});
+      mlir::LLVM::StoreOp::create(mb.b, fl.loc(), cv, cp, /*alignment=*/16);
+    }
+  }
+}
+
 BoxedVal lowerVecOpExpr(FnLowerer &fl, const HirExpr *e) {
   auto &mb = fl.mb;
   int32_t opCode = vecOpCodeFromHir(e->op, e->ownerType);

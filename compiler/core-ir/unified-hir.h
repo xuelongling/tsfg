@@ -294,6 +294,7 @@ struct HirFunction {
   std::string signatureHash;
   std::string effectHash;
   std::string captureLayoutHash;
+  std::string semanticHash;
   std::optional<HirEcsSystem> ecsSystem;
   std::optional<HirGpuKernel> gpuKernel;
   std::optional<HirFnMeta> fnMeta;
@@ -398,6 +399,25 @@ std::array<uint8_t, 32> sha256RawBytes(const uint8_t *data, size_t len);
 std::string sha256Hex(llvm::StringRef data);
 std::string sha256Prefixed(llvm::StringRef data);
 std::array<uint8_t, 32> digestOrHash32(llvm::StringRef maybePrefixedHex);
+
+// Unboxed VM-bridge ABI classification (`__tsfg_ub_<symbol>`) and normalized 64-bit `fnSemanticHash`.
+struct FnUnboxedBridgeMeta {
+  bool eligible = false;
+  std::string unboxedSymbol;
+  uint32_t scalarArgCount = 0;
+  uint32_t vregArgCount = 0;
+  uint32_t vregRetSlots = 0; // 0 (scalar/void), 1 (Vec3f/Vec4f/Quatf), or 4 (Mat4f)
+};
+
+uint32_t wideVecVregSlotsForType(llvm::StringRef rawType);
+FnUnboxedBridgeMeta classifyFnUnboxedBridge(const HirProgram &prog, uint32_t fnIdx,
+                                            bool expectsEnv = false,
+                                            llvm::StringRef staticPrefix = "");
+std::string computeFnSemanticHash(const HirProgram &prog, const HirFunction &fn);
+uint64_t fnSemanticHashHexToU64(llvm::StringRef hex16);
+llvm::json::Array buildFunctionHashesJson(const HirProgram &prog,
+                                          const std::vector<bool> &expectsEnvMask = {},
+                                          llvm::StringRef staticPrefix = "");
 
 // Canonical sorted JSON printing (deterministic byte output).
 std::string canonicalJson(const llvm::json::Value &val);

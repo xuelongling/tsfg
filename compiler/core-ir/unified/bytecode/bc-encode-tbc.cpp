@@ -1114,6 +1114,9 @@ bool emitUnifiedBytecodeImpl(const HirProgram &prog, const VerifiedEffects &effe
     }
   }
 
+  llvm::json::Array functionHashesArr =
+      buildFunctionHashesJson(prog, mc.fnNeedsEnvParam, "");
+
   llvm::json::Object tmetaObj{
       {"family", "tsfg.unified-tmeta"},
       {"schemaVersion", "tsfg.hir.v1"},
@@ -1130,6 +1133,7 @@ bool emitUnifiedBytecodeImpl(const HirProgram &prog, const VerifiedEffects &effe
       {"initFnIndices", std::move(initIndices)},
       {"exports", std::move(exportsObj)},
       {"functions", std::move(fnsArr)},
+      {"functionHashes", std::move(functionHashesArr)},
       {"components", std::move(compArr)},
       {"types", std::move(typesArr)},
       {"ecsSystems", std::move(ecsArr)},

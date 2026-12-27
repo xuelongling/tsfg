@@ -574,6 +574,14 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
   (void)usedSchemaCodec;
   (void)usedDetMathFixedPrng;
 
+  // 2a-hash. Snapshot alpha-normalized 64-bit `fnSemanticHash` before whole-program SROA/inlining
+  // so edits to comments, whitespace, line numbers, or unrelated functions keep unchanged hashes bit-identical!
+  if (emitMode != "abi" && emitMode != "spirv") {
+    for (auto &hf : prog.functions) {
+      hf.semanticHash = computeFnSemanticHash(prog, hf);
+    }
+  }
+
   // 2b. Run Tier-4 Core-IR Mid-End `HirValueSroaAndFlatArrayPass` on non-SPIRV/ABI non-coroutine modes.
   if (emitMode != "abi" && emitMode != "spirv" && coroInfo.empty()) {
     HirSroaOptOptions sroaOpts;

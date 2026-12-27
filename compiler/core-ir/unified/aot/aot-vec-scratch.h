@@ -25,6 +25,12 @@ void emitScratchRewindMarkSlot(FnLowerer &fl, const LocalSlot &markSlot);
 bool tryBindUnboxedVecConstStmt(FnLowerer &fl, const HirStmt &s, bool mayEscapeBoxed);
 bool tryLoadUnboxedVecLocalBoxed(FnLowerer &fl, llvm::StringRef varName, llvm::StringRef varTy, BoxedVal &outVal);
 bool tryLowerUnboxedVecFieldGet(FnLowerer &fl, const HirExpr *e, BoxedVal &outVal);
+void bindDirectUnboxedVecParam(FnLowerer &fl, LexicalBindingId bid, mlir::Value vregsBasePtr,
+                               uint32_t vregOffset, uint32_t vSlots, llvm::StringRef paramTy,
+                               bool paramImm, LocalSlot fallbackSlot);
+void evalAndStoreDirectUnboxedVecReturn(FnLowerer &fl, const HirExpr *expr,
+                                        mlir::Value outVregAlloca, uint32_t vregRetSlots,
+                                        llvm::StringRef retTy);
 void bindPostAllocScratchSpanPtr(FnLowerer &fl, LexicalBindingId bid, BoxedVal spanVal, llvm::StringRef spanTy,
                                  bool nonEscapingFp = false, int32_t noAliasDomId = -1, int32_t noAliasSlotSeq = 0,
                                  int32_t knownConstLen = -1);
