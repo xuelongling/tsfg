@@ -2330,13 +2330,13 @@ pub fn analyzeBulkLoop(
                         if (!isIntTag(plan, &always_tag, s16.a)) return null;
                     },
                     .checked_to_f64 => {
-                        if (plan.getGpr(s16.a) == null and plan.getXmm(s16.a) == null and always_tag[s16.a] == 0) return null;
+                        const ga = plan.getGpr(s16.a); const at = always_tag[s16.a];
+                        if ((ga == null or (ga.?.kind != .i32 and ga.?.kind != .u32)) and plan.getXmm(s16.a) == null and
+                            at != @intFromEnum(ValTag.i32) and at != @intFromEnum(ValTag.u32) and at != @intFromEnum(ValTag.f32) and at != @intFromEnum(ValTag.f64)) return null;
                     },
                     .checked_to_f32 => {
-                        const ga = plan.getGpr(s16.a);
-                        const xa = plan.getXmm(s16.a);
-                        const at = always_tag[s16.a];
-                        if (ga == null and (xa == null or xa.?.kind != .f32) and
+                        const ga = plan.getGpr(s16.a); const xa = plan.getXmm(s16.a); const at = always_tag[s16.a];
+                        if ((ga == null or (ga.?.kind != .i32 and ga.?.kind != .u32)) and (xa == null or xa.?.kind != .f32) and
                             at != @intFromEnum(ValTag.f32) and at != @intFromEnum(ValTag.i32) and at != @intFromEnum(ValTag.u32)) return null;
                     },
                     .checked_to_u32 => {
@@ -2397,12 +2397,15 @@ pub fn analyzeBulkLoop(
             },
             @intFromEnum(Op.scratch_span_set) => {
                 const hs = plan.findHoist(s16.a) orelse return null;
-                if (!plan.hoists[hs].mut or hoistMatchesScratch(plan.hoists[hs].kind) == null) return null;
+                const hk_s = hoistMatchesScratch(plan.hoists[hs].kind) orelse return null;
+                if (!plan.hoists[hs].mut) return null;
                 const is_imm = s16.extra == super_mod.SCRATCH_SET_EXTRA_IMM_INT;
                 if (!is_imm and s16.extra != 0 and s16.extra != super_mod.SCRATCH_SET_EXTRA_FUSED_IDX) return null;
                 const ia = aff[s16.b];
                 if (!ia.valid or !recordRef(&bp, s16.a, hs, ia.scale, ia.disp, true)) return null;
-                if (!is_imm) {
+                if (is_imm) {
+                    if (hk_s != .scratch_bool and hk_s != .scratch_u8 and hk_s != .scratch_i32) return null;
+                } else {
                     const hk = plan.hoists[hs].kind;
                     const vk_ok = switch (hk) {
                         .scratch_f64 => if (plan.getXmm(s16.dst)) |x| x.kind == .f64 else false,
