@@ -295,6 +295,7 @@ pub fn build(b: *std.Build) void {
         "vm/dispatch-scratch-vec.zig",
         "vm/dispatch-simd.zig",
         "vm/dispatch-super.zig",
+        "vm/dispatch-tile-simd.zig",
         "vm/predecode.zig",
         "vm/profiler-pgo.zig",
         "vm/superinstructions.zig",

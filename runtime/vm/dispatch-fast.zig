@@ -20,6 +20,7 @@ const predecode = @import("predecode.zig");
 const regtypes = @import("predecode-regtypes.zig");
 const super_mod = @import("superinstructions.zig");
 const dispatch_simd = @import("dispatch-simd.zig");
+const dispatch_tile_simd = @import("dispatch-tile-simd.zig");
 const dispatch_objects = @import("dispatch-objects.zig");
 const dispatch_scratch_vec = @import("dispatch-scratch-vec.zig");
 const reg_file_mod = @import("reg-file.zig");
@@ -661,6 +662,41 @@ fn execStateCallPush(ip_in: [*]const Inst8, vals_in: [*]u64, tags_in: [*]ValTag,
     fs.tags = tags_in;
     const call_pc = pcFromIp8(ip_in, fs.ops_base);
     const callee_func = &fs.callee_mod.functions[fs.callee_idx];
+    if (callee_func.predecoded.has_tile_program and fs.cur_mod == self.mod and self.code_version_epoch == 1 and self.total_hot_patches == 0 and self.hot_dispatch_hook == null and !fs.prepend_env and fs.argc <= 16) {
+        var tile_raw: u64 = 0;
+        var tile_tag: ValTag = .@"undefined";
+        var tile_fuel = fuel_rem;
+        var tile_phys = fs.phys_ops;
+        if (dispatch_tile_simd.tryExecTileFromCallPush(
+            self,
+            callee_func,
+            vals_in + fs.arg_base,
+            tags_in + fs.arg_base,
+            fs.argc,
+            &tile_fuel,
+            &tile_phys,
+            fs.phys_limit,
+            fs.fuel_enabled,
+            &tile_raw,
+            &tile_tag,
+        )) {
+            fs.phys_ops = tile_phys + fs.blk_cost;
+            if (fs.dst != 0xFFFF) writeDyn(vals_in, tags_in, fs.dst, tile_tag, tile_raw);
+            const next_pc = call_pc + 1;
+            const next_blk = fs.blocks[next_pc];
+            if (fs.phys_ops + next_blk.phys_cost > fs.phys_limit) {
+                fs.deopt_tgt_pc = next_pc;
+                @call(TAIL_MOD, &execStateDeoptTgt, .{ ip_in, vals_in, tags_in, tile_fuel, fs });
+                return;
+            }
+            fs.blk_start = next_pc;
+            fs.blk_cost = next_blk.phys_cost;
+            const next_ip = ip_in + 1;
+            helpers.refreshVmNurseryCursor(self, fs);
+            stencilOrTableFallthrough(next_ip, vals_in, tags_in, tile_fuel, fs);
+            return;
+        }
+    }
     if (!callee_func.predecoded.has_inst8 or self.pgo_deopt.isPinnedUnfused(fs.callee_mod, self.mod, fs.callee_idx)) {
         @call(TAIL_MOD, &execStateSlowOp, .{ ip_in, vals_in, tags_in, fuel_rem, fs });
         return;
@@ -3052,6 +3088,18 @@ fn execColdDispatchArm(
             }
         },
         @intFromEnum(Op.ecs_chunk_len) => {
+            if (fs.cur_func.predecoded.has_tile_program) {
+                if (dispatch_tile_simd.tryExecTileAtChunkLen(self, fs.cur_func, cur_pc, vals, tags, &fuel_rem, fs.fuel_enabled)) |exit_pc| {
+                    fs.phys_ops += fs.blk_cost;
+                    const next_blk = fs.blocks[exit_pc];
+                    fs.blk_start = exit_pc;
+                    fs.blk_cost = next_blk.phys_cost;
+                    ip = fs.ops_base + exit_pc;
+                    helpers.refreshVmNurseryCursor(self, fs);
+                    stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
+                    return;
+                }
+            }
             const cidx = rI32(vals, s16.a);
             if (cidx >= 0 and @as(usize, @intCast(cidx)) < self.ecs_chunks.items.len) {
                 const count = self.ecs_chunks.items[@intCast(cidx)].rowCount();

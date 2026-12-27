@@ -6576,6 +6576,7 @@ fn inst8BranchTarget(f: *const bc.VerifiedFunction, pc: usize, ins: Inst8) ?stru
 }
 
 pub fn stencilFnShouldCompile(f: *const bc.VerifiedFunction) bool {
+    if (f.predecoded.has_tile_program) return false;
     const ops = f.predecoded.inst8_stream;
     if (!f.predecoded.has_inst8 or ops.len == 0) return false;
     if (ops.len > 16384) return false;

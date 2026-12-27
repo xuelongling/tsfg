@@ -238,6 +238,7 @@ pub fn main(init: std.process.Init) !void {
     var no_fuel = false;
     var gc_stress = false;
     var use_stencil = false;
+    var no_tile_simd = false;
     var env_buf: [16]u8 = undefined;
     if (platform.getEnvBuf("TSFG_VM_STENCIL", &env_buf)) |env_val| {
         if (std.mem.eql(u8, env_val, "1")) use_stencil = true;
@@ -269,6 +270,8 @@ pub fn main(init: std.process.Init) !void {
             gc_stress = true;
         } else if (std.mem.eql(u8, args[ai], "--stencil")) {
             use_stencil = true;
+        } else if (std.mem.eql(u8, args[ai], "--no-tile-simd")) {
+            no_tile_simd = true;
         } else if (std.mem.eql(u8, args[ai], "--pin-cpu") and ai + 1 < args.len) {
             ai += 1;
             const cpu_idx = try std.fmt.parseInt(u32, args[ai], 10);
@@ -347,6 +350,7 @@ pub fn main(init: std.process.Init) !void {
             .use_superinstructions = !unfused,
             .enable_fuel_metering = !no_fuel,
             .enable_stencil = use_stencil,
+            .enable_tile_simd = !no_tile_simd,
             .gc_stress_interval = if (gc_stress) 1 else 0,
         };
         const inst = try vm.VmInstance.create(rt, &mod, &rt.capabilities, bench_limits);
@@ -448,6 +452,7 @@ pub fn main(init: std.process.Init) !void {
         .use_superinstructions = !unfused,
         .enable_fuel_metering = !no_fuel,
         .enable_stencil = use_stencil,
+        .enable_tile_simd = !no_tile_simd,
         .gc_stress_interval = if (gc_stress) 1 else 0,
         .debug_hook = if (use_debug) &debug_hook else null,
     }, &str_buf);

@@ -68,11 +68,65 @@ pub fn callFunction(
     limits: RequestLimits,
     out_str_utf8: ?*std.ArrayList(u8),
 ) ExecutionOutcome {
-    const fn_idx = self.mod.findFunctionIndex(function_id) orelse {
-        return .{ .status = .invalid_request, .code = "r05-request-function", .fuel_remaining = limits.semantic_fuel };
+    const fn_idx: u32 = if (self.last_call_fn_idx != 0xFFFF_FFFF and std.mem.eql(u8, &self.last_call_fid, &function_id))
+        self.last_call_fn_idx
+    else blk: {
+        const found = self.mod.findFunctionIndex(function_id) orelse {
+            return .{ .status = .invalid_request, .code = "r05-request-function", .fuel_remaining = limits.semantic_fuel };
+        };
+        self.last_call_fid = function_id;
+        self.last_call_fn_idx = found;
+        break :blk found;
     };
-    if (arguments.len != self.mod.functions[fn_idx].param_count) {
+    const func = &self.mod.functions[fn_idx];
+    if (arguments.len != func.param_count) {
         return .{ .status = .invalid_request, .code = "r05-request-arity", .fuel_remaining = limits.semantic_fuel };
+    }
+    if (func.predecoded.has_tile_program and
+        self.depth == 0 and
+        !self.failed and
+        !self.exc_active and
+        limits.use_superinstructions and
+        limits.enable_tile_simd and
+        limits.debug_hook == null and
+        limits.pgo_profiler == null and
+        self.hot_dispatch_hook == null and
+        self.total_hot_patches == 0 and
+        (fn_idx >= self.hot_slots.len or self.hot_slots[fn_idx].current.tier == .base_bytecode) and
+        !self.rt.trace.enabled)
+    {
+        if (interp.dispatch_tile_simd.resolveTileEntryChunk(self, &func.predecoded.tile_programs[0], arguments)) |chunk| {
+            var tile_ret = TypedVal.undef();
+            var rem_fuel: u64 = limits.semantic_fuel;
+            var used_fuel: u64 = 0;
+            var used_phys: u64 = 0;
+            if (interp.dispatch_tile_simd.tryExecTileFunctionEntryWithLimits(
+                self,
+                func,
+                &func.predecoded.tile_programs[0],
+                chunk,
+                arguments,
+                limits.semantic_fuel,
+                limits.physical_instructions,
+                limits.enable_fuel_metering,
+                &rem_fuel,
+                &used_fuel,
+                &used_phys,
+                &tile_ret,
+            )) {
+                self.fuel = rem_fuel;
+                self.fuel_consumed = used_fuel;
+                self.phys_ops = used_phys;
+                return .{
+                    .status = .ok,
+                    .value = tile_ret,
+                    .fuel_remaining = rem_fuel,
+                    .fuel_consumed = used_fuel,
+                    .instructions_executed = used_phys,
+                    .gc_alloc_delta = 0,
+                };
+            }
+        }
     }
     self.resetRequestBudget(limits);
     const t0 = self.rt.trace.beginScope();

@@ -9,6 +9,7 @@ const gc_mod = @import("../gen-gc.zig");
 const super_mod = @import("superinstructions.zig");
 const vec_math = @import("../core/vec-math.zig");
 pub const regtypes = @import("predecode-regtypes.zig");
+pub const tile_simd = @import("dispatch-tile-simd.zig");
 
 pub const NO_VREG: u16 = 0xFFFF;
 
@@ -276,6 +277,10 @@ pub const PredecodedFunction = struct {
     vreg_param_mask: u64 = 0,
     /// True iff every mapped slot in `vreg_map` has `v_idx < 255`.
     vreg_all_compact: bool = true,
+    /// Optional zero-JIT 64-Row L1d Tile-SIMD program compiled at load time.
+    tile_programs: []const tile_simd.TileProgram = &.{},
+    /// Fast O(1) flag indicating `tile_programs.len > 0`.
+    has_tile_program: bool = false,
     /// Exact memory & fusion counters for this function.
     stats: PredecodeMemoryStats = .{},
 
@@ -318,6 +323,12 @@ pub const PredecodedFunction = struct {
         if (self.entry_tags.len > 0) allocator.free(self.entry_tags);
         if (self.entry_tags_u64.len > 0) allocator.free(self.entry_tags_u64);
         if (self.vreg_map.len > 0) allocator.free(self.vreg_map);
+        if (self.tile_programs.len > 0) {
+            for (self.tile_programs) |tp| {
+                if (tp.ops.len > 0) allocator.free(tp.ops);
+            }
+            allocator.free(self.tile_programs);
+        }
         self.* = .{};
     }
 };

@@ -20,6 +20,7 @@ const dispatch_scratch_vec = @import("dispatch-scratch-vec.zig");
 const profiler_pgo = @import("profiler-pgo.zig");
 const dispatch_macro = @import("dispatch-macro.zig");
 pub const dispatch_simd = @import("dispatch-simd.zig");
+pub const dispatch_tile_simd = @import("dispatch-tile-simd.zig");
 const module_globals = @import("../cross-tier/module-globals.zig");
 
 pub const ModuleGlobalBlock = module_globals.ModuleGlobalBlock;
@@ -139,6 +140,8 @@ pub const VmInstance = struct {
     cur_pc: u32 = 0,
     cur_fn_idx: u32 = 0xFFFF_FFFF,
     cur_mod: ?*const bc.VerifiedModule = null,
+    last_call_fid: [32]u8 = @splat(0),
+    last_call_fn_idx: u32 = 0xFFFF_FFFF,
     pgo_profiler: ?*profiler_pgo.PgoProfiler = null,
     pgo_deopt: profiler_pgo.PgoDeoptState = .{},
     stencil_cache: dispatch_fast.StencilCache = .{},
@@ -374,10 +377,14 @@ pub const VmInstance = struct {
         self.call_stack_len = 0;
         self.base_call_stack_len = 0;
         self.cur_frame_pushed = false;
-        self.exc_active = false;
-        self.exc_val = TypedVal.undef();
-        self.failed = false;
-        self.fail_outcome = .{ .status = .ok };
+        if (self.exc_active) {
+            self.exc_active = false;
+            self.exc_val = TypedVal.undef();
+        }
+        if (self.failed) {
+            self.failed = false;
+            self.fail_outcome = .{ .status = .ok };
+        }
     }
 
     pub fn callFunction(
@@ -556,6 +563,14 @@ pub const VmInstance = struct {
             self.cur_frame_pushed = saved_frame_pushed;
         }
         const func = &active_mod.functions[fn_idx];
+        if (func.predecoded.has_tile_program and self.depth == 0 and self.limits.use_superinstructions and self.limits.enable_tile_simd and self.limits.debug_hook == null and self.limits.pgo_profiler == null and self.hot_dispatch_hook == null and self.total_hot_patches == 0) {
+            if (call_args == .typed) {
+                var tile_ret = TypedVal.undef();
+                if (dispatch_tile_simd.tryExecTileFunctionEntry(self, func, &func.predecoded.tile_programs[0], call_args.typed, &tile_ret)) {
+                    return tile_ret;
+                }
+            }
+        }
         const entry_span = func.cold_spans[0];
         if (self.depth >= self.limits.call_depth) {
             self.setTrap("r01-t-depth", "r01-depth", entry_span);

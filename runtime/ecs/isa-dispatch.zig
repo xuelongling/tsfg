@@ -118,7 +118,7 @@ pub fn detectHostIsa() IsaTier {
 var cached_isa_state = std.atomic.Value(u8).init(0);
 
 /// Refresh the cached process-wide active ISA tier (probes CPUID + XGETBV + `TSFG_FORCE_ISA`).
-pub fn refreshActiveIsa() IsaTier {
+pub noinline fn refreshActiveIsa() IsaTier {
     if (comptime platform.IS_WASM) return .wasm_simd128;
     if (comptime platform.IS_AARCH64) return .arm64_neon;
     const tier = probeHostIsa().selected;
@@ -128,12 +128,12 @@ pub fn refreshActiveIsa() IsaTier {
 }
 
 /// Return the startup-detected active ISA tier (`x86-64-v2`, `avx2`, comptime `arm64_neon`, or comptime `wasm_simd128`).
-pub fn activeIsa() IsaTier {
+pub inline fn activeIsa() IsaTier {
     if (comptime platform.IS_WASM) return .wasm_simd128;
     if (comptime platform.IS_AARCH64) return .arm64_neon;
     const cur = cached_isa_state.load(.acquire);
-    if (cur == 1) return .x86_64_v2;
     if (cur == 2) return .avx2;
+    if (cur == 1) return .x86_64_v2;
     return refreshActiveIsa();
 }
 
