@@ -944,6 +944,20 @@ bool vecLocalMayEscapeBoxedStmt(const HirStmt &s, llvm::StringRef varName, bool 
 
 } // namespace
 
+bool fnNeedsMat4BoxInHotHost(const HirFunction &fn) {
+  const bool allowDirectReturn = (wideVecVregSlotsForType(fn.returnType) > 0u);
+  for (const auto &pm : fn.params) {
+    if (wideVecVregSlotsForType(pm.type) != 4u) continue;
+    if (pm.captured || pm.envSlot >= 0 || isVarAssignedOrCapturedInStmts(pm.name, fn.body)) {
+      return true;
+    }
+    for (const auto &st : fn.body) {
+      if (vecLocalMayEscapeBoxedStmt(st, pm.name, allowDirectReturn)) return true;
+    }
+  }
+  return false;
+}
+
 void FnLowerer::lowerStmts(const std::vector<HirStmt> &stmts) {
   struct PendingScratchBind {
     LexicalBindingId bid;

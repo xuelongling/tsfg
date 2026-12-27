@@ -791,7 +791,14 @@ static mlir::Value unpackBoxedToV2(FnLowerer &fl, BoxedVal bv) {
                     mlir::arith::BitcastOp::create(mb.b, fl.loc(), mb.f32Ty, hi32));
 }
 
-static uint16_t vecTagForType(llvm::StringRef ty) {
+static llvm::StringRef stripRoPrefix(llvm::StringRef ty) {
+  ty = ty.trim();
+  while (ty.starts_with("ro:")) ty = ty.drop_front(3).trim();
+  return ty;
+}
+
+static uint16_t vecTagForType(llvm::StringRef rawTy) {
+  const llvm::StringRef ty = stripRoPrefix(rawTy);
   if (ty == "Vec2f") return TAG_VEC2F;
   if (ty == "Vec3f") return TAG_VEC3F;
   if (ty == "Vec4f") return TAG_VEC4F;
@@ -800,21 +807,76 @@ static uint16_t vecTagForType(llvm::StringRef ty) {
   return TAG_UNDEF;
 }
 
-static BoxedVal packV4ToBoxed(FnLowerer &fl, mlir::Value v4, llvm::StringRef vecTy) {
+static BoxedVal packV4ToBoxed(FnLowerer &fl, mlir::Value v4, llvm::StringRef rawVecTy) {
   auto &mb = fl.mb;
+  const llvm::StringRef vecTy = stripRoPrefix(rawVecTy);
   mlir::Value x = canonScalarF32Val(fl, extractLaneF32(fl, v4, 0));
   mlir::Value y = canonScalarF32Val(fl, extractLaneF32(fl, v4, 1));
   mlir::Value z = canonScalarF32Val(fl, extractLaneF32(fl, v4, 2));
   mlir::Value w = (vecTy == "Vec3f")
                       ? mlir::arith::ConstantFloatOp::create(mb.b, fl.loc(), llvm::cast<mlir::FloatType>(mb.f32Ty), llvm::APFloat(0.0f)).getResult()
                       : canonScalarF32Val(fl, extractLaneF32(fl, v4, 3));
+  if (mb.opts.isHotHostModule) {
+    mlir::Value argBuf;
+    mlir::Value outBuf;
+    {
+      mlir::OpBuilder::InsertionGuard ig(mb.b);
+      mb.b.setInsertionPointToStart(fl.entryBlk);
+      argBuf = mlir::LLVM::AllocaOp::create(mb.b, fl.loc(), mb.ptrTy, mb.tsfgValTy, mb.cI32(4), 16);
+      outBuf = mlir::LLVM::AllocaOp::create(mb.b, fl.loc(), mb.ptrTy, mb.tsfgValTy, mb.cI32(1), 16);
+    }
+    auto storeF32Arg = [&](int32_t idx, mlir::Value f) {
+      auto ep = mlir::LLVM::GEPOp::create(mb.b, fl.loc(), mb.ptrTy, mb.tsfgValTy, argBuf,
+                                          llvm::ArrayRef<mlir::LLVM::GEPArg>{idx});
+      mb.storeTsfgVal(ep, {mb.cI16(TAG_F32), mb.canonF32(f)});
+    };
+    storeF32Arg(0, x);
+    storeF32Arg(1, y);
+    storeF32Arg(2, z);
+    const bool isV3 = (vecTy == "Vec3f");
+    if (!isV3) storeF32Arg(3, w);
+    const int32_t opCode = isV3 ? ((VEC_KIND_VEC3F << 8) | 1) : ((VEC_KIND_VEC4F << 8) | 2);
+    const int32_t argc = isV3 ? 3 : 4;
+    mb.callVoid("tsfg_rt_vec_op", {fl.engArg, mb.cI32(opCode), argBuf, mb.cI32(argc), outBuf});
+    fl.emitCheckTrapOnly();
+    BoxedVal packed = mb.loadTsfgVal(outBuf);
+    // Vec3f/Vec4f/Quatf share `VecStore.vec4_slabs`, so rewriting the tag preserves exact handle bits.
+    return {mb.cI16(vecTagForType(vecTy)), packed.pay};
+  }
   mlir::Value h = mb.callRet("tsfg_rt_vec4_pack", mb.i64Ty, {fl.engArg, x, y, z, w});
   fl.emitCheckTrapOnly();
   return {mb.cI16(vecTagForType(vecTy)), h};
 }
 
-static mlir::Value unpackBoxedToV4(FnLowerer &fl, BoxedVal bv, llvm::StringRef expectedTy) {
+static mlir::Value unpackBoxedToV4(FnLowerer &fl, BoxedVal bv, llvm::StringRef rawExpectedTy) {
   auto &mb = fl.mb;
+  const llvm::StringRef expectedTy = stripRoPrefix(rawExpectedTy);
+  if (mb.opts.isHotHostModule) {
+    mlir::Value inBuf;
+    mlir::Value outBuf;
+    {
+      mlir::OpBuilder::InsertionGuard ig(mb.b);
+      mb.b.setInsertionPointToStart(fl.entryBlk);
+      inBuf = mlir::LLVM::AllocaOp::create(mb.b, fl.loc(), mb.ptrTy, mb.tsfgValTy, mb.cI32(1), 16);
+      outBuf = mlir::LLVM::AllocaOp::create(mb.b, fl.loc(), mb.ptrTy, mb.tsfgValTy, mb.cI32(1), 16);
+    }
+    mb.storeTsfgVal(inBuf, bv);
+    const int32_t kind = (expectedTy == "Vec3f")
+                             ? VEC_KIND_VEC3F
+                             : ((expectedTy == "Quatf") ? VEC_KIND_QUATF : VEC_KIND_VEC4F);
+    const int32_t lanes = (kind == VEC_KIND_VEC3F) ? 3 : 4;
+    mlir::Value fVals[4];
+    fVals[3] = mlir::arith::ConstantFloatOp::create(
+        mb.b, fl.loc(), llvm::cast<mlir::FloatType>(mb.f32Ty), llvm::APFloat(0.0f));
+    for (int32_t i = 0; i < lanes; ++i) {
+      mb.callVoid("tsfg_rt_vec_field_get",
+                  {fl.engArg, mb.cI32(kind), mb.cI32(i), inBuf, outBuf});
+      fl.emitCheckTrapOnly();
+      BoxedVal fv = mb.loadTsfgVal(outBuf);
+      fVals[i] = mlir::arith::BitcastOp::create(mb.b, fl.loc(), mb.f32Ty, mb.payToI32(fv.pay));
+    }
+    return buildV4F32(fl, fVals[0], fVals[1], fVals[2], fVals[3]);
+  }
   mlir::Value buf;
   {
     mlir::OpBuilder::InsertionGuard ig(mb.b);
@@ -831,6 +893,10 @@ static mlir::Value unpackBoxedToV4(FnLowerer &fl, BoxedVal bv, llvm::StringRef e
 
 static BoxedVal packMat4ToBoxed(FnLowerer &fl, const std::vector<mlir::Value> &cols) {
   auto &mb = fl.mb;
+  if (mb.opts.isHotHostModule) {
+    mb.error = "[unified-mlir-build] Mat4f boxing unsupported in hot-host module (missing host ABI slot)";
+    return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+  }
   mlir::Value buf;
   {
     mlir::OpBuilder::InsertionGuard ig(mb.b);
@@ -854,6 +920,25 @@ static BoxedVal packMat4ToBoxed(FnLowerer &fl, const std::vector<mlir::Value> &c
 
 static std::vector<mlir::Value> unpackBoxedToMat4(FnLowerer &fl, BoxedVal bv) {
   auto &mb = fl.mb;
+  if (mb.opts.isHotHostModule) {
+    mlir::Value matBuf;
+    mlir::Value colBuf;
+    {
+      mlir::OpBuilder::InsertionGuard ig(mb.b);
+      mb.b.setInsertionPointToStart(fl.entryBlk);
+      matBuf = mlir::LLVM::AllocaOp::create(mb.b, fl.loc(), mb.ptrTy, mb.tsfgValTy, mb.cI32(1), 16);
+      colBuf = mlir::LLVM::AllocaOp::create(mb.b, fl.loc(), mb.ptrTy, mb.tsfgValTy, mb.cI32(1), 16);
+    }
+    mb.storeTsfgVal(matBuf, bv);
+    std::vector<mlir::Value> cols(4);
+    for (int32_t c = 0; c < 4; ++c) {
+      mb.callVoid("tsfg_rt_vec_field_get",
+                  {fl.engArg, mb.cI32(VEC_KIND_MAT4F), mb.cI32(c), matBuf, colBuf});
+      fl.emitCheckTrapOnly();
+      cols[c] = unpackBoxedToV4(fl, mb.loadTsfgVal(colBuf), "Vec4f");
+    }
+    return cols;
+  }
   mlir::Value buf;
   {
     mlir::OpBuilder::InsertionGuard ig(mb.b);
@@ -1301,6 +1386,7 @@ bool tryBindUnboxedVecConstStmt(FnLowerer &fl, const HirStmt &s, bool mayEscapeB
     return true;
   }
   if (s.type == "Mat4f") {
+    if (mayEscapeBoxed && fl.mb.opts.isHotHostModule) return false;
     std::vector<mlir::Value> cols;
     if (!tryEvalUnboxedMat4Expr(fl, s.expr.get(), cols) || fl.isTerminated()) return false;
     auto slot = fl.allocLocalSlot(s.type);
@@ -1381,9 +1467,10 @@ bool tryLowerUnboxedVecFieldGet(FnLowerer &fl, const HirExpr *e, BoxedVal &outVa
 }
 
 void bindDirectUnboxedVecParam(FnLowerer &fl, LexicalBindingId bid, mlir::Value vregsBasePtr,
-                               uint32_t vregOffset, uint32_t vSlots, llvm::StringRef paramTy,
+                               uint32_t vregOffset, uint32_t vSlots, llvm::StringRef rawParamTy,
                                bool paramImm, LocalSlot fallbackSlot) {
   auto &mb = fl.mb;
+  const llvm::StringRef paramTy = stripRoPrefix(rawParamTy);
   mlir::Type v4Ty = getV4F32Ty(mb);
   mlir::Value zeroF = mlir::arith::ConstantFloatOp::create(
       mb.b, fl.loc(), llvm::cast<mlir::FloatType>(mb.f32Ty), llvm::APFloat(0.0f));
@@ -1433,8 +1520,9 @@ void bindDirectUnboxedVecParam(FnLowerer &fl, LexicalBindingId bid, mlir::Value 
 
 void evalAndStoreDirectUnboxedVecReturn(FnLowerer &fl, const HirExpr *expr,
                                         mlir::Value outVregAlloca, uint32_t vregRetSlots,
-                                        llvm::StringRef retTy) {
+                                        llvm::StringRef rawRetTy) {
   auto &mb = fl.mb;
+  const llvm::StringRef retTy = stripRoPrefix(rawRetTy);
   mlir::Type v4Ty = getV4F32Ty(mb);
   mlir::Value zeroF = mlir::arith::ConstantFloatOp::create(
       mb.b, fl.loc(), llvm::cast<mlir::FloatType>(mb.f32Ty), llvm::APFloat(0.0f));
@@ -1496,7 +1584,7 @@ BoxedVal lowerVecOpExpr(FnLowerer &fl, const HirExpr *e) {
     mlir::Value v4;
     if (tryEvalUnboxedVec4Expr(fl, e, v4)) return packV4ToBoxed(fl, v4, e->type);
   }
-  if (e->type == "Mat4f") {
+  if (e->type == "Mat4f" && !mb.opts.isHotHostModule) {
     std::vector<mlir::Value> cols;
     if (tryEvalUnboxedMat4Expr(fl, e, cols)) return packMat4ToBoxed(fl, cols);
   }

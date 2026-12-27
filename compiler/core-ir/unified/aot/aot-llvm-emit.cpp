@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "aot-loop-simd.h"
 #include "aot-module-ctx.h"
+#include "aot-vec-scratch.h"
 #include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
 #include "mlir/Conversion/ControlFlowToLLVM/ControlFlowToLLVM.h"
 #include "mlir/Conversion/FuncToLLVM/ConvertFuncToLLVM.h"
@@ -7559,7 +7560,7 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
       return false;
     }
     const auto ubMeta = classifyFnUnboxedBridge(prog, fidx, fnExpectsEnvParam(fidx), opts.staticModulePrefix);
-    if (ubMeta.eligible) {
+    if (ubMeta.eligible && (!opts.isHotHostModule || !fnNeedsMat4BoxInHotHost(hf))) {
       FnLowerer ubFl(*this, hf, fidx);
       if (!ubFl.build(/*asDirectUnboxedVmBridge=*/true, ubMeta.unboxedSymbol) || !error.empty()) {
         if (error.empty()) {

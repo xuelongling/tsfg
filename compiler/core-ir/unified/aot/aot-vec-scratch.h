@@ -31,6 +31,7 @@ void bindDirectUnboxedVecParam(FnLowerer &fl, LexicalBindingId bid, mlir::Value 
 void evalAndStoreDirectUnboxedVecReturn(FnLowerer &fl, const HirExpr *expr,
                                         mlir::Value outVregAlloca, uint32_t vregRetSlots,
                                         llvm::StringRef retTy);
+bool fnNeedsMat4BoxInHotHost(const HirFunction &fn);
 void bindPostAllocScratchSpanPtr(FnLowerer &fl, LexicalBindingId bid, BoxedVal spanVal, llvm::StringRef spanTy,
                                  bool nonEscapingFp = false, int32_t noAliasDomId = -1, int32_t noAliasSlotSeq = 0,
                                  int32_t knownConstLen = -1);
