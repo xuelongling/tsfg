@@ -3,7 +3,7 @@
 # tsfg-vm 下一代性能优化专项方案（V5–V7 / Phases 1–6）
 
 - **专项代号**：`2026-12-vm-nextgen-v5-v7`
-- **状态**：Active — Ready for Phase 1 Kickoff
+- **状态**：Archived — Complete (Post-Archival Review & Fixes Landed)
 - **前置完成专项**：[`2026-12-zig-0-17-1-upgrade`](../../archive/2026-12-zig-0-17-1-upgrade/plan.md)（Phase 0，[ECP 2026-0018](../../../proposals/2026-0018-zig-0-17-1-toolchain-upgrade.md) / [ADR-0029](../../../adr/0029-zig-0-17-1-runtime-baseline.md)）
 - **实施基线提交**：`tcfg` (`dev`): `619fe054f7db531cfa8941030979632deb949494`（`V4-Zig0171`，Zig `0.17.1` / LLVM `22.1.8`）
 - **目标平台锚点**：AMD EPYC 9754 128-Core Processor（Windows x64 Tier-6，`--pin-cpu 0`）+ Linux x64 / ARM64（`linux-aarch64-gnu`、`macos-arm64`、`android-arm64`）+ 零 `PROT_EXEC` 平台（`ios-arm64`、Wasm、小游戏）
