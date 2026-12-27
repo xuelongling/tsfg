@@ -7088,6 +7088,42 @@ fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop) ?LoopPinPl
     var arr_freq: [256]u32 = @splat(0);
     var arr_kind: [256]HoistKind = @splat(.none);
     var arr_mut: [256]bool = @splat(false);
+    var local_scratch_ek: [256]u8 = @splat(0xFF);
+    for (f.predecoded.fused_stream) |s| {
+        if (s.dst >= 256 or s.dst < f.param_count) continue;
+        if (s.op == @intFromEnum(Op.scratch_alloc_span) or s.op == @intFromEnum(Op.scratch_alloc_read_span)) {
+            const ek: u8 = @truncate(s.b);
+            if (local_scratch_ek[s.dst] == 0xFF) {
+                local_scratch_ek[s.dst] = ek;
+            } else if (local_scratch_ek[s.dst] != ek) {
+                local_scratch_ek[s.dst] = 0xFE;
+            }
+        } else switch (s.op) {
+            @intFromEnum(Op.scratch_span_set),
+            @intFromEnum(Op.array_set),
+            @intFromEnum(Op.field_set),
+            @intFromEnum(Op.env_set),
+            @intFromEnum(Op.global_set),
+            @intFromEnum(Op.br),
+            @intFromEnum(Op.cond_br),
+            @intFromEnum(Op.fuel),
+            @intFromEnum(Op.ret),
+            @intFromEnum(Op.scratch_rewind),
+            @intFromEnum(Op.throw_exc),
+            @intFromEnum(Op.console_log),
+            @intFromEnum(Op.guard_fn_id),
+            @intFromEnum(Op.guard_shape),
+            @intFromEnum(Op.macro_branch_loop),
+            @intFromEnum(Op.super_br_if_cmp_i32),
+            @intFromEnum(Op.super_fuel_br_if_cmp),
+            @intFromEnum(Op.super_br_if_eq_imm),
+            @intFromEnum(Op.scratch_write),
+            @intFromEnum(Op.map_set),
+            @intFromEnum(Op.set_add),
+            => {},
+            else => local_scratch_ek[s.dst] = 0xFE,
+        }
+    }
 
     const markKind = struct {
         fn set(ks: *[256]PinKind, fq: *[256]u32, r: usize, k: PinKind) void {
@@ -7751,7 +7787,8 @@ fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop) ?LoopPinPl
                     markArr(&arr_freq, &arr_kind, &arr_mut, ins.a, .scratch_f64, true);
                     markKind(&kinds, &freq, ins.dst, .f64);
                 } else if (vt_b == @intFromEnum(ValTag.i32) or vt_b == @intFromEnum(ValTag.u32)) {
-                    markArr(&arr_freq, &arr_kind, &arr_mut, ins.a, .scratch_i32, true);
+                    const hk_int: HoistKind = if (local_scratch_ek[ins.a] == values.SCRATCH_ELEM_U8) .scratch_u8 else .scratch_i32;
+                    markArr(&arr_freq, &arr_kind, &arr_mut, ins.a, hk_int, true);
                     markKind(&kinds, &freq, ins.dst, if (vt_b == @intFromEnum(ValTag.u32)) .u32 else .i32);
                 } else {
                     kinds[ins.dst] = .conflict;
@@ -7826,7 +7863,8 @@ fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop) ?LoopPinPl
                 markArr(&arr_freq, &arr_kind, &arr_mut, ins.a, .scratch_f64, false);
                 freq[ins.dst] +|= 1;
             } else if (dk == .i32 or dk == .u32) {
-                markArr(&arr_freq, &arr_kind, &arr_mut, ins.a, .scratch_i32, false);
+                const hk_int: HoistKind = if (local_scratch_ek[ins.a] == values.SCRATCH_ELEM_U8) .scratch_u8 else .scratch_i32;
+                markArr(&arr_freq, &arr_kind, &arr_mut, ins.a, hk_int, false);
                 freq[ins.dst] +|= 1;
             } else if (dk == .bool_v) {
                 markArr(&arr_freq, &arr_kind, &arr_mut, ins.a, .scratch_bool, false);
@@ -7853,7 +7891,8 @@ fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop) ?LoopPinPl
                 markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, .scratch_f64, false);
                 freq[s16.dst] +|= 1;
             } else if (dk == .i32 or dk == .u32) {
-                markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, .scratch_i32, false);
+                const hk_int: HoistKind = if (local_scratch_ek[s16.a] == values.SCRATCH_ELEM_U8) .scratch_u8 else .scratch_i32;
+                markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, hk_int, false);
                 freq[s16.dst] +|= 1;
             } else if (dk == .bool_v) {
                 markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, .scratch_bool, false);
@@ -7881,7 +7920,8 @@ fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop) ?LoopPinPl
                 } else if (vk == .f64) {
                     markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, .scratch_f64, true);
                 } else if (vk == .i32 or vk == .u32) {
-                    markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, .scratch_i32, true);
+                    const hk_int: HoistKind = if (local_scratch_ek[s16.a] == values.SCRATCH_ELEM_U8) .scratch_u8 else .scratch_i32;
+                    markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, hk_int, true);
                 } else if (vk == .bool_v) {
                     markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, .scratch_bool, true);
                 }
@@ -9485,8 +9525,14 @@ fn emitPinnedLoop(
                 }
             },
             regtypes.OP_ARRAY_SWAP_I32_IC => {
-                const use_h1 = ins.imm32 == 0 and plan.hoist_kind == .arr_i32 and plan.hoist_reg == ins.a;
-                const use_h2 = !use_h1 and ins.imm32 == 0 and plan.hoist2_kind == .arr_i32 and plan.hoist2_reg == ins.a;
+                const use_h1 = plan.hoist_reg == ins.a and plan.hoist_mut and
+                    ((ins.imm32 == 0 and plan.hoist_kind == .arr_i32) or
+                        (ins.imm32 == 1 and plan.hoist_kind == .scratch_i32) or
+                        ((ins.imm32 == 0 or ins.imm32 == 1 or ins.imm32 == 3) and plan.hoist_kind == .arr_or_scratch_i32));
+                const use_h2 = !use_h1 and plan.hoist2_reg == ins.a and plan.hoist2_mut and
+                    ((ins.imm32 == 0 and plan.hoist2_kind == .arr_i32) or
+                        (ins.imm32 == 1 and plan.hoist2_kind == .scratch_i32) or
+                        ((ins.imm32 == 0 or ins.imm32 == 1 or ins.imm32 == 3) and plan.hoist2_kind == .arr_or_scratch_i32));
                 if (use_h1 or use_h2) {
                     if (use_h2) {
                         cb.loadR64(R_R10, R_FS, OFF_FS_STENCIL_HOIST2_PTR);
@@ -9530,6 +9576,60 @@ fn emitPinnedLoop(
                     try cb.emitColdJcc(alloc, CC_NE, pc, cur_blk_start, cur_blk_cost, .deopt_mid);
                     cb.loadR32(R_R11, R_R10, OFF_OBJ_AUX_U32);
                     cb.loadR64(R_R10, R_R10, OFF_OBJ_BYTES_PTR);
+                    emitPinnedLoopLoadGpr(cb, &plan, sc0, ins.b);
+                    cb.cmpR32R32(sc0, R_R11);
+                    try cb.emitColdJcc(alloc, CC_AE, pc, cur_blk_start, cur_blk_cost, .deopt_mid);
+                    cb.loadIdxR32(R_RAX, R_R10, sc0);
+                    cb.movdXmmFromGpr(0, R_RAX);
+                    emitPinnedLoopLoadGpr(cb, &plan, R_RAX, ins.dst);
+                    cb.cmpR32R32(R_RAX, R_R11);
+                    try cb.emitColdJcc(alloc, CC_AE, pc, cur_blk_start, cur_blk_cost, .deopt_mid);
+                    cb.movdXmmFromGpr(1, R_RAX);
+                    cb.loadIdxR32(R_RAX, R_R10, R_RAX);
+                    cb.storeIdxR32(R_R10, sc0, R_RAX);
+                    cb.movdGprFromXmm(sc0, 1);
+                    cb.movdGprFromXmm(R_RAX, 0);
+                    cb.storeIdxR32(R_R10, sc0, R_RAX);
+                    if (plan.hoist_kind != .none) {
+                        cb.movqGprFromXmm(R_R10, 2);
+                        cb.movqGprFromXmm(R_R11, 3);
+                    }
+                } else if (ins.imm32 == 1) {
+                    if (plan.hoist_kind != .none) {
+                        cb.movqXmmFromGpr(2, R_R10);
+                        cb.movqXmmFromGpr(3, R_R11);
+                    }
+                    cb.cmpMem8Imm8(R_TAGS, @intCast(ins.a), @intFromEnum(ValTag.scratch_span));
+                    try cb.emitColdJcc(alloc, CC_NE, pc, cur_blk_start, cur_blk_cost, .deopt_mid);
+                    cb.loadR64(R_RAX, R_VALS, @as(i32, ins.a) * 8);
+                    cb.testR64R64(R_RAX, R_RAX);
+                    try cb.emitColdJcc(alloc, CC_E, pc, cur_blk_start, cur_blk_cost, .deopt_mid);
+                    cb.movR64R64(R_R11, R_RAX);
+                    cb.shrR64Imm8(R_R11, 5);
+                    cb.xorR64R64(R_R11, R_RAX);
+                    cb.andR32Imm32(R_R11, 31);
+                    cb.imulR64Imm(R_R11, R_R11, @sizeOf(interp.ScratchCacheEntry));
+                    cb.loadR64(R_R10, R_FS, OFF_FS_VM);
+                    cb.leaR64(R_R10, R_R10, OFF_VM_SCRATCH_CACHE);
+                    cb.addR64R64(R_R10, R_R11);
+                    cb.cmpR64Mem(R_RAX, R_R10, OFF_SCE_HANDLE);
+                    try cb.emitColdJcc(alloc, CC_NE, pc, cur_blk_start, cur_blk_cost, .deopt_mid);
+                    cb.loadR64(R_RAX, R_FS, OFF_FS_SC_EPOCH);
+                    cb.cmpR64Mem(R_RAX, R_R10, OFF_SCE_EPOCH);
+                    try cb.emitColdJcc(alloc, CC_NE, pc, cur_blk_start, cur_blk_cost, .deopt_mid);
+                    cb.loadU8z(R_RAX, R_R10, OFF_SCE_VIEW_KIND);
+                    cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_I32);
+                    const ok_i32 = cb.jccRel32(CC_E);
+                    cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_U32);
+                    const ok_u32 = cb.jccRel32(CC_E);
+                    cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_F32);
+                    try cb.emitColdJcc(alloc, CC_NE, pc, cur_blk_start, cur_blk_cost, .deopt_mid);
+                    cb.patchRel32Here(ok_i32);
+                    cb.patchRel32Here(ok_u32);
+                    cb.cmpMem8Imm8(R_R10, OFF_SCE_VIEW_MUT, 0);
+                    try cb.emitColdJcc(alloc, CC_E, pc, cur_blk_start, cur_blk_cost, .deopt_mid);
+                    cb.loadR32(R_R11, R_R10, OFF_SCE_VIEW_LEN);
+                    cb.loadR64(R_R10, R_R10, OFF_SCE_VIEW_PTR);
                     emitPinnedLoopLoadGpr(cb, &plan, sc0, ins.b);
                     cb.cmpR32R32(sc0, R_R11);
                     try cb.emitColdJcc(alloc, CC_AE, pc, cur_blk_start, cur_blk_cost, .deopt_mid);

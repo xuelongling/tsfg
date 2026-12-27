@@ -7,6 +7,7 @@ const rt_mod = @import("../tsfg-core-runtime.zig");
 const predecode = @import("predecode.zig");
 const reg_file_mod = @import("reg-file.zig");
 const dispatch_fast = @import("dispatch-fast.zig");
+const helpers = dispatch_fast.helpersForSuper;
 const types = @import("types.zig");
 const VmInstance = @import("interpreter.zig").VmInstance;
 
@@ -406,17 +407,21 @@ pub fn execScratchVecOp(
             }
             const elem_kind: u8 = @truncate(ins.b);
             const is_mut = ins.imm32 != 0;
-            const handle = self.rt.activeArena().allocScratchHandle(elem_kind, @intCast(len_i), is_mut) catch |err| {
+            const arena = self.rt.activeArena();
+            const handle = arena.allocScratchHandle(elem_kind, @intCast(len_i), is_mut) catch |err| {
                 return trapFromRuntimeErr(self, err, "r01-scratch", tctx);
             };
+            _ = helpers.resolveScratchFastEpoch(self, arena, arena.rewind_epoch ^ @intFromPtr(arena), handle);
             frame.writeScalar(ins.dst, .scratch_span, handle);
         },
         .scratch_alloc_read_span => {
             const elem_kind: u8 = @truncate(ins.b);
             const src_val = frame.toTsfgVal(ins.a);
+            const arena = self.rt.activeArena();
             const handle = binary_codec.allocReadScratchSpanFromVal(self.rt, elem_kind, src_val) catch |err| {
                 return trapFromRuntimeErr(self, err, "r01-scratch", tctx);
             };
+            _ = helpers.resolveScratchFastEpoch(self, arena, arena.rewind_epoch ^ @intFromPtr(arena), handle);
             frame.writeScalar(ins.dst, .scratch_span, handle);
         },
         .scratch_span_len => {
@@ -439,9 +444,12 @@ pub fn execScratchVecOp(
                 self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-scratch");
                 return .{ .ret = TypedVal.undef() };
             }
-            const val = self.rt.activeArena().scratchHandleGet(frame.readRaw(ins.a), @intCast(idx_i)) catch |err| {
+            const arena = self.rt.activeArena();
+            const handle = frame.readRaw(ins.a);
+            const val = arena.scratchHandleGet(handle, @intCast(idx_i)) catch |err| {
                 return trapFromRuntimeErr(self, err, "r01-scratch", tctx);
             };
+            _ = helpers.resolveScratchFastEpoch(self, arena, arena.rewind_epoch ^ @intFromPtr(arena), handle);
             frame.fromTsfgVal(ins.dst, val);
         },
         .scratch_span_set => {
@@ -454,9 +462,12 @@ pub fn execScratchVecOp(
                 self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-scratch");
                 return .{ .ret = TypedVal.undef() };
             }
-            self.rt.activeArena().scratchHandleSet(frame.readRaw(ins.a), @intCast(idx_i), frame.toTsfgVal(ins.dst)) catch |err| {
+            const arena = self.rt.activeArena();
+            const handle = frame.readRaw(ins.a);
+            arena.scratchHandleSet(handle, @intCast(idx_i), frame.toTsfgVal(ins.dst)) catch |err| {
                 return trapFromRuntimeErr(self, err, "r01-scratch", tctx);
             };
+            _ = helpers.resolveScratchFastEpoch(self, arena, arena.rewind_epoch ^ @intFromPtr(arena), handle);
         },
         .vec_op => {
             if (frame.vreg_file) |vf| {

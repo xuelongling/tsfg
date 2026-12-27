@@ -2602,6 +2602,7 @@ fn execColdDispatchArm(
                 const li = rI32(vals, s16.a);
                 if (lt == .u32 or li >= 0) {
                     if (fs.active_arena.allocScratchHandle(@truncate(s16.b), @bitCast(li), s16.imm32 != 0)) |handle| {
+                        _ = helpers.resolveScratchFastEpoch(self, fs.active_arena, fs.sc_epoch, handle);
                         writeDyn(vals, tags, s16.dst, .scratch_span, handle);
                         ip += 1;
                         helpers.refreshVmNurseryCursor(self, fs); stencilOrTableFallthrough(ip, vals, tags, fuel_rem, fs);
