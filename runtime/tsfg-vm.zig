@@ -8,6 +8,7 @@ pub const reg_file = @import("vm/reg-file.zig");
 pub const ActiveRegFrame = reg_file.ActiveRegFrame;
 pub const superinstructions = @import("vm/superinstructions.zig");
 pub const dispatch_super = @import("vm/dispatch-super.zig");
+pub const stencil_arm64 = @import("vm/stencil-arm64.zig");
 pub const interpreter = @import("vm/interpreter.zig");
 pub const eval_bridge = @import("vm/eval-bridge.zig");
 pub const patch_manager = @import("vm/patch-manager.zig");
@@ -86,5 +87,6 @@ test {
     std.testing.refAllDecls(predecode);
     std.testing.refAllDecls(superinstructions);
     std.testing.refAllDecls(dispatch_super);
+    std.testing.refAllDecls(stencil_arm64);
     std.testing.refAllDecls(@import("vm/dispatch-fast.zig"));
 }

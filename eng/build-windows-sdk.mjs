@@ -83,6 +83,7 @@ const REQUIRED_RUNTIME_VM_SOURCES = [
   'runtime/vm/dispatch-scratch-vec.zig',
   'runtime/vm/dispatch-super.zig',
   'runtime/vm/predecode.zig',
+  'runtime/vm/stencil-arm64.zig',
   'runtime/vm/stencil-x64.zig',
   'runtime/vm/superinstructions.zig',
   'runtime/ecs/isa-dispatch.zig',
