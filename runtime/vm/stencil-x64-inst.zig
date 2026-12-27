@@ -2388,3 +2388,109 @@ test "Track A: strict Math.min/max NaN and -0.0 parity in Stencil" {
         }
     }
 }
+
+test "Track A: #795 bulk-loop hdr_const_reg, ctl overwrite, markArr conflict, and cursor alias" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+    const vm_eval = @import("eval-bridge.zig");
+    const lplan = @import("stencil-x64-loop-plan.zig");
+    const bm = rt_mod.binary_codec;
+    const sp = try rt.arena.allocScratchHandle(values.SCRATCH_ELEM_I32, 4, true);
+    const sp_raw = try rt.arena.scratchHandleRawBytesMut(sp);
+    inline for (.{ 10, 20, 30, 40 }, 0..) |v, i| std.mem.writeInt(i32, sp_raw[i * 4 ..][0..4], v, .little);
+    const ops_hc = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, .{ .op = .const_i32, .dst = 1, .imm32 = 0 }, .{ .op = .const_i32, .dst = 2, .imm32 = 0 }, .{ .op = .const_i32, .dst = 6, .imm32 = 1 },
+        .{ .op = .fuel, .a = 2 }, .{ .op = .const_i32, .dst = 3, .imm32 = 4 },
+        .{ .op = .lt_i32, .dst = 4, .a = 1, .b = 3 }, .{ .op = .cond_br, .a = 4, .imm32 = 9 }, .{ .op = .br, .imm32 = 13 },
+        .{ .op = .scratch_span_get, .dst = 5, .a = 0, .b = 1 }, .{ .op = .add_i32, .dst = 2, .a = 2, .b = 5 },
+        .{ .op = .add_i32, .dst = 1, .a = 1, .b = 6 }, .{ .op = .br, .imm32 = 4 },
+        .{ .op = .add_i32, .dst = 2, .a = 2, .b = 3 }, .{ .op = .ret, .a = 2 },
+    };
+    const ops_ov = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, .{ .op = .const_i32, .dst = 1, .imm32 = 0 }, .{ .op = .const_i32, .dst = 2, .imm32 = 0 }, .{ .op = .const_i32, .dst = 5, .imm32 = 1 },
+        .{ .op = .fuel, .a = 2 }, .{ .op = .const_i32, .dst = 3, .imm32 = 4 },
+        .{ .op = .lt_i32, .dst = 4, .a = 1, .b = 3 }, .{ .op = .cond_br, .a = 4, .imm32 = 9 }, .{ .op = .br, .imm32 = 12 },
+        .{ .op = .scratch_span_get, .dst = 1, .a = 0, .b = 1 }, .{ .op = .add_i32, .dst = 2, .a = 2, .b = 5 }, .{ .op = .br, .imm32 = 4 },
+        .{ .op = .ret, .a = 2 },
+    };
+    const ops_mc = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, .{ .op = .const_i32, .dst = 1, .imm32 = 0 }, .{ .op = .const_i32, .dst = 7, .imm32 = 1 }, .{ .op = .fuel, .a = 2 },
+        .{ .op = .scratch_span_get, .dst = 2, .a = 0, .b = 1 }, .{ .op = .array_get, .dst = 3, .a = 0, .b = 1 },
+        .{ .op = .scratch_span_get, .dst = 4, .a = 0, .b = 1 }, .{ .op = .add_i32, .dst = 1, .a = 1, .b = 7 },
+        .{ .op = .const_i32, .dst = 5, .imm32 = 2 }, .{ .op = .lt_i32, .dst = 6, .a = 1, .b = 5 },
+        .{ .op = .cond_br, .a = 6, .imm32 = 3 }, .{ .op = .ret, .a = 2 },
+    };
+    const ops_ca = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, .{ .op = .byte_view_new, .dst = 1, .a = 0, .b = 0 }, .{ .op = .mov, .dst = 2, .a = 1 },
+        .{ .op = .const_i32, .dst = 3, .imm32 = 0 }, .{ .op = .const_i32, .dst = 4, .imm32 = 0 }, .{ .op = .const_i32, .dst = 9, .imm32 = 1 },
+        .{ .op = .fuel, .a = 2 }, .{ .op = .const_i32, .dst = 5, .imm32 = 4 },
+        .{ .op = .lt_i32, .dst = 6, .a = 3, .b = 5 }, .{ .op = .cond_br, .a = 6, .imm32 = 11 }, .{ .op = .br, .imm32 = 17 },
+        .{ .op = .byte_op, .dst = 7, .a = 1, .b = 0xFFFF, .imm32 = bm.BYTE_OP_READ_U8 },
+        .{ .op = .byte_op, .dst = 8, .a = 2, .b = 0xFFFF, .imm32 = bm.BYTE_OP_READ_U8 },
+        .{ .op = .add_i32, .dst = 4, .a = 4, .b = 7 }, .{ .op = .add_i32, .dst = 4, .a = 4, .b = 8 },
+        .{ .op = .add_i32, .dst = 3, .a = 3, .b = 9 }, .{ .op = .br, .imm32 = 6 },
+        .{ .op = .byte_view_release, .a = 1 }, .{ .op = .ret, .a = 4 },
+    };
+    var f0: [32]u8 = @splat(0); f0[0] = 211; var f1: [32]u8 = @splat(0); f1[0] = 212;
+    var f2: [32]u8 = @splat(0); f2[0] = 213; var f3: [32]u8 = @splat(0); f3[0] = 214;
+    const bytes = try bc.encodeModule(alloc, .{ .module_id = @splat(0xB1), .abi_hash = @splat(0xB2), .static_schema_hash = @splat(0xB3), .functions = &.{
+        .{ .function_id = f0, .param_count = 1, .reg_count = 7, .ops = &ops_hc }, .{ .function_id = f1, .param_count = 1, .reg_count = 6, .ops = &ops_ov },
+        .{ .function_id = f2, .param_count = 1, .reg_count = 8, .ops = &ops_mc }, .{ .function_id = f3, .param_count = 1, .reg_count = 10, .ops = &ops_ca },
+    } });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xB2)));
+    defer mod.deinit();
+    const sarg = [_]TypedVal{.{ .tag = .scratch_span, .payload = sp }};
+    const r0_ref = vm_eval.eval_bytecode(rt, &mod, f0, &sarg, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = true, .enable_stencil = false });
+    const r0_st = vm_eval.eval_bytecode(rt, &mod, f0, &sarg, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = true, .enable_stencil = sx.STENCIL_ENABLED_PLATFORM });
+    try std.testing.expectEqual(@as(i32, 104), r0_st.value.asI32());
+    try std.testing.expectEqual(r0_ref.fuel_consumed, r0_st.fuel_consumed);
+    const r1_ref = vm_eval.eval_bytecode(rt, &mod, f1, &sarg, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = true, .enable_stencil = false });
+    const r1_st = vm_eval.eval_bytecode(rt, &mod, f1, &sarg, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = true, .enable_stencil = sx.STENCIL_ENABLED_PLATFORM });
+    try std.testing.expectEqual(r1_ref.value.payload, r1_st.value.payload);
+    try std.testing.expectEqual(r1_ref.fuel_consumed, r1_st.fuel_consumed);
+    const mc_fn = &mod.functions[2];
+    const loops = try lplan.findInnermostLoops(alloc, mc_fn); defer alloc.free(loops);
+    if (loops.len > 0) { if (lplan.buildLoopPinPlan(mc_fn, loops[0], &.{})) |p| try std.testing.expect(p.findHoist(0) == null); }
+    const bsp = try rt.arena.allocScratchHandle(values.SCRATCH_ELEM_U8, 6, true);
+    @memcpy((try rt.arena.scratchHandleRawBytesMut(bsp))[0..6], &[_]u8{ 1, 2, 3, 4, 5, 6 });
+    const barg = [_]TypedVal{.{ .tag = .scratch_span, .payload = bsp }};
+    const r3_ref = vm_eval.eval_bytecode(rt, &mod, f3, &barg, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = true, .enable_stencil = false });
+    const r3_st = vm_eval.eval_bytecode(rt, &mod, f3, &barg, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = true, .enable_stencil = sx.STENCIL_ENABLED_PLATFORM });
+    try std.testing.expectEqual(r3_ref.status, r3_st.status);
+    try std.testing.expectEqual(types.OutcomeStatus.trap, r3_st.status);
+}
+
+test "Track A: #795 conv_scalar bits_u32_to_f32 raw NaN and fastcall sqrt propagation" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+    const vm_eval = @import("eval-bridge.zig");
+    const ops_nan = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, .{ .op = .const_i32, .dst = 1, .imm32 = 0 }, .{ .op = .const_i32, .dst = 2, .imm32 = 2 }, .{ .op = .const_f32, .dst = 3, .imm32 = 0 }, .{ .op = .const_i32, .dst = 6, .imm32 = 1 },
+        .{ .op = .fuel, .a = 2 }, .{ .op = .conv_scalar, .dst = 3, .a = 0, .imm32 = @intFromEnum(bc.ConvCode.bits_u32_to_f32) },
+        .{ .op = .mov, .dst = 4, .a = 3 }, .{ .op = .add_i32, .dst = 1, .a = 1, .b = 6 },
+        .{ .op = .lt_i32, .dst = 5, .a = 1, .b = 2 }, .{ .op = .cond_br, .a = 5, .imm32 = 5 }, .{ .op = .ret, .a = 4 },
+    };
+    const ops_sq = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, .{ .op = .const_i32, .dst = 1, .imm32 = 0 }, .{ .op = .const_i32, .dst = 2, .imm32 = 2 }, .{ .op = .const_i32, .dst = 6, .imm32 = 1 },
+        .{ .op = .fuel, .a = 2 }, .{ .op = .math_unary, .dst = 3, .a = 0, .imm32 = @intFromEnum(bc.MathUnaryOp.sqrt) },
+        .{ .op = .mov, .dst = 4, .a = 3 }, .{ .op = .add_i32, .dst = 1, .a = 1, .b = 6 },
+        .{ .op = .lt_i32, .dst = 5, .a = 1, .b = 2 }, .{ .op = .cond_br, .a = 5, .imm32 = 4 }, .{ .op = .ret, .a = 4 },
+    };
+    var f0: [32]u8 = @splat(0); f0[0] = 215; var f1: [32]u8 = @splat(0); f1[0] = 216;
+    const bytes = try bc.encodeModule(alloc, .{ .module_id = @splat(0xC1), .abi_hash = @splat(0xC2), .static_schema_hash = @splat(0xC3), .functions = &.{
+        .{ .function_id = f0, .param_count = 1, .reg_count = 7, .ops = &ops_nan }, .{ .function_id = f1, .param_count = 1, .reg_count = 7, .ops = &ops_sq },
+    } });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xC2)));
+    defer mod.deinit();
+    const raw_nan = [_]TypedVal{.{ .tag = .u32, .payload = 0x7FC0_0042 }};
+    const r0_st = vm_eval.eval_bytecode(rt, &mod, f0, &raw_nan, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = true, .enable_stencil = sx.STENCIL_ENABLED_PLATFORM });
+    try std.testing.expectEqual(@as(u64, 0x7FC0_0042), r0_st.value.payload);
+    const neg_one = [_]TypedVal{.{ .tag = .f64, .payload = @bitCast(@as(f64, -1.0)) }};
+    const r1_ref = vm_eval.eval_bytecode(rt, &mod, f1, &neg_one, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = true, .enable_stencil = false });
+    const r1_st = vm_eval.eval_bytecode(rt, &mod, f1, &neg_one, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = true, .enable_stencil = sx.STENCIL_ENABLED_PLATFORM });
+    try std.testing.expectEqual(r1_ref.value.payload, r1_st.value.payload);
+}

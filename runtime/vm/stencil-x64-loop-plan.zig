@@ -114,6 +114,9 @@ pub const BulkLoopPlan = struct {
     body_fuel: u32 = 0,
     hdr_phys: u32 = 0,
     body_phys: u32 = 0,
+    hdr_const_reg: u8 = NO_REG8,
+    hdr_const_val: i32 = 0,
+    hdr_const_is_u32: bool = false,
     skip_latch_add: bool = false,
     has_fastcall: bool = false,
     refs: [32]BulkAffineRef = @splat(.{}),
@@ -291,6 +294,29 @@ pub const LoopPinPlan = struct {
         return free_cnt;
     }
 };
+
+pub inline fn hoistMatchesArray(hk: HoistKind) ?HoistKind {
+    return switch (hk) {
+        .arr_i32, .arr_or_scratch_i32, .scratch_i32 => .arr_or_scratch_i32,
+        .arr_f64, .arr_or_scratch_f64, .scratch_f64 => .arr_or_scratch_f64,
+        .arr_or_scratch_f32, .scratch_f32 => .arr_or_scratch_f32,
+        .arr_bool, .arr_or_scratch_bool, .scratch_bool => .arr_or_scratch_bool,
+        else => null,
+    };
+}
+pub inline fn hoistMatchesScratch(hk: HoistKind) ?HoistKind {
+    return switch (hk) {
+        .scratch_f32, .arr_or_scratch_f32 => .scratch_f32,
+        .scratch_i32, .arr_or_scratch_i32, .arr_i32 => .scratch_i32,
+        .scratch_f64, .arr_or_scratch_f64, .arr_f64 => .scratch_f64,
+        .scratch_u8 => .scratch_u8,
+        .scratch_bool, .arr_or_scratch_bool, .arr_bool => .scratch_bool,
+        else => null,
+    };
+}
+pub inline fn isHoistScratchDirect(hk: HoistKind) bool {
+    return hk == .scratch_f32 or hk == .scratch_i32 or hk == .scratch_f64 or hk == .scratch_u8 or hk == .scratch_bool;
+}
 
 pub fn isLoopBodyOpSupported(f: *const bc.VerifiedFunction, pc: usize, ins: Inst8) bool {
     const opc = ins.op;
@@ -667,9 +693,7 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
             if (r >= 256) return;
             af[r] +|= 1;
             if (is_mut) am[r] = true;
-            if (ak[r] == .none) {
-                ak[r] = k;
-            } else if (ak[r] != k) af[r] = 0;
+            if (ak[r] == .none) { ak[r] = k; } else if (ak[r] != k) { ak[r] = .vregs_base; af[r] = 0; }
         }
     }.set;
 
@@ -1315,7 +1339,7 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
         } else if (ins.op == @intFromEnum(Op.scratch_span_set)) {
             if (s16.extra == super_mod.SCRATCH_SET_EXTRA_IMM_INT) {
                 if (intScratchHoistKind(local_scratch_ek[s16.a])) |hk_int| markArr(&arr_freq, &arr_kind, &arr_mut, s16.a, hk_int, true)
-                else if (arr_kind[s16.a] != .none) arr_mut[s16.a] = true;
+                else if (s16.a < 256) arr_mut[s16.a] = true;
             } else {
                 var vk = kinds[s16.dst];
                 if (vk == .none) vk = staticScalarKind(f, s16.dst);
@@ -2033,6 +2057,13 @@ pub fn analyzeBulkLoop(
         bp.body_fuel = 0;
         bp.hdr_phys = blocks[loop.hdr_pc].phys_cost;
         bp.body_phys = blocks[bp.body_start_pc].phys_cost;
+        if (hdr_const_reg != 0xFFFF) {
+            if (hdr_const_reg >= 256 or hdr_const_reg == bp.idx_reg or (!bp.stride_is_imm and hdr_const_reg == bp.stride_reg)) return null;
+            const hc_pc = if (hdr_ins.op == @intFromEnum(Op.fuel)) loop.hdr_pc + 1 else loop.hdr_pc;
+            bp.hdr_const_reg = @intCast(hdr_const_reg);
+            bp.hdr_const_val = hdr_const_val;
+            bp.hdr_const_is_u32 = ops[hc_pc].op == regtypes.OP_CONST_U32_SS;
+        }
         _ = hdr_s16;
     } else return null;
 
@@ -2045,15 +2076,16 @@ pub fn analyzeBulkLoop(
     if (bp.exit_pc >= ops.len or bp.exit_pc >= blocks.len) return null;
 
     // 2. Verify body is 100% branch-free, trap-free, and track affine index expressions for bounds hoisting.
+    const isCtl = struct {
+        fn hit(b: *const BulkLoopPlan, r: u16) bool {
+            return r == b.idx_reg or (!b.bound_is_imm and r == b.bound_reg) or (!b.stride_is_imm and r == b.stride_reg) or (b.hdr_const_reg != NO_REG8 and r == b.hdr_const_reg);
+        }
+    }.hit;
     const Affine = struct { valid: bool = false, scale: i32 = 0, disp: i32 = 0 };
     var aff: [256]Affine = @splat(.{});
     var cval: [256]struct { valid: bool = false, val: i32 = 0 } = @splat(.{});
     var always_tag: [256]u8 = @splat(0);
-    const setTag = struct {
-        fn s(tbl: *[256]u8, r: u16, t: u8) void {
-            if (r < 256) tbl[r] = t;
-        }
-    }.s;
+    const setTag = struct { fn s(tbl: *[256]u8, r: u16, t: u8) void { if (r < 256) tbl[r] = t; } }.s;
     const isIntTag = struct {
         fn ok(p: *const LoopPinPlan, tbl: *const [256]u8, r: u16) bool {
             if (p.getGpr(r)) |g| return g.kind == .i32 or g.kind == .u32;
@@ -2064,17 +2096,14 @@ pub fn analyzeBulkLoop(
     setTag(&always_tag, bp.idx_reg, if (bp.is_u32) @intFromEnum(ValTag.u32) else @intFromEnum(ValTag.i32));
     if (!bp.bound_is_imm) setTag(&always_tag, bp.bound_reg, if (bp.is_u32) @intFromEnum(ValTag.u32) else @intFromEnum(ValTag.i32));
     if (!bp.stride_is_imm) setTag(&always_tag, bp.stride_reg, @intFromEnum(ValTag.i32));
-
+    if (bp.hdr_const_reg != NO_REG8) {
+        cval[bp.hdr_const_reg] = .{ .valid = true, .val = bp.hdr_const_val };
+        setTag(&always_tag, bp.hdr_const_reg, if (bp.hdr_const_is_u32) @intFromEnum(ValTag.u32) else @intFromEnum(ValTag.i32));
+    }
     const recordRef = struct {
         fn add(b: *BulkLoopPlan, reg: u16, slot: u8, scale: i32, disp: i32, is_write: bool) bool {
             if (b.ref_len >= b.refs.len) return false;
-            b.refs[b.ref_len] = .{
-                .reg = @intCast(reg),
-                .hoist_slot = slot,
-                .scale = scale,
-                .disp = disp,
-                .is_write = is_write,
-            };
+            b.refs[b.ref_len] = .{ .reg = @intCast(reg), .hoist_slot = slot, .scale = scale, .disp = disp, .is_write = is_write };
             b.ref_len += 1;
             return true;
         }
@@ -2109,30 +2138,25 @@ pub fn analyzeBulkLoop(
             @intFromEnum(Op.nop) => {},
             @intFromEnum(Op.fuel) => bp.body_fuel += 1,
             regtypes.OP_CONST_I32_SS, regtypes.OP_CONST_U32_SS => {
-                if (ins.dst == bp.idx_reg or (!bp.bound_is_imm and ins.dst == bp.bound_reg) or (!bp.stride_is_imm and ins.dst == bp.stride_reg)) return null;
-                cval[ins.dst] = .{ .valid = true, .val = ins.imm32 };
-                aff[ins.dst] = .{};
+                if (isCtl(&bp, ins.dst)) return null;
+                cval[ins.dst] = .{ .valid = true, .val = ins.imm32 }; aff[ins.dst] = .{};
                 setTag(&always_tag, ins.dst, if (ins.op == regtypes.OP_CONST_U32_SS) @intFromEnum(ValTag.u32) else @intFromEnum(ValTag.i32));
             },
             regtypes.OP_CONST_F32_SS, regtypes.OP_CONST_F64_SS, regtypes.OP_CONST_BOOL_SS => {
-                if (ins.dst == bp.idx_reg or (!bp.bound_is_imm and ins.dst == bp.bound_reg) or (!bp.stride_is_imm and ins.dst == bp.stride_reg)) return null;
-                cval[ins.dst] = .{};
-                aff[ins.dst] = .{};
+                if (isCtl(&bp, ins.dst)) return null;
+                cval[ins.dst] = .{}; aff[ins.dst] = .{};
                 setTag(&always_tag, ins.dst, if (ins.op == regtypes.OP_CONST_F32_SS) @intFromEnum(ValTag.f32) else if (ins.op == regtypes.OP_CONST_F64_SS) @intFromEnum(ValTag.f64) else @intFromEnum(ValTag.bool));
             },
             regtypes.OP_MOV_SS => {
-                if (ins.dst == bp.idx_reg or (!bp.bound_is_imm and ins.dst == bp.bound_reg) or (!bp.stride_is_imm and ins.dst == bp.stride_reg)) return null;
-                if (plan.getGpr(ins.a) == null and plan.getXmm(ins.a) == null and always_tag[ins.a] == 0) return null;
-                cval[ins.dst] = cval[ins.a];
-                aff[ins.dst] = aff[ins.a];
-                always_tag[ins.dst] = always_tag[ins.a];
+                if (isCtl(&bp, ins.dst) or (plan.getGpr(ins.a) == null and plan.getXmm(ins.a) == null and always_tag[ins.a] == 0)) return null;
+                cval[ins.dst] = cval[ins.a]; aff[ins.dst] = aff[ins.a]; always_tag[ins.dst] = always_tag[ins.a];
             },
             regtypes.OP_ADD_I32_IMM_SS, regtypes.OP_SUB_I32_IMM_SS, regtypes.OP_MUL_I32_IMM_SS,
             regtypes.OP_SUPER_ADD_I32_IMM_SS, regtypes.OP_SUPER_SUB_MUL_I32_IMM_SS => {
                 if (ins.op == regtypes.OP_SUPER_ADD_I32_IMM_SS or ins.op == regtypes.OP_SUPER_SUB_MUL_I32_IMM_SS) {
                     if ((s16.extra & super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT) != 0) return null;
                 }
-                if (ins.dst == bp.idx_reg or (!bp.bound_is_imm and ins.dst == bp.bound_reg) or (!bp.stride_is_imm and ins.dst == bp.stride_reg)) {
+                if (isCtl(&bp, ins.dst)) {
                     if (bp.shape == .top_while and pc + 1 == loop.latch_pc and ins.dst == bp.idx_reg) continue;
                     return null;
                 }
@@ -2158,7 +2182,7 @@ pub fn analyzeBulkLoop(
                 cval[ins.dst] = .{};
             },
             regtypes.OP_ADD_I32_SS, regtypes.OP_SUB_I32_SS, regtypes.OP_MUL_I32_SS => {
-                if (ins.dst == bp.idx_reg or (!bp.bound_is_imm and ins.dst == bp.bound_reg) or (!bp.stride_is_imm and ins.dst == bp.stride_reg)) {
+                if (isCtl(&bp, ins.dst)) {
                     if (bp.shape == .top_while and (pc + 1 == loop.latch_pc or pc + 2 == loop.latch_pc) and ins.dst == bp.idx_reg) continue;
                     return null;
                 }
@@ -2194,7 +2218,7 @@ pub fn analyzeBulkLoop(
                 if (!isIntTag(plan, &always_tag, ins.a) or !isIntTag(plan, &always_tag, ins.b)) return null;
                 const lim: i32 = if (ins.imm32 > 0) ins.imm32 else 32;
                 if (!cval[ins.b].valid or cval[ins.b].val < 0 or cval[ins.b].val >= lim) return null;
-                if (ins.dst == bp.idx_reg or (!bp.bound_is_imm and ins.dst == bp.bound_reg) or (!bp.stride_is_imm and ins.dst == bp.stride_reg)) return null;
+                if (isCtl(&bp, ins.dst)) return null;
                 aff[ins.dst] = .{};
                 cval[ins.dst] = .{};
                 setTag(&always_tag, ins.dst, @intFromEnum(ValTag.i32));
@@ -2206,7 +2230,7 @@ pub fn analyzeBulkLoop(
             regtypes.OP_MACRO_ARITH_I32_SS => {
                 if (ins.op == regtypes.OP_SUPER_LOCAL_ARITH_MOV_SS and (s16.extra & super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT) != 0) return null;
                 if (ins.op == regtypes.OP_MACRO_ARITH_I32_SS and @as(bc.MacroArithI32, @enumFromInt(bc.unpackMacroSub(ins.imm32))) == .shl_add_i32) return null;
-                if (ins.dst == bp.idx_reg or (!bp.bound_is_imm and ins.dst == bp.bound_reg) or (!bp.stride_is_imm and ins.dst == bp.stride_reg)) {
+                if (isCtl(&bp, ins.dst)) {
                     if (ins.op == regtypes.OP_SUPER_LOCAL_ARITH_MOV_SS and bp.shape == .top_while and (pc + 1 == loop.latch_pc or pc + 2 == loop.latch_pc) and ins.dst == bp.idx_reg) continue;
                     return null;
                 }
@@ -2218,10 +2242,8 @@ pub fn analyzeBulkLoop(
                 if (ins.imm32 == -32 or ins.imm32 == 32) {
                     if (bp.shape == .top_while and pc + 1 == loop.latch_pc and ins.dst == bp.idx_reg) continue;
                     aff[ins.dst] = aff[ins.a];
-                } else {
-                    aff[ins.dst] = .{};
-                }
-                if (ins.dst == bp.idx_reg or (!bp.bound_is_imm and ins.dst == bp.bound_reg) or (!bp.stride_is_imm and ins.dst == bp.stride_reg)) return null;
+                } else aff[ins.dst] = .{};
+                if (isCtl(&bp, ins.dst)) return null;
                 cval[ins.dst] = cval[ins.a];
             },
             regtypes.OP_ADD_F64_SS, regtypes.OP_SUB_F64_SS, regtypes.OP_MUL_F64_SS, regtypes.OP_DIV_F64_SS,
@@ -2229,7 +2251,7 @@ pub fn analyzeBulkLoop(
             regtypes.OP_ADD_F32_SS, regtypes.OP_SUB_F32_SS, regtypes.OP_MUL_F32_SS, regtypes.OP_DIV_F32_SS,
             regtypes.OP_FMUL_FADD_F32_SS, regtypes.OP_FMUL_FSUB_F32_SS,
             regtypes.OP_LT_F64_SS, regtypes.OP_LE_F64_SS, regtypes.OP_GT_F64_SS, regtypes.OP_GE_F64_SS => {
-                if (ins.dst == bp.idx_reg or (!bp.bound_is_imm and ins.dst == bp.bound_reg) or (!bp.stride_is_imm and ins.dst == bp.stride_reg)) return null;
+                if (isCtl(&bp, ins.dst)) return null;
                 aff[ins.dst] = .{};
                 cval[ins.dst] = .{};
                 setTag(&always_tag, ins.dst, switch (ins.op) {
@@ -2247,9 +2269,11 @@ pub fn analyzeBulkLoop(
                     },
                     else => return null,
                 }
+                if (isCtl(&bp, s16.dst)) return null;
                 if (s16.dst < 256) { aff[s16.dst] = .{}; cval[s16.dst] = .{}; }
             },
             regtypes.OP_WARM_PURE_SIDECAR => {
+                if (isCtl(&bp, s16.dst)) return null;
                 switch (s16.op) {
                     @intFromEnum(Op.bit_and), @intFromEnum(Op.bit_or), @intFromEnum(Op.bit_xor), @intFromEnum(Op.math_binary) => {
                         if (!isIntTag(plan, &always_tag, s16.a) or !isIntTag(plan, &always_tag, s16.b)) return null;
@@ -2272,15 +2296,12 @@ pub fn analyzeBulkLoop(
                     else => return null,
                 }
                 if (s16.dst < 256) {
-                    if (s16.op == @intFromEnum(Op.int_wrap) and (s16.imm32 == -32 or s16.imm32 == 32)) {
-                        aff[s16.dst] = aff[s16.a];
-                    } else {
-                        aff[s16.dst] = .{};
-                    }
+                    aff[s16.dst] = if (s16.op == @intFromEnum(Op.int_wrap) and (s16.imm32 == -32 or s16.imm32 == 32)) aff[s16.a] else .{};
                     cval[s16.dst] = .{};
                 }
             },
             @intFromEnum(Op.math_unary) => {
+                if (isCtl(&bp, s16.dst)) return null;
                 const mop: u32 = @bitCast(s16.imm32);
                 if (mop == @intFromEnum(bc.MathUnaryOp.clz32)) {
                     if (plan.getGpr(s16.a) == null) return null;
@@ -2290,11 +2311,13 @@ pub fn analyzeBulkLoop(
                 if (s16.dst < 256) { aff[s16.dst] = .{}; cval[s16.dst] = .{}; }
             },
             @intFromEnum(Op.math_binary) => {
+                if (isCtl(&bp, s16.dst)) return null;
                 if (@as(u32, @bitCast(s16.imm32)) != @intFromEnum(bc.MathBinaryOp.imul)) return null;
                 if (plan.getGpr(s16.a) == null or plan.getGpr(s16.b) == null) return null;
                 if (s16.dst < 256) { aff[s16.dst] = .{}; cval[s16.dst] = .{}; }
             },
             @intFromEnum(Op.conv_scalar) => {
+                if (isCtl(&bp, s16.dst)) return null;
                 const conv: bc.ConvCode = @enumFromInt(@as(u32, @intCast(s16.imm32)));
                 switch (conv) {
                     .wrap_to_i8, .wrap_to_i16, .wrap_to_i32, .wrap_to_u8, .wrap_to_u16, .wrap_to_u32 => {
@@ -2336,31 +2359,45 @@ pub fn analyzeBulkLoop(
             },
             regtypes.OP_ARRAY_GET_I32_IC_SS, regtypes.OP_ARRAY_GET_F64_IC_SS, regtypes.OP_ARRAY_GET_BOOL_IC_SS,
             regtypes.OP_SCRATCH_GET_SS => {
+                if (isCtl(&bp, ins.dst)) return null;
                 const hs = plan.findHoist(ins.a) orelse return null;
+                const hk = plan.hoists[hs].kind;
+                const hk_ok = switch (ins.op) {
+                    regtypes.OP_ARRAY_GET_I32_IC_SS => hk == .arr_i32,
+                    regtypes.OP_ARRAY_GET_F64_IC_SS => hk == .arr_f64,
+                    regtypes.OP_ARRAY_GET_BOOL_IC_SS => hk == .arr_bool,
+                    else => isHoistScratchDirect(hk),
+                };
+                if (!hk_ok) return null;
                 const ia = aff[ins.b];
                 if (!ia.valid or !recordRef(&bp, ins.a, hs, ia.scale, ia.disp, false)) return null;
-                aff[ins.dst] = .{};
-                cval[ins.dst] = .{};
+                aff[ins.dst] = .{}; cval[ins.dst] = .{};
             },
-            regtypes.OP_ARRAY_SET_I32_IC_SS, regtypes.OP_ARRAY_SET_F64_IC_SS, regtypes.OP_ARRAY_SET_BOOL_IC_SS,
-            regtypes.OP_SCRATCH_SET_SS => {
+            regtypes.OP_ARRAY_SET_I32_IC_SS, regtypes.OP_ARRAY_SET_F64_IC_SS, regtypes.OP_ARRAY_SET_BOOL_IC_SS, regtypes.OP_SCRATCH_SET_SS => {
                 const hs = plan.findHoist(ins.a) orelse return null;
+                const hk = plan.hoists[hs].kind;
+                const hk_ok = plan.hoists[hs].mut and switch (ins.op) {
+                    regtypes.OP_ARRAY_SET_I32_IC_SS => hk == .arr_i32,
+                    regtypes.OP_ARRAY_SET_F64_IC_SS => hk == .arr_f64,
+                    regtypes.OP_ARRAY_SET_BOOL_IC_SS => hk == .arr_bool,
+                    else => isHoistScratchDirect(hk),
+                };
+                if (!hk_ok) return null;
                 const ia = aff[ins.b];
                 if (!ia.valid or !recordRef(&bp, ins.a, hs, ia.scale, ia.disp, true)) return null;
             },
             @intFromEnum(Op.scratch_span_get) => {
+                if (isCtl(&bp, s16.dst)) return null;
                 const hs = plan.findHoist(s16.a) orelse return null;
+                if (hoistMatchesScratch(plan.hoists[hs].kind) == null) return null;
                 const const_idx = (s16.extra & super_mod.SCRATCH_GET_EXTRA_CONST_IDX) != 0;
-                if (const_idx) {
-                    if (!recordRef(&bp, s16.a, hs, 0, s16.imm32, false)) return null;
-                } else {
-                    const ia = aff[s16.b];
-                    if (!ia.valid or !recordRef(&bp, s16.a, hs, ia.scale, ia.disp, false)) return null;
-                }
+                if (const_idx) { if (!recordRef(&bp, s16.a, hs, 0, s16.imm32, false)) return null; }
+                else { const ia = aff[s16.b]; if (!ia.valid or !recordRef(&bp, s16.a, hs, ia.scale, ia.disp, false)) return null; }
                 if (s16.dst < 256) { aff[s16.dst] = .{}; cval[s16.dst] = .{}; }
             },
             @intFromEnum(Op.scratch_span_set) => {
                 const hs = plan.findHoist(s16.a) orelse return null;
+                if (!plan.hoists[hs].mut or hoistMatchesScratch(plan.hoists[hs].kind) == null) return null;
                 const is_imm = s16.extra == super_mod.SCRATCH_SET_EXTRA_IMM_INT;
                 if (!is_imm and s16.extra != 0 and s16.extra != super_mod.SCRATCH_SET_EXTRA_FUSED_IDX) return null;
                 const ia = aff[s16.b];
@@ -2379,13 +2416,16 @@ pub fn analyzeBulkLoop(
                 }
             },
             regtypes.OP_ARRAY_GET_IC => {
+                if (isCtl(&bp, s16.dst)) return null;
                 const hs = plan.findHoist(s16.a) orelse return null;
+                if (hoistMatchesArray(plan.hoists[hs].kind) == null) return null;
                 const ia = aff[s16.b];
                 if (!ia.valid or !recordRef(&bp, s16.a, hs, ia.scale, ia.disp, false)) return null;
                 if (s16.dst < 256) { aff[s16.dst] = .{}; cval[s16.dst] = .{}; }
             },
             regtypes.OP_ARRAY_SET_IC => {
                 const hs = plan.findHoist(s16.a) orelse return null;
+                if (!plan.hoists[hs].mut or hoistMatchesArray(plan.hoists[hs].kind) == null) return null;
                 const ia = aff[s16.b];
                 if (!ia.valid or !recordRef(&bp, s16.a, hs, ia.scale, ia.disp, true)) return null;
                 const hk = plan.hoists[hs].kind;
@@ -2402,70 +2442,46 @@ pub fn analyzeBulkLoop(
                 const fc_id: u8 = @truncate(@as(u32, @bitCast(ins.imm32)));
                 bp.has_fastcall = true;
                 switch (fc_id) {
-                    @intFromEnum(regtypes.FastCallId.math_sqrt), @intFromEnum(regtypes.FastCallId.math_abs),
-                    => if (plan.getXmm(ins.a) == null) return null,
-                    @intFromEnum(regtypes.FastCallId.math_min), @intFromEnum(regtypes.FastCallId.math_max),
-                    => if (plan.getXmm(ins.a) == null or plan.getXmm(ins.a + 1) == null) return null,
+                    @intFromEnum(regtypes.FastCallId.math_sqrt), @intFromEnum(regtypes.FastCallId.math_abs) => if (plan.getXmm(ins.a) == null) return null,
+                    @intFromEnum(regtypes.FastCallId.math_min), @intFromEnum(regtypes.FastCallId.math_max), @intFromEnum(regtypes.FastCallId.vec2f) => if (plan.getXmm(ins.a) == null or plan.getXmm(ins.a + 1) == null) return null,
                     @intFromEnum(regtypes.FastCallId.math_imul) => if (plan.getGpr(ins.a) == null or plan.getGpr(ins.a + 1) == null) return null,
                     @intFromEnum(regtypes.FastCallId.math_clz32) => if (plan.getGpr(ins.a) == null) return null,
                     @intFromEnum(regtypes.FastCallId.math_fround) => {
-                        if (plan.getXmm(ins.a) == null) {
-                            const ga = plan.getGpr(ins.a) orelse return null;
-                            if (ga.kind != .i32) return null;
-                        }
-                    },
-                    @intFromEnum(regtypes.FastCallId.vec2f) => {
-                        if (plan.getXmm(ins.a) == null or plan.getXmm(ins.a + 1) == null) return null;
+                        if (plan.getXmm(ins.a) == null) { const ga = plan.getGpr(ins.a) orelse return null; if (ga.kind != .i32) return null; }
                     },
                     else => return null,
                 }
-                if (ins.dst == bp.idx_reg or (!bp.bound_is_imm and ins.dst == bp.bound_reg) or (!bp.stride_is_imm and ins.dst == bp.stride_reg)) return null;
-                aff[ins.dst] = .{};
-                cval[ins.dst] = .{};
+                if (isCtl(&bp, ins.dst)) return null;
+                aff[ins.dst] = .{}; cval[ins.dst] = .{};
             },
             @intFromEnum(Op.byte_op) => {
+                if (s16.dst != 0xFFFF and isCtl(&bp, s16.dst)) return null;
                 const ci = plan.findCursorView(s16.a) orelse return null;
                 const bm = rt_mod.binary_codec;
                 const bop: u16 = @truncate(@as(u32, @bitCast(s16.imm32)));
                 const is_write = switch (bop) {
-                    bm.BYTE_OP_WRITE_U8, bm.BYTE_OP_WRITE_I8, bm.BYTE_OP_WRITE_U16_LE, bm.BYTE_OP_WRITE_U16_BE,
-                    bm.BYTE_OP_WRITE_I16_LE, bm.BYTE_OP_WRITE_I16_BE, bm.BYTE_OP_WRITE_I32_LE, bm.BYTE_OP_WRITE_I32_BE,
-                    bm.BYTE_OP_WRITE_U32_LE, bm.BYTE_OP_WRITE_U32_BE, bm.BYTE_OP_WRITE_F32_LE, bm.BYTE_OP_WRITE_F32_BE,
-                    => true,
+                    bm.BYTE_OP_WRITE_U8, bm.BYTE_OP_WRITE_I8, bm.BYTE_OP_WRITE_U16_LE, bm.BYTE_OP_WRITE_U16_BE, bm.BYTE_OP_WRITE_I16_LE, bm.BYTE_OP_WRITE_I16_BE, bm.BYTE_OP_WRITE_I32_LE, bm.BYTE_OP_WRITE_I32_BE, bm.BYTE_OP_WRITE_U32_LE, bm.BYTE_OP_WRITE_U32_BE, bm.BYTE_OP_WRITE_F32_LE, bm.BYTE_OP_WRITE_F32_BE => true,
                     else => false,
                 };
                 if (is_write) {
-                    const is_f32_b = (bop == bm.BYTE_OP_WRITE_F32_LE or bop == bm.BYTE_OP_WRITE_F32_BE);
-                    if (is_f32_b) {
-                        const xb = plan.getXmm(s16.b) orelse return null;
-                        if (xb.kind != .f32) return null;
-                    } else {
-                        const gb = plan.getGpr(s16.b) orelse return null;
-                        if (gb.kind != .i32 and gb.kind != .u32) return null;
-                    }
+                    if (bop == bm.BYTE_OP_WRITE_F32_LE or bop == bm.BYTE_OP_WRITE_F32_BE) {
+                        if ((plan.getXmm(s16.b) orelse return null).kind != .f32) return null;
+                    } else { const gb = plan.getGpr(s16.b) orelse return null; if (gb.kind != .i32 and gb.kind != .u32) return null; }
                 }
                 const w: u32 = switch (bop) {
                     bm.BYTE_OP_READ_U8, bm.BYTE_OP_READ_I8, bm.BYTE_OP_WRITE_U8, bm.BYTE_OP_WRITE_I8 => 1,
-                    bm.BYTE_OP_READ_U16_LE, bm.BYTE_OP_READ_U16_BE, bm.BYTE_OP_READ_I16_LE, bm.BYTE_OP_READ_I16_BE,
-                    bm.BYTE_OP_WRITE_U16_LE, bm.BYTE_OP_WRITE_U16_BE, bm.BYTE_OP_WRITE_I16_LE, bm.BYTE_OP_WRITE_I16_BE => 2,
-                    bm.BYTE_OP_READ_I32_LE, bm.BYTE_OP_READ_I32_BE, bm.BYTE_OP_READ_U32_LE, bm.BYTE_OP_READ_U32_BE,
-                    bm.BYTE_OP_READ_F32_LE, bm.BYTE_OP_READ_F32_BE, bm.BYTE_OP_WRITE_I32_LE, bm.BYTE_OP_WRITE_I32_BE,
-                    bm.BYTE_OP_WRITE_U32_LE, bm.BYTE_OP_WRITE_U32_BE,
-                    bm.BYTE_OP_WRITE_F32_LE, bm.BYTE_OP_WRITE_F32_BE => 4,
+                    bm.BYTE_OP_READ_U16_LE, bm.BYTE_OP_READ_U16_BE, bm.BYTE_OP_READ_I16_LE, bm.BYTE_OP_READ_I16_BE, bm.BYTE_OP_WRITE_U16_LE, bm.BYTE_OP_WRITE_U16_BE, bm.BYTE_OP_WRITE_I16_LE, bm.BYTE_OP_WRITE_I16_BE => 2,
+                    bm.BYTE_OP_READ_I32_LE, bm.BYTE_OP_READ_I32_BE, bm.BYTE_OP_READ_U32_LE, bm.BYTE_OP_READ_U32_BE, bm.BYTE_OP_READ_F32_LE, bm.BYTE_OP_READ_F32_BE, bm.BYTE_OP_WRITE_I32_LE, bm.BYTE_OP_WRITE_I32_BE, bm.BYTE_OP_WRITE_U32_LE, bm.BYTE_OP_WRITE_U32_BE, bm.BYTE_OP_WRITE_F32_LE, bm.BYTE_OP_WRITE_F32_BE => 4,
                     else => return null,
                 };
                 bp.cursor_slot[ci.view_slot] = ci.slot_slot;
                 bp.cursor_bytes[ci.view_slot] += w;
                 if (s16.dst < 256) {
-                    aff[s16.dst] = .{};
-                    cval[s16.dst] = .{};
-                    always_tag[s16.dst] = if (is_write) 0 else if (bop == bm.BYTE_OP_READ_F32_LE or bop == bm.BYTE_OP_READ_F32_BE)
-                        @intFromEnum(ValTag.f32)
-                    else switch (bop) {
-                        bm.BYTE_OP_READ_U8, bm.BYTE_OP_READ_U16_LE, bm.BYTE_OP_READ_U16_BE,
-                        bm.BYTE_OP_READ_U32_LE, bm.BYTE_OP_READ_U32_BE => @intFromEnum(ValTag.u32),
-                        bm.BYTE_OP_READ_I8, bm.BYTE_OP_READ_I16_LE, bm.BYTE_OP_READ_I16_BE,
-                        bm.BYTE_OP_READ_I32_LE, bm.BYTE_OP_READ_I32_BE => @intFromEnum(ValTag.i32),
+                    aff[s16.dst] = .{}; cval[s16.dst] = .{};
+                    always_tag[s16.dst] = if (is_write) 0 else switch (bop) {
+                        bm.BYTE_OP_READ_F32_LE, bm.BYTE_OP_READ_F32_BE => @intFromEnum(ValTag.f32),
+                        bm.BYTE_OP_READ_U8, bm.BYTE_OP_READ_U16_LE, bm.BYTE_OP_READ_U16_BE, bm.BYTE_OP_READ_U32_LE, bm.BYTE_OP_READ_U32_BE => @intFromEnum(ValTag.u32),
+                        bm.BYTE_OP_READ_I8, bm.BYTE_OP_READ_I16_LE, bm.BYTE_OP_READ_I16_BE, bm.BYTE_OP_READ_I32_LE, bm.BYTE_OP_READ_I32_BE => @intFromEnum(ValTag.i32),
                         else => 0,
                     };
                 }

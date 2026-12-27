@@ -90,27 +90,8 @@ const emitLoadVec2Low = loop_emit.emitLoadVec2Low;
 const emitStoreVec2Low = loop_emit.emitStoreVec2Low;
 const emitVec2fClampRegs = loop_emit.emitVec2fClampRegs;
 const emitCvtsi2ssR64 = loop_emit.emitCvtsi2ssR64;
-
-inline fn hoistMatchesArray(hk: HoistKind) ?HoistKind {
-    return switch (hk) {
-        .arr_i32, .arr_or_scratch_i32, .scratch_i32 => .arr_or_scratch_i32,
-        .arr_f64, .arr_or_scratch_f64, .scratch_f64 => .arr_or_scratch_f64,
-        .arr_or_scratch_f32, .scratch_f32 => .arr_or_scratch_f32,
-        .arr_bool, .arr_or_scratch_bool, .scratch_bool => .arr_or_scratch_bool,
-        else => null,
-    };
-}
-
-inline fn hoistMatchesScratch(hk: HoistKind) ?HoistKind {
-    return switch (hk) {
-        .scratch_f32, .arr_or_scratch_f32 => .scratch_f32,
-        .scratch_i32, .arr_or_scratch_i32, .arr_i32 => .scratch_i32,
-        .scratch_f64, .arr_or_scratch_f64, .arr_f64 => .scratch_f64,
-        .scratch_u8 => .scratch_u8,
-        .scratch_bool, .arr_or_scratch_bool, .arr_bool => .scratch_bool,
-        else => null,
-    };
-}
+const hoistMatchesArray = loop_plan.hoistMatchesArray;
+const hoistMatchesScratch = loop_plan.hoistMatchesScratch;
 
 inline fn isHoistArrayOrScratchKind(hk: HoistKind) bool {
     return switch (hk) {
@@ -156,13 +137,14 @@ pub fn emitPinnedLoopHeapOrBranchOp(
                 if (ins.dst != ins.a) {
                     if (plan.getXmm(ins.dst) != null or plan.getXmm(ins.a) != null) {
                         const xm = plan.getXmm(ins.dst) orelse plan.getXmm(ins.a).?;
+                        const src_may_nan = if (plan.getXmm(ins.a)) |xa| (plan.unwashed_nan_mask & (@as(u16, 1) << @intCast(xa.phys))) != 0 else false;
                         if (xm.kind == .f32) {
                             emitPinnedLoopLoadF32(cb, plan, 0, ins.a);
-                            emitPinnedLoopStoreF32(cb, plan, ins.dst, 0, true);
+                            emitPinnedLoopStoreF32(cb, plan, ins.dst, 0, src_may_nan);
                             cb.storeImm8(R_TAGS, @intCast(ins.dst), @intFromEnum(ValTag.f32));
                         } else if (xm.kind == .f64) {
                             emitPinnedLoopLoadF64(cb, plan, 0, ins.a);
-                            emitPinnedLoopStoreF64(cb, plan, ins.dst, 0, true);
+                            emitPinnedLoopStoreF64(cb, plan, ins.dst, 0, src_may_nan);
                             cb.storeImm8(R_TAGS, @intCast(ins.dst), @intFromEnum(ValTag.f64));
                         } else {
                             cb.loadR64(R_RAX, R_VALS, @as(i32, ins.a) * 8);
@@ -1541,17 +1523,18 @@ pub fn emitPinnedLoopHeapOrBranchOp(
                     },
                     .bits_u32_to_f32, .bits_i32_to_f32 => {
                         if (plan.getXmm(s16.a)) |xa| {
+                            const src_nan = (plan.unwashed_nan_mask & (@as(u16, 1) << @intCast(xa.phys))) != 0;
                             if (plan.getXmm(s16.dst)) |xd| {
                                 if (xd.phys != xa.phys) cb.sseSsRR(0x10, xd.phys, xa.phys);
-                                plan.markDirtyXmm(s16.dst, true);
+                                plan.markDirtyXmm(s16.dst, src_nan);
                             } else {
-                                emitPinnedLoopStoreF32(cb, plan, s16.dst, xa.phys, false);
+                                emitPinnedLoopStoreF32(cb, plan, s16.dst, xa.phys, src_nan);
                             }
                         } else {
                             emitPinnedLoopLoadGpr(cb, plan, R_RAX, s16.a);
                             if (plan.getXmm(s16.dst)) |xd| {
                                 cb.movdXmmFromGpr(xd.phys, R_RAX);
-                                plan.markDirtyXmm(s16.dst, true);
+                                plan.markDirtyXmm(s16.dst, false);
                             } else {
                                 cb.storeR64(R_VALS, @as(i32, s16.dst) * 8, R_RAX);
                             }

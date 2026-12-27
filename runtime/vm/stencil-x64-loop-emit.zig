@@ -742,8 +742,19 @@ pub fn emitPinnedLoop(
                 }
             },
             @intFromEnum(Op.conv_scalar) => {
-                if (plan.getXmm(s16.dst)) |x| {
-                    plan.unwashed_nan_mask |= (@as(u16, 1) << @intCast(x.phys));
+                const conv: bc.ConvCode = @enumFromInt(@as(u32, @intCast(s16.imm32)));
+                if (conv != .bits_u32_to_f32 and conv != .bits_i32_to_f32) {
+                    if (plan.getXmm(s16.dst)) |x| {
+                        plan.unwashed_nan_mask |= (@as(u16, 1) << @intCast(x.phys));
+                    }
+                }
+            },
+            regtypes.OP_FASTCALL_BUILTIN => {
+                const fc_id: u8 = @truncate(@as(u32, @bitCast(ins.imm32)));
+                if (fc_id == @intFromEnum(regtypes.FastCallId.math_sqrt) or fc_id == @intFromEnum(regtypes.FastCallId.math_fround)) {
+                    if (plan.getXmm(ins.dst)) |x| {
+                        plan.unwashed_nan_mask |= (@as(u16, 1) << @intCast(x.phys));
+                    }
                 }
             },
             @intFromEnum(Op.math_unary) => {
@@ -787,10 +798,18 @@ pub fn emitPinnedLoop(
         scan_pc = loop.hdr_pc;
         while (scan_pc <= loop.latch_pc) : (scan_pc += 1) {
             const mins = ops[scan_pc];
-            if (mins.op == regtypes.OP_MOV_SS or mins.op == @intFromEnum(Op.mov)) {
-                if (plan.getXmm(mins.a)) |xa| {
+            const ms16 = f.predecoded.fused_stream[scan_pc];
+            const is_copy = mins.op == regtypes.OP_MOV_SS or mins.op == @intFromEnum(Op.mov);
+            const is_bitcast_copy = mins.op == @intFromEnum(Op.conv_scalar) and blk: {
+                const conv: bc.ConvCode = @enumFromInt(@as(u32, @intCast(ms16.imm32)));
+                break :blk conv == .bits_u32_to_f32 or conv == .bits_i32_to_f32;
+            };
+            if (is_copy or is_bitcast_copy) {
+                const src_r: u16 = if (is_copy) mins.a else ms16.a;
+                const dst_r: u16 = if (is_copy) mins.dst else ms16.dst;
+                if (plan.getXmm(src_r)) |xa| {
                     if ((plan.unwashed_nan_mask & (@as(u16, 1) << @intCast(xa.phys))) != 0) {
-                        if (plan.getXmm(mins.dst)) |xd| {
+                        if (plan.getXmm(dst_r)) |xd| {
                             const dbit = @as(u16, 1) << @intCast(xd.phys);
                             if ((plan.unwashed_nan_mask & dbit) == 0) {
                                 plan.unwashed_nan_mask |= dbit;
@@ -1380,7 +1399,18 @@ fn emitBulkPreheaderAndLoop(
         }
     }
 
-    // 5. Bounds checks for hoisted ByteCursors: u64(slot.offset) + trips * cursor_bytes <= view_len.
+    // 5. Bounds checks for hoisted ByteCursors: u64(slot.offset) + trips * cursor_bytes <= view_len,
+    // and bail to single-step loop if two active cursor registers alias the same *ByteCursorSlot.
+    for (0..MAX_HOIST_SLOTS) |v1| {
+        if (bp.cursor_bytes[v1] == 0 or bp.cursor_slot[v1] == NO_REG8) continue;
+        var v2 = v1 + 1;
+        while (v2 < MAX_HOIST_SLOTS) : (v2 += 1) {
+            if (bp.cursor_bytes[v2] == 0 or bp.cursor_slot[v2] == NO_REG8) continue;
+            cb.loadR64(R_R10, R_FS, OFF_FS_HOIST_PTRS + @as(i32, bp.cursor_slot[v1]) * 8);
+            cb.cmpR64Mem(R_R10, R_FS, OFF_FS_HOIST_PTRS + @as(i32, bp.cursor_slot[v2]) * 8);
+            _ = addFb(&fallback_jmps, &fb_len, cb.jccRel32(CC_E));
+        }
+    }
     for (0..MAX_HOIST_SLOTS) |vs| {
         const cbytes = bp.cursor_bytes[vs];
         if (cbytes == 0) continue;
@@ -1415,6 +1445,18 @@ fn emitBulkPreheaderAndLoop(
 
     // Restore saved %rdx (if pinned) and slot 0 (%r10/%r11).
     if (rdx_pinned) cb.movqGprFromXmm(R_RDX, 2);
+    // Materialize `top_while` header constant register before jumping straight into `body_start_pc`.
+    if (bp.hdr_const_reg != NO_REG8) {
+        const cu: u32 = @bitCast(bp.hdr_const_val);
+        if (plan.getGpr(bp.hdr_const_reg)) |gd| {
+            if (cu == 0) cb.xorR32R32(gd.phys, gd.phys) else cb.movImm32z(gd.phys, cu);
+            plan.markDirtyGpr(bp.hdr_const_reg);
+        } else {
+            cb.movImm32z(R_RAX, cu);
+            cb.storeR64(R_VALS, @as(i32, bp.hdr_const_reg) * 8, R_RAX);
+        }
+        cb.storeImm8(R_TAGS, bp.hdr_const_reg, if (bp.hdr_const_is_u32) @intFromEnum(ValTag.u32) else @intFromEnum(ValTag.i32));
+    }
     if (plan.hoist_len >= 1 and plan.hoist_kind != .vregs_base) {
         cb.loadR64(R_R10, R_FS, OFF_FS_HOIST_PTRS);
         cb.loadR32(R_R11, R_FS, OFF_FS_HOIST_LENS);
@@ -1589,15 +1631,16 @@ fn emitPinnedLoopBody(
                 if (ins.dst != ins.a) {
                     if (plan.getXmm(ins.dst) != null or plan.getXmm(ins.a) != null) {
                         const is_f32 = (plan.getXmm(ins.dst) orelse plan.getXmm(ins.a).?).kind == .f32;
+                        const src_may_nan = if (plan.getXmm(ins.a)) |xa| (plan.unwashed_nan_mask & (@as(u16, 1) << @intCast(xa.phys))) != 0 else false;
                         if (plan.getXmm(ins.dst)) |xd| {
                             if (is_f32) emitPinnedLoopLoadF32(cb, plan, xd.phys, ins.a) else emitPinnedLoopLoadF64(cb, plan, xd.phys, ins.a);
-                            plan.markDirtyXmm(ins.dst, true);
+                            plan.markDirtyXmm(ins.dst, src_may_nan);
                         } else if (is_f32) {
                             emitPinnedLoopLoadF32(cb, plan, 0, ins.a);
-                            emitPinnedLoopStoreF32(cb, plan, ins.dst, 0, true);
+                            emitPinnedLoopStoreF32(cb, plan, ins.dst, 0, src_may_nan);
                         } else {
                             emitPinnedLoopLoadF64(cb, plan, 0, ins.a);
-                            emitPinnedLoopStoreF64(cb, plan, ins.dst, 0, true);
+                            emitPinnedLoopStoreF64(cb, plan, ins.dst, 0, src_may_nan);
                         }
                     } else if (plan.getGpr(ins.dst) != null or plan.getGpr(ins.a) != null) {
                         emitPinnedLoopLoadGpr(cb, plan, R_RAX, ins.a);
