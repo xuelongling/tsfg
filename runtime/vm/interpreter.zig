@@ -222,7 +222,143 @@ pub const VmInstance = struct {
             .ctx = self,
             .visit_fn = &visitVmRoots,
         });
+        errdefer self.rt.gc.unregisterHandleHook(self);
+        self.rt.gc.setVecMarkTarget(.{
+            .ctx = &self.rt.vec_store,
+            .begin_fn = &vecStoreBeginMark,
+            .mark_val_fn = &vecStoreMarkVal,
+            .sweep_fn = &vecStoreSweep,
+        });
+        try self.rt.gc.registerVecRootHook(.{
+            .ctx = self,
+            .trace_fn = &traceVmVecRoots,
+            .trace_compact_fn = &traceVmCompactVecHandles,
+            .has_compact_fn = &vmHasWideVecCompactDesc,
+        });
         self.hook_attached = true;
+    }
+
+    fn modHasWideVecCompactDesc(mod: *const bc.VerifiedModule) bool {
+        for (mod.compact_descs) |d| {
+            for (d.fields) |fm| {
+                if (fm.is_edge == 0 and reg_file_mod.isWideVecTag(fm.static_tag)) return true;
+            }
+        }
+        return false;
+    }
+
+    fn vmHasWideVecCompactDesc(ctx: *anyopaque) bool {
+        const self: *VmInstance = @ptrCast(@alignCast(ctx));
+        if (modHasWideVecCompactDesc(self.mod)) return true;
+        for (self.owned_patch_mods.items) |opm| {
+            if (modHasWideVecCompactDesc(opm.mod_ptr)) return true;
+        }
+        for (self.migrated_prev_mods.items) |mm| {
+            if (modHasWideVecCompactDesc(mm)) return true;
+        }
+        return false;
+    }
+
+    fn vecStoreBeginMark(ctx: *anyopaque) bool {
+        const vs: *rt_mod.vec_math.VecStore = @ptrCast(@alignCast(ctx));
+        return vs.beginGcMark();
+    }
+
+    fn vecStoreMarkVal(ctx: *anyopaque, tag: u16, payload: u64) void {
+        const vs: *rt_mod.vec_math.VecStore = @ptrCast(@alignCast(ctx));
+        vs.markVal(tag, payload);
+    }
+
+    fn vecStoreSweep(ctx: *anyopaque) void {
+        const vs: *rt_mod.vec_math.VecStore = @ptrCast(@alignCast(ctx));
+        vs.sweepUnmarkedPinned();
+    }
+
+    fn traceVmVecRoots(ctx: *anyopaque, mark: gc_mod.VecMarkHooks) void {
+        const self: *VmInstance = @ptrCast(@alignCast(ctx));
+        if (self.shared_globals) |sg| {
+            for (sg.slots.items, 0..) |sv, i| {
+                if (i < sg.init_flags.items.len and !sg.init_flags.items[i]) continue;
+                mark.mark_val_fn(mark.ctx, sv.tag, sv.payload);
+            }
+        } else {
+            for (self.globals, 0..) |gv, i| {
+                if (i < self.global_init.len and !self.global_init[i]) continue;
+                if (reg_file_mod.isWideVecTag(gv.tag) and !reg_file_mod.isInlineVregRaw(gv.payload)) {
+                    mark.mark_val_fn(mark.ctx, @intFromEnum(gv.tag), gv.payload);
+                }
+            }
+        }
+        // Scan ALL slots (not just `may_hold_ref`) of every active frame in `reg_file`.
+        for (self.reg_file.frames.items, 0..) |*frame_meta, fi| {
+            const f_vals: [*]const u64 = if (frame_meta.is_overflow)
+                frame_meta.overflow.?.scalars.ptr
+            else
+                self.reg_file.scalars.ptr + frame_meta.base;
+            const f_tags: [*]const ValTag = if (frame_meta.is_overflow)
+                frame_meta.overflow.?.tags.ptr
+            else
+                self.reg_file.tags.ptr + frame_meta.base;
+            var reg_count: usize = frame_meta.reg_count;
+            if (!frame_meta.is_overflow and fi + 1 < self.reg_file.frames.items.len) {
+                const next_f = &self.reg_file.frames.items[fi + 1];
+                if (!next_f.is_overflow and next_f.base >= frame_meta.base and next_f.base < frame_meta.base + reg_count) {
+                    reg_count = next_f.base - frame_meta.base;
+                }
+            }
+            for (0..reg_count) |r| {
+                const tg = f_tags[r];
+                if (reg_file_mod.isWideVecTag(tg)) {
+                    const raw = f_vals[r];
+                    if (!reg_file_mod.isInlineVregRaw(raw)) {
+                        mark.mark_val_fn(mark.ctx, @intFromEnum(tg), raw);
+                    }
+                }
+            }
+        }
+        if (self.exc_active and reg_file_mod.isWideVecTag(self.exc_val.tag) and !reg_file_mod.isInlineVregRaw(self.exc_val.payload)) {
+            mark.mark_val_fn(mark.ctx, @intFromEnum(self.exc_val.tag), self.exc_val.payload);
+        }
+    }
+
+    fn traceCompactDescVecFields(desc: *const predecode.VmCompactClassDesc, obj: *const gc_mod.GcObject, mark: gc_mod.VecMarkHooks) void {
+        const p: [*]align(8) const u64 = @ptrCast(@alignCast(obj));
+        for (desc.fields) |fm| {
+            if (fm.is_edge == 0 and reg_file_mod.isWideVecTag(fm.static_tag)) {
+                const raw = p[fm.word_offset];
+                if (!reg_file_mod.isInlineVregRaw(raw)) {
+                    mark.mark_val_fn(mark.ctx, @intFromEnum(fm.static_tag), raw);
+                }
+            }
+        }
+    }
+
+    fn traceVmCompactVecHandles(ctx: *anyopaque, obj: *const gc_mod.GcObject, mark: gc_mod.VecMarkHooks) void {
+        const self: *VmInstance = @ptrCast(@alignCast(ctx));
+        if (!obj.isCompact8()) return;
+        const c8 = obj.asCompact8Const();
+        if (self.mod.findCompactClassDesc(c8.type_id)) |d| {
+            if (d.shape == c8.shape) {
+                traceCompactDescVecFields(d, obj, mark);
+                return;
+            }
+        }
+        for (self.owned_patch_mods.items) |opm| {
+            if (opm.mod_ptr.findCompactClassDesc(c8.type_id)) |d| {
+                if (d.shape == c8.shape) {
+                    traceCompactDescVecFields(d, obj, mark);
+                    return;
+                }
+            }
+        }
+        for (self.migrated_prev_mods.items) |mm| {
+            if (mm.findCompactClassDesc(c8.type_id)) |d| {
+                if (d.shape == c8.shape) {
+                    traceCompactDescVecFields(d, obj, mark);
+                    return;
+                }
+            }
+        }
     }
 
     /// Visits ONLY genuinely live roots: globals, active non-scalar VM frames (pure-scalar frames
@@ -263,6 +399,7 @@ pub const VmInstance = struct {
         self.releaseFrameByteViews(0);
         self.releaseFrameBorrows(0);
         if (self.hook_attached) {
+            self.rt.gc.unregisterVecRootHook(self);
             self.rt.gc.unregisterHandleHook(self);
             self.hook_attached = false;
         }
