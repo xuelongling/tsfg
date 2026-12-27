@@ -186,7 +186,7 @@ Wave 3 23 项基准明细（CPU-0，`--pin-cpu 0`，`run-cross-bench.mjs`，`all
 - **合并提交映射（`tcfg` / 本地 `dev`）**：
   - `40821c83`（`fix/rf-vm-stencil`，合并提交 `7049ad65`）：`stencil-arm64.zig`（`MAP_JIT` APRR、`StencilCache`、`emitFunctionArm64`、`Op.fuel` `-1` 扣费、`phys_ops`、slab 重试）与 `stencil-x64.zig` `array_new` `bcache` 修复。
   - `e93beab3`（`fix/rf-tile-simd`，合并提交 `88680cb7`）：`dispatch-tile-simd.zig` 与 `dispatch-fast.zig` 递归依赖、`col_count` UB 与 preheader 钩子修复。
-  - `338aa256`（`fix/rf-hybrid-coreir`，合并提交 `bb13e8de`）：无装箱跨层参数/arity 守卫、名称优先 `.tmeta` 匹配、`call_vtable` CHA 哈希与 `loadAndBindHybridCliSession` 统一接线（含前期 `78c0c9d7b`）。
+  - `338aa256`（`fix/rf-hybrid-coreir`，合并提交 `bb13e8de`）：无装箱跨层参数/arity 守卫、名称优先 `.tmeta` 匹配、`call_vtable` CHA 哈希与 `loadAndBindHybridCliSession` 统一接线（含前期 `78c09d7b`）。
   - `c670c606`（`refactor(vm): reuse VecStore.loadSlots/storeSlots in VmRegFile`）：为 `VecStore.{loadSlots,storeSlots}` 新增 `canonF32` 并复用至 `VmRegFile.{unpackVecStoreToSlots,storeVecSlotsToStore}`（`.vec3f` lane-3 归零）。`VecStore.reclaimPinned` 保持不接入 `GenGc`/帧析构，因单调 `VecStore` ID 可存留于全局、堆对象、闭包环境、协程与宿主返回值中，未实现全量存活句柄追踪前不可安全回收。
 - **`c670c606` 门禁与产物校验**：
   - **二进制反汇编审计**：Linux ELF `runtime-linux-x64-fast/tsfg-vm` `182` 项 / **`25,193 B <= 32,768 B`**（余量 `7,575 B`）、`callq=0`、`hotFma=0`、`hotAvx=0`、`dualJmp=54`、`fullFma=0`、`fullYmmZmm=0`、`fullVexFp=0`；Win64 PE `runtime-release-fast/tsfg-vm.exe` `fma=0`、`ymmZmm=0`、`vexFp=0`。
