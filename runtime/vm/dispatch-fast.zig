@@ -157,6 +157,11 @@ pub const LoopFrameState = struct {
     stencil_hoist1_len: u64 = 0,
     stencil_hoist2_ptr: u64 = 0,
     stencil_hoist2_len: u64 = 0,
+    hoist_ptrs: [8]usize = @splat(0),
+    hoist_lens: [8]u32 = @splat(0),
+    ras_root_rsp: usize = 0,
+    ras_depth: u32 = 0,
+    ras_max_depth: u32 = 0,
 };
 
 pub const TailDispatchFn = *const fn (

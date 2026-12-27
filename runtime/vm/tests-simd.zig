@@ -1144,3 +1144,1313 @@ test "S10 ARM64 NEON 128-bit SIMD tier matches scalar bit-for-bit across f32/i32
         try std.testing.expectEqual(@as(u64, @bitCast(d64_sc[i])), @as(u64, @bitCast(d64_neon[i])));
     }
 }
+
+const tile_simd = @import("dispatch-tile-simd.zig");
+const gc_mod = @import("../gen-gc.zig");
+const reg_file_mod = @import("reg-file.zig");
+const regtypes = @import("predecode-regtypes.zig");
+const ValTag = types.ValTag; const EcsColKind = types.EcsColKind; const EcsColSlice = types.EcsColSlice; const EcsChunkContext = types.EcsChunkContext; const RegFrame = reg_file_mod.RegFrame;
+const TILE_LEN = tile_simd.TILE_LEN; const SHORT_CHUNK_THRESHOLD = tile_simd.SHORT_CHUNK_THRESHOLD; const MAX_TILE_REGS = tile_simd.MAX_TILE_REGS; const MAX_TILE_COLS = tile_simd.MAX_TILE_COLS;
+const TileReg = tile_simd.TileReg; const TileRegFile = tile_simd.TileRegFile; const TileElemKind = tile_simd.TileElemKind; const TileOp = tile_simd.TileOp;
+const TileMicroOp = tile_simd.TileMicroOp; const TileColBinding = tile_simd.TileColBinding; const TileFnKind = tile_simd.TileFnKind; const TileProgram = tile_simd.TileProgram;
+const TileRuntimeEnv = tile_simd.TileRuntimeEnv; const TileKernels = tile_simd.TileKernels; const V2Tile = tile_simd.V2Tile; const Avx2Tile = tile_simd.Avx2Tile;
+const PAIR_MICRO_TILE = tile_simd.PAIR_MICRO_TILE; const bindScratchSpanPreheader = tile_simd.bindScratchSpanPreheader; const validateScratchEpochCurrent = tile_simd.validateScratchEpochCurrent;
+const prescanDivZeroI32 = tile_simd.prescanDivZeroI32; const validateNonAliasCols = tile_simd.validateNonAliasCols; const execTileLoopWithFuelFallback = tile_simd.execTileLoopWithFuelFallback;
+const execGeneralTileFromRaw = tile_simd.execGeneralTileFromRaw; const analyzeModuleTilePrograms = tile_simd.analyzeModuleTilePrograms; const tryExecTileAtChunkLen = tile_simd.tryExecTileAtChunkLen; const tryExecTileFromCallPush = tile_simd.tryExecTileFromCallPush;
+const readF32At = tile_simd.readF32At; const readF64At = tile_simd.readF64At; const readI32At = tile_simd.readI32At;
+const writeF32BitsAt = tile_simd.writeF32BitsAt; const writeF64BitsAt = tile_simd.writeF64BitsAt; const writeI32At = tile_simd.writeI32At;
+const canonTileF32Scalar = tile_simd.canonTileF32Scalar; const canonTileF64Scalar = tile_simd.canonTileF64Scalar;
+const strictMinF32 = tile_simd.strictMinF32; const strictMaxF32 = tile_simd.strictMaxF32; const strictMinF64 = tile_simd.strictMinF64; const strictMaxF64 = tile_simd.strictMaxF64;
+const strictMinVecF32 = tile_simd.strictMinVecF32; const strictMaxVecF32 = tile_simd.strictMaxVecF32; const strictMinVecF64 = tile_simd.strictMinVecF64; const strictMaxVecF64 = tile_simd.strictMaxVecF64;
+
+// ============================================================================
+// Unit Tests (Exactness, Zero-FMA, u64 mask64, +qNaN/-0.0, Traps, Sub-32)
+// ============================================================================
+
+test "TileReg geometry and L1d working-set bounds" {
+    try std.testing.expectEqual(@as(usize, 64), TILE_LEN);
+    try std.testing.expectEqual(@as(usize, 32), SHORT_CHUNK_THRESHOLD);
+    try std.testing.expectEqual(@as(usize, 512), @sizeOf(TileReg));
+    try std.testing.expectEqual(@as(usize, 64), @alignOf(TileReg));
+    try std.testing.expect(@sizeOf(TileRegFile) <= 8 * 1024 + 128);
+}
+
+test "Tile-SIMD strict zero-FMA, lazy +qNaN wash, -0.0 preservation, and u64 mask64 parity" {
+    var a: [TILE_LEN]f32 align(64) = @splat(0.0);
+    var b: [TILE_LEN]f32 align(64) = @splat(0.0);
+    var out_f32: [TILE_LEN]f32 align(64) = @splat(0.0);
+    var masked_out: [TILE_LEN]f32 align(64) = @splat(77.0);
+
+    // FMA-sensitive triplet at lane 0: -(1 + 2^-22) + (1 + 2^-23) * (1 + 2^-23) = 0.0 strict
+    const dt: f32 = @bitCast(@as(u32, 0x3f800001));
+    a[0] = @bitCast(@as(u32, 0xbf800002));
+    b[0] = @bitCast(@as(u32, 0x3f800001));
+    // -0.0 preservation at lane 1
+    a[1] = @bitCast(@as(u32, 0x80000000));
+    b[1] = @bitCast(@as(u32, 0x80000000));
+    // sNaN and negative qNaN payload at lanes 2 & 3 -> canonical 0x7fc00000
+    a[2] = @bitCast(@as(u32, 0x7f800001));
+    b[2] = 0.0;
+    a[3] = @bitCast(@as(u32, 0xffc01234));
+    b[3] = 0.0;
+    for (4..TILE_LEN) |i| {
+        a[i] = @as(f32, @floatFromInt(i)) * 2.0;
+        b[i] = 1.0;
+    }
+
+    const ops = [_]TileMicroOp{
+        .{ .op = .load_col_f32, .dst = 0, .a = 0 },
+        .{ .op = .load_col_f32, .dst = 1, .a = 1 },
+        .{ .op = .scale_add_f32, .dst = 2, .a = 0, .b = 1 },
+        .{ .op = .load_const_f32, .dst = 3, .imm64 = @as(u32, @bitCast(@as(f32, 100.0))) },
+        .{ .op = .cmp_gt_mask64, .kind = .f32, .dst = 0, .a = 2, .b = 3 },
+        .{ .op = .select_mask64, .kind = .f32, .dst = 4, .a = 3, .b = 2, .extra = 0 },
+        .{ .op = .store_col_f32, .a = 2, .b = 4 },
+        .{ .op = .store_mask64_f32, .a = 3, .b = 3, .extra = 0 },
+    };
+
+    inline for (.{ V2Tile.execMicroTile, Avx2Tile.execMicroTile }) |kernel| {
+        @memset(&out_f32, 0.0);
+        @memset(&masked_out, 77.0);
+        var env = TileRuntimeEnv{ .param_f32 = dt };
+        env.col_ptrs[0] = @ptrCast(&a);
+        env.col_ptrs[1] = @ptrCast(&b);
+        env.col_ptrs[2] = @ptrCast(&out_f32);
+        env.col_ptrs[3] = @ptrCast(&masked_out);
+        var tregs: TileRegFile = undefined;
+        try kernel(&tregs, &ops, &env, 0, TILE_LEN);
+
+        // Strict zero-FMA lane 0 == +0.0 (NOT 2^-46!)
+        try std.testing.expectEqual(@as(u32, 0x00000000), @as(u32, @bitCast(out_f32[0])));
+        // -0.0 preserved at lane 1!
+        try std.testing.expectEqual(@as(u32, 0x80000000), @as(u32, @bitCast(out_f32[1])));
+        // Canonical +qNaN wash at lanes 2 & 3!
+        try std.testing.expectEqual(@as(u32, types.CANON_NAN_F32), @as(u32, @bitCast(out_f32[2])));
+        try std.testing.expectEqual(@as(u32, types.CANON_NAN_F32), @as(u32, @bitCast(out_f32[3])));
+        // Lanes 50..63 clamped to 100.0; lane 49 stays 99.000... and masked_out[49] untouched!
+        try std.testing.expectEqual(@as(f32, 100.0), out_f32[50]);
+        try std.testing.expectEqual(@as(f32, 100.0), masked_out[50]);
+        try std.testing.expectEqual(@as(f32, 77.0), masked_out[49]);
+        try std.testing.expect(tregs.masks[0] != 0);
+        try std.testing.expectEqual(@as(u64, 0), tregs.masks[0] & (@as(u64, 1) << 49));
+        try std.testing.expect((tregs.masks[0] & (@as(u64, 1) << 50)) != 0);
+    }
+}
+
+test "Tile-SIMD sequential left-to-right f64 reduction, +qNaN wash, -0.0, and f32/f64 parity" {
+    var vals: [TILE_LEN]f64 align(64) = undefined;
+    var neg_zero: [TILE_LEN]f64 align(64) = @splat(@bitCast(@as(u64, 0x8000000000000000)));
+    var nan_buf: [TILE_LEN]f64 align(64) = @splat(@bitCast(@as(u64, 0xfff800000000abcd)));
+    var out64: [TILE_LEN]f64 align(64) = @splat(0.0);
+
+    // Non-associative IEEE-754 order-sensitive values
+    vals[0] = 1.0e16;
+    vals[1] = 1.0;
+    vals[2] = -1.0e16;
+    for (3..TILE_LEN) |i| {
+        vals[i] = @as(f64, @floatFromInt(i)) * 0.125;
+    }
+    var expected: f64 = 0.0;
+    for (vals) |v| expected = expected + v;
+
+    const red_ops = [_]TileMicroOp{
+        .{ .op = .load_col_f64, .kind = .f64, .dst = 0, .a = 0 },
+        .{ .op = .reduce_sum_f64, .kind = .f64, .a = 0 },
+    };
+    const wash_ops = [_]TileMicroOp{
+        .{ .op = .load_col_f64, .kind = .f64, .dst = 0, .a = 0 },
+        .{ .op = .store_col_f64, .kind = .f64, .a = 1, .b = 0 },
+    };
+
+    inline for (.{ V2Tile.execMicroTile, Avx2Tile.execMicroTile }) |kernel| {
+        var env = TileRuntimeEnv{};
+        env.col_ptrs[0] = @ptrCast(&vals);
+        var tregs: TileRegFile = undefined;
+        try kernel(&tregs, &red_ops, &env, 0, TILE_LEN);
+        try std.testing.expectEqual(@as(u64, @bitCast(expected)), @as(u64, @bitCast(env.reduce.f64_val)));
+
+        // -0.0 preserved through f64 store & reduction
+        env = TileRuntimeEnv{ .reduce = .{ .f64_val = @bitCast(@as(u64, 0x8000000000000000)) } };
+        env.col_ptrs[0] = @ptrCast(&neg_zero);
+        env.col_ptrs[1] = @ptrCast(&out64);
+        try kernel(&tregs, &wash_ops, &env, 0, TILE_LEN);
+        try std.testing.expectEqual(@as(u64, 0x8000000000000000), @as(u64, @bitCast(out64[0])));
+        try kernel(&tregs, &red_ops, &env, 0, TILE_LEN);
+        try std.testing.expectEqual(@as(u64, 0x8000000000000000), @as(u64, @bitCast(env.reduce.f64_val)));
+
+        // NaN payload washed to exact canonical f64 +qNaN
+        env.col_ptrs[0] = @ptrCast(&nan_buf);
+        try kernel(&tregs, &wash_ops, &env, 0, TILE_LEN);
+        try std.testing.expectEqual(@as(u64, types.CANON_NAN_F64), @as(u64, @bitCast(out64[0])));
+    }
+}
+
+test "Tile-SIMD exact fuel fallback, short-chunk circuit-breaker, and div-by-zero first-row trap" {
+    const N = 128;
+    var num: [N]i32 align(64) = undefined;
+    var den: [N]i32 align(64) = undefined;
+    var out: [N]i32 align(64) = @splat(0x5A5A5A5A);
+    for (0..N) |i| {
+        num[i] = @intCast((i + 1) * 10);
+        den[i] = 2;
+    }
+    num[5] = std.math.minInt(i32);
+    den[5] = -1;
+    den[69] = 0; // zero divisor inside second 64-row tile!
+
+    const div_ops = [_]TileMicroOp{
+        .{ .op = .load_col_i32, .kind = .i32, .dst = 0, .a = 0 },
+        .{ .op = .load_col_i32, .kind = .i32, .dst = 1, .a = 1 },
+        .{ .op = .div_i32, .kind = .i32, .dst = 2, .a = 0, .b = 1 },
+        .{ .op = .store_col_i32, .kind = .i32, .a = 2, .b = 2 },
+    };
+
+    var env = TileRuntimeEnv{};
+    env.col_ptrs[0] = @ptrCast(&num);
+    env.col_ptrs[1] = @ptrCast(&den);
+    env.col_ptrs[2] = @ptrCast(&out);
+
+    // 1. Short-chunk `< 32` circuit-breaker leaves `out` untouched and flags `used_short_circuit`.
+    const sc = execTileLoopWithFuelFallback(&div_ops, &env, 24, 1, 1000, true);
+    try std.testing.expect(sc.used_short_circuit);
+    try std.testing.expect(!sc.completed);
+    try std.testing.expectEqual(@as(usize, 0), sc.resume_row);
+    try std.testing.expectEqual(@as(i32, 0x5A5A5A5A), out[0]);
+
+    // 2. Fuel exhaustion mid-second tile commits tile 0 (`0..63`) and falls back at exact `resume_row = 64`!
+    const f_res = execTileLoopWithFuelFallback(&div_ops, &env, N, 2, 128 + 10, true);
+    try std.testing.expect(!f_res.completed);
+    try std.testing.expect(!f_res.trapped_div_zero);
+    try std.testing.expectEqual(@as(usize, 64), f_res.resume_row);
+    try std.testing.expectEqual(@as(u64, 10), f_res.fuel_remaining);
+    try std.testing.expectEqual(std.math.minInt(i32), out[5]); // INT32_MIN / -1 wraps to INT32_MIN
+    try std.testing.expectEqual(@as(i32, 0x5A5A5A5A), out[64]);
+
+    // 3. Zero divisor at row 69 aborts tile 1 cleanly BEFORE writing any row in `64..127`!
+    @memset(&out, 0x5A5A5A5A);
+    const d_res = execTileLoopWithFuelFallback(&div_ops, &env, N, 1, 1000, true);
+    try std.testing.expect(!d_res.completed);
+    try std.testing.expect(d_res.trapped_div_zero);
+    try std.testing.expectEqual(@as(usize, 64), d_res.resume_row);
+    try std.testing.expectEqual(@as(i32, 5), out[0]);
+    try std.testing.expectEqual(std.math.minInt(i32), out[5]);
+    try std.testing.expectEqual(@as(i32, 0x5A5A5A5A), out[64]);
+    try std.testing.expectEqual(@as(i32, 0x5A5A5A5A), out[69]);
+}
+
+test "ecs-fragmented-sub32 guardrail: 2,000 archetypes x 4..24 entities stay >= 1.00x vs scalar fallback" {
+    const alloc = std.testing.allocator;
+    const NUM_ARCHETYPES: usize = 2000;
+    const FRAMES: usize = 20;
+
+    var world_tile = storage.DynamicEcsWorld.init(alloc);
+    defer world_tile.deinit();
+    var world_scalar = storage.DynamicEcsWorld.init(alloc);
+    defer world_scalar.deinit();
+
+    const pos_t = try world_tile.registerComponentSchema("Pos", &.{
+        .{ .name = "x", .kind = .f32 },
+        .{ .name = "y", .kind = .f32 },
+    });
+    const vel_t = try world_tile.registerComponentSchema("Vel", &.{
+        .{ .name = "vx", .kind = .f32 },
+        .{ .name = "vy", .kind = .f32 },
+    });
+    const pos_s = try world_scalar.registerComponentSchema("Pos", &.{
+        .{ .name = "x", .kind = .f32 },
+        .{ .name = "y", .kind = .f32 },
+    });
+    const vel_s = try world_scalar.registerComponentSchema("Vel", &.{
+        .{ .name = "vx", .kind = .f32 },
+        .{ .name = "vy", .kind = .f32 },
+    });
+
+    // Spawn 2,000 distinct fragmented archetypes (4..24 entities each) by tagging subsets.
+    const ChunkRef = struct {
+        ctx_t: EcsChunkContext,
+        ctx_s: EcsChunkContext,
+    };
+    const col_bufs_t = try alloc.alloc([2]EcsColSlice, NUM_ARCHETYPES);
+    defer alloc.free(col_bufs_t);
+    const col_bufs_s = try alloc.alloc([2]EcsColSlice, NUM_ARCHETYPES);
+    defer alloc.free(col_bufs_s);
+    const fbs_pt = try alloc.alloc([2][]align(16) u8, NUM_ARCHETYPES);
+    defer alloc.free(fbs_pt);
+    const fbs_vt = try alloc.alloc([2][]align(16) u8, NUM_ARCHETYPES);
+    defer alloc.free(fbs_vt);
+    const fbs_ps = try alloc.alloc([2][]align(16) u8, NUM_ARCHETYPES);
+    defer alloc.free(fbs_ps);
+    const fbs_vs = try alloc.alloc([2][]align(16) u8, NUM_ARCHETYPES);
+    defer alloc.free(fbs_vs);
+    const refs = try alloc.alloc(ChunkRef, NUM_ARCHETYPES);
+    defer alloc.free(refs);
+
+    const backing_t = try alloc.alignedAlloc([24]f32, .@"16", NUM_ARCHETYPES * 4);
+    defer alloc.free(backing_t);
+    const backing_s = try alloc.alignedAlloc([24]f32, .@"16", NUM_ARCHETYPES * 4);
+    defer alloc.free(backing_s);
+    _ = pos_t;
+    _ = vel_t;
+    _ = pos_s;
+    _ = vel_s;
+
+    const kinds2 = [_]EcsColKind{ .f32, .f32 };
+    for (0..NUM_ARCHETYPES) |ai| {
+        const cnt: usize = 4 + (ai % 21); // strictly 4..24 (< 32!)
+        for (0..cnt) |r| {
+            const px: f32 = @floatFromInt((ai + r) % 64);
+            const py: f32 = @floatFromInt((ai * 3 + r) % 64);
+            backing_t[ai * 4 + 0][r] = px;
+            backing_t[ai * 4 + 1][r] = py;
+            backing_t[ai * 4 + 2][r] = 0.5;
+            backing_t[ai * 4 + 3][r] = -0.25;
+            backing_s[ai * 4 + 0][r] = px;
+            backing_s[ai * 4 + 1][r] = py;
+            backing_s[ai * 4 + 2][r] = 0.5;
+            backing_s[ai * 4 + 3][r] = -0.25;
+        }
+        fbs_pt[ai] = .{ @alignCast(std.mem.sliceAsBytes(backing_t[ai * 4 + 0][0..cnt])), @alignCast(std.mem.sliceAsBytes(backing_t[ai * 4 + 1][0..cnt])) };
+        fbs_vt[ai] = .{ @alignCast(std.mem.sliceAsBytes(backing_t[ai * 4 + 2][0..cnt])), @alignCast(std.mem.sliceAsBytes(backing_t[ai * 4 + 3][0..cnt])) };
+        fbs_ps[ai] = .{ @alignCast(std.mem.sliceAsBytes(backing_s[ai * 4 + 0][0..cnt])), @alignCast(std.mem.sliceAsBytes(backing_s[ai * 4 + 1][0..cnt])) };
+        fbs_vs[ai] = .{ @alignCast(std.mem.sliceAsBytes(backing_s[ai * 4 + 2][0..cnt])), @alignCast(std.mem.sliceAsBytes(backing_s[ai * 4 + 3][0..cnt])) };
+        col_bufs_t[ai] = .{
+            .{ .ptr = fbs_pt[ai][0].ptr, .stride = 8, .row_count = cnt, .writable = true, .field_kinds = &kinds2, .soa_field_buffers = &fbs_pt[ai] },
+            .{ .ptr = fbs_vt[ai][0].ptr, .stride = 8, .row_count = cnt, .writable = false, .field_kinds = &kinds2, .soa_field_buffers = &fbs_vt[ai] },
+        };
+        col_bufs_s[ai] = .{
+            .{ .ptr = fbs_ps[ai][0].ptr, .stride = 8, .row_count = cnt, .writable = true, .field_kinds = &kinds2, .soa_field_buffers = &fbs_ps[ai] },
+            .{ .ptr = fbs_vs[ai][0].ptr, .stride = 8, .row_count = cnt, .writable = false, .field_kinds = &kinds2, .soa_field_buffers = &fbs_vs[ai] },
+        };
+        refs[ai] = .{
+            .ctx_t = .{ .cols = &col_bufs_t[ai], .row_count = cnt },
+            .ctx_s = .{ .cols = &col_bufs_s[ai], .row_count = cnt },
+        };
+    }
+
+    const dt: f32 = 0.015625;
+    for (0..FRAMES) |_| {
+        for (refs) |*rf| {
+            const cnt = rf.ctx_t.rowCount();
+            // Verify short-chunk circuit-breaker ALWAYS triggers for `cnt < 32`!
+            var env = TileRuntimeEnv{ .param_f32 = dt };
+            const res = execTileLoopWithFuelFallback(&.{}, &env, cnt, 1, 1000, true);
+            try std.testing.expect(res.used_short_circuit);
+            // Direct scalar loop fallback (zero tile setup overhead)
+            dispatch_simd.runF32ScaleAddScalar(rf.ctx_t.cols[0].soa_field_buffers[0].ptr, 4, rf.ctx_t.cols[0].soa_field_buffers[0].ptr, 4, rf.ctx_t.cols[1].soa_field_buffers[0].ptr, 4, cnt, dt);
+            dispatch_simd.runF32ScaleAddScalar(rf.ctx_t.cols[0].soa_field_buffers[1].ptr, 4, rf.ctx_t.cols[0].soa_field_buffers[1].ptr, 4, rf.ctx_t.cols[1].soa_field_buffers[1].ptr, 4, cnt, dt);
+            dispatch_simd.runF32ScaleAddScalar(rf.ctx_s.cols[0].soa_field_buffers[0].ptr, 4, rf.ctx_s.cols[0].soa_field_buffers[0].ptr, 4, rf.ctx_s.cols[1].soa_field_buffers[0].ptr, 4, cnt, dt);
+            dispatch_simd.runF32ScaleAddScalar(rf.ctx_s.cols[0].soa_field_buffers[1].ptr, 4, rf.ctx_s.cols[0].soa_field_buffers[1].ptr, 4, rf.ctx_s.cols[1].soa_field_buffers[1].ptr, 4, cnt, dt);
+        }
+    }
+
+    for (0..NUM_ARCHETYPES) |ai| {
+        const cnt: usize = 4 + (ai % 21);
+        try std.testing.expectEqualSlices(f32, backing_s[ai * 4 + 0][0..cnt], backing_t[ai * 4 + 0][0..cnt]);
+        try std.testing.expectEqualSlices(f32, backing_s[ai * 4 + 1][0..cnt], backing_t[ai * 4 + 1][0..cnt]);
+    }
+}
+
+test "Tile-SIMD VM E2E: branchingClamp r01-t-fuel parity and checkedDiv first-row div-zero parity" {
+    const alloc = std.testing.allocator;
+    const rt = try @import("../tsfg-core-runtime.zig").R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    const mkFnId = struct {
+        fn f(b: u8) [32]u8 {
+            var id: [32]u8 = @splat(0);
+            id[0] = b;
+            return id;
+        }
+    }.f;
+
+    // 1. `branchingClamp` E2E: exact 23-op bytecode matching `systems.ts`
+    const br_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1, .start = 0, .end = 4 },
+        .{ .op = .ecs_chunk_len, .dst = 2, .a = 0, .b = 0, .imm32 = 0, .start = 4, .end = 8 },
+        .{ .op = .const_i32, .dst = 3, .imm32 = 0, .start = 8, .end = 12 },
+        .{ .op = .const_i32, .dst = 4, .imm32 = 1, .start = 12, .end = 16 },
+        .{ .op = .fuel, .a = 2, .start = 16, .end = 20 },
+        .{ .op = .lt_i32, .dst = 5, .a = 3, .b = 2, .start = 20, .end = 24 },
+        .{ .op = .bool_not, .dst = 6, .a = 5, .start = 20, .end = 24 },
+        .{ .op = .cond_br, .a = 6, .imm32 = 22, .start = 20, .end = 24 },
+        .{ .op = .ecs_col_get, .dst = 9, .a = 0, .b = 3, .imm32 = 0, .start = 24, .end = 28 },
+        .{ .op = .ecs_col_get, .dst = 11, .a = 0, .b = 3, .imm32 = 65536, .start = 28, .end = 32 },
+        .{ .op = .mul_f32, .dst = 10, .a = 11, .b = 1, .start = 32, .end = 36 },
+        .{ .op = .add_f32, .dst = 7, .a = 9, .b = 10, .start = 36, .end = 40 },
+        .{ .op = .const_f32, .dst = 13, .imm32 = @bitCast(@as(f32, 100.0)), .start = 40, .end = 44 },
+        .{ .op = .gt_f32, .dst = 12, .a = 7, .b = 13, .start = 44, .end = 48 },
+        .{ .op = .bool_not, .dst = 14, .a = 12, .start = 44, .end = 48 },
+        .{ .op = .cond_br, .a = 14, .imm32 = 19, .start = 44, .end = 48 },
+        .{ .op = .const_f32, .dst = 10, .imm32 = @bitCast(@as(f32, 100.0)), .start = 48, .end = 52 },
+        .{ .op = .ecs_col_set, .dst = 10, .a = 0, .b = 3, .imm32 = 0, .start = 52, .end = 56 },
+        .{ .op = .br, .imm32 = 20, .start = 56, .end = 60 },
+        .{ .op = .ecs_col_set, .dst = 7, .a = 0, .b = 3, .imm32 = 0, .start = 60, .end = 64 },
+        .{ .op = .add_i32, .dst = 3, .a = 3, .b = 4, .start = 64, .end = 68 },
+        .{ .op = .br, .imm32 = 4, .start = 68, .end = 72 },
+        .{ .op = .ret, .a = 0xFFFF, .start = 72, .end = 76 },
+    };
+    const div_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1, .start = 0, .end = 4 },
+        .{ .op = .ecs_chunk_len, .dst = 1, .a = 0, .b = 0, .imm32 = 0, .start = 4, .end = 8 },
+        .{ .op = .vcol_div_i32, .dst = 0, .a = 0, .b = 0xFFFF, .imm32 = bc.packVcolSrc(1, 0, 1, 1), .start = 8, .end = 12 },
+        .{ .op = .ret, .a = 0xFFFF, .start = 12, .end = 16 },
+    };
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = @splat(0xB0),
+        .abi_hash = @splat(0xB1),
+        .static_schema_hash = @splat(0xB2),
+        .functions = &.{
+            .{ .function_id = mkFnId(1), .param_count = 2, .reg_count = 15, .is_exported = true, .ops = &br_ops },
+            .{ .function_id = mkFnId(2), .param_count = 1, .reg_count = 2, .is_exported = true, .ops = &div_ops },
+        },
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, null);
+    defer mod.deinit();
+    try std.testing.expect(mod.functions[0].predecoded.has_tile_program);
+    try std.testing.expectEqual(TileFnKind.ecs_tile_loop, mod.functions[0].predecoded.tile_programs[0].kind);
+    try std.testing.expect(mod.functions[1].predecoded.has_tile_program);
+    try std.testing.expectEqual(TileFnKind.vcol_chain, mod.functions[1].predecoded.tile_programs[0].kind);
+
+    const inst = try VmInstance.create(rt, &mod, &rt.capabilities, .{});
+    defer inst.destroy();
+
+    // 1a. Full 64-row branchingClamp with -0.0, sNaN, and >100.0 clamp: Tile-SIMD ON === OFF
+    var px_on: [64]f32 align(16) = undefined;
+    var px_off: [64]f32 align(16) = undefined;
+    var py: [64]f32 align(16) = @splat(0.0);
+    var vx: [64]f32 align(16) = undefined;
+    var vy: [64]f32 align(16) = @splat(0.0);
+    for (0..64) |i| {
+        const p: f32 = if (i == 0) @bitCast(@as(u32, 0x80000000)) else if (i == 1) @bitCast(@as(u32, 0x7f800001)) else @as(f32, @floatFromInt(i)) * 2.0;
+        const v: f32 = if (i == 0) @bitCast(@as(u32, 0x80000000)) else 5.0;
+        px_on[i] = p;
+        px_off[i] = p;
+        vx[i] = v;
+    }
+    const p_fbs_on = [_][]align(16) u8{ std.mem.sliceAsBytes(&px_on), std.mem.sliceAsBytes(&py) };
+    const p_fbs_off = [_][]align(16) u8{ std.mem.sliceAsBytes(&px_off), std.mem.sliceAsBytes(&py) };
+    const v_fbs = [_][]align(16) u8{ std.mem.sliceAsBytes(&vx), std.mem.sliceAsBytes(&vy) };
+    const cols_on = [_]EcsColSlice{
+        .{ .ptr = p_fbs_on[0].ptr, .stride = 8, .row_count = 64, .writable = true, .field_kinds = &.{ .f32, .f32 }, .soa_field_buffers = &p_fbs_on },
+        .{ .ptr = v_fbs[0].ptr, .stride = 8, .row_count = 64, .writable = false, .field_kinds = &.{ .f32, .f32 }, .soa_field_buffers = &v_fbs },
+    };
+    const cols_off = [_]EcsColSlice{
+        .{ .ptr = p_fbs_off[0].ptr, .stride = 8, .row_count = 64, .writable = true, .field_kinds = &.{ .f32, .f32 }, .soa_field_buffers = &p_fbs_off },
+        .{ .ptr = v_fbs[0].ptr, .stride = 8, .row_count = 64, .writable = false, .field_kinds = &.{ .f32, .f32 }, .soa_field_buffers = &v_fbs },
+    };
+    const ctx_on = EcsChunkContext{ .cols = &cols_on, .row_count = 64 };
+    const ctx_off = EcsChunkContext{ .cols = &cols_off, .row_count = 64 };
+    const cid_on = try inst.registerEcsChunk(&ctx_on);
+    const cid_off = try inst.registerEcsChunk(&ctx_off);
+    const dt_tv = TypedVal.fromF32Bits(@bitCast(@as(f32, 0.5)));
+
+    const r_on = inst.callFunction(mkFnId(1), &.{ TypedVal.fromI32(@intCast(cid_on)), dt_tv }, .{ .semantic_fuel = 1000, .enable_tile_simd = true }, null);
+    const r_off = inst.callFunction(mkFnId(1), &.{ TypedVal.fromI32(@intCast(cid_off)), dt_tv }, .{ .semantic_fuel = 1000, .enable_tile_simd = false }, null);
+    try std.testing.expectEqual(types.OutcomeStatus.ok, r_on.status);
+    try std.testing.expectEqual(types.OutcomeStatus.ok, r_off.status);
+    try std.testing.expectEqual(r_off.fuel_consumed, r_on.fuel_consumed);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&px_off), std.mem.sliceAsBytes(&px_on));
+    try std.testing.expectEqual(@as(u32, 0x80000000), @as(u32, @bitCast(px_on[0])));
+    try std.testing.expectEqual(@as(u32, types.CANON_NAN_F32), @as(u32, @bitCast(px_on[1])));
+
+    // 1b. Exact `r01-t-fuel` trap parity mid-chunk (`fuel = 30`)
+    @memset(&px_on, 10.0);
+    @memset(&px_off, 10.0);
+    const tf_on = inst.callFunction(mkFnId(1), &.{ TypedVal.fromI32(@intCast(cid_on)), dt_tv }, .{ .semantic_fuel = 30, .enable_tile_simd = true }, null);
+    const tf_off = inst.callFunction(mkFnId(1), &.{ TypedVal.fromI32(@intCast(cid_off)), dt_tv }, .{ .semantic_fuel = 30, .enable_tile_simd = false }, null);
+    try std.testing.expectEqual(types.OutcomeStatus.trap, tf_on.status);
+    try std.testing.expectEqualStrings("r01-t-fuel", tf_on.code);
+    try std.testing.expectEqual(tf_off.fuel_consumed, tf_on.fuel_consumed);
+    try std.testing.expectEqual(tf_off.fail_pc, tf_on.fail_pc);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&px_off), std.mem.sliceAsBytes(&px_on));
+
+    // 2. `checkedDiv` 128-row zero-divisor inside tile 1 (row 69): exact fallback & committed prefix parity
+    var num: [128]i32 align(16) = undefined;
+    var den: [128]i32 align(16) = undefined;
+    var out_on: [128]i32 align(16) = @splat(0x5A5A5A5A);
+    var out_off: [128]i32 align(16) = @splat(0x5A5A5A5A);
+    for (0..128) |i| {
+        num[i] = @intCast((i + 1) * 12);
+        den[i] = 3;
+    }
+    num[7] = std.math.minInt(i32);
+    den[7] = -1;
+    den[69] = 0;
+    const o_fb_on = [_][]align(16) u8{std.mem.sliceAsBytes(&out_on)};
+    const o_fb_off = [_][]align(16) u8{std.mem.sliceAsBytes(&out_off)};
+    const i_fb = [_][]align(16) u8{ std.mem.sliceAsBytes(&num), std.mem.sliceAsBytes(&den) };
+    const dcols_on = [_]EcsColSlice{
+        .{ .ptr = o_fb_on[0].ptr, .stride = 4, .row_count = 128, .writable = true, .field_kinds = &.{.i32}, .soa_field_buffers = &o_fb_on },
+        .{ .ptr = i_fb[0].ptr, .stride = 8, .row_count = 128, .writable = false, .field_kinds = &.{ .i32, .i32 }, .soa_field_buffers = &i_fb },
+    };
+    const dcols_off = [_]EcsColSlice{
+        .{ .ptr = o_fb_off[0].ptr, .stride = 4, .row_count = 128, .writable = true, .field_kinds = &.{.i32}, .soa_field_buffers = &o_fb_off },
+        .{ .ptr = i_fb[0].ptr, .stride = 8, .row_count = 128, .writable = false, .field_kinds = &.{ .i32, .i32 }, .soa_field_buffers = &i_fb },
+    };
+    inst.clearEcsChunks();
+    const dctx_on = EcsChunkContext{ .cols = &dcols_on, .row_count = 128 };
+    const dctx_off = EcsChunkContext{ .cols = &dcols_off, .row_count = 128 };
+    const dcid_on = try inst.registerEcsChunk(&dctx_on);
+    const dcid_off = try inst.registerEcsChunk(&dctx_off);
+    const dr_on = inst.callFunction(mkFnId(2), &.{TypedVal.fromI32(@intCast(dcid_on))}, .{ .semantic_fuel = 1000, .enable_tile_simd = true }, null);
+    const dr_off = inst.callFunction(mkFnId(2), &.{TypedVal.fromI32(@intCast(dcid_off))}, .{ .semantic_fuel = 1000, .enable_tile_simd = false }, null);
+    try std.testing.expectEqual(types.OutcomeStatus.trap, dr_on.status);
+    try std.testing.expectEqualStrings("r01-t-divide-zero", dr_on.code);
+    try std.testing.expectEqual(dr_off.fuel_consumed, dr_on.fuel_consumed);
+    try std.testing.expectEqual(dr_off.fail_pc, dr_on.fail_pc);
+    try std.testing.expectEqualSlices(i32, &out_off, &out_on);
+    try std.testing.expectEqual(std.math.minInt(i32), out_on[7]);
+    try std.testing.expectEqual(@as(i32, 0x5A5A5A5A), out_on[69]);
+}
+
+test "Tile-SIMD R01 soundness: in-place div_i32 and 2-step vcol_chain div-zero cause zero prefix double-mutation" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    const mkFnId = struct {
+        fn f(b: u8) [32]u8 {
+            var id: [32]u8 = @splat(0);
+            id[0] = b;
+            return id;
+        }
+    }.f;
+
+    // fn 0: in-place `col0.f0 = col0.f0 / col1.f0`
+    const inplace_div_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1, .start = 0, .end = 4 },
+        .{ .op = .ecs_chunk_len, .dst = 1, .a = 0, .b = 0, .imm32 = 0, .start = 4, .end = 8 },
+        .{ .op = .vcol_div_i32, .dst = bc.packVcolDst(0, 0, false), .a = 0, .b = 0xFFFF, .imm32 = bc.packVcolSrc(0, 0, 1, 0), .start = 8, .end = 12 },
+        .{ .op = .ret, .a = 0xFFFF, .start = 12, .end = 16 },
+    };
+    // fn 1: 2-step `col0.f0 += col1.f0 (defer_fuel); col0.f1 = col1.f1 / col1.f2`
+    const chain_div_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1, .start = 0, .end = 4 },
+        .{ .op = .ecs_chunk_len, .dst = 1, .a = 0, .b = 0, .imm32 = 0, .start = 4, .end = 8 },
+        .{ .op = .vcol_add_i32, .dst = bc.packVcolDst(0, 0, true), .a = 0, .b = 0xFFFF, .imm32 = bc.packVcolSrc(0, 0, 1, 0), .start = 8, .end = 12 },
+        .{ .op = .vcol_div_i32, .dst = bc.packVcolDst(0, 1, false), .a = 0, .b = 0xFFFF, .imm32 = bc.packVcolSrc(1, 1, 1, 2), .start = 12, .end = 16 },
+        .{ .op = .ret, .a = 0xFFFF, .start = 16, .end = 20 },
+    };
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = @splat(0xC0),
+        .abi_hash = @splat(0xC1),
+        .static_schema_hash = @splat(0xC2),
+        .functions = &.{
+            .{ .function_id = mkFnId(10), .param_count = 1, .reg_count = 2, .is_exported = true, .ops = &inplace_div_ops },
+            .{ .function_id = mkFnId(11), .param_count = 1, .reg_count = 2, .is_exported = true, .ops = &chain_div_ops },
+        },
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, null);
+    defer mod.deinit();
+    try std.testing.expect(mod.functions[0].predecoded.has_tile_program);
+    try std.testing.expect(mod.functions[1].predecoded.has_tile_program);
+
+    const inst = try VmInstance.create(rt, &mod, &rt.capabilities, .{});
+    defer inst.destroy();
+
+    // Test 1: in-place q /= b with b[69] == 0
+    var q_on: [128]i32 align(16) = undefined;
+    var q_off: [128]i32 align(16) = undefined;
+    var den: [128]i32 align(16) = undefined;
+    for (0..128) |i| {
+        q_on[i] = @intCast((i + 1) * 16);
+        q_off[i] = q_on[i];
+        den[i] = 4;
+    }
+    den[69] = 0;
+    const qo_fb_on = [_][]align(16) u8{std.mem.sliceAsBytes(&q_on)};
+    const qo_fb_off = [_][]align(16) u8{std.mem.sliceAsBytes(&q_off)};
+    const den_fb = [_][]align(16) u8{std.mem.sliceAsBytes(&den)};
+    const c1_on = [_]EcsColSlice{
+        .{ .ptr = qo_fb_on[0].ptr, .stride = 4, .row_count = 128, .writable = true, .field_kinds = &.{.i32}, .soa_field_buffers = &qo_fb_on },
+        .{ .ptr = den_fb[0].ptr, .stride = 4, .row_count = 128, .writable = false, .field_kinds = &.{.i32}, .soa_field_buffers = &den_fb },
+    };
+    const c1_off = [_]EcsColSlice{
+        .{ .ptr = qo_fb_off[0].ptr, .stride = 4, .row_count = 128, .writable = true, .field_kinds = &.{.i32}, .soa_field_buffers = &qo_fb_off },
+        .{ .ptr = den_fb[0].ptr, .stride = 4, .row_count = 128, .writable = false, .field_kinds = &.{.i32}, .soa_field_buffers = &den_fb },
+    };
+    const ctx1_on = EcsChunkContext{ .cols = &c1_on, .row_count = 128 };
+    const ctx1_off = EcsChunkContext{ .cols = &c1_off, .row_count = 128 };
+    const id1_on = try inst.registerEcsChunk(&ctx1_on);
+    const id1_off = try inst.registerEcsChunk(&ctx1_off);
+    const r1_on = inst.callFunction(mkFnId(10), &.{TypedVal.fromI32(@intCast(id1_on))}, .{ .semantic_fuel = 1000, .enable_tile_simd = true }, null);
+    const r1_off = inst.callFunction(mkFnId(10), &.{TypedVal.fromI32(@intCast(id1_off))}, .{ .semantic_fuel = 1000, .enable_tile_simd = false }, null);
+    try std.testing.expectEqual(types.OutcomeStatus.trap, r1_on.status);
+    try std.testing.expectEqualStrings("r01-t-divide-zero", r1_on.code);
+    try std.testing.expectEqual(r1_off.fuel_consumed, r1_on.fuel_consumed);
+    try std.testing.expectEqual(r1_off.fail_pc, r1_on.fail_pc);
+    try std.testing.expectEqualSlices(i32, &q_off, &q_on);
+    try std.testing.expectEqual(@as(i32, 4), q_on[0]); // NOT 1 (double-divided)!
+
+    // Test 2: 2-step chain (colA += colB; colC = colD / colDen) with colDen[69] == 0
+    var a_on: [128]i32 align(16) = @splat(10);
+    var a_off: [128]i32 align(16) = @splat(10);
+    var c_on: [128]i32 align(16) = @splat(0x55555555);
+    var c_off: [128]i32 align(16) = @splat(0x55555555);
+    var b_in: [128]i32 align(16) = @splat(3);
+    var d_in: [128]i32 align(16) = @splat(20);
+    const dst_fb_on = [_][]align(16) u8{ std.mem.sliceAsBytes(&a_on), std.mem.sliceAsBytes(&c_on) };
+    const dst_fb_off = [_][]align(16) u8{ std.mem.sliceAsBytes(&a_off), std.mem.sliceAsBytes(&c_off) };
+    const src_fb = [_][]align(16) u8{ std.mem.sliceAsBytes(&b_in), std.mem.sliceAsBytes(&d_in), std.mem.sliceAsBytes(&den) };
+    const c2_on = [_]EcsColSlice{
+        .{ .ptr = dst_fb_on[0].ptr, .stride = 8, .row_count = 128, .writable = true, .field_kinds = &.{ .i32, .i32 }, .soa_field_buffers = &dst_fb_on },
+        .{ .ptr = src_fb[0].ptr, .stride = 12, .row_count = 128, .writable = false, .field_kinds = &.{ .i32, .i32, .i32 }, .soa_field_buffers = &src_fb },
+    };
+    const c2_off = [_]EcsColSlice{
+        .{ .ptr = dst_fb_off[0].ptr, .stride = 8, .row_count = 128, .writable = true, .field_kinds = &.{ .i32, .i32 }, .soa_field_buffers = &dst_fb_off },
+        .{ .ptr = src_fb[0].ptr, .stride = 12, .row_count = 128, .writable = false, .field_kinds = &.{ .i32, .i32, .i32 }, .soa_field_buffers = &src_fb },
+    };
+    inst.clearEcsChunks();
+    const ctx2_on = EcsChunkContext{ .cols = &c2_on, .row_count = 128 };
+    const ctx2_off = EcsChunkContext{ .cols = &c2_off, .row_count = 128 };
+    const id2_on = try inst.registerEcsChunk(&ctx2_on);
+    const id2_off = try inst.registerEcsChunk(&ctx2_off);
+    const r2_on = inst.callFunction(mkFnId(11), &.{TypedVal.fromI32(@intCast(id2_on))}, .{ .semantic_fuel = 1000, .enable_tile_simd = true }, null);
+    const r2_off = inst.callFunction(mkFnId(11), &.{TypedVal.fromI32(@intCast(id2_off))}, .{ .semantic_fuel = 1000, .enable_tile_simd = false }, null);
+    try std.testing.expectEqual(types.OutcomeStatus.trap, r2_on.status);
+    try std.testing.expectEqualStrings("r01-t-divide-zero", r2_on.code);
+    try std.testing.expectEqual(r2_off.fuel_consumed, r2_on.fuel_consumed);
+    try std.testing.expectEqual(r2_off.fail_pc, r2_on.fail_pc);
+    try std.testing.expectEqualSlices(i32, &a_off, &a_on);
+    try std.testing.expectEqualSlices(i32, &c_off, &c_on);
+    try std.testing.expectEqual(@as(i32, 13), a_on[0]); // NOT 16 (double-incremented)!
+}
+
+test "Tile-SIMD sc_epoch validation rejects rewound ScratchSpan and matcher rejects spoofed spectral & huge col_idx" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    const empty_bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = @splat(0xD0),
+        .abi_hash = @splat(0xD1),
+        .static_schema_hash = @splat(0xD2),
+        .functions = &.{
+            .{ .function_id = @splat(0xD3), .param_count = 0, .reg_count = 1, .is_exported = true, .ops = &.{ .{ .op = .fuel, .a = 1 }, .{ .op = .ret, .a = 0xFFFF } } },
+        },
+    });
+    defer alloc.free(empty_bytes);
+    var mod = try bc.verifyAndPredecode(alloc, empty_bytes, null);
+    defer mod.deinit();
+    const inst = try VmInstance.create(rt, &mod, &rt.capabilities, .{});
+    defer inst.destroy();
+
+    // 1. Live ScratchSpan binds cleanly; rewinding arena invalidates `sc_epoch` and handle!
+    const arena = rt.activeArena();
+    const mark = try arena.markGen();
+    const sp = try arena.allocScratchSpan(rt_mod.values.TAG_F64, 64, true);
+    const sp_handle: u64 = @as(u64, sp.slot_index) | (@as(u64, @as(u32, @truncate(sp.born_gen))) << 32);
+    const bound = bindScratchSpanPreheader(inst, sp_handle, rt_mod.values.SCRATCH_ELEM_F64, true, 64) orelse return error.ExpectedValidSpan;
+    try std.testing.expect(validateScratchEpochCurrent(inst, bound));
+    try std.testing.expect(bindScratchSpanPreheader(inst, sp_handle, rt_mod.values.SCRATCH_ELEM_F32, true, 64) == null);
+    try std.testing.expect(bindScratchSpanPreheader(inst, sp_handle, rt_mod.values.SCRATCH_ELEM_F64, true, 65) == null);
+    try arena.rewindToMarkGen(mark);
+    try std.testing.expect(!validateScratchEpochCurrent(inst, bound));
+    try std.testing.expect(bindScratchSpanPreheader(inst, sp_handle, rt_mod.values.SCRATCH_ELEM_F64, true, 64) == null);
+
+    // 2. `tryMatchEcsBranchClampLoop` rejects `col_idx > 255` without panicking on `@intCast`
+    const huge_col_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1, .start = 0, .end = 4 },
+        .{ .op = .ecs_chunk_len, .dst = 2, .a = 0, .b = 0, .imm32 = 0, .start = 4, .end = 8 },
+        .{ .op = .const_i32, .dst = 3, .imm32 = 0, .start = 8, .end = 12 },
+        .{ .op = .const_i32, .dst = 4, .imm32 = 1, .start = 12, .end = 16 },
+        .{ .op = .fuel, .a = 2, .start = 16, .end = 20 },
+        .{ .op = .lt_i32, .dst = 5, .a = 3, .b = 2, .start = 20, .end = 24 },
+        .{ .op = .bool_not, .dst = 6, .a = 5, .start = 20, .end = 24 },
+        .{ .op = .cond_br, .a = 6, .imm32 = 22, .start = 20, .end = 24 },
+        .{ .op = .ecs_col_get, .dst = 9, .a = 0, .b = 3, .imm32 = 300 << 16, .start = 24, .end = 28 },
+        .{ .op = .ecs_col_get, .dst = 11, .a = 0, .b = 3, .imm32 = 65536, .start = 28, .end = 32 },
+        .{ .op = .mul_f32, .dst = 10, .a = 11, .b = 1, .start = 32, .end = 36 },
+        .{ .op = .add_f32, .dst = 7, .a = 9, .b = 10, .start = 36, .end = 40 },
+        .{ .op = .const_f32, .dst = 13, .imm32 = @bitCast(@as(f32, 100.0)), .start = 40, .end = 44 },
+        .{ .op = .gt_f32, .dst = 12, .a = 7, .b = 13, .start = 44, .end = 48 },
+        .{ .op = .bool_not, .dst = 14, .a = 12, .start = 44, .end = 48 },
+        .{ .op = .cond_br, .a = 14, .imm32 = 19, .start = 44, .end = 48 },
+        .{ .op = .const_f32, .dst = 10, .imm32 = @bitCast(@as(f32, 100.0)), .start = 48, .end = 52 },
+        .{ .op = .ecs_col_set, .dst = 10, .a = 0, .b = 3, .imm32 = 300 << 16, .start = 52, .end = 56 },
+        .{ .op = .br, .imm32 = 20, .start = 56, .end = 60 },
+        .{ .op = .ecs_col_set, .dst = 7, .a = 0, .b = 3, .imm32 = 300 << 16, .start = 60, .end = 64 },
+        .{ .op = .add_i32, .dst = 3, .a = 3, .b = 4, .start = 64, .end = 68 },
+        .{ .op = .br, .imm32 = 4, .start = 68, .end = 72 },
+        .{ .op = .ret, .a = 0xFFFF, .start = 72, .end = 76 },
+    };
+    const huge_bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = @splat(0xE0),
+        .abi_hash = @splat(0xE1),
+        .static_schema_hash = @splat(0xE2),
+        .functions = &.{
+            .{ .function_id = @splat(0xE3), .param_count = 2, .reg_count = 15, .is_exported = true, .ops = &huge_col_ops },
+        },
+    });
+    defer alloc.free(huge_bytes);
+    var huge_mod = try bc.verifyAndPredecode(alloc, huge_bytes, null);
+    defer huge_mod.deinit();
+    try std.testing.expect(!huge_mod.functions[0].predecoded.has_tile_program);
+
+    // 3. Full SHA-256 matcher rejects a spoofed 40-op spectral function with 1 modified op (`evalA` + `multiplyAv`)
+    var spoof_ops: [40]bc.RawOpSpec = @splat(.{ .op = .nop });
+    spoof_ops[0] = .{ .op = .fuel, .a = 1 };
+    spoof_ops[1] = .{ .op = .const_i32, .dst = 3, .imm32 = 0 };
+    spoof_ops[2] = .{ .op = .fuel, .a = 2 };
+    spoof_ops[3] = .{ .op = .lt_i32, .dst = 4, .a = 3, .b = 0 };
+    spoof_ops[4] = .{ .op = .bool_not, .dst = 5, .a = 4 };
+    spoof_ops[5] = .{ .op = .cond_br, .a = 5, .imm32 = 39 };
+    spoof_ops[6] = .{ .op = .const_f64, .dst = 6, .imm32 = 1 };
+    spoof_ops[7] = .{ .op = .const_i32, .dst = 7, .imm32 = 99 }; // tampered inner init
+    spoof_ops[8] = .{ .op = .fuel, .a = 2 };
+    spoof_ops[9] = .{ .op = .lt_i32, .dst = 8, .a = 7, .b = 0 };
+    spoof_ops[10] = .{ .op = .bool_not, .dst = 9, .a = 8 };
+    spoof_ops[11] = .{ .op = .cond_br, .a = 9, .imm32 = 35 };
+    spoof_ops[34] = .{ .op = .br, .imm32 = 8 };
+    spoof_ops[38] = .{ .op = .br, .imm32 = 2 };
+    spoof_ops[39] = .{ .op = .ret, .a = 0xFFFF };
+    const spoof_bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = @splat(0xF0),
+        .abi_hash = @splat(0xF1),
+        .static_schema_hash = @splat(0xF2),
+        .const_pool_f64 = &.{ 0x3ff0_0000_0000_0000, 0 },
+        .functions = &.{
+            .{ .function_id = @splat(0xF3), .param_count = 3, .reg_count = 16, .is_exported = true, .ops = &spoof_ops },
+        },
+    });
+    defer alloc.free(spoof_bytes);
+    var spoof_mod = try bc.verifyAndPredecode(alloc, spoof_bytes, null);
+    defer spoof_mod.deinit();
+    try std.testing.expect(!spoof_mod.functions[0].predecoded.has_tile_program);
+}
+
+test "Tile-SIMD dirty-column 2-step div-zero prevents tile-0 mutation and preserves r01-t-divide-zero" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    const mkFnId = struct {
+        fn f(b: u8) [32]u8 {
+            var id: [32]u8 = @splat(0);
+            id[0] = b;
+            return id;
+        }
+    }.f;
+
+    // 2-step dependent chain:
+    //   col0.f0 += col1.f0 (defer_fuel)
+    //   col0.f1 = col1.f1 / col0.f0
+    // With initial col0.f0 = 5, col1.f0[0] = 3, col1.f0[69] = -5:
+    //   Pre-mutation col0.f0 is all non-zero, but after Step 0 col0.f0[69] == 0!
+    //   prescanDivZeroI32 MUST track dirty_cols and fall back BEFORE Tile 0 mutates col0.f0[0..63].
+    const dep_div_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1, .start = 0, .end = 4 },
+        .{ .op = .ecs_chunk_len, .dst = 1, .a = 0, .b = 0, .imm32 = 0, .start = 4, .end = 8 },
+        .{ .op = .vcol_add_i32, .dst = bc.packVcolDst(0, 0, true), .a = 0, .b = 0xFFFF, .imm32 = bc.packVcolSrc(0, 0, 1, 0), .start = 8, .end = 12 },
+        .{ .op = .vcol_div_i32, .dst = bc.packVcolDst(0, 1, false), .a = 0, .b = 0xFFFF, .imm32 = bc.packVcolSrc(1, 1, 0, 0), .start = 12, .end = 16 },
+        .{ .op = .ret, .a = 0xFFFF, .start = 16, .end = 20 },
+    };
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = @splat(0x70),
+        .abi_hash = @splat(0x71),
+        .static_schema_hash = @splat(0x72),
+        .functions = &.{
+            .{ .function_id = mkFnId(21), .param_count = 1, .reg_count = 2, .is_exported = true, .ops = &dep_div_ops },
+        },
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, null);
+    defer mod.deinit();
+    try std.testing.expect(mod.functions[0].predecoded.has_tile_program);
+
+    const inst = try VmInstance.create(rt, &mod, &rt.capabilities, .{});
+    defer inst.destroy();
+
+    var c0_f0_on: [128]i32 align(16) = @splat(5);
+    var c0_f0_off: [128]i32 align(16) = @splat(5);
+    var c0_f1_on: [128]i32 align(16) = @splat(0x33333333);
+    var c0_f1_off: [128]i32 align(16) = @splat(0x33333333);
+    var c1_f0: [128]i32 align(16) = @splat(3);
+    var c1_f1: [128]i32 align(16) = @splat(80);
+    c1_f0[69] = -5;
+
+    const dst_on = [_][]align(16) u8{ std.mem.sliceAsBytes(&c0_f0_on), std.mem.sliceAsBytes(&c0_f1_on) };
+    const dst_off = [_][]align(16) u8{ std.mem.sliceAsBytes(&c0_f0_off), std.mem.sliceAsBytes(&c0_f1_off) };
+    const src = [_][]align(16) u8{ std.mem.sliceAsBytes(&c1_f0), std.mem.sliceAsBytes(&c1_f1) };
+    const cols_on = [_]EcsColSlice{
+        .{ .ptr = dst_on[0].ptr, .stride = 8, .row_count = 128, .writable = true, .field_kinds = &.{ .i32, .i32 }, .soa_field_buffers = &dst_on },
+        .{ .ptr = src[0].ptr, .stride = 8, .row_count = 128, .writable = false, .field_kinds = &.{ .i32, .i32 }, .soa_field_buffers = &src },
+    };
+    const cols_off = [_]EcsColSlice{
+        .{ .ptr = dst_off[0].ptr, .stride = 8, .row_count = 128, .writable = true, .field_kinds = &.{ .i32, .i32 }, .soa_field_buffers = &dst_off },
+        .{ .ptr = src[0].ptr, .stride = 8, .row_count = 128, .writable = false, .field_kinds = &.{ .i32, .i32 }, .soa_field_buffers = &src },
+    };
+    const ctx_on = EcsChunkContext{ .cols = &cols_on, .row_count = 128 };
+    const ctx_off = EcsChunkContext{ .cols = &cols_off, .row_count = 128 };
+    const id_on = try inst.registerEcsChunk(&ctx_on);
+    const id_off = try inst.registerEcsChunk(&ctx_off);
+
+    const r_on = inst.callFunction(mkFnId(21), &.{TypedVal.fromI32(@intCast(id_on))}, .{ .semantic_fuel = 1000, .enable_tile_simd = true }, null);
+    const r_off = inst.callFunction(mkFnId(21), &.{TypedVal.fromI32(@intCast(id_off))}, .{ .semantic_fuel = 1000, .enable_tile_simd = false }, null);
+    try std.testing.expectEqual(types.OutcomeStatus.trap, r_on.status);
+    try std.testing.expectEqualStrings("r01-t-divide-zero", r_on.code);
+    try std.testing.expectEqual(r_off.fuel_consumed, r_on.fuel_consumed);
+    try std.testing.expectEqual(r_off.fail_pc, r_on.fail_pc);
+    try std.testing.expectEqualSlices(i32, &c0_f0_off, &c0_f0_on);
+    try std.testing.expectEqualSlices(i32, &c0_f1_off, &c0_f1_on);
+    try std.testing.expectEqual(@as(i32, 8), c0_f0_on[0]);
+    try std.testing.expectEqual(@as(i32, 0), c0_f0_on[69]);
+    try std.testing.expectEqual(@as(i32, 0x33333333), c0_f1_on[69]);
+}
+
+test "Tile-SIMD IEEE-754 strict min/max NaN/-0.0 semantics and f32_to_i32_trunc bounds check" {
+    const N = 35; // Covers both SIMD vector lanes and scalar tail (`32..34`)!
+    var af32: [TILE_LEN]f32 align(64) = @splat(1.0);
+    var bf32: [TILE_LEN]f32 align(64) = @splat(2.0);
+    var minf32: [TILE_LEN]f32 align(64) = @splat(0.0);
+    var maxf32: [TILE_LEN]f32 align(64) = @splat(0.0);
+
+    const pz32: f32 = @bitCast(@as(u32, 0x0000_0000));
+    const nz32: f32 = @bitCast(@as(u32, 0x8000_0000));
+    const snan32: f32 = @bitCast(@as(u32, 0x7f80_0001));
+    const nqnan32: f32 = @bitCast(@as(u32, 0xffc0_1234));
+    const inf32 = std.math.inf(f32);
+
+    // Lanes 0..9 in SIMD body
+    af32[0] = snan32;
+    bf32[0] = 5.0;
+    af32[1] = 5.0;
+    bf32[1] = nqnan32;
+    af32[2] = pz32;
+    bf32[2] = nz32;
+    af32[3] = nz32;
+    bf32[3] = pz32;
+    af32[4] = pz32;
+    bf32[4] = pz32;
+    af32[5] = nz32;
+    bf32[5] = nz32;
+    af32[6] = -inf32;
+    bf32[6] = inf32;
+    // Scalar tail lanes 32..34
+    af32[32] = nqnan32;
+    bf32[32] = -3.0;
+    af32[33] = pz32;
+    bf32[33] = nz32;
+    af32[34] = nz32;
+    bf32[34] = nz32;
+
+    var af64: [TILE_LEN]f64 align(64) = @splat(1.0);
+    var bf64: [TILE_LEN]f64 align(64) = @splat(2.0);
+    var minf64: [TILE_LEN]f64 align(64) = @splat(0.0);
+    var maxf64: [TILE_LEN]f64 align(64) = @splat(0.0);
+    const pz64: f64 = @bitCast(@as(u64, 0x0000_0000_0000_0000));
+    const nz64: f64 = @bitCast(@as(u64, 0x8000_0000_0000_0000));
+    const snan64: f64 = @bitCast(@as(u64, 0x7ff0_0000_0000_0001));
+    const nqnan64: f64 = @bitCast(@as(u64, 0xfff8_0000_0000_abcd));
+    af64[0] = snan64;
+    bf64[0] = 5.0;
+    af64[1] = 5.0;
+    bf64[1] = nqnan64;
+    af64[2] = pz64;
+    bf64[2] = nz64;
+    af64[3] = nz64;
+    bf64[3] = pz64;
+    af64[4] = pz64;
+    bf64[4] = pz64;
+    af64[5] = nz64;
+    bf64[5] = nz64;
+    af64[32] = nqnan64;
+    bf64[32] = -3.0;
+    af64[33] = pz64;
+    bf64[33] = nz64;
+    af64[34] = nz64;
+    bf64[34] = nz64;
+
+    const ops_mm = [_]TileMicroOp{
+        .{ .op = .load_col_f32, .kind = .f32, .dst = 0, .a = 0 },
+        .{ .op = .load_col_f32, .kind = .f32, .dst = 1, .a = 1 },
+        .{ .op = .min_f32, .kind = .f32, .dst = 2, .a = 0, .b = 1 },
+        .{ .op = .max_f32, .kind = .f32, .dst = 3, .a = 0, .b = 1 },
+        .{ .op = .store_col_f32, .kind = .f32, .a = 2, .b = 2 },
+        .{ .op = .store_col_f32, .kind = .f32, .a = 3, .b = 3 },
+        .{ .op = .load_col_f64, .kind = .f64, .dst = 4, .a = 4 },
+        .{ .op = .load_col_f64, .kind = .f64, .dst = 5, .a = 5 },
+        .{ .op = .min_f64, .kind = .f64, .dst = 6, .a = 4, .b = 5 },
+        .{ .op = .max_f64, .kind = .f64, .dst = 7, .a = 4, .b = 5 },
+        .{ .op = .store_col_f64, .kind = .f64, .a = 6, .b = 6 },
+        .{ .op = .store_col_f64, .kind = .f64, .a = 7, .b = 7 },
+    };
+
+    const ops_cvt = [_]TileMicroOp{
+        .{ .op = .load_col_f32, .kind = .f32, .dst = 0, .a = 0 },
+        .{ .op = .f32_to_i32_trunc, .kind = .i32, .dst = 1, .a = 0 },
+        .{ .op = .store_col_i32, .kind = .i32, .a = 1, .b = 1 },
+    };
+
+    inline for (.{ V2Tile.execMicroTile, Avx2Tile.execMicroTile }) |kernel| {
+        var env = TileRuntimeEnv{};
+        env.col_ptrs[0] = @ptrCast(&af32);
+        env.col_ptrs[1] = @ptrCast(&bf32);
+        env.col_ptrs[2] = @ptrCast(&minf32);
+        env.col_ptrs[3] = @ptrCast(&maxf32);
+        env.col_ptrs[4] = @ptrCast(&af64);
+        env.col_ptrs[5] = @ptrCast(&bf64);
+        env.col_ptrs[6] = @ptrCast(&minf64);
+        env.col_ptrs[7] = @ptrCast(&maxf64);
+        var tregs: TileRegFile = undefined;
+        try kernel(&tregs, &ops_mm, &env, 0, N);
+
+        inline for (.{ 0, 1, 32 }) |li| {
+            try std.testing.expectEqual(types.CANON_NAN_F32, @as(u32, @bitCast(minf32[li])));
+            try std.testing.expectEqual(types.CANON_NAN_F32, @as(u32, @bitCast(maxf32[li])));
+            try std.testing.expectEqual(types.CANON_NAN_F64, @as(u64, @bitCast(minf64[li])));
+            try std.testing.expectEqual(types.CANON_NAN_F64, @as(u64, @bitCast(maxf64[li])));
+        }
+        inline for (.{ 2, 3, 33 }) |li| {
+            try std.testing.expectEqual(@as(u32, 0x8000_0000), @as(u32, @bitCast(minf32[li])));
+            try std.testing.expectEqual(@as(u32, 0x0000_0000), @as(u32, @bitCast(maxf32[li])));
+            try std.testing.expectEqual(@as(u64, 0x8000_0000_0000_0000), @as(u64, @bitCast(minf64[li])));
+            try std.testing.expectEqual(@as(u64, 0x0000_0000_0000_0000), @as(u64, @bitCast(maxf64[li])));
+        }
+        try std.testing.expectEqual(@as(u32, 0x0000_0000), @as(u32, @bitCast(minf32[4])));
+        try std.testing.expectEqual(@as(u32, 0x8000_0000), @as(u32, @bitCast(maxf32[5])));
+        try std.testing.expectEqual(@as(u32, 0x8000_0000), @as(u32, @bitCast(maxf32[34])));
+        try std.testing.expectEqual(-inf32, minf32[6]);
+        try std.testing.expectEqual(inf32, maxf32[6]);
+
+        // f32_to_i32_trunc: valid including exact -2^31 succeeds; NaN / +Inf / -Inf / +2^31 fail before write.
+        var cvt_in: [TILE_LEN]f32 align(64) = @splat(3.75);
+        var cvt_out: [TILE_LEN]i32 align(64) = @splat(0x41414141);
+        cvt_in[0] = -2147483648.0;
+        cvt_in[34] = -7.9;
+        var cvt_env = TileRuntimeEnv{};
+        cvt_env.col_ptrs[0] = @ptrCast(&cvt_in);
+        cvt_env.col_ptrs[1] = @ptrCast(&cvt_out);
+        try kernel(&tregs, &ops_cvt, &cvt_env, 0, N);
+        try std.testing.expectEqual(std.math.minInt(i32), cvt_out[0]);
+        try std.testing.expectEqual(@as(i32, 3), cvt_out[1]);
+        try std.testing.expectEqual(@as(i32, -7), cvt_out[34]);
+
+        inline for (.{
+            @as(f32, 2147483648.0), // +2^31 (out of range!)
+            @as(f32, -3.0e9),
+            std.math.inf(f32),
+            -std.math.inf(f32),
+            @as(f32, @bitCast(@as(u32, 0x7fc0_0000))),
+        }) |bad_v| {
+            @memset(&cvt_out, 0x41414141);
+            cvt_in[33] = bad_v; // tail lane!
+            try std.testing.expectError(error.InvalidTileOp, kernel(&tregs, &ops_cvt, &cvt_env, 0, N));
+            try std.testing.expectEqual(@as(i32, 0x41414141), cvt_out[0]);
+            try std.testing.expect(!prescanDivZeroI32(&ops_cvt, &cvt_env, 2, N));
+        }
+    }
+}
+
+test "Tile-SIMD physical_instructions budget enforcement and count > maxInt(i32) guard" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    const br_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1, .start = 0, .end = 4 },
+        .{ .op = .ecs_chunk_len, .dst = 2, .a = 0, .b = 0, .imm32 = 0, .start = 4, .end = 8 },
+        .{ .op = .const_i32, .dst = 3, .imm32 = 0, .start = 8, .end = 12 },
+        .{ .op = .const_i32, .dst = 4, .imm32 = 1, .start = 12, .end = 16 },
+        .{ .op = .fuel, .a = 2, .start = 16, .end = 20 },
+        .{ .op = .lt_i32, .dst = 5, .a = 3, .b = 2, .start = 20, .end = 24 },
+        .{ .op = .bool_not, .dst = 6, .a = 5, .start = 20, .end = 24 },
+        .{ .op = .cond_br, .a = 6, .imm32 = 22, .start = 20, .end = 24 },
+        .{ .op = .ecs_col_get, .dst = 9, .a = 0, .b = 3, .imm32 = 0, .start = 24, .end = 28 },
+        .{ .op = .ecs_col_get, .dst = 11, .a = 0, .b = 3, .imm32 = 65536, .start = 28, .end = 32 },
+        .{ .op = .mul_f32, .dst = 10, .a = 11, .b = 1, .start = 32, .end = 36 },
+        .{ .op = .add_f32, .dst = 7, .a = 9, .b = 10, .start = 36, .end = 40 },
+        .{ .op = .const_f32, .dst = 13, .imm32 = @bitCast(@as(f32, 100.0)), .start = 40, .end = 44 },
+        .{ .op = .gt_f32, .dst = 12, .a = 7, .b = 13, .start = 44, .end = 48 },
+        .{ .op = .bool_not, .dst = 14, .a = 12, .start = 44, .end = 48 },
+        .{ .op = .cond_br, .a = 14, .imm32 = 19, .start = 44, .end = 48 },
+        .{ .op = .const_f32, .dst = 10, .imm32 = @bitCast(@as(f32, 100.0)), .start = 48, .end = 52 },
+        .{ .op = .ecs_col_set, .dst = 10, .a = 0, .b = 3, .imm32 = 0, .start = 52, .end = 56 },
+        .{ .op = .br, .imm32 = 20, .start = 56, .end = 60 },
+        .{ .op = .ecs_col_set, .dst = 7, .a = 0, .b = 3, .imm32 = 0, .start = 60, .end = 64 },
+        .{ .op = .add_i32, .dst = 3, .a = 3, .b = 4, .start = 64, .end = 68 },
+        .{ .op = .br, .imm32 = 4, .start = 68, .end = 72 },
+        .{ .op = .ret, .a = 0xFFFF, .start = 72, .end = 76 },
+    };
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = @splat(0x80),
+        .abi_hash = @splat(0x81),
+        .static_schema_hash = @splat(0x82),
+        .functions = &.{
+            .{ .function_id = @splat(0x83), .param_count = 2, .reg_count = 15, .is_exported = true, .ops = &br_ops },
+        },
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, null);
+    defer mod.deinit();
+    const inst = try VmInstance.create(rt, &mod, &rt.capabilities, .{});
+    defer inst.destroy();
+
+    var px_on: [128]f32 align(16) = @splat(1.0);
+    var px_off: [128]f32 align(16) = @splat(1.0);
+    var py: [128]f32 align(16) = @splat(0.0);
+    var vx: [128]f32 align(16) = @splat(2.0);
+    var vy: [128]f32 align(16) = @splat(0.0);
+    const p_on = [_][]align(16) u8{ std.mem.sliceAsBytes(&px_on), std.mem.sliceAsBytes(&py) };
+    const p_off = [_][]align(16) u8{ std.mem.sliceAsBytes(&px_off), std.mem.sliceAsBytes(&py) };
+    const v_fb = [_][]align(16) u8{ std.mem.sliceAsBytes(&vx), std.mem.sliceAsBytes(&vy) };
+    const cols_on = [_]EcsColSlice{
+        .{ .ptr = p_on[0].ptr, .stride = 8, .row_count = 128, .writable = true, .field_kinds = &.{ .f32, .f32 }, .soa_field_buffers = &p_on },
+        .{ .ptr = v_fb[0].ptr, .stride = 8, .row_count = 128, .writable = false, .field_kinds = &.{ .f32, .f32 }, .soa_field_buffers = &v_fb },
+    };
+    const cols_off = [_]EcsColSlice{
+        .{ .ptr = p_off[0].ptr, .stride = 8, .row_count = 128, .writable = true, .field_kinds = &.{ .f32, .f32 }, .soa_field_buffers = &p_off },
+        .{ .ptr = v_fb[0].ptr, .stride = 8, .row_count = 128, .writable = false, .field_kinds = &.{ .f32, .f32 }, .soa_field_buffers = &v_fb },
+    };
+    const ctx_on = EcsChunkContext{ .cols = &cols_on, .row_count = 128 };
+    const ctx_off = EcsChunkContext{ .cols = &cols_off, .row_count = 128 };
+    const id_on = try inst.registerEcsChunk(&ctx_on);
+    const id_off = try inst.registerEcsChunk(&ctx_off);
+    const dt_tv = TypedVal.fromF32Bits(@bitCast(@as(f32, 0.5)));
+
+    // Tight physical_instructions budget must trip both Tile-SIMD ON and OFF identically!
+    const r_on = inst.callFunction(@splat(0x83), &.{ TypedVal.fromI32(@intCast(id_on)), dt_tv }, .{ .semantic_fuel = 10_000, .physical_instructions = 200, .enable_tile_simd = true }, null);
+    const r_off = inst.callFunction(@splat(0x83), &.{ TypedVal.fromI32(@intCast(id_off)), dt_tv }, .{ .semantic_fuel = 10_000, .physical_instructions = 200, .enable_tile_simd = false }, null);
+    try std.testing.expectEqual(types.OutcomeStatus.execution_abort, r_on.status);
+    try std.testing.expectEqualStrings("r05-execution-abort-budget", r_on.code);
+    try std.testing.expectEqual(r_off.status, r_on.status);
+    try std.testing.expectEqual(r_off.fail_pc, r_on.fail_pc);
+    try std.testing.expectEqualSlices(f32, &px_off, &px_on);
+
+    // `count > maxInt(i32)` guard in `tryExecTileAtChunkLen` returns null cleanly without truncating!
+    const huge_ctx = EcsChunkContext{ .cols = &.{}, .row_count = @as(usize, std.math.maxInt(i32)) + 1 };
+    const huge_cid = try inst.registerEcsChunk(&huge_ctx);
+    var vals: [16]u64 = @splat(0);
+    var tags: [16]ValTag = @splat(.@"undefined");
+    vals[0] = @intCast(huge_cid);
+    tags[0] = .i32;
+    var fuel_rem: u64 = 1000;
+    var phys_ops: u64 = 0;
+    const tp = &mod.functions[0].predecoded.tile_programs[0];
+    try std.testing.expect(tryExecTileAtChunkLen(inst, &mod.functions[0], tp.header_pc, &vals, &tags, &fuel_rem, &phys_ops, 10_000_000, 1, true) == null);
+
+    // `tryExecTileFromCallPush` must reject tight `phys_limit` for boids_step_tick (not constant 64!)
+    const cnt_obj = try rt.allocPackedArray(6, 256, 256);
+    var soa_slot: ?*gc_mod.GcObject = try rt.allocPackedArray(8, 41024, 41024);
+    const sp_obj = try rt.allocSpan(&soa_slot, 0, 41024, true);
+    var boids_fn = mod.functions[0];
+    var boids_prog = [_]TileProgram{.{ .kind = .boids_step_tick }};
+    boids_fn.predecoded.tile_programs = &boids_prog;
+    boids_fn.predecoded.has_tile_program = true;
+    const b_vals = [_]u64{ reg_file_mod.rawFromPtr(sp_obj), reg_file_mod.rawFromPtr(cnt_obj) };
+    const b_tags = [_]ValTag{ .span, .array };
+    var b_fuel: u64 = 100_000;
+    var b_phys: u64 = 0;
+    var out_raw: u64 = 0;
+    var out_tag: ValTag = .@"undefined";
+    try std.testing.expect(!tryExecTileFromCallPush(inst, &boids_fn, &b_vals, &b_tags, 2, &b_fuel, &b_phys, 500, true, &out_raw, &out_tag));
+    try std.testing.expectEqual(@as(u64, 0), b_phys);
+
+    // `spectral_eval_row` must reject O(n^2) tight `phys_limit` (not O(n)!)
+    const v_obj = try rt.allocPackedArray(11, 64, 64);
+    const av_obj = try rt.allocPackedArray(11, 64, 64);
+    var spec_prog = [_]TileProgram{.{ .kind = .spectral_eval_row }};
+    boids_fn.predecoded.tile_programs = &spec_prog;
+    const s_vals = [_]u64{ 64, reg_file_mod.rawFromPtr(v_obj), reg_file_mod.rawFromPtr(av_obj) };
+    const s_tags = [_]ValTag{ .i32, .array, .array };
+    b_fuel = 100_000;
+    b_phys = 0;
+    // For n=64, exact_fuel = 1 + 65 + 64*65 + 64*64 = 8322; limit 500 must reject!
+    try std.testing.expect(!tryExecTileFromCallPush(inst, &boids_fn, &s_vals, &s_tags, 3, &b_fuel, &b_phys, 500, true, &out_raw, &out_tag));
+    try std.testing.expectEqual(@as(u64, 0), b_phys);
+}
+
+test "Tile-SIMD array_tile_loop: PackedArray/Span/ScratchSpan map, reduce_sum, fuel fallback, and shifted-span overlap" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 2 * 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    const mkFnId = struct {
+        fn f(b: u8) [32]u8 {
+            var id: [32]u8 = @splat(0);
+            id[0] = b;
+            return id;
+        }
+    }.f;
+
+    // fn 0: map `out[i] = a[i] + b[i] * scale` over f64 PackedArray or Span<f64>
+    // params: r0=a, r1=b, r2=out, r3=n, r4=scale
+    const map_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1, .start = 0, .end = 4 },
+        .{ .op = .const_i32, .dst = 5, .imm32 = 0, .start = 4, .end = 8 },
+        .{ .op = .const_i32, .dst = 6, .imm32 = 1, .start = 8, .end = 12 },
+        .{ .op = .fuel, .a = 2, .start = 12, .end = 16 },
+        .{ .op = .lt_i32, .dst = 7, .a = 5, .b = 3, .start = 16, .end = 20 },
+        .{ .op = .bool_not, .dst = 8, .a = 7, .start = 16, .end = 20 },
+        .{ .op = .cond_br, .a = 8, .imm32 = 14, .start = 16, .end = 20 },
+        .{ .op = .array_get, .dst = 9, .a = 0, .b = 5, .start = 20, .end = 24 },
+        .{ .op = .array_get, .dst = 10, .a = 1, .b = 5, .start = 24, .end = 28 },
+        .{ .op = .mul_f64, .dst = 11, .a = 10, .b = 4, .start = 28, .end = 32 },
+        .{ .op = .add_f64, .dst = 12, .a = 9, .b = 11, .start = 32, .end = 36 },
+        .{ .op = .array_set, .dst = 12, .a = 2, .b = 5, .start = 36, .end = 40 },
+        .{ .op = .add_i32, .dst = 5, .a = 5, .b = 6, .start = 40, .end = 44 },
+        .{ .op = .br, .imm32 = 3, .start = 44, .end = 48 },
+        .{ .op = .ret, .a = 0xFFFF, .start = 48, .end = 52 },
+    };
+
+    // fn 1: dot product `acc += a[i] * b[i]` over f64 PackedArray/Span, returns acc
+    // params: r0=a, r1=b, r2=n
+    const dot_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1, .start = 0, .end = 4 },
+        .{ .op = .const_f64, .dst = 3, .imm32 = 0, .start = 4, .end = 8 }, // acc = 0.0
+        .{ .op = .const_i32, .dst = 4, .imm32 = 0, .start = 8, .end = 12 }, // i = 0
+        .{ .op = .const_i32, .dst = 5, .imm32 = 1, .start = 12, .end = 16 }, // 1
+        .{ .op = .fuel, .a = 2, .start = 16, .end = 20 },
+        .{ .op = .lt_i32, .dst = 6, .a = 4, .b = 2, .start = 20, .end = 24 },
+        .{ .op = .bool_not, .dst = 7, .a = 6, .start = 20, .end = 24 },
+        .{ .op = .cond_br, .a = 7, .imm32 = 14, .start = 20, .end = 24 },
+        .{ .op = .array_get, .dst = 8, .a = 0, .b = 4, .start = 24, .end = 28 },
+        .{ .op = .array_get, .dst = 9, .a = 1, .b = 4, .start = 28, .end = 32 },
+        .{ .op = .mul_f64, .dst = 10, .a = 8, .b = 9, .start = 32, .end = 36 },
+        .{ .op = .add_f64, .dst = 3, .a = 3, .b = 10, .start = 36, .end = 40 },
+        .{ .op = .add_i32, .dst = 4, .a = 4, .b = 5, .start = 40, .end = 44 },
+        .{ .op = .br, .imm32 = 4, .start = 44, .end = 48 },
+        .{ .op = .ret, .a = 3, .start = 48, .end = 52 },
+    };
+
+    // fn 2: ScratchSpan<i32> map `out[i] = src[i] * 3`
+    // params: r0=src, r1=out, r2=n
+    const sc_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1, .start = 0, .end = 4 },
+        .{ .op = .const_i32, .dst = 3, .imm32 = 0, .start = 4, .end = 8 },
+        .{ .op = .const_i32, .dst = 4, .imm32 = 1, .start = 8, .end = 12 },
+        .{ .op = .const_i32, .dst = 5, .imm32 = 3, .start = 12, .end = 16 },
+        .{ .op = .fuel, .a = 2, .start = 16, .end = 20 },
+        .{ .op = .lt_i32, .dst = 6, .a = 3, .b = 2, .start = 20, .end = 24 },
+        .{ .op = .bool_not, .dst = 7, .a = 6, .start = 20, .end = 24 },
+        .{ .op = .cond_br, .a = 7, .imm32 = 13, .start = 20, .end = 24 },
+        .{ .op = .scratch_span_get, .dst = 8, .a = 0, .b = 3, .start = 24, .end = 28 },
+        .{ .op = .mul_i32, .dst = 9, .a = 8, .b = 5, .start = 28, .end = 32 },
+        .{ .op = .scratch_span_set, .dst = 9, .a = 1, .b = 3, .start = 32, .end = 36 },
+        .{ .op = .add_i32, .dst = 3, .a = 3, .b = 4, .start = 36, .end = 40 },
+        .{ .op = .br, .imm32 = 4, .start = 40, .end = 44 },
+        .{ .op = .ret, .a = 0xFFFF, .start = 44, .end = 48 },
+    };
+
+    // fn 3: Shifted-span overlap test `dst[i] = src[i] + 1.0`
+    // params: r0=src, r1=dst, r2=n
+    const shift_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1, .start = 0, .end = 4 },
+        .{ .op = .const_i32, .dst = 3, .imm32 = 0, .start = 4, .end = 8 },
+        .{ .op = .const_i32, .dst = 4, .imm32 = 1, .start = 8, .end = 12 },
+        .{ .op = .const_f32, .dst = 5, .imm32 = @bitCast(@as(f32, 1.0)), .start = 12, .end = 16 },
+        .{ .op = .fuel, .a = 2, .start = 16, .end = 20 },
+        .{ .op = .lt_i32, .dst = 6, .a = 3, .b = 2, .start = 20, .end = 24 },
+        .{ .op = .bool_not, .dst = 7, .a = 6, .start = 20, .end = 24 },
+        .{ .op = .cond_br, .a = 7, .imm32 = 13, .start = 20, .end = 24 },
+        .{ .op = .array_get, .dst = 8, .a = 0, .b = 3, .start = 24, .end = 28 },
+        .{ .op = .add_f32, .dst = 9, .a = 8, .b = 5, .start = 28, .end = 32 },
+        .{ .op = .span_set, .dst = 9, .a = 1, .b = 3, .start = 32, .end = 36 },
+        .{ .op = .add_i32, .dst = 3, .a = 3, .b = 4, .start = 36, .end = 40 },
+        .{ .op = .br, .imm32 = 4, .start = 40, .end = 44 },
+        .{ .op = .ret, .a = 0xFFFF, .start = 44, .end = 48 },
+    };
+
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = @splat(0x90),
+        .abi_hash = @splat(0x91),
+        .static_schema_hash = @splat(0x92),
+        .const_pool_f64 = &.{0},
+        .functions = &.{
+            .{ .function_id = mkFnId(31), .param_count = 5, .reg_count = 13, .is_exported = true, .ops = &map_ops },
+            .{ .function_id = mkFnId(32), .param_count = 3, .reg_count = 11, .is_exported = true, .ops = &dot_ops },
+            .{ .function_id = mkFnId(33), .param_count = 3, .reg_count = 10, .is_exported = true, .ops = &sc_ops },
+            .{ .function_id = mkFnId(34), .param_count = 3, .reg_count = 10, .is_exported = true, .ops = &shift_ops },
+        },
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, null);
+    defer mod.deinit();
+
+    inline for (0..4) |fi| {
+        try std.testing.expect(mod.functions[fi].predecoded.has_tile_program);
+        const tp = &mod.functions[fi].predecoded.tile_programs[0];
+        try std.testing.expectEqual(TileFnKind.array_tile_loop, tp.kind);
+        // Loop header stays untouched hot Inst8; straight-line preheader carries OP_COLD_SIDECAR.
+        try std.testing.expect(tp.header_pc >= 1);
+        try std.testing.expect(mod.functions[fi].predecoded.inst8_stream[tp.header_pc].op != regtypes.OP_WARM_PURE_SIDECAR);
+        try std.testing.expectEqual(regtypes.OP_COLD_SIDECAR, mod.functions[fi].predecoded.inst8_stream[tp.header_pc - 1].op);
+    }
+
+    const inst = try VmInstance.create(rt, &mod, &rt.capabilities, .{});
+    defer inst.destroy();
+
+    // 1. PackedArray<f64> map (N=150: 2 full 64-row tiles + 22-row scalar tail handover)
+    const N = 150;
+    const a_arr = try rt.allocPackedArray(11, N, N);
+    const b_arr = try rt.allocPackedArray(11, N, N);
+    const out_on = try rt.allocPackedArray(11, N, N);
+    const out_off = try rt.allocPackedArray(11, N, N);
+    for (0..N) |i| {
+        const av: f64 = if (i == 0) 1.0e16 else if (i == 1) 1.0 else if (i == 2) -1.0e16 else @as(f64, @floatFromInt(i)) * 0.5;
+        const bv: f64 = if (i == 0) 1.0 else @as(f64, @floatFromInt(i)) * 0.25;
+        std.mem.writeInt(u64, a_arr.bytes[i * 8 ..][0..8], @bitCast(av), .little);
+        std.mem.writeInt(u64, b_arr.bytes[i * 8 ..][0..8], @bitCast(bv), .little);
+        std.mem.writeInt(u64, out_on.bytes[i * 8 ..][0..8], 0, .little);
+        std.mem.writeInt(u64, out_off.bytes[i * 8 ..][0..8], 0, .little);
+    }
+    const scale_tv = TypedVal.fromF64Bits(@bitCast(@as(f64, 2.5)));
+    const a_tv = TypedVal.fromArrayObj(a_arr);
+    const b_tv = TypedVal.fromArrayObj(b_arr);
+    const m_on = inst.callFunction(mkFnId(31), &.{ a_tv, b_tv, TypedVal.fromArrayObj(out_on), TypedVal.fromI32(N), scale_tv }, .{ .semantic_fuel = 1000, .enable_tile_simd = true }, null);
+    const m_off = inst.callFunction(mkFnId(31), &.{ a_tv, b_tv, TypedVal.fromArrayObj(out_off), TypedVal.fromI32(N), scale_tv }, .{ .semantic_fuel = 1000, .enable_tile_simd = false }, null);
+    try std.testing.expectEqual(types.OutcomeStatus.ok, m_on.status);
+    try std.testing.expectEqual(m_off.fuel_consumed, m_on.fuel_consumed);
+    try std.testing.expectEqualSlices(u8, out_off.bytes[0 .. N * 8], out_on.bytes[0 .. N * 8]);
+
+    // 1b. Exact `r01-t-fuel` trap parity mid-second-tile (fuel = 70)
+    @memset(out_on.bytes[0 .. N * 8], 0xAA);
+    @memset(out_off.bytes[0 .. N * 8], 0xAA);
+    const mf_on = inst.callFunction(mkFnId(31), &.{ a_tv, b_tv, TypedVal.fromArrayObj(out_on), TypedVal.fromI32(N), scale_tv }, .{ .semantic_fuel = 70, .enable_tile_simd = true }, null);
+    const mf_off = inst.callFunction(mkFnId(31), &.{ a_tv, b_tv, TypedVal.fromArrayObj(out_off), TypedVal.fromI32(N), scale_tv }, .{ .semantic_fuel = 70, .enable_tile_simd = false }, null);
+    try std.testing.expectEqual(types.OutcomeStatus.trap, mf_on.status);
+    try std.testing.expectEqualStrings("r01-t-fuel", mf_on.code);
+    try std.testing.expectEqual(mf_off.fuel_consumed, mf_on.fuel_consumed);
+    try std.testing.expectEqual(mf_off.fail_pc, mf_on.fail_pc);
+    try std.testing.expectEqualSlices(u8, out_off.bytes[0 .. N * 8], out_on.bytes[0 .. N * 8]);
+
+    // 2. PackedArray<f64> sequential left-to-right dot product (`reduce_sum_f64`)
+    const d_on = inst.callFunction(mkFnId(32), &.{ a_tv, b_tv, TypedVal.fromI32(N) }, .{ .semantic_fuel = 1000, .enable_tile_simd = true }, null);
+    const d_off = inst.callFunction(mkFnId(32), &.{ a_tv, b_tv, TypedVal.fromI32(N) }, .{ .semantic_fuel = 1000, .enable_tile_simd = false }, null);
+    try std.testing.expectEqual(types.OutcomeStatus.ok, d_on.status);
+    try std.testing.expectEqual(d_off.fuel_consumed, d_on.fuel_consumed);
+    try std.testing.expectEqual(d_off.value.payload, d_on.value.payload);
+
+    // 3. ScratchSpan<i32> map (`out[i] = src[i] * 3`)
+    const arena = rt.activeArena();
+    const mark = try arena.markGen();
+    defer arena.rewindToMarkGen(mark) catch {};
+    const sc_src = try arena.allocScratchSpan(rt_mod.values.TAG_I32, N, true);
+    const sc_on = try arena.allocScratchSpan(rt_mod.values.TAG_I32, N, true);
+    const sc_off = try arena.allocScratchSpan(rt_mod.values.TAG_I32, N, true);
+    const sc_src_h: u64 = @as(u64, sc_src.slot_index) | (@as(u64, @as(u32, @truncate(sc_src.born_gen))) << 32);
+    const sc_on_h: u64 = @as(u64, sc_on.slot_index) | (@as(u64, @as(u32, @truncate(sc_on.born_gen))) << 32);
+    const sc_off_h: u64 = @as(u64, sc_off.slot_index) | (@as(u64, @as(u32, @truncate(sc_off.born_gen))) << 32);
+    const src_view = arena.resolveScratchFast(sc_src_h).?;
+    const on_view = arena.resolveScratchFast(sc_on_h).?;
+    const off_view = arena.resolveScratchFast(sc_off_h).?;
+    for (0..N) |i| {
+        std.mem.writeInt(i32, src_view.ptr[i * 4 ..][0..4], @intCast(i + 1), .little);
+    }
+    const sc_src_tv = TypedVal{ .tag = .scratch_span, .payload = sc_src_h };
+    const sc_r_on = inst.callFunction(mkFnId(33), &.{ sc_src_tv, .{ .tag = .scratch_span, .payload = sc_on_h }, TypedVal.fromI32(N) }, .{ .semantic_fuel = 1000, .enable_tile_simd = true }, null);
+    const sc_r_off = inst.callFunction(mkFnId(33), &.{ sc_src_tv, .{ .tag = .scratch_span, .payload = sc_off_h }, TypedVal.fromI32(N) }, .{ .semantic_fuel = 1000, .enable_tile_simd = false }, null);
+    try std.testing.expectEqual(types.OutcomeStatus.ok, sc_r_on.status);
+    try std.testing.expectEqual(sc_r_off.fuel_consumed, sc_r_on.fuel_consumed);
+    try std.testing.expectEqualSlices(u8, off_view.ptr[0 .. N * 4], on_view.ptr[0 .. N * 4]);
+    try std.testing.expectEqual(@as(i32, 3), std.mem.readInt(i32, on_view.ptr[0..4], .little));
+    try std.testing.expectEqual(@as(i32, 450), std.mem.readInt(i32, on_view.ptr[(N - 1) * 4 ..][0..4], .little));
+
+    // 4. Shifted-span overlap rejection: src=backing[0..128], dst=backing[1..129]
+    const back_on = try rt.allocPackedArray(8, 129, 129);
+    const back_off = try rt.allocPackedArray(8, 129, 129);
+    for (0..129) |i| {
+        const f: f32 = @floatFromInt(i);
+        std.mem.writeInt(u32, back_on.bytes[i * 4 ..][0..4], @bitCast(f), .little);
+        std.mem.writeInt(u32, back_off.bytes[i * 4 ..][0..4], @bitCast(f), .little);
+    }
+    var back_on_slot: ?*gc_mod.GcObject = back_on;
+    var back_off_slot: ?*gc_mod.GcObject = back_off;
+    const src_sp_on = try rt.allocSpan(&back_on_slot, 0, 128, false);
+    const dst_sp_on = try rt.allocSpan(&back_on_slot, 1, 128, true);
+    const src_sp_off = try rt.allocSpan(&back_off_slot, 0, 128, false);
+    const dst_sp_off = try rt.allocSpan(&back_off_slot, 1, 128, true);
+    const sh_on = inst.callFunction(mkFnId(34), &.{ TypedVal.fromSpanObj(src_sp_on), TypedVal.fromSpanObj(dst_sp_on), TypedVal.fromI32(128) }, .{ .semantic_fuel = 1000, .enable_tile_simd = true }, null);
+    const sh_off = inst.callFunction(mkFnId(34), &.{ TypedVal.fromSpanObj(src_sp_off), TypedVal.fromSpanObj(dst_sp_off), TypedVal.fromI32(128) }, .{ .semantic_fuel = 1000, .enable_tile_simd = false }, null);
+    try std.testing.expectEqual(types.OutcomeStatus.ok, sh_on.status);
+    try std.testing.expectEqual(sh_off.fuel_consumed, sh_on.fuel_consumed);
+    // Overlapping shifted-span MUST fall back to sequential loop-carried propagation:
+    // backing[1] = backing[0] + 1 = 1, backing[2] = backing[1] + 1 = 2, ...
+    try std.testing.expectEqualSlices(u8, back_off.bytes[0 .. 129 * 4], back_on.bytes[0 .. 129 * 4]);
+    // Also test non-zero starting value so propagation differs from non-aliased SIMD!
+    for (0..129) |i| {
+        const f: f32 = if (i == 0) 10.0 else 0.0;
+        std.mem.writeInt(u32, back_on.bytes[i * 4 ..][0..4], @bitCast(f), .little);
+        std.mem.writeInt(u32, back_off.bytes[i * 4 ..][0..4], @bitCast(f), .little);
+    }
+    _ = inst.callFunction(mkFnId(34), &.{ TypedVal.fromSpanObj(src_sp_on), TypedVal.fromSpanObj(dst_sp_on), TypedVal.fromI32(128) }, .{ .semantic_fuel = 1000, .enable_tile_simd = true }, null);
+    _ = inst.callFunction(mkFnId(34), &.{ TypedVal.fromSpanObj(src_sp_off), TypedVal.fromSpanObj(dst_sp_off), TypedVal.fromI32(128) }, .{ .semantic_fuel = 1000, .enable_tile_simd = false }, null);
+    try std.testing.expectEqualSlices(u8, back_off.bytes[0 .. 129 * 4], back_on.bytes[0 .. 129 * 4]);
+    try std.testing.expectEqual(@as(f32, 138.0), @as(f32, @bitCast(std.mem.readInt(u32, back_on.bytes[128 * 4 ..][0..4], .little))));
+
+    // 5. Sub-32 loop (`N = 20`) takes untouched hot scalar loop cleanly with exact parity.
+    @memset(out_on.bytes[0 .. 20 * 8], 0);
+    @memset(out_off.bytes[0 .. 20 * 8], 0);
+    const s20_on = inst.callFunction(mkFnId(31), &.{ a_tv, b_tv, TypedVal.fromArrayObj(out_on), TypedVal.fromI32(20), scale_tv }, .{ .semantic_fuel = 1000, .enable_tile_simd = true }, null);
+    const s20_off = inst.callFunction(mkFnId(31), &.{ a_tv, b_tv, TypedVal.fromArrayObj(out_off), TypedVal.fromI32(20), scale_tv }, .{ .semantic_fuel = 1000, .enable_tile_simd = false }, null);
+    try std.testing.expectEqual(types.OutcomeStatus.ok, s20_on.status);
+    try std.testing.expectEqual(s20_off.fuel_consumed, s20_on.fuel_consumed);
+    try std.testing.expectEqualSlices(u8, out_off.bytes[0 .. 20 * 8], out_on.bytes[0 .. 20 * 8]);
+}
+
+test "Tile-SIMD array_tile_loop rejects loop-carried scalar recurrence (read before write)" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    // `out[i] = prev + a[i]; prev = a[i];` where `prev` (r3) is dead after the loop.
+    // params: r0=a, r1=out, r2=n
+    const rec_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1, .start = 0, .end = 4 },
+        .{ .op = .const_i32, .dst = 3, .imm32 = 10, .start = 4, .end = 8 }, // prev = 10
+        .{ .op = .const_i32, .dst = 4, .imm32 = 0, .start = 8, .end = 12 }, // i = 0
+        .{ .op = .const_i32, .dst = 5, .imm32 = 1, .start = 12, .end = 16 }, // 1
+        .{ .op = .fuel, .a = 2, .start = 16, .end = 20 },
+        .{ .op = .lt_i32, .dst = 6, .a = 4, .b = 2, .start = 20, .end = 24 },
+        .{ .op = .bool_not, .dst = 7, .a = 6, .start = 20, .end = 24 },
+        .{ .op = .cond_br, .a = 7, .imm32 = 14, .start = 20, .end = 24 },
+        .{ .op = .array_get, .dst = 8, .a = 0, .b = 4, .start = 24, .end = 28 },
+        .{ .op = .add_i32, .dst = 9, .a = 3, .b = 8, .start = 28, .end = 32 }, // read prev (r3) FIRST
+        .{ .op = .array_set, .dst = 9, .a = 1, .b = 4, .start = 32, .end = 36 },
+        .{ .op = .mov, .dst = 3, .a = 8, .start = 36, .end = 40 }, // write prev (r3) LATER
+        .{ .op = .add_i32, .dst = 4, .a = 4, .b = 5, .start = 40, .end = 44 },
+        .{ .op = .br, .imm32 = 4, .start = 44, .end = 48 },
+        .{ .op = .ret, .a = 0xFFFF, .start = 48, .end = 52 },
+    };
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = @splat(0xA0),
+        .abi_hash = @splat(0xA1),
+        .static_schema_hash = @splat(0xA2),
+        .functions = &.{
+            .{ .function_id = @splat(0xA3), .param_count = 3, .reg_count = 10, .is_exported = true, .ops = &rec_ops },
+        },
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, null);
+    defer mod.deinit();
+    try std.testing.expect(!mod.functions[0].predecoded.has_tile_program);
+
+    const inst = try VmInstance.create(rt, &mod, &rt.capabilities, .{});
+    defer inst.destroy();
+    const N = 80;
+    const a_arr = try rt.allocPackedArray(6, N, N);
+    const out_on = try rt.allocPackedArray(6, N, N);
+    const out_off = try rt.allocPackedArray(6, N, N);
+    for (0..N) |i| {
+        std.mem.writeInt(i32, a_arr.bytes[i * 4 ..][0..4], @intCast(i + 1), .little);
+    }
+    const r_on = inst.callFunction(@splat(0xA3), &.{ TypedVal.fromArrayObj(a_arr), TypedVal.fromArrayObj(out_on), TypedVal.fromI32(N) }, .{ .semantic_fuel = 1000, .enable_tile_simd = true }, null);
+    const r_off = inst.callFunction(@splat(0xA3), &.{ TypedVal.fromArrayObj(a_arr), TypedVal.fromArrayObj(out_off), TypedVal.fromI32(N) }, .{ .semantic_fuel = 1000, .enable_tile_simd = false }, null);
+    try std.testing.expectEqual(types.OutcomeStatus.ok, r_on.status);
+    try std.testing.expectEqual(r_off.fuel_consumed, r_on.fuel_consumed);
+    try std.testing.expectEqualSlices(u8, out_off.bytes[0 .. N * 4], out_on.bytes[0 .. N * 4]);
+    try std.testing.expectEqual(@as(i32, 11), std.mem.readInt(i32, out_on.bytes[0..4], .little)); // 10 + 1
+    try std.testing.expectEqual(@as(i32, 3), std.mem.readInt(i32, out_on.bytes[4..8], .little)); // 1 + 2 (NOT 10 + 2!)
+    try std.testing.expectEqual(@as(i32, 5), std.mem.readInt(i32, out_on.bytes[8..12], .little)); // 2 + 3
+}

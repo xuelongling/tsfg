@@ -1,0 +1,780 @@
+// SPDX-License-Identifier: MIT
+//! x86-64 Stencil 2.0 unit and regression test suite.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const bc = @import("../tsfg-bytecode.zig");
+const gc_mod = @import("../gen-gc.zig");
+const rt_mod = @import("../tsfg-core-runtime.zig");
+const values = @import("../core/values.zig");
+const predecode = @import("predecode.zig");
+const regtypes = @import("predecode-regtypes.zig");
+const super_mod = @import("superinstructions.zig");
+const reg_file_mod = @import("reg-file.zig");
+const call_frames_mod = @import("call-frames.zig");
+const types = @import("types.zig");
+const interp = @import("interpreter.zig");
+const dispatch_fast = @import("dispatch-fast.zig");
+const sx = @import("stencil-x64.zig");
+
+const VmInstance = interp.VmInstance;
+const Op = types.Op;
+const ValTag = types.ValTag;
+const TypedVal = types.TypedVal;
+const VmRegFile = reg_file_mod.VmRegFile;
+const ArithKind = super_mod.ArithKind;
+const Inst8 = predecode.Inst8;
+const NO_REG8 = predecode.NO_REG8;
+const BlockMeta = predecode.BlockMeta;
+const LoopFrameState = dispatch_fast.LoopFrameState;
+const TailDispatchFn = dispatch_fast.TailDispatchFn;
+const TAIL_CC = dispatch_fast.TAIL_CC;
+const StencilCodeBuf = sx.StencilCodeBuf;
+const BlockCache = sx.BlockCache;
+const IslandSlot = sx.IslandSlot;
+const HotHookCheckInfo = sx.HotHookCheckInfo;
+const PinKind = sx.PinKind;
+const PinnedGpr = sx.PinnedGpr;
+const PinnedXmm = sx.PinnedXmm;
+const FlushPlan = sx.FlushPlan;
+const ColdTrailerKey = sx.ColdTrailerKey;
+const ColdExitFixup = sx.ColdExitFixup;
+const BcJumpFixup = sx.BcJumpFixup;
+const SelfAddrFixup = sx.SelfAddrFixup;
+const next_pc_u16 = sx.next_pc_u16;
+const probeHotHookLayout = sx.probeHotHookLayout;
+const probeHostHookLayout = sx.probeHostHookLayout;
+const ISLAND_BYTES = sx.ISLAND_BYTES;
+const SLAB_DEFAULT_BYTES = sx.SLAB_DEFAULT_BYTES;
+const LOOP_GPR_POOL = sx.LOOP_GPR_POOL;
+const LOOP_XMM_POOL = sx.LOOP_XMM_POOL;
+const R_RAX = sx.R_RAX;
+const R_CL_SCRATCH = sx.R_CL_SCRATCH;
+const R_RCX_TMP = sx.R_RCX_TMP;
+const R_RDX = sx.R_RDX;
+const R_RBX = sx.R_RBX;
+const R_RSI = sx.R_RSI;
+const R_FS = sx.R_FS;
+const R_R8 = sx.R_R8;
+const R_R9 = sx.R_R9;
+const R_R10 = sx.R_R10;
+const R_R11 = sx.R_R11;
+const R_IP = sx.R_IP;
+const R_VALS = sx.R_VALS;
+const R_TAGS = sx.R_TAGS;
+const R_FUEL = sx.R_FUEL;
+const CC_E = sx.CC_E;
+const CC_NE = sx.CC_NE;
+const CC_B = sx.CC_B;
+const CC_AE = sx.CC_AE;
+const CC_BE = sx.CC_BE;
+const CC_A = sx.CC_A;
+const CC_L = sx.CC_L;
+const CC_GE = sx.CC_GE;
+const CC_LE = sx.CC_LE;
+const CC_G = sx.CC_G;
+const OFF_FS_PHYS_OPS = sx.OFF_FS_PHYS_OPS;
+const OFF_FS_PHYS_LIMIT = sx.OFF_FS_PHYS_LIMIT;
+const OFF_FS_VM = sx.OFF_FS_VM;
+const OFF_FS_ENTRY_CF_SP = sx.OFF_FS_ENTRY_CF_SP;
+const OFF_FS_DEPTH_LIMIT = sx.OFF_FS_DEPTH_LIMIT;
+const OFF_FS_CUR_MOD = sx.OFF_FS_CUR_MOD;
+const OFF_FS_CUR_FUNC = sx.OFF_FS_CUR_FUNC;
+const OFF_FS_CUR_FN_IDX = sx.OFF_FS_CUR_FN_IDX;
+const OFF_FS_OPS_BASE = sx.OFF_FS_OPS_BASE;
+const OFF_FS_SIDE16_BASE = sx.OFF_FS_SIDE16_BASE;
+const OFF_FS_ARRAY_ICS = sx.OFF_FS_ARRAY_ICS;
+const OFF_FS_BLOCKS = sx.OFF_FS_BLOCKS;
+const OFF_FS_CUR_BASE_SP = sx.OFF_FS_CUR_BASE_SP;
+const OFF_FS_CUR_FRAME_IDX = sx.OFF_FS_CUR_FRAME_IDX;
+const OFF_FS_CUR_REG_COUNT = sx.OFF_FS_CUR_REG_COUNT;
+const OFF_FS_SCALARS = sx.OFF_FS_SCALARS;
+const OFF_FS_TAGS = sx.OFF_FS_TAGS;
+const OFF_FS_VREGS = sx.OFF_FS_VREGS;
+const OFF_FS_VREGS_EVER_ACTIVE = sx.OFF_FS_VREGS_EVER_ACTIVE;
+const OFF_FS_CUR_VREG_BASE = sx.OFF_FS_CUR_VREG_BASE;
+const OFF_FS_CUR_VREG_STRIDE = sx.OFF_FS_CUR_VREG_STRIDE;
+const OFF_FS_CUR_MASK = sx.OFF_FS_CUR_MASK;
+const OFF_FS_CUR_PURE = sx.OFF_FS_CUR_PURE;
+const OFF_FS_BLK_START = sx.OFF_FS_BLK_START;
+const OFF_FS_BLK_COST = sx.OFF_FS_BLK_COST;
+const OFF_FS_FUEL_ENABLED = sx.OFF_FS_FUEL_ENABLED;
+const OFF_FS_SC_EPOCH = sx.OFF_FS_SC_EPOCH;
+const OFF_FS_NURSERY_CUR = sx.OFF_FS_NURSERY_CUR;
+const OFF_FS_EFF_NURSERY_LIMIT = sx.OFF_FS_EFF_NURSERY_LIMIT;
+const OFF_FS_YOUNG_PTR = sx.OFF_FS_YOUNG_PTR;
+const OFF_FS_YOUNG_LEN = sx.OFF_FS_YOUNG_LEN;
+const OFF_FS_FAST_ALLOC_COUNT = sx.OFF_FS_FAST_ALLOC_COUNT;
+const OFF_FS_MAJOR_MARKING = sx.OFF_FS_MAJOR_MARKING;
+const OFF_FS_DEOPT_TGT_PC = sx.OFF_FS_DEOPT_TGT_PC;
+const OFF_FS_CALLEE_MOD = sx.OFF_FS_CALLEE_MOD;
+const OFF_FS_CALLEE_IDX = sx.OFF_FS_CALLEE_IDX;
+const OFF_FS_HOT_SLOT = sx.OFF_FS_HOT_SLOT;
+const OFF_FS_ARG_BASE = sx.OFF_FS_ARG_BASE;
+const OFF_FS_ARGC = sx.OFF_FS_ARGC;
+const OFF_FS_DST = sx.OFF_FS_DST;
+const OFF_FS_OVERLAP = sx.OFF_FS_OVERLAP;
+const OFF_FS_PREPEND_ENV = sx.OFF_FS_PREPEND_ENV;
+const OFF_FS_ENV_OBJ = sx.OFF_FS_ENV_OBJ;
+const OFF_FS_RET_RAW = sx.OFF_FS_RET_RAW;
+const OFF_FS_RET_TAG = sx.OFF_FS_RET_TAG;
+const OFF_FS_STENCIL_RET = sx.OFF_FS_STENCIL_RET;
+const OFF_FS_STENCIL_SAVE_R9 = sx.OFF_FS_STENCIL_SAVE_R9;
+const OFF_FS_STENCIL_HOIST1_PTR = sx.OFF_FS_STENCIL_HOIST1_PTR;
+const OFF_FS_STENCIL_HOIST1_LEN = sx.OFF_FS_STENCIL_HOIST1_LEN;
+const OFF_FS_STENCIL_HOIST2_PTR = sx.OFF_FS_STENCIL_HOIST2_PTR;
+const OFF_FS_STENCIL_HOIST2_LEN = sx.OFF_FS_STENCIL_HOIST2_LEN;
+const OFF_VM_DEPTH = sx.OFF_VM_DEPTH;
+const OFF_VM_RT = sx.OFF_VM_RT;
+const OFF_VM_HOT_HOOK = sx.OFF_VM_HOT_HOOK;
+const OFF_VM_HOST_HOOK = sx.OFF_VM_HOST_HOOK;
+const OFF_VM_CODE_EPOCH = sx.OFF_VM_CODE_EPOCH;
+const OFF_VM_HOT_PATCHES = sx.OFF_VM_HOT_PATCHES;
+const OFF_VM_SCRATCH_CACHE = sx.OFF_VM_SCRATCH_CACHE;
+const OFF_RT_GC_NEXT_ID = sx.OFF_RT_GC_NEXT_ID;
+const OFF_RT_BC_SLOTS_PTR = sx.OFF_RT_BC_SLOTS_PTR;
+const OFF_RT_BC_SLOTS_LEN = sx.OFF_RT_BC_SLOTS_LEN;
+const OFF_BCS_GEN = sx.OFF_BCS_GEN;
+const OFF_BCS_BACKING = sx.OFF_BCS_BACKING;
+const OFF_BCS_IS_WRITER = sx.OFF_BCS_IS_WRITER;
+const OFF_BCS_OFFSET = sx.OFF_BCS_OFFSET;
+const OFF_BCS_SCRATCH_HANDLE = sx.OFF_BCS_SCRATCH_HANDLE;
+const OFF_VM_REG_SCALARS_PTR = sx.OFF_VM_REG_SCALARS_PTR;
+const OFF_VM_REG_SCALARS_LEN = sx.OFF_VM_REG_SCALARS_LEN;
+const OFF_VM_REG_TAGS_PTR = sx.OFF_VM_REG_TAGS_PTR;
+const OFF_VM_REG_SP = sx.OFF_VM_REG_SP;
+const OFF_VM_REG_FRAMES_PTR = sx.OFF_VM_REG_FRAMES_PTR;
+const OFF_VM_REG_FRAMES_LEN = sx.OFF_VM_REG_FRAMES_LEN;
+const OFF_VM_REG_FRAMES_CAP = sx.OFF_VM_REG_FRAMES_CAP;
+const OFF_AF_BASE = sx.OFF_AF_BASE;
+const OFF_AF_MASK = sx.OFF_AF_MASK;
+const OFF_AF_OVERFLOW = sx.OFF_AF_OVERFLOW;
+const OFF_AF_REG_COUNT = sx.OFF_AF_REG_COUNT;
+const OFF_AF_INLINE_MASK_IDX = sx.OFF_AF_INLINE_MASK_IDX;
+const OFF_AF_PURE = sx.OFF_AF_PURE;
+const OFF_AF_IS_OVERFLOW = sx.OFF_AF_IS_OVERFLOW;
+const OFF_AF_VREG_BASE = sx.OFF_AF_VREG_BASE;
+const OFF_AF_VREG_STRIDE = sx.OFF_AF_VREG_STRIDE;
+const OFF_VM_CF_FRAMES = sx.OFF_VM_CF_FRAMES;
+const OFF_VM_CF_FRAMES_LEN = sx.OFF_VM_CF_FRAMES_LEN;
+const OFF_VM_CF_VT_ICS = sx.OFF_VM_CF_VT_ICS;
+const OFF_VM_CF_VT_ICS_LEN = sx.OFF_VM_CF_VT_ICS_LEN;
+const OFF_VM_CF_SP = sx.OFF_VM_CF_SP;
+const OFF_VT_EXP_TID = sx.OFF_VT_EXP_TID;
+const OFF_VT_EPOCH = sx.OFF_VT_EPOCH;
+const OFF_VT_FN_IDX = sx.OFF_VT_FN_IDX;
+const OFF_VT_ALT_COUNT = sx.OFF_VT_ALT_COUNT;
+const OFF_VT_ALT_TIDS = sx.OFF_VT_ALT_TIDS;
+const OFF_VT_ALT_FN_IDXS = sx.OFF_VT_ALT_FN_IDXS;
+const OFF_VM_BORROWS_LEN = sx.OFF_VM_BORROWS_LEN;
+const OFF_VM_BVS_LEN = sx.OFF_VM_BVS_LEN;
+const OFF_SCE_HANDLE = sx.OFF_SCE_HANDLE;
+const OFF_SCE_EPOCH = sx.OFF_SCE_EPOCH;
+const OFF_SCE_VIEW_PTR = sx.OFF_SCE_VIEW_PTR;
+const OFF_SCE_VIEW_LEN = sx.OFF_SCE_VIEW_LEN;
+const OFF_SCE_VIEW_KIND = sx.OFF_SCE_VIEW_KIND;
+const OFF_SCE_VIEW_MUT = sx.OFF_SCE_VIEW_MUT;
+const OFF_CF_CALLER_MOD = sx.OFF_CF_CALLER_MOD;
+const OFF_CF_CALLER_FUNC = sx.OFF_CF_CALLER_FUNC;
+const OFF_CF_CALLER_FN_IDX = sx.OFF_CF_CALLER_FN_IDX;
+const OFF_CF_RETURN_IP = sx.OFF_CF_RETURN_IP;
+const OFF_CF_CALL_PC = sx.OFF_CF_CALL_PC;
+const OFF_CF_DST_REG = sx.OFF_CF_DST_REG;
+const OFF_CF_CALLER_BASE_SP = sx.OFF_CF_CALLER_BASE_SP;
+const OFF_CF_CALLER_SCALARS = sx.OFF_CF_CALLER_SCALARS;
+const OFF_CF_CALLER_TAGS = sx.OFF_CF_CALLER_TAGS;
+const OFF_CF_CALLER_REG_CNT = sx.OFF_CF_CALLER_REG_CNT;
+const OFF_CF_CALLER_FRAME_IDX = sx.OFF_CF_CALLER_FRAME_IDX;
+const OFF_CF_CALLER_PURE = sx.OFF_CF_CALLER_PURE;
+const OFF_CF_SP_RESTORE = sx.OFF_CF_SP_RESTORE;
+const OFF_CF_BORROW_MARK = sx.OFF_CF_BORROW_MARK;
+const OFF_CF_BV_MARK = sx.OFF_CF_BV_MARK;
+const OFF_CF_HOT_SLOT = sx.OFF_CF_HOT_SLOT;
+const OFF_CF_WAS_OVERLAPPED = sx.OFF_CF_WAS_OVERLAPPED;
+const OFF_CF_PUSHED_AF = sx.OFF_CF_PUSHED_AF;
+const OFF_CF_STENCIL_RET = sx.OFF_CF_STENCIL_RET;
+const OFF_CF_STENCIL_EPOCH = sx.OFF_CF_STENCIL_EPOCH;
+const OFF_OBJ_ID = sx.OFF_OBJ_ID;
+const OFF_OBJ_TYPE_ID = sx.OFF_OBJ_TYPE_ID;
+const OFF_OBJ_KIND = sx.OFF_OBJ_KIND;
+const OFF_OBJ_GEN = sx.OFF_OBJ_GEN;
+const OFF_OBJ_AGE = sx.OFF_OBJ_AGE;
+const OFF_OBJ_COLOR = sx.OFF_OBJ_COLOR;
+const OFF_OBJ_IN_REM_SET = sx.OFF_OBJ_IN_REM_SET;
+const OFF_OBJ_ALLOC_MODE = sx.OFF_OBJ_ALLOC_MODE;
+const OFF_OBJ_DETACHED = sx.OFF_OBJ_DETACHED;
+const OFF_OBJ_IN_HB_LIST = sx.OFF_OBJ_IN_HB_LIST;
+const OFF_OBJ_AUX_U32 = sx.OFF_OBJ_AUX_U32;
+const OFF_OBJ_AUX_U32_2 = sx.OFF_OBJ_AUX_U32_2;
+const OFF_OBJ_AUX_U64 = sx.OFF_OBJ_AUX_U64;
+const OFF_OBJ_BYTES_PTR = sx.OFF_OBJ_BYTES_PTR;
+const OFF_OBJ_BYTES_LEN = sx.OFF_OBJ_BYTES_LEN;
+const OFF_OBJ_SCALARS_PTR = sx.OFF_OBJ_SCALARS_PTR;
+const OFF_OBJ_SCALARS_LEN = sx.OFF_OBJ_SCALARS_LEN;
+const OFF_OBJ_EDGES_PTR = sx.OFF_OBJ_EDGES_PTR;
+const OFF_OBJ_EDGES_LEN = sx.OFF_OBJ_EDGES_LEN;
+const OFF_OBJ_APPROX_BYTES = sx.OFF_OBJ_APPROX_BYTES;
+const OFF_OBJ_BLOCK_BYTES = sx.OFF_OBJ_BLOCK_BYTES;
+const OFF_OBJ_FWD_PTR = sx.OFF_OBJ_FWD_PTR;
+const OFF_FN_REG_COUNT = sx.OFF_FN_REG_COUNT;
+const OFF_FN_PARAM_COUNT = sx.OFF_FN_PARAM_COUNT;
+const OFF_FN_PRE = sx.OFF_FN_PRE;
+const OFF_FN_INST8_PTR = sx.OFF_FN_INST8_PTR;
+const OFF_FN_FUSED_PTR = sx.OFF_FN_FUSED_PTR;
+const OFF_FN_AIC_PTR = sx.OFF_FN_AIC_PTR;
+const OFF_FN_BLK_PTR = sx.OFF_FN_BLK_PTR;
+const OFF_FN_MAY_HOLD_REF = sx.OFF_FN_MAY_HOLD_REF;
+const OFF_FN_CALL_READY_MASK = sx.OFF_FN_CALL_READY_MASK;
+const OFF_FN_ENTRY_TAGS_PTR = sx.OFF_FN_ENTRY_TAGS_PTR;
+const OFF_FN_PURE_FRAME = sx.OFF_FN_PURE_FRAME;
+const OFF_FN_CAN_ELIDE_AF = sx.OFF_FN_CAN_ELIDE_AF;
+const OFF_FN_VREG_STRIDE = sx.OFF_FN_VREG_STRIDE;
+const OFF_FN_HAS_UNINIT_NONPARAM = sx.OFF_FN_HAS_UNINIT_NONPARAM;
+const StencilSlab = sx.StencilSlab;
+const StencilCache = sx.StencilCache;
+const STENCIL_ENABLED_PLATFORM = sx.STENCIL_ENABLED_PLATFORM;
+const resumeEntry = sx.resumeEntry;
+const resumeFn = sx.resumeFn;
+
+test "StencilCodeBuf modrmDisp and modrmSib encodings for preserve_none base registers" {
+    var storage: [64]u8 = @splat(0);
+    const expectBytes = struct {
+        fn check(buf: []u8, expected: []const u8, comptime emit: fn (*StencilCodeBuf) void) !void {
+            var cb = StencilCodeBuf{ .buf = buf };
+            emit(&cb);
+            try std.testing.expect(!cb.overflow);
+            try std.testing.expectEqualSlices(u8, expected, buf[0..cb.pos]);
+        }
+    }.check;
+
+    // [r12+0]: REX.WB=0x49, 8B, ModRM(00, rax, 4)=0x04, SIB=0x24
+    try expectBytes(&storage, &.{ 0x49, 0x8B, 0x04, 0x24 }, struct {
+        fn f(cb: *StencilCodeBuf) void { cb.loadR64(R_RAX, 12, 0); }
+    }.f);
+    // [r12+16]: REX.WB=0x49, 8B, ModRM(01, rax, 4)=0x44, SIB=0x24, disp8=0x10
+    try expectBytes(&storage, &.{ 0x49, 0x8B, 0x44, 0x24, 0x10 }, struct {
+        fn f(cb: *StencilCodeBuf) void { cb.loadR64(R_RAX, 12, 16); }
+    }.f);
+    // [r13+0]: REX.WB=0x49, 8B, ModRM(01, rax, 5)=0x45, disp8=0x00
+    try expectBytes(&storage, &.{ 0x49, 0x8B, 0x45, 0x00 }, struct {
+        fn f(cb: *StencilCodeBuf) void { cb.loadR64(R_RAX, 13, 0); }
+    }.f);
+    // [r13+24]: REX.WB=0x49, 8B, ModRM(01, rax, 5)=0x45, disp8=0x18
+    try expectBytes(&storage, &.{ 0x49, 0x8B, 0x45, 0x18 }, struct {
+        fn f(cb: *StencilCodeBuf) void { cb.loadR64(R_RAX, 13, 24); }
+    }.f);
+    // [r13+rax*8+0]: REX.WB=0x49, 8B, ModRM(01, rax, 4)=0x44, SIB(scale=3, idx=0, base=5)=0xC5, disp8=0x00
+    try expectBytes(&storage, &.{ 0x49, 0x8B, 0x44, 0xC5, 0x00 }, struct {
+        fn f(cb: *StencilCodeBuf) void { cb.loadIdxR64(R_RAX, 13, R_RAX); }
+    }.f);
+    // [rbp+0]: REX.W=0x48, 8B, ModRM(01, rax, 5)=0x45, disp8=0x00
+    try expectBytes(&storage, &.{ 0x48, 0x8B, 0x45, 0x00 }, struct {
+        fn f(cb: *StencilCodeBuf) void { cb.loadR64(R_RAX, 5, 0); }
+    }.f);
+    // [r14+rax*1]: REX.B=0x41, 0F B6, ModRM(00, rax, 4)=0x04, SIB(scale=0, idx=0, base=6)=0x06
+    try expectBytes(&storage, &.{ 0x41, 0x0F, 0xB6, 0x04, 0x06 }, struct {
+        fn f(cb: *StencilCodeBuf) void { cb.loadIdxU8z(R_RAX, 14, R_RAX); }
+    }.f);
+    // [r15+0]: REX.WB=0x49, 8B, ModRM(00, rax, 7)=0x07
+    try expectBytes(&storage, &.{ 0x49, 0x8B, 0x07 }, struct {
+        fn f(cb: *StencilCodeBuf) void { cb.loadR64(R_RAX, 15, 0); }
+    }.f);
+    // [rdi+32]: REX.W=0x48, 8B, ModRM(01, rax, 7)=0x47, disp8=0x20
+    try expectBytes(&storage, &.{ 0x48, 0x8B, 0x47, 0x20 }, struct {
+        fn f(cb: *StencilCodeBuf) void { cb.loadR64(R_RAX, 7, 32); }
+    }.f);
+}
+
+test "StencilCodeBuf REX SSE2 xmm8..xmm15, rsi..rbx, and btsq encodings" {
+    var storage: [64]u8 = @splat(0);
+    const expectBytes = struct {
+        fn check(buf: []u8, expected: []const u8, comptime emit: fn (*StencilCodeBuf) void) !void {
+            var cb = StencilCodeBuf{ .buf = buf };
+            emit(&cb);
+            try std.testing.expect(!cb.overflow);
+            try std.testing.expectEqualSlices(u8, expected, buf[0..cb.pos]);
+        }
+    }.check;
+
+    // movsd xmm11, xmm8: F2 45 0F 10 D8
+    try expectBytes(&storage, &.{ 0xF2, 0x45, 0x0F, 0x10, 0xD8 }, struct {
+        fn f(cb: *StencilCodeBuf) void { cb.sseSdRR(0x10, 11, 8); }
+    }.f);
+    // addsd xmm9, xmm10: F2 45 0F 58 CA
+    try expectBytes(&storage, &.{ 0xF2, 0x45, 0x0F, 0x58, 0xCA }, struct {
+        fn f(cb: *StencilCodeBuf) void { cb.sseSdRR(0x58, 9, 10); }
+    }.f);
+    // movss xmm10, [r13 + 0]: F3 45 0F 10 55 00
+    try expectBytes(&storage, &.{ 0xF3, 0x45, 0x0F, 0x10, 0x55, 0x00 }, struct {
+        fn f(cb: *StencilCodeBuf) void { cb.sseSsMem(0x10, 10, R_VALS, 0); }
+    }.f);
+    // movsd [r13 + 16], xmm8: F2 45 0F 11 45 10
+    try expectBytes(&storage, &.{ 0xF2, 0x45, 0x0F, 0x11, 0x45, 0x10 }, struct {
+        fn f(cb: *StencilCodeBuf) void { cb.sseSdStore(R_VALS, 16, 8); }
+    }.f);
+    // movl %ebx, %esi: 89 DE
+    try expectBytes(&storage, &.{ 0x89, 0xDE }, struct {
+        fn f(cb: *StencilCodeBuf) void { cb.movR32R32(R_RSI, R_RBX); }
+    }.f);
+    // movl %r8d, %r9d: 45 89 C8
+    try expectBytes(&storage, &.{ 0x45, 0x89, 0xC8 }, struct {
+        fn f(cb: *StencilCodeBuf) void { cb.movR32R32(R_R8, R_R9); }
+    }.f);
+    // movl %eax, (%r10, %r11, 4): 43 89 04 9A
+    try expectBytes(&storage, &.{ 0x43, 0x89, 0x04, 0x9A }, struct {
+        fn f(cb: *StencilCodeBuf) void { cb.storeIdxR32(R_R10, R_R11, R_RAX); }
+    }.f);
+}
+
+test "StencilSlab Win64 SEH lifecycle and W^X transition" {
+    if (comptime !STENCIL_ENABLED_PLATFORM) return;
+    var slab = StencilSlab.allocRw(SLAB_DEFAULT_BYTES) orelse return error.OutOfMemory;
+    defer slab.free();
+    try std.testing.expect(slab.size >= SLAB_DEFAULT_BYTES);
+    // Write a tiny `ret` stub right after the island and transition RW -> RX.
+    slab.ptr[ISLAND_BYTES] = 0xC3;
+    slab.code_end = ISLAND_BYTES + 1;
+    try std.testing.expect(slab.makeRx());
+    if (builtin.target.os.tag == .windows) {
+        try std.testing.expect(slab.seh_registered);
+        try std.testing.expect(slab.seh_table != null);
+    }
+}
+
+test "Step 3.0 VmCallFrame slimming and lazy vreg_side on pure-scalar calls" {
+    if (@sizeOf(usize) == 8) {
+        try std.testing.expect(@sizeOf(call_frames_mod.VmCallFrame) <= 120);
+    }
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    const callee_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .add_i32, .dst = 1, .a = 0, .b = 0 },
+        .{ .op = .ret, .a = 1 },
+    };
+    const caller_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 0, .imm32 = 21 },
+        .{ .op = .call_direct, .dst = 1, .a = 0, .b = 1, .imm32 = 0 },
+        .{ .op = .ret, .a = 1 },
+    };
+    var fid0: [32]u8 = @splat(0);
+    fid0[0] = 91;
+    var fid1: [32]u8 = @splat(0);
+    fid1[0] = 92;
+    const mod_bytes = try bc.encodeModule(alloc, .{
+        .module_id = @splat(0x31),
+        .abi_hash = @splat(0x33),
+        .static_schema_hash = @splat(0x32),
+        .functions = &.{
+            .{ .function_id = fid0, .param_count = 1, .reg_count = 2, .ops = &callee_ops },
+            .{ .function_id = fid1, .param_count = 0, .reg_count = 2, .ops = &caller_ops },
+        },
+    });
+    defer alloc.free(mod_bytes);
+    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, @as([32]u8, @splat(0x33)));
+    defer mod.deinit();
+
+    const inst = try interp.VmInstance.create(rt, &mod, &rt.capabilities, .{ .semantic_fuel = 1000, .enable_stencil = STENCIL_ENABLED_PLATFORM });
+    defer inst.destroy();
+    const out = inst.callFunction(fid1, &.{}, .{ .semantic_fuel = 1000, .enable_stencil = STENCIL_ENABLED_PLATFORM }, null);
+    try std.testing.expectEqual(types.OutcomeStatus.ok, out.status);
+    try std.testing.expectEqual(@as(i32, 42), out.value.asI32());
+    try std.testing.expectEqual(@as(usize, 0), inst.call_frames.vreg_side.len);
+}
+
+test "Guardrail #1 nan-escape-bitcast parity across unfused, vm-fast, and stencil" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+    const vm_eval = @import("eval-bridge.zig");
+
+    // Constant pool exercises: -0.0, +0.0, +Inf, -Inf, payloaded qNaN+, qNaN-, sNaN
+    const consts = [_]u64{
+        0x8000_0000_0000_0000, // 0: -0.0
+        0x0000_0000_0000_0000, // 1: +0.0
+        0x7FF0_0000_0000_0000, // 2: +Inf
+        0xFFF0_0000_0000_0000, // 3: -Inf
+        0x7FF8_0000_0000_1234, // 4: payloaded +qNaN
+        0xFFF8_0000_0000_5678, // 5: payloaded -qNaN
+        0x7FF0_0000_0000_0001, // 6: sNaN
+        0xBFF0_0000_0000_0000, // 7: -1.0
+    };
+    var prog = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, // 0: entry fuel
+        .{ .op = .const_f64, .dst = 1, .imm32 = 0 }, // 1: -0.0
+        .{ .op = .const_f64, .dst = 2, .imm32 = 1 }, // 2: +0.0
+        .{ .op = .const_f64, .dst = 3, .imm32 = 2 }, // 3: +Inf
+        .{ .op = .const_f64, .dst = 4, .imm32 = 3 }, // 4: -Inf
+        .{ .op = .const_f64, .dst = 5, .imm32 = 7 }, // 5: -1.0
+        .{ .op = .const_i32, .dst = 6, .imm32 = 0 }, // 6
+        .{ .op = .const_i32, .dst = 7, .imm32 = 4 }, // 7
+        .{ .op = .const_i32, .dst = 8, .imm32 = 1 }, // 8
+        // 9..11: mode 0 (0.0 / 0.0 inside loop, mid-loop break at i == 2)
+        .{ .op = .const_i32, .dst = 9, .imm32 = 0 },
+        .{ .op = .strict_eq, .dst = 10, .a = 0, .b = 9, .imm32 = 0 },
+        .{ .op = .cond_br, .a = 10, .imm32 = 30 },
+        // 12..14: mode 1 (-0.0 preserved through loop)
+        .{ .op = .const_i32, .dst = 9, .imm32 = 1 },
+        .{ .op = .strict_eq, .dst = 10, .a = 0, .b = 9, .imm32 = 0 },
+        .{ .op = .cond_br, .a = 10, .imm32 = 39 },
+        // 15..17: mode 2 (-Inf + Inf)
+        .{ .op = .const_i32, .dst = 9, .imm32 = 2 },
+        .{ .op = .strict_eq, .dst = 10, .a = 0, .b = 9, .imm32 = 0 },
+        .{ .op = .cond_br, .a = 10, .imm32 = 46 },
+        // 18..20: mode 3 (Math.sqrt(-1))
+        .{ .op = .const_i32, .dst = 9, .imm32 = 3 },
+        .{ .op = .strict_eq, .dst = 10, .a = 0, .b = 9, .imm32 = 0 },
+        .{ .op = .cond_br, .a = 10, .imm32 = 48 },
+        // 21..23: mode 4 (payloaded +qNaN + 0.0)
+        .{ .op = .const_i32, .dst = 9, .imm32 = 4 },
+        .{ .op = .strict_eq, .dst = 10, .a = 0, .b = 9, .imm32 = 0 },
+        .{ .op = .cond_br, .a = 10, .imm32 = 50 },
+        // 24..26: mode 5 (payloaded -qNaN + 0.0)
+        .{ .op = .const_i32, .dst = 9, .imm32 = 5 },
+        .{ .op = .strict_eq, .dst = 10, .a = 0, .b = 9, .imm32 = 0 },
+        .{ .op = .cond_br, .a = 10, .imm32 = 53 },
+        // 27..29: mode 6 (sNaN + 0.0, default)
+        .{ .op = .const_f64, .dst = 11, .imm32 = 6 },
+        .{ .op = .add_f64, .dst = 1, .a = 11, .b = 2 },
+        .{ .op = .br, .imm32 = 56 },
+        // 30..38: mode 0 loop (0.0/0.0 with mid-loop break at i == 2)
+        .{ .op = .fuel, .a = 2 },
+        .{ .op = .div_f64, .dst = 1, .a = 2, .b = 2 },
+        .{ .op = .const_i32, .dst = 9, .imm32 = 2 },
+        .{ .op = .strict_eq, .dst = 10, .a = 6, .b = 9, .imm32 = 0 },
+        .{ .op = .cond_br, .a = 10, .imm32 = 56 },
+        .{ .op = .add_i32, .dst = 6, .a = 6, .b = 8 },
+        .{ .op = .lt_i32, .dst = 10, .a = 6, .b = 7 },
+        .{ .op = .cond_br, .a = 10, .imm32 = 30 },
+        .{ .op = .br, .imm32 = 56 },
+        // 39..45: mode 1 loop (-0.0 * +1.0 preserved)
+        .{ .op = .fuel, .a = 2 },
+        .{ .op = .mul_f64, .dst = 11, .a = 5, .b = 5 },
+        .{ .op = .mul_f64, .dst = 1, .a = 1, .b = 11 },
+        .{ .op = .add_i32, .dst = 6, .a = 6, .b = 8 },
+        .{ .op = .lt_i32, .dst = 10, .a = 6, .b = 7 },
+        .{ .op = .cond_br, .a = 10, .imm32 = 39 },
+        .{ .op = .br, .imm32 = 56 },
+        // 46..47: mode 2 (-Inf + Inf)
+        .{ .op = .add_f64, .dst = 1, .a = 4, .b = 3 },
+        .{ .op = .br, .imm32 = 56 },
+        // 48..49: mode 3 (sqrt(-1))
+        .{ .op = .math_unary, .dst = 1, .a = 5, .imm32 = @intFromEnum(bc.MathUnaryOp.sqrt) },
+        .{ .op = .br, .imm32 = 56 },
+        // 50..52: mode 4 (payloaded +qNaN + 0.0)
+        .{ .op = .const_f64, .dst = 11, .imm32 = 4 },
+        .{ .op = .add_f64, .dst = 1, .a = 11, .b = 2 },
+        .{ .op = .br, .imm32 = 56 },
+        // 53..55: mode 5 (payloaded -qNaN + 0.0)
+        .{ .op = .const_f64, .dst = 11, .imm32 = 5 },
+        .{ .op = .add_f64, .dst = 1, .a = 11, .b = 2 },
+        .{ .op = .br, .imm32 = 56 },
+        // 56..57: bitcast exit
+        .{ .op = .conv_scalar, .dst = 12, .a = 1, .imm32 = @intFromEnum(bc.ConvCode.bits_f64_to_u64) },
+        .{ .op = .ret, .a = 12 },
+    };
+
+    var fid: [32]u8 = @splat(0);
+    fid[0] = 99;
+    const mod_bytes = try bc.encodeModule(alloc, .{
+        .module_id = @splat(0x41),
+        .abi_hash = @splat(0x43),
+        .static_schema_hash = @splat(0x42),
+        .const_pool_f64 = &consts,
+        .functions = &.{
+            .{ .function_id = fid, .param_count = 1, .reg_count = 13, .ops = &prog },
+        },
+    });
+    defer alloc.free(mod_bytes);
+    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, @as([32]u8, @splat(0x43)));
+    defer mod.deinit();
+
+    const expected = [_]u64{
+        0x7FF8_0000_0000_0000, // mode 0: 0.0 / 0.0 mid-loop break
+        0x8000_0000_0000_0000, // mode 1: -0.0 preserved
+        0x7FF8_0000_0000_0000, // mode 2: -Inf + Inf
+        0x7FF8_0000_0000_0000, // mode 3: sqrt(-1)
+        0x7FF8_0000_0000_0000, // mode 4: payloaded +qNaN
+        0x7FF8_0000_0000_0000, // mode 5: payloaded -qNaN
+        0x7FF8_0000_0000_0000, // mode 6: sNaN
+    };
+    for (expected, 0..) |exp_bits, mode| {
+        const arg = [_]types.TypedVal{types.TypedVal.fromI32(@intCast(mode))};
+        const r_un = vm_eval.eval_bytecode(rt, &mod, fid, &arg, &rt.capabilities, .{ .semantic_fuel = 10000, .use_superinstructions = false, .enable_stencil = false });
+        const r_ft = vm_eval.eval_bytecode(rt, &mod, fid, &arg, &rt.capabilities, .{ .semantic_fuel = 10000, .use_superinstructions = true, .enable_stencil = false });
+        const r_st = vm_eval.eval_bytecode(rt, &mod, fid, &arg, &rt.capabilities, .{ .semantic_fuel = 10000, .use_superinstructions = true, .enable_stencil = STENCIL_ENABLED_PLATFORM });
+        try std.testing.expectEqual(types.OutcomeStatus.ok, r_un.status);
+        try std.testing.expectEqual(types.OutcomeStatus.ok, r_ft.status);
+        try std.testing.expectEqual(types.OutcomeStatus.ok, r_st.status);
+        try std.testing.expectEqual(exp_bits, r_un.value.asU64());
+        try std.testing.expectEqual(exp_bits, r_ft.value.asU64());
+        try std.testing.expectEqual(exp_bits, r_st.value.asU64());
+    }
+}
+
+test "Dynamic-tag loop pin guard rejects i32 in Math.abs loop" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+    const vm_eval = @import("eval-bridge.zig");
+
+    // Function taking dynamic `x` (param 0) and calling Math.abs(x) twice inside a 2-iter loop.
+    // Without preheader dynamic-tag guard, `x` gets pinned to XMM as .f64 and corrupts i32 -7 bits!
+    const ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, // 0
+        .{ .op = .const_i32, .dst = 1, .imm32 = 0 }, // 1: i = 0
+        .{ .op = .const_i32, .dst = 2, .imm32 = 2 }, // 2: limit = 2
+        .{ .op = .const_i32, .dst = 3, .imm32 = 1 }, // 3: step = 1
+        .{ .op = .const_f64, .dst = 4, .imm32 = 0 }, // 4: acc = 0.0
+        // loop hdr (pc=5)
+        .{ .op = .fuel, .a = 2 }, // 5
+        .{ .op = .math_unary, .dst = 5, .a = 0, .imm32 = @intFromEnum(bc.MathUnaryOp.abs) }, // 6
+        .{ .op = .math_unary, .dst = 6, .a = 0, .imm32 = @intFromEnum(bc.MathUnaryOp.abs) }, // 7
+        .{ .op = .add_f64, .dst = 4, .a = 5, .b = 6 }, // 8
+        .{ .op = .add_i32, .dst = 1, .a = 1, .b = 3 }, // 9
+        .{ .op = .lt_i32, .dst = 7, .a = 1, .b = 2 }, // 10
+        .{ .op = .cond_br, .a = 7, .imm32 = 5 }, // 11
+        .{ .op = .ret, .a = 4 }, // 12
+    };
+    const consts = [_]u64{0x0000_0000_0000_0000};
+    var fid: [32]u8 = @splat(0);
+    fid[0] = 107;
+    const mod_bytes = try bc.encodeModule(alloc, .{
+        .module_id = @splat(0x51),
+        .abi_hash = @splat(0x53),
+        .static_schema_hash = @splat(0x52),
+        .const_pool_f64 = &consts,
+        .functions = &.{
+            .{ .function_id = fid, .param_count = 1, .reg_count = 8, .ops = &ops },
+        },
+    });
+    defer alloc.free(mod_bytes);
+    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, @as([32]u8, @splat(0x53)));
+    defer mod.deinit();
+
+    const cases = [_]types.TypedVal{
+        types.TypedVal.fromI32(-7),
+        .{ .tag = .f64, .payload = @bitCast(@as(f64, -7.5)) },
+    };
+    for (cases) |arg_val| {
+        const args = [_]types.TypedVal{arg_val};
+        const r_un = vm_eval.eval_bytecode(rt, &mod, fid, &args, &rt.capabilities, .{ .semantic_fuel = 10000, .use_superinstructions = false, .enable_stencil = false });
+        const r_ft = vm_eval.eval_bytecode(rt, &mod, fid, &args, &rt.capabilities, .{ .semantic_fuel = 10000, .use_superinstructions = true, .enable_stencil = false });
+        const r_st = vm_eval.eval_bytecode(rt, &mod, fid, &args, &rt.capabilities, .{ .semantic_fuel = 10000, .use_superinstructions = true, .enable_stencil = STENCIL_ENABLED_PLATFORM });
+        try std.testing.expectEqual(r_un.status, r_ft.status);
+        try std.testing.expectEqual(r_un.status, r_st.status);
+        try std.testing.expectEqual(r_un.value.tag, r_ft.value.tag);
+        try std.testing.expectEqual(r_un.value.tag, r_st.value.tag);
+        if (r_un.status == .ok) {
+            try std.testing.expectEqual(r_un.value.payload, r_ft.value.payload);
+            try std.testing.expectEqual(r_un.value.payload, r_st.value.payload);
+        }
+    }
+}
+
+test "BlockCache forbids mid-block resume after GcObject miss in mixed CompactObj8 module" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+    const vm_eval = @import("eval-bridge.zig");
+
+    // fn 0(obj): two consecutive `obj.f0 += 1` in the same basic block.
+    // Module contains 1 CompactObj8-eligible class (tid 201, 1 scalar field) and
+    // 1 non-compact GcObject class (tid 202, 9 scalar fields).
+    // Passing a tid-202 GcObject must NOT resume mid-block into an unchecked CompactObj8 store!
+    const bump_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, // 0
+        .{ .op = .const_i32, .dst = 1, .imm32 = 1 }, // 1
+        .{ .op = .field_get, .dst = 2, .a = 0, .b = 0, .imm32 = 0 }, // 2
+        .{ .op = .add_i32, .dst = 3, .a = 2, .b = 1 }, // 3
+        .{ .op = .field_set, .dst = 3, .a = 0, .b = 0, .imm32 = 0 }, // 4
+        .{ .op = .field_get, .dst = 4, .a = 0, .b = 0, .imm32 = 0 }, // 5
+        .{ .op = .add_i32, .dst = 5, .a = 4, .b = 1 }, // 6
+        .{ .op = .field_set, .dst = 5, .a = 0, .b = 0, .imm32 = 0 }, // 7
+        .{ .op = .field_get, .dst = 6, .a = 0, .b = 0, .imm32 = 0 }, // 8
+        .{ .op = .ret, .a = 6 }, // 9
+    };
+    const driver_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, // 0
+        .{ .op = .const_i32, .dst = 1, .imm32 = 40 }, // 1
+        .{ .op = .new_obj, .dst = 2, .imm32 = 202 }, // 2: >7-field GcObject
+        .{ .op = .field_set, .dst = 1, .a = 2, .b = 0, .imm32 = 0 }, // 3
+        .{ .op = .mov, .dst = 3, .a = 2 }, // 4
+        .{ .op = .call_direct, .dst = 4, .a = 3, .b = 1, .imm32 = 0 }, // 5 -> fn 0
+        .{ .op = .ret, .a = 4 }, // 6
+    };
+    var fid0: [32]u8 = @splat(0);
+    fid0[0] = 108;
+    var fid1: [32]u8 = @splat(0);
+    fid1[0] = 109;
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = @splat(0x61),
+        .abi_hash = @splat(0x62),
+        .static_schema_hash = @splat(0x63),
+        .type_table = &.{
+            .{ .numeric_type_id = 201, .kind = .class, .scalar_fields = 1, .ref_fields = 0 },
+            .{ .numeric_type_id = 202, .kind = .class, .scalar_fields = 9, .ref_fields = 0 },
+        },
+        .functions = &.{
+            .{ .function_id = fid0, .param_count = 1, .reg_count = 8, .ops = &bump_ops },
+            .{ .function_id = fid1, .param_count = 0, .reg_count = 6, .ops = &driver_ops },
+        },
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0x62)));
+    defer mod.deinit();
+
+    const r_un = vm_eval.eval_bytecode(rt, &mod, fid1, &.{}, &rt.capabilities, .{ .semantic_fuel = 10000, .use_superinstructions = false, .enable_stencil = false });
+    const r_ft = vm_eval.eval_bytecode(rt, &mod, fid1, &.{}, &rt.capabilities, .{ .semantic_fuel = 10000, .use_superinstructions = true, .enable_stencil = false });
+    const r_st = vm_eval.eval_bytecode(rt, &mod, fid1, &.{}, &rt.capabilities, .{ .semantic_fuel = 10000, .use_superinstructions = true, .enable_stencil = STENCIL_ENABLED_PLATFORM });
+    try std.testing.expectEqual(types.OutcomeStatus.ok, r_un.status);
+    try std.testing.expectEqual(types.OutcomeStatus.ok, r_ft.status);
+    try std.testing.expectEqual(types.OutcomeStatus.ok, r_st.status);
+    try std.testing.expectEqual(@as(i32, 42), r_un.value.asI32());
+    try std.testing.expectEqual(@as(i32, 42), r_ft.value.asI32());
+    try std.testing.expectEqual(@as(i32, 42), r_st.value.asI32());
+}
+
+test "Stencil leaf thunks preserve Win64 SEH zero RSP drift" {
+    var buf: [4096]u8 = @splat(0);
+    var cb = StencilCodeBuf{ .buf = &buf, .pos = 0 };
+    cb.emitLeafThunks();
+    try std.testing.expect(!cb.overflow);
+    try std.testing.expect(cb.pos > 0);
+    const code = buf[0..cb.pos];
+    // Zero `push %r9` (41 51), `pop %r9` (41 59), and trailing `ret` (C3).
+    var i: usize = 0;
+    while (i + 1 < code.len) : (i += 1) {
+        try std.testing.expect(!(code[i] == 0x41 and (code[i + 1] == 0x51 or code[i + 1] == 0x59)));
+    }
+    try std.testing.expect(code[code.len - 1] != 0xC3);
+    try std.testing.expect(code.len >= 6);
+    try std.testing.expectEqual(@as(u8, 0xFF), code[code.len - 6]);
+    try std.testing.expectEqual(@as(u8, 0xA7), code[code.len - 5]);
+}
+
+test "Pinned-loop div_f64 + mov + bits_f64_to_u64 washes -qNaN to +qNaN" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+    const vm_eval = @import("eval-bridge.zig");
+
+    const consts = [_]u64{0x0000_0000_0000_0000};
+    // Loop with NO strict_eq so emitPinnedLoop pins it; div_f64 0/0 produces -qNaN on x86-64.
+    const ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, // 0
+        .{ .op = .const_f64, .dst = 0, .imm32 = 0 }, // 1: 0.0
+        .{ .op = .const_f64, .dst = 2, .imm32 = 0 }, // 2: acc = 0.0
+        .{ .op = .const_i32, .dst = 3, .imm32 = 0 }, // 3: i = 0
+        .{ .op = .const_i32, .dst = 4, .imm32 = 3 }, // 4: limit = 3
+        .{ .op = .const_i32, .dst = 5, .imm32 = 1 }, // 5: step = 1
+        // loop hdr (pc=6)
+        .{ .op = .fuel, .a = 2 }, // 6
+        .{ .op = .div_f64, .dst = 6, .a = 0, .b = 0 }, // 7: 0.0 / 0.0 -> -qNaN
+        .{ .op = .mov, .dst = 2, .a = 6 }, // 8: copy into pinned acc
+        .{ .op = .add_i32, .dst = 3, .a = 3, .b = 5 }, // 9
+        .{ .op = .lt_i32, .dst = 7, .a = 3, .b = 4 }, // 10
+        .{ .op = .cond_br, .a = 7, .imm32 = 6 }, // 11
+        .{ .op = .conv_scalar, .dst = 8, .a = 2, .imm32 = @intFromEnum(bc.ConvCode.bits_f64_to_u64) }, // 12
+        .{ .op = .ret, .a = 8 }, // 13
+    };
+    var fid: [32]u8 = @splat(0);
+    fid[0] = 110;
+    const bytes = try bc.encodeModule(alloc, .{
+        .module_id = @splat(0x71),
+        .abi_hash = @splat(0x72),
+        .static_schema_hash = @splat(0x73),
+        .const_pool_f64 = &consts,
+        .functions = &.{.{ .function_id = fid, .param_count = 0, .reg_count = 9, .ops = &ops }},
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0x72)));
+    defer mod.deinit();
+
+    const r_un = vm_eval.eval_bytecode(rt, &mod, fid, &.{}, &rt.capabilities, .{ .semantic_fuel = 10000, .use_superinstructions = false, .enable_stencil = false });
+    const r_ft = vm_eval.eval_bytecode(rt, &mod, fid, &.{}, &rt.capabilities, .{ .semantic_fuel = 10000, .use_superinstructions = true, .enable_stencil = false });
+    const r_st = vm_eval.eval_bytecode(rt, &mod, fid, &.{}, &rt.capabilities, .{ .semantic_fuel = 10000, .use_superinstructions = true, .enable_stencil = STENCIL_ENABLED_PLATFORM });
+    try std.testing.expectEqual(@as(u64, 0x7FF8_0000_0000_0000), r_un.value.asU64());
+    try std.testing.expectEqual(@as(u64, 0x7FF8_0000_0000_0000), r_ft.value.asU64());
+    try std.testing.expectEqual(@as(u64, 0x7FF8_0000_0000_0000), r_st.value.asU64());
+}
+
+test "Pinned-loop unpinned bit_and guards u64 and promotes u32|i32 tags" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+    const vm_eval = @import("eval-bridge.zig");
+
+    // Fill all 6 GPR slots with hotter i32 regs (r2..r7) so param 0 & param 1 stay unpinned!
+    const ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, // 0
+        .{ .op = .const_i32, .dst = 2, .imm32 = 0 }, // 1: i
+        .{ .op = .const_i32, .dst = 3, .imm32 = 2 }, // 2: lim
+        .{ .op = .const_i32, .dst = 4, .imm32 = 1 }, // 3: one
+        .{ .op = .const_i32, .dst = 5, .imm32 = 0 }, // 4: h0
+        .{ .op = .const_i32, .dst = 6, .imm32 = 0 }, // 5: h1
+        .{ .op = .const_i32, .dst = 7, .imm32 = 0 }, // 6: h2
+        .{ .op = .const_i32, .dst = 8, .imm32 = 0 }, // 7: h3
+        // loop hdr (pc=8)
+        .{ .op = .fuel, .a = 2 }, // 8
+        .{ .op = .add_i32, .dst = 5, .a = 5, .b = 4 }, // 9
+        .{ .op = .add_i32, .dst = 5, .a = 5, .b = 4 }, // 10
+        .{ .op = .add_i32, .dst = 6, .a = 6, .b = 4 }, // 11
+        .{ .op = .add_i32, .dst = 6, .a = 6, .b = 4 }, // 12
+        .{ .op = .add_i32, .dst = 7, .a = 7, .b = 4 }, // 13
+        .{ .op = .add_i32, .dst = 7, .a = 7, .b = 4 }, // 14
+        .{ .op = .add_i32, .dst = 8, .a = 8, .b = 4 }, // 15
+        .{ .op = .add_i32, .dst = 8, .a = 8, .b = 4 }, // 16
+        .{ .op = .bit_and, .dst = 9, .a = 0, .b = 1 }, // 17: unpinned bit_and!
+        .{ .op = .add_i32, .dst = 2, .a = 2, .b = 4 }, // 18
+        .{ .op = .lt_i32, .dst = 10, .a = 2, .b = 3 }, // 19
+        .{ .op = .cond_br, .a = 10, .imm32 = 8 }, // 20
+        .{ .op = .ret, .a = 9 }, // 21
+    };
+    var fid: [32]u8 = @splat(0);
+    fid[0] = 111;
+    const bytes = try bc.encodeModule(alloc, .{
+        .module_id = @splat(0x81),
+        .abi_hash = @splat(0x82),
+        .static_schema_hash = @splat(0x83),
+        .functions = &.{.{ .function_id = fid, .param_count = 2, .reg_count = 11, .ops = &ops }},
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0x82)));
+    defer mod.deinit();
+
+    const cases = [_][2]types.TypedVal{
+        .{
+            .{ .tag = .u64, .payload = 0x1_0000_0005 },
+            .{ .tag = .u64, .payload = 0x1_FFFF_FFFF },
+        },
+        .{
+            .{ .tag = .u32, .payload = 0x8000_0005 },
+            types.TypedVal.fromI32(-1),
+        },
+    };
+    for (cases) |args| {
+        const r_un = vm_eval.eval_bytecode(rt, &mod, fid, &args, &rt.capabilities, .{ .semantic_fuel = 10000, .use_superinstructions = false, .enable_stencil = false });
+        const r_ft = vm_eval.eval_bytecode(rt, &mod, fid, &args, &rt.capabilities, .{ .semantic_fuel = 10000, .use_superinstructions = true, .enable_stencil = false });
+        const r_st = vm_eval.eval_bytecode(rt, &mod, fid, &args, &rt.capabilities, .{ .semantic_fuel = 10000, .use_superinstructions = true, .enable_stencil = STENCIL_ENABLED_PLATFORM });
+        try std.testing.expectEqual(r_un.status, r_ft.status);
+        try std.testing.expectEqual(r_un.status, r_st.status);
+        try std.testing.expectEqual(r_un.value.tag, r_ft.value.tag);
+        try std.testing.expectEqual(r_un.value.tag, r_st.value.tag);
+        try std.testing.expectEqual(r_un.value.payload, r_ft.value.payload);
+        try std.testing.expectEqual(r_un.value.payload, r_st.value.payload);
+    }
+}
+
+test "RF P2-4: StencilCodeBuf ssePsRR/shufPsRR/sseSsRR emit REX prefix for xmm8..xmm15" {
+    var buf: [64]u8 = @splat(0);
+    var cb = StencilCodeBuf{ .buf = &buf, .pos = 0 };
+    cb.ssePsRR(0x58, 8, 9); // addps xmm8, xmm9 -> 45 0F 58 C1
+    cb.shufPsRR(10, 11, 0xE4); // shufps xmm10, xmm11, 0xE4 -> 45 0F C6 D3 E4
+    cb.sseSsRR(0x59, 12, 13); // mulss xmm12, xmm13 -> F3 45 0F 59 E5
+    try std.testing.expectEqualSlices(u8, &.{ 0x45, 0x0F, 0x58, 0xC1, 0x45, 0x0F, 0xC6, 0xD3, 0xE4, 0xF3, 0x45, 0x0F, 0x59, 0xE5 }, buf[0..cb.pos]);
+}
