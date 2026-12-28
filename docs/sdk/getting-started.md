@@ -16,7 +16,7 @@ tsfg-windows-x64-sdk/
 ├── sdk-provenance.sig.json      # Ed25519 来源签名与公钥
 ├── spdx-sbom.json               # SPDX 2.3 物料清单
 ├── bin/
-│   ├── tsfgc.exe                # 原生 Zig 0.16 主控 CLI（Linux SDK 为 bin/tsfgc）
+│   ├── tsfgc.exe                # 原生 Zig 0.17.1 主控 CLI（Linux SDK 为 bin/tsfgc）
 │   ├── tsfg-frontend.exe        # Go TypeScript 7.0.2 增量前端（--serve-native / --lsp）
 │   ├── tsfg_core_ir.dll         # C++20/MLIR/LLVM 统一编译后端 C-ABI 动态库（Linux 为 bin/libtsfg_core_ir.so）
 │   ├── tsfg-runtime.exe         # 纯 Zig 独立原生运行时（零编译器依赖）

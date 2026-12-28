@@ -2020,6 +2020,158 @@ test "Phase 2 DAP vm-inspector reads Vec3f/Quatf/Mat4f directly from vregs[] wit
     try std.testing.expectEqualStrings("Vec3f(4, 5, 6)", live_str);
 }
 
+test "TimeTravelRecorder evicted base rejects encodeTReplayAlloc instead of stamping current world" {
+    const alloc = std.testing.allocator;
+    const tt = @import("dap/time-travel.zig");
+    var world = rt.ecs.DynamicEcsWorld.init(alloc);
+    defer world.deinit();
+    const pos_cid = try world.registerComponentSchema("Pos", &.{.{ .name = "x", .kind = .f32 }});
+    const e0 = try world.spawn(rt.ecs.DynamicEcsWorld.maskFor(pos_cid));
+    var rec = try tt.TimeTravelRecorder.init(alloc, 4, 99);
+    defer rec.deinit();
+    try rec.attachEcsWorld(&world);
+    for (0..6) |fi| {
+        const f: u32 = @intCast(fi);
+        try world.setFieldF32(e0, pos_cid, 0, @floatFromInt(f + 1));
+        _ = try rec.recordFrame(.{ .event_cursor = f, .fn_idx = 0, .pc = f, .source_start = 0, .source_end = 1, .line = 1, .col = 1, .call_depth = 1, .call_stack_len = 1, .call_stack = @splat(0), .local_count = 0, .locals = @splat(.{ .reg = 0, .tag = .@"undefined", .i32_val = 0, .payload = 0 }), .fuel_consumed = f, .world_seed = 99 });
+    }
+    try std.testing.expectEqual(@as(u32, 2), rec.startFrame());
+    try std.testing.expectEqual(@as(u32, 5), rec.current_frame);
+    try std.testing.expectError(error.BaseEcsSnapshotUnavailable, rec.encodeTReplayAlloc(alloc, .{
+        .source_path = "/src/ev.ts", .source_text = "export function main(): i32 { return 0; }\n", .entry_name = "main", .tbc_bytes = "DUMMYTBC", .init_fn_indices = &.{}, .raw_args = &.{}, .fuel_limit = 1000,
+    }));
+    // Truncated replay header/section returns error.Truncated safely without integer overflow.
+    var trunc_buf: [56]u8 = @splat(0);
+    @memcpy(trunc_buf[0..8], tt.TREPLAY_MAGIC);
+    std.mem.writeInt(u32, trunc_buf[8..12], tt.TREPLAY_VERSION, .little);
+    std.mem.writeInt(u32, trunc_buf[32..36], 8, .little);
+    @memcpy(trunc_buf[48..56], tt.DAP_SNAPSHOT_MAGIC);
+    try std.testing.expectError(error.Truncated, tt.decodeTReplayAlloc(alloc, &trunc_buf));
+}
+
+test "TimeTravelRecorder 600-frame ring wrap, CoW ECS/globals reuse, stepBack, reverseContinue, and scrub" {
+    const alloc = std.testing.allocator;
+    const tt = @import("dap/time-travel.zig");
+    const empty_loc = rt.vm.DebugLocalSnapshot{ .reg = 0, .tag = .@"undefined", .i32_val = 0, .payload = 0 };
+    var rec = try tt.TimeTravelRecorder.init(alloc, 600, 0xCAFE_BABE_1234_5678);
+    defer rec.deinit();
+    const ecs_even = [_]u8{ 0xAA, 0xBB, 0xCC, 0xDD };
+    const ecs_odd = [_]u8{ 0x11, 0x22, 0x33, 0x44 };
+    var globals = [_]tt.GlobalSnapshot{.{ .tag = .i32, .payload = 100 }};
+    const t0 = std.Io.Timestamp.now(std.testing.io, .awake);
+    var i: u32 = 0;
+    while (i < 720) : (i += 1) {
+        if (i == 500) globals[0].payload = 999;
+        var locals: [tt.MAX_LOCALS]rt.vm.DebugLocalSnapshot = @splat(empty_loc);
+        locals[0] = .{ .reg = 0, .tag = .i32, .i32_val = @intCast(i), .payload = i };
+        locals[1] = .{ .reg = 1, .tag = .vec3f, .i32_val = 0, .payload = 0, .has_vec_data = true, .vec_data = .{ .{ @floatFromInt(i), 2.0, 3.0, 0.0 }, @splat(0.0), @splat(0.0), @splat(0.0) } };
+        _ = try rec.recordFrame(.{ .event_cursor = i, .fn_idx = 0, .pc = i % 16, .source_start = i, .source_end = i + 1, .line = if (i == 610 or i == 680) 42 else 10 + (i % 5), .col = 3, .call_depth = 1, .call_stack_len = 1, .call_stack = @splat(0), .local_count = 2, .locals = locals, .fuel_consumed = i * 2, .world_seed = 0xCAFE_BABE_1234_5678, .globals = &globals, .ecs_bytes = if (i < 400) &ecs_even else &ecs_odd });
+    }
+    const elapsed_ns: u64 = @intCast(@max(@as(i96, 0), t0.untilNow(std.testing.io, .awake).toNanoseconds()));
+    try std.testing.expect(elapsed_ns / 720 < 50_000);
+    try std.testing.expectEqual(@as(usize, 600), rec.count);
+    try std.testing.expectEqual(@as(u32, 120), rec.startFrame());
+    try std.testing.expectEqual(@as(u32, 719), rec.endFrame());
+    try std.testing.expectError(error.FrameNotInRing, rec.restoreFrame(119));
+    const back1 = (try rec.stepBack()).?;
+    try std.testing.expectEqual(@as(u32, 718), back1.frame);
+    try std.testing.expectEqual(@as(i32, 718), back1.locals[0].i32_val);
+    try std.testing.expectEqual(@as(f32, 718.0), back1.locals[1].vec_data[0][0]);
+    try std.testing.expectEqual(@as(u64, 999), back1.globals[0].payload);
+    try std.testing.expectEqualSlices(u8, &ecs_odd, back1.ecs_bytes.?);
+    try std.testing.expectEqual(@as(u32, 680), (try rec.reverseContinue(&.{42})).?.frame);
+    try std.testing.expectEqual(@as(u32, 610), (try rec.reverseContinue(&.{42})).?.frame);
+    try std.testing.expectEqual(@as(u64, 100), (try rec.restoreFrame(499)).globals[0].payload);
+    try std.testing.expectEqualSlices(u8, &ecs_even, (try rec.restoreFrame(399)).ecs_bytes.?);
+}
+
+test "TimeTravelRecorder TSFGREP1 round-trip, ECS hook, and SnapshotRing bidirectional scrub" {
+    const alloc = std.testing.allocator;
+    const tt = @import("dap/time-travel.zig");
+    const empty_loc = rt.vm.DebugLocalSnapshot{ .reg = 0, .tag = .@"undefined", .i32_val = 0, .payload = 0 };
+    var rec = try tt.TimeTravelRecorder.init(alloc, 600, 777);
+    defer rec.deinit();
+    var locals: [tt.MAX_LOCALS]rt.vm.DebugLocalSnapshot = @splat(empty_loc);
+    locals[0] = .{ .reg = 0, .tag = .i32, .i32_val = 42, .payload = 42 };
+    const globals = [_]tt.GlobalSnapshot{.{ .tag = .i32, .payload = 9 }};
+    _ = try rec.recordFrame(.{ .event_cursor = 0, .fn_idx = 0, .pc = 0, .source_start = 0, .source_end = 5, .line = 1, .col = 1, .call_depth = 1, .call_stack_len = 1, .call_stack = @splat(0), .local_count = 1, .locals = locals, .fuel_consumed = 1, .world_seed = 777, .globals = &globals, .ecs_bytes = "ECS0" });
+    try rec.recordInputEvent(0, .input, 99, "key:A");
+    const encoded = try rec.encodeTReplayAlloc(alloc, .{ .source_path = "/src/game.ts", .source_text = "export function main(): i32 { return 42; }\n", .entry_name = "main", .tbc_bytes = "DUMMYTBC", .init_fn_indices = &.{}, .raw_args = &.{"42"}, .fuel_limit = 5000 });
+    defer alloc.free(encoded);
+    try std.testing.expectEqualStrings(tt.TREPLAY_MAGIC, encoded[0..8]);
+    var decoded = try tt.decodeTReplayAlloc(alloc, encoded);
+    defer decoded.deinit();
+    try std.testing.expectEqual(tt.TREPLAY_VERSION, decoded.header.version);
+    try std.testing.expectEqual(@as(u64, 777), decoded.header.world_seed);
+    try std.testing.expectEqual(@as(u32, 1), decoded.header.frame_count);
+    try std.testing.expectEqualStrings("/src/game.ts", decoded.base.source_path);
+    try std.testing.expectEqualStrings("DUMMYTBC", decoded.base.tbc_bytes);
+    try std.testing.expectEqual(@as(usize, 1), decoded.events.len);
+    try std.testing.expectEqual(tt.InputEventKind.input, decoded.events[0].kind);
+    try std.testing.expectEqualStrings("key:A", decoded.events[0].data);
+    try std.testing.expectEqual(@as(usize, 1), decoded.digests.len);
+    try std.testing.expectEqual(rec.frameHash(0).?, decoded.digests[0].hash);
+    var bad = try alloc.dupe(u8, encoded);
+    defer alloc.free(bad);
+    bad[0] = 'X';
+    try std.testing.expectError(error.InvalidReplayMagic, tt.decodeTReplayAlloc(alloc, bad));
+
+    const HookState = struct {
+        value: u32 = 10,
+        fn capture(ctx: ?*anyopaque, a: std.mem.Allocator) ![]u8 {
+            const st: *@This() = @ptrCast(@alignCast(ctx.?));
+            const buf = try a.alloc(u8, 4);
+            std.mem.writeInt(u32, buf[0..4], st.value, .little);
+            return buf;
+        }
+        fn restore(ctx: ?*anyopaque, bytes: []const u8) !void {
+            const st: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (bytes.len != 4) return error.InvalidEcsBytes;
+            st.value = std.mem.readInt(u32, bytes[0..4], .little);
+        }
+    };
+    var state = HookState{};
+    var hrec = try tt.TimeTravelRecorder.init(alloc, 600, 1);
+    defer hrec.deinit();
+    hrec.setEcsHook(.{ .ctx = &state, .capture_fn = HookState.capture, .restore_fn = HookState.restore });
+    var f: u32 = 0;
+    while (f < 5) : (f += 1) {
+        state.value = 10 + f * 5;
+        _ = try hrec.recordFrame(.{ .event_cursor = f, .fn_idx = 0, .pc = f, .source_start = 0, .source_end = 1, .line = 1 + f, .col = 1, .call_depth = 1, .call_stack_len = 1, .call_stack = @splat(0), .local_count = 0, .locals = @splat(empty_loc), .fuel_consumed = f, .world_seed = 1 });
+    }
+    try std.testing.expectEqual(@as(u32, 30), state.value);
+    _ = try hrec.restoreFrame(1);
+    try std.testing.expectEqual(@as(u32, 15), state.value);
+
+    var world = rt.ecs.DynamicEcsWorld.init(alloc);
+    defer world.deinit();
+    const pos_cid = try world.registerComponentSchema("Pos", &.{.{ .name = "x", .kind = .f32 }});
+    const e0 = try world.spawn(rt.ecs.DynamicEcsWorld.maskFor(pos_cid));
+    var wrec = try tt.TimeTravelRecorder.init(alloc, 64, 42);
+    defer wrec.deinit();
+    try wrec.attachEcsWorld(&world);
+    for (0..10) |fi| {
+        const wf: u32 = @intCast(fi);
+        try world.setFieldF32(e0, pos_cid, 0, @floatFromInt(wf + 1));
+        _ = try wrec.recordFrame(.{ .event_cursor = wf, .fn_idx = 0, .pc = wf, .source_start = 0, .source_end = 1, .line = 1 + wf, .col = 1, .call_depth = 1, .call_stack_len = 1, .call_stack = @splat(0), .local_count = 0, .locals = @splat(empty_loc), .fuel_consumed = wf, .world_seed = 42 });
+    }
+    try std.testing.expectEqual(@as(u64, 1), wrec.ecs_serialize_count);
+    try std.testing.expectEqual(@as(f32, 10.0), try world.getFieldF32(e0, pos_cid, 0));
+    _ = try wrec.restoreFrame(4);
+    try std.testing.expectEqual(@as(f32, 5.0), try world.getFieldF32(e0, pos_cid, 0));
+    _ = try wrec.restoreFrame(7);
+    try std.testing.expectEqual(@as(f32, 8.0), try world.getFieldF32(e0, pos_cid, 0));
+    _ = try wrec.restoreFrame(0);
+    try std.testing.expectEqual(@as(f32, 1.0), try world.getFieldF32(e0, pos_cid, 0));
+    const wenc = try wrec.encodeTReplayAlloc(alloc, .{ .source_path = "/src/ecs.ts", .source_text = "export function main(): i32 { return 0; }\n", .entry_name = "main", .tbc_bytes = "DUMMYTBC", .init_fn_indices = &.{}, .raw_args = &.{}, .fuel_limit = 5000 });
+    defer alloc.free(wenc);
+    var wdec = try tt.decodeTReplayAlloc(alloc, wenc);
+    defer wdec.deinit();
+    var base_world = try rt.ecs.DynamicEcsWorld.deserialize(alloc, wdec.base.ecs_snapshot_bytes);
+    defer base_world.deinit();
+    try std.testing.expectEqual(@as(f32, 1.0), try base_world.getFieldF32(e0, pos_cid, 0));
+}
+
 test {
     _ = @import("cmd-replay-diff.zig");
     _ = @import("cmd-init-bench-trace.zig");

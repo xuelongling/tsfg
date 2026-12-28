@@ -552,3 +552,166 @@ test('P4-5A: .tmeta 1.6.0 emits sorted schema-valid dodLayouts across component,
     await rm(workDir, { recursive: true, force: true });
   }
 });
+
+test('rf-p4-tooling: Accumulate<T> conflict matrix, unknown opKind preservation, and Tarjan SCC disjoint cycles', () => {
+  const topo = analyzeStageTopology({
+    queries: [
+      { name: 'accHpA', accesses: ['Accumulate<Health.hp, sub>'] },
+      { name: 'accHpB', accesses: ['Accumulate<Health.hp, sub>'] },
+      { name: 'accHpAdd', accesses: ['Accumulate<Health.hp, add>'] },
+      { name: 'accMp', accesses: ['Accumulate<Health.mp, sub>'] },
+      { name: 'accWild', accesses: ['Accumulate<Health, sub>'] },
+      { name: 'writerHp', writes: ['Health'] },
+      { name: 'lookupWriterHp', lookupWrites: ['Health'] },
+      { name: 'readerHp', reads: ['Health'] },
+      { name: 'lookupReaderHp', lookupReads: ['Health'] },
+      { name: 'changedHp', changedComponents: ['Health'] },
+      { name: 'unknownOpA', accesses: ['Accumulate<Score.pts, median>'] },
+      { name: 'unknownOpB', accesses: ['Accumulate<Score.pts, median>'] },
+    ],
+  });
+
+  const hasConflict = (x, y, kind) => topo.conflictEdges.some(
+    (e) => e.blocking === true && e.kind === kind && ((e.from === x && e.to === y) || (e.from === y && e.to === x)),
+  );
+  // Same (comp, field, known op) stays parallel and conflict-free.
+  assert.equal(topo.conflictEdges.some((e) => (e.from === 'accHpA' && e.to === 'accHpB') || (e.from === 'accHpB' && e.to === 'accHpA')), false);
+  const subCh = topo.accumulateChannels.find((c) => c.component === 'Health' && c.fieldName === 'hp' && c.opKind === 'sub');
+  assert.ok(subCh && subCh.conflictFree === true && subCh.opKnown === true);
+  assert.deepEqual(subCh.systems, ['accHpA', 'accHpB']);
+
+  // Conflicts with Write / Lookup<Write> / Read / Lookup<Read> / Changed / mismatched op / mismatched field / wildcard.
+  assert.ok(hasConflict('accHpA', 'writerHp', 'accumulate-write'));
+  assert.ok(hasConflict('accHpA', 'lookupWriterHp', 'accumulate-write'));
+  assert.ok(hasConflict('accHpA', 'readerHp', 'accumulate-read'));
+  assert.ok(hasConflict('accHpA', 'lookupReaderHp', 'accumulate-read'));
+  assert.ok(hasConflict('accHpA', 'changedHp', 'accumulate-read'));
+  assert.ok(hasConflict('accHpA', 'accHpAdd', 'accumulate-mismatch'));
+  assert.ok(hasConflict('accHpA', 'accMp', 'accumulate-mismatch'));
+  assert.ok(hasConflict('accHpA', 'accWild', 'accumulate-mismatch'));
+
+  // Unknown opKind preserved verbatim and never coerced to 'add'.
+  const medCh = topo.accumulateChannels.find((c) => c.component === 'Score' && c.fieldName === 'pts');
+  assert.ok(medCh);
+  assert.equal(medCh.opKind, 'median');
+  assert.equal(medCh.opKnown, false);
+  assert.equal(medCh.conflictFree, false);
+  assert.ok(hasConflict('unknownOpA', 'unknownOpB', 'accumulate-unknown-op'));
+
+  // Tarjan SCC splits disjoint @stage cycles into separate entries and excludes downstream acyclic nodes.
+  const cyc = analyzeStageTopology({
+    queries: [
+      { name: 'a1', after: ['a2'] },
+      { name: 'a2', after: ['a1'] },
+      { name: 'b1', after: ['b2'] },
+      { name: 'b2', after: ['b1'] },
+      { name: 'downstream', after: ['a1'] },
+    ],
+  });
+  assert.equal(cyc.summary.hasCycles, true);
+  assert.deepEqual(cyc.cycles, [['a1', 'a2'], ['b1', 'b2']]);
+});
+
+test('rf-p4-tooling: TsfgLspClient registers typescriptreact selector and converts semanticTokens/codeActions/callHierarchy', async () => {
+  const { TsfgLspClient } = require(path.join(EXT_DIR, 'lsp-client.js'));
+  const noopDisp = { dispose() {} };
+  const registeredSelectors = [];
+  class Position { constructor(line, character) { this.line = line; this.character = character; } }
+  class Range { constructor(start, end) { this.start = start; this.end = end; } }
+  class SemanticTokens { constructor(data, resultId) { this.data = data; this.resultId = resultId; } }
+  class SemanticTokensLegend { constructor(types, mods) { this.types = types; this.mods = mods; } }
+  class WorkspaceEdit { constructor() { this.ops = []; } replace(uri, range, newText) { this.ops.push({ uri: uri.toString(), range, newText }); } }
+  class CodeAction { constructor(title, kind) { this.title = title; this.kind = kind; } }
+  class CallHierarchyItem {
+    constructor(kind, name, detail, uri, range, selectionRange) {
+      this.kind = kind; this.name = name; this.detail = detail; this.uri = uri; this.range = range; this.selectionRange = selectionRange;
+    }
+  }
+  const mockVscode = {
+    Position,
+    Range,
+    SemanticTokens,
+    SemanticTokensLegend,
+    WorkspaceEdit,
+    CodeAction,
+    CodeActionKind: { QuickFix: { value: 'quickfix' } },
+    CallHierarchyItem,
+    Uri: { parse: (s) => ({ toString: () => s }) },
+    EventEmitter: class { constructor() { this.event = () => noopDisp; } fire() {} dispose() {} },
+    workspace: {
+      textDocuments: [],
+      onDidOpenTextDocument: () => noopDisp,
+      onDidChangeTextDocument: () => noopDisp,
+      onDidSaveTextDocument: () => noopDisp,
+      onDidCloseTextDocument: () => noopDisp,
+    },
+    languages: {
+      createDiagnosticCollection: () => ({ set() {}, delete() {}, clear() {}, dispose() {} }),
+      registerHoverProvider: (sel) => { registeredSelectors.push(sel); return noopDisp; },
+      registerDefinitionProvider: (sel) => { registeredSelectors.push(sel); return noopDisp; },
+      registerCompletionItemProvider: (sel) => { registeredSelectors.push(sel); return noopDisp; },
+      registerCodeLensProvider: (sel) => { registeredSelectors.push(sel); return noopDisp; },
+      registerReferenceProvider: (sel) => { registeredSelectors.push(sel); return noopDisp; },
+      registerRenameProvider: (sel) => { registeredSelectors.push(sel); return noopDisp; },
+      registerInlayHintsProvider: (sel) => { registeredSelectors.push(sel); return noopDisp; },
+      registerCodeActionsProvider: (sel) => { registeredSelectors.push(sel); return noopDisp; },
+      registerCallHierarchyProvider: (sel) => { registeredSelectors.push(sel); return noopDisp; },
+      registerDocumentSemanticTokensProvider: (sel) => { registeredSelectors.push(sel); return noopDisp; },
+    },
+  };
+  const client = new TsfgLspClient(mockVscode, { workspaceRoot: REPO_ROOT });
+  client.registerWithVsCode({ subscriptions: [] });
+  assert.ok(registeredSelectors.length >= 10);
+  for (const sel of registeredSelectors) {
+    assert.deepEqual(sel, [{ language: 'typescript' }, { language: 'typescriptreact' }]);
+  }
+
+  let lastSent = null;
+  client.ensureStarted = async () => {};
+  client.sendRequest = async (method, params) => {
+    lastSent = { method, params };
+    if (method === 'textDocument/semanticTokens/full') return { data: [0, 0, 5, 13, 0], resultId: 'tok-1' };
+    if (method === 'textDocument/codeAction') {
+      return [{
+        title: 'Reorder fields',
+        kind: 'quickfix',
+        isPreferred: true,
+        edit: { changes: { 'file:///a.ts': [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } }, newText: 'x' }] } },
+      }];
+    }
+    if (method === 'textDocument/prepareCallHierarchy') {
+      return [{
+        name: 'scoreHero',
+        kind: 12,
+        detail: 'lib.ts',
+        uri: 'file:///lib.ts',
+        range: { start: { line: 3, character: 0 }, end: { line: 5, character: 1 } },
+        selectionRange: { start: { line: 3, character: 16 }, end: { line: 3, character: 25 } },
+      }];
+    }
+    return [];
+  };
+
+  const tsxDoc = { languageId: 'typescriptreact', uri: { fsPath: '/a.tsx', toString: () => 'file:///a.tsx' } };
+  const sem = await client.provideDocumentSemanticTokens(tsxDoc);
+  assert.ok(sem instanceof SemanticTokens);
+  assert.ok(sem.data instanceof Uint32Array);
+  assert.deepEqual([...sem.data], [0, 0, 5, 13, 0]);
+  assert.equal(sem.resultId, 'tok-1');
+
+  const actions = await client.provideCodeActions(tsxDoc, new Range(new Position(0, 0), new Position(1, 0)));
+  assert.equal(actions.length, 1);
+  assert.ok(actions[0] instanceof CodeAction);
+  assert.equal(actions[0].kind, mockVscode.CodeActionKind.QuickFix);
+  assert.equal(actions[0].isPreferred, true);
+  assert.ok(actions[0].edit instanceof WorkspaceEdit);
+  assert.equal(actions[0].edit.ops.length, 1);
+
+  const items = await client.prepareCallHierarchy(tsxDoc, new Position(3, 17));
+  assert.equal(items.length, 1);
+  assert.ok(items[0] instanceof CallHierarchyItem);
+  assert.equal(items[0].kind, 11); // LSP SymbolKind.Function(12) -> VS Code SymbolKind.Function(11)
+  await client.provideCallHierarchyIncomingCalls(items[0]);
+  assert.equal(lastSent.params.item.uri, 'file:///lib.ts');
+  assert.equal(lastSent.params.item.kind, 12);
+});

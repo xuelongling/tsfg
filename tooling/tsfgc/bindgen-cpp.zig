@@ -461,6 +461,10 @@ fn emitCppTaggedUnion(out: *std.ArrayList(u8), allocator: std.mem.Allocator, u: 
     for (u.variants) |v| try out.print(allocator, "    {s} = {d}u,\n", .{ v.tag_name, v.tag_value });
     try out.appendSlice(allocator, "};\n\n");
     try out.print(allocator, "struct {s} {{\n    {s} tag = 0u;\n    union Payload {{\n", .{ u.name, tag_ty });
+    if (u.variants.len == 0) {
+        try out.appendSlice(allocator, "        uint8_t _empty;\n        Payload() noexcept : _empty(0u) {}\n    } payload{};\n};\n\n");
+        return;
+    }
     for (u.variants) |v| {
         try out.print(allocator, "        {s} ", .{v.struct_name});
         try bg.appendSanitizedIdent(out, allocator, v.member_name);
@@ -635,6 +639,15 @@ fn emitCppTrampoline(out: *std.ArrayList(u8), allocator: std.mem.Allocator, spec
     try out.appendSlice(allocator, "(TsfgEngineHandle eng, void* env_obj, const TsfgVal* args, uint32_t argc, TsfgVal* out_val) {\n        (void)env_obj; (void)args; (void)argc;\n        Host* host = static_cast<Host*>(tsfg_engine_get_user_data(eng));\n        if (!host) { if (out_val) *out_val = tsfg_val_undef(); tsfg_rt_set_trap(eng, TSFG_TRAP_INVALID_HANDLE); return TSFG_TRAP_INVALID_HANDLE; }\n");
 
     var has_scratch = false;
+    var span_count: usize = 0;
+    for (f.params) |p| switch (p.ty) {
+        .read_span, .mut_span, .read_scratch_span, .scratch_span => span_count += 1,
+        else => {},
+    };
+    if (span_count > 0) {
+        try out.print(allocator, "        alignas(8) TsfgVal tsfg__span_slots[{d}] = {{}};\n        ::tsfg::ScopedShadowFrame tsfg__span_sf(eng, tsfg__span_slots, {d}u);\n", .{ span_count, span_count });
+    }
+    var cur_span_slot: usize = 0;
     for (f.params, 0..) |p, idx| {
         const tr = p.type_ref orelse TypeRef{ .ty = p.ty, .type_name = p.struct_name };
         switch (p.ty) {
@@ -662,14 +675,20 @@ fn emitCppTrampoline(out: *std.ArrayList(u8), allocator: std.mem.Allocator, spec
             .scratch_span_u8, .read_scratch_span_u8 => { has_scratch = true; try out.print(allocator, "        const ByteSlice p{d} = decodeScratchSpan(eng, args, argc, {d}u);\n", .{ idx, idx }); },
             .read_span, .mut_span, .read_scratch_span, .scratch_span => {
                 has_scratch = true;
+                const ss = cur_span_slot;
+                cur_span_slot += 1;
                 const elem_tr = tr.elem.?.*;
                 var et: std.ArrayList(u8) = .empty;
                 defer et.deinit(allocator);
                 try appendCppTypeRef(&et, allocator, elem_tr);
                 const is_ro = p.ty == .read_span or p.ty == .read_scratch_span;
+                const pin_decl = if (is_ro) try allocator.dupe(u8, "\n") else try allocator.print(" bool p{d}_pinned = false;\n", .{idx});
+                defer allocator.free(pin_decl);
+                const pin_set = if (is_ro) try allocator.dupe(u8, "") else try allocator.print(" p{d}_pinned = true;", .{idx});
+                defer allocator.free(pin_set);
                 try out.print(allocator,
-                    "        {[st]s}<{[et]s}> p{[i]d}{{}}; std::vector<{[et]s}> p{[i]d}_vec; TsfgVal p{[i]d}_sp_slot[1] = {{}}; TsfgAotShadowFrame p{[i]d}_sf = {{0u, 0u, 0u, reinterpret_cast<uint8_t*>(p{[i]d}_sp_slot), sizeof(p{[i]d}_sp_slot), nullptr}}; bool p{[i]d}_pinned = false;\n        if (args && argc > {[i]d}u && args[{[i]d}].tag == TSFG_TAG_SPAN && args[{[i]d}].payload != 0) {{\n            p{[i]d}_sp_slot[0] = args[{[i]d}]; tsfg_rt_push_shadow_frame(eng, &p{[i]d}_sf); p{[i]d}_pinned = true;\n            const uint32_t slen = tsfg_rt_span_len(eng, tsfg_val_as_ptr(p{[i]d}_sp_slot[0])); p{[i]d}_vec.resize(slen);\n            for (uint32_t si = 0u; si < slen; ++si) {{ const TsfgVal ev = tsfg_rt_span_get_unchecked(eng, tsfg_val_as_ptr(p{[i]d}_sp_slot[0]), si); ",
-                    .{ .st = if (is_ro) "ReadSpan" else "MutSpan", .et = et.items, .i = idx },
+                    "        {[st]s}<{[et]s}> p{[i]d}{{}}; std::vector<{[et]s}> p{[i]d}_vec;{[pin_decl]s}        if (args && argc > {[i]d}u && args[{[i]d}].tag == TSFG_TAG_SPAN && args[{[i]d}].payload != 0) {{\n            tsfg__span_slots[{[ss]d}] = args[{[i]d}];{[pin_set]s}\n            const uint32_t slen = tsfg_rt_span_len(eng, tsfg_val_as_ptr(tsfg__span_slots[{[ss]d}])); p{[i]d}_vec.resize(slen);\n            for (uint32_t si = 0u; si < slen; ++si) {{ const TsfgVal ev = tsfg_rt_span_get_unchecked(eng, tsfg_val_as_ptr(tsfg__span_slots[{[ss]d}]), si); ",
+                    .{ .st = if (is_ro) "ReadSpan" else "MutSpan", .et = et.items, .i = idx, .ss = ss, .pin_decl = pin_decl, .pin_set = pin_set },
                 );
                 const vec_e = try allocator.print("p{d}_vec[si]", .{idx});
                 defer allocator.free(vec_e);
@@ -734,16 +753,20 @@ fn emitCppTrampoline(out: *std.ArrayList(u8), allocator: std.mem.Allocator, spec
         if (p.ty == .string) try out.print(allocator, "p{d}_buf.view", .{idx}) else if (p.ty == .arr_u8) try out.print(allocator, "p{d}_buf.slice", .{idx}) else try out.print(allocator, "p{d}", .{idx});
     }
     try out.appendSlice(allocator, ");\n");
-    for (f.params, 0..) |p, idx| if (p.ty == .mut_span or p.ty == .scratch_span) {
-        const tr = p.type_ref orelse TypeRef{ .ty = p.ty };
-        try out.print(allocator, "        if (p{d}_pinned && p{d}_sp_slot[0].payload != 0 && tsfg_rt_span_is_mutable(eng, tsfg_val_as_ptr(p{d}_sp_slot[0])) != 0) {{\n            alignas(8) TsfgVal wb_slot[1] = {{}}; ::tsfg::ScopedShadowFrame wb_sf(eng, wb_slot, 1u);\n            for (uint32_t wi = 0u; wi < static_cast<uint32_t>(p{d}_vec.size()); ++wi) {{ ", .{ idx, idx, idx, idx });
-        const wb_e = try allocator.print("p{d}_vec[wi]", .{idx});
-        defer allocator.free(wb_e);
-        try appendCppEncElemStmt(out, allocator, tr.elem.?.*, "eng", wb_e, "wb_slot[0]");
-        try out.print(allocator, " if (p{[i]d}_sp_slot[0].payload != 0) tsfg_rt_span_set_unchecked(eng, tsfg_val_as_ptr(p{[i]d}_sp_slot[0]), wi, wb_slot[0]); }}\n        }}\n", .{ .i = idx });
-    };
-    for (f.params, 0..) |p, idx| if (p.ty == .read_span or p.ty == .mut_span or p.ty == .read_scratch_span or p.ty == .scratch_span) {
-        try out.print(allocator, "        if (p{d}_pinned) tsfg_rt_pop_shadow_frame(eng, &p{d}_sf);\n", .{ idx, idx });
+    var wb_span_slot: usize = 0;
+    for (f.params, 0..) |p, idx| switch (p.ty) {
+        .read_span, .read_scratch_span => wb_span_slot += 1,
+        .mut_span, .scratch_span => {
+            const ss = wb_span_slot;
+            wb_span_slot += 1;
+            const tr = p.type_ref orelse TypeRef{ .ty = p.ty };
+            try out.print(allocator, "        if (p{d}_pinned && tsfg__span_slots[{d}].payload != 0 && tsfg_rt_span_is_mutable(eng, tsfg_val_as_ptr(tsfg__span_slots[{d}])) != 0) {{\n            alignas(8) TsfgVal wb_slot[1] = {{}}; ::tsfg::ScopedShadowFrame wb_sf(eng, wb_slot, 1u);\n            for (uint32_t wi = 0u; wi < static_cast<uint32_t>(p{d}_vec.size()); ++wi) {{ ", .{ idx, ss, ss, idx });
+            const wb_e = try allocator.print("p{d}_vec[wi]", .{idx});
+            defer allocator.free(wb_e);
+            try appendCppEncElemStmt(out, allocator, tr.elem.?.*, "eng", wb_e, "wb_slot[0]");
+            try out.print(allocator, " if (tsfg__span_slots[{[ss]d}].payload != 0) tsfg_rt_span_set_unchecked(eng, tsfg_val_as_ptr(tsfg__span_slots[{[ss]d}]), wi, wb_slot[0]); }}\n        }}\n", .{ .ss = ss });
+        },
+        else => {},
     };
 
     switch (f.ret) {
@@ -1084,5 +1107,23 @@ test "bindgen emits TsfgResourceHandle 16B/4B layout, nested tagged union DFS or
     const c_hdr = try bg.generateCHeaderAlloc(alloc, &spec, "nested.ts", "evt");
     defer alloc.free(c_hdr);
     try std.testing.expect(std.mem.indexOf(u8, c_hdr, "TsfgResourceHandle target;") != null);
-    try std.testing.expect(std.mem.indexOf(u8, c_hdr, "typedef struct InnerEvt {").? < std.mem.indexOf(u8, c_hdr, "typedef struct WrappedA {").?);
+    try std.testing.expect(std.mem.indexOf(u8, c_hdr, "typedef struct InnerEvt {") != null and std.mem.indexOf(u8, c_hdr, "typedef struct InnerEvt {").? < std.mem.indexOf(u8, c_hdr, "typedef struct WrappedA {").?);
+}
+
+test "bindgen-cpp guards empty tagged union and uses RAII ScopedShadowFrame for span params" {
+    const alloc = std.testing.allocator;
+    const src =
+        \\declare function touch_spans(a: ReadSpan<f32>, b: Span<i32>): void;
+    ;
+    var spec = (try bg.parseHostSourceAlloc(alloc, src)).ok;
+    defer spec.deinit();
+    const cpp = try generateCppHeaderAlloc(alloc, &spec, "spans.ts", "sp", "SpHost");
+    defer alloc.free(cpp);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "::tsfg::ScopedShadowFrame tsfg__span_sf(eng, tsfg__span_slots, 2u);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "tsfg_rt_pop_shadow_frame(eng, &p0_sf)") == null);
+    var empty_u = bg.TaggedUnionDecl{ .name = "EmptyU", .variants = &.{}, .tag_width_bytes = 1, .payload_offset = 1, .payload_size = 1, .payload_align = 1, .byte_size = 2, .alignment = 1 };
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+    try emitCppTaggedUnion(&buf, alloc, &empty_u);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items, "Payload() noexcept : _empty(0u) {}") != null);
 }
