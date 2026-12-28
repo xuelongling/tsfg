@@ -243,6 +243,8 @@ class TsfgLspClient extends EventEmitter {
     this.launch = null;
     this.workspaceRoot = options.workspaceRoot || process.cwd();
     this.enableCodeLens = options.enableCodeLens !== false;
+    this.enableInlayHints = options.enableInlayHints !== false;
+    this.enableQuickFixes = options.enableQuickFixes !== false;
     this.maxReconnectAttempts = options.maxReconnectAttempts ?? 5;
     this.baseReconnectDelayMs = options.baseReconnectDelayMs ?? 250;
     this.maxReconnectDelayMs = options.maxReconnectDelayMs ?? 8000;
@@ -360,6 +362,25 @@ class TsfgLspClient extends EventEmitter {
           hover: { contentFormat: ['markdown', 'plaintext'] },
           completion: { completionItem: { snippetSupport: false } },
           definition: { linkSupport: false },
+          references: {},
+          rename: { prepareSupport: true },
+          callHierarchy: {},
+          semanticTokens: {
+            requests: { full: true },
+            tokenTypes: [
+              'namespace', 'type', 'class', 'enum', 'interface', 'struct',
+              'typeParameter', 'parameter', 'variable', 'property', 'enumMember',
+              'function', 'method', 'decorator',
+            ],
+            tokenModifiers: ['declaration', 'readonly', 'static', 'modification', 'defaultLibrary'],
+            formats: ['relative'],
+          },
+          inlayHint: {},
+          codeAction: {
+            codeActionLiteralSupport: {
+              codeActionKind: { valueSet: ['quickfix'] },
+            },
+          },
           codeLens: {},
           publishDiagnostics: {},
         },
@@ -650,6 +671,125 @@ class TsfgLspClient extends EventEmitter {
     });
   }
 
+  async provideReferences(doc, position, context = {}) {
+    if (!this._isSupportedDoc(doc)) return [];
+    await this.ensureStarted();
+    const res = await this.sendRequest('textDocument/references', {
+      textDocument: { uri: doc.uri.toString() },
+      position: { line: position.line, character: position.character },
+      context: { includeDeclaration: context.includeDeclaration !== false },
+    });
+    if (!Array.isArray(res)) return [];
+    return res.map((loc) => new this.vscode.Location(
+      this.vscode.Uri.parse(loc.uri),
+      toVsCodeRange(this.vscode, loc.range),
+    ));
+  }
+
+  async prepareRename(doc, position) {
+    if (!this._isSupportedDoc(doc)) return null;
+    await this.ensureStarted();
+    const res = await this.sendRequest('textDocument/prepareRename', {
+      textDocument: { uri: doc.uri.toString() },
+      position: { line: position.line, character: position.character },
+    });
+    if (!res) return null;
+    return {
+      range: toVsCodeRange(this.vscode, res.range),
+      placeholder: String(res.placeholder ?? ''),
+    };
+  }
+
+  async provideRenameEdits(doc, position, newName) {
+    if (!this._isSupportedDoc(doc)) return null;
+    await this.ensureStarted();
+    const res = await this.sendRequest('textDocument/rename', {
+      textDocument: { uri: doc.uri.toString() },
+      position: { line: position.line, character: position.character },
+      newName: String(newName),
+    });
+    if (!res || !res.changes) return null;
+    if (typeof this.vscode.WorkspaceEdit !== 'function') return res;
+    const edit = new this.vscode.WorkspaceEdit();
+    for (const [uriStr, edits] of Object.entries(res.changes)) {
+      const targetUri = this.vscode.Uri.parse(uriStr);
+      for (const e of edits || []) {
+        edit.replace(targetUri, toVsCodeRange(this.vscode, e.range), String(e.newText ?? ''));
+      }
+    }
+    return edit;
+  }
+
+  async provideInlayHints(doc, range) {
+    if (!this.enableInlayHints || !this._isSupportedDoc(doc)) return [];
+    await this.ensureStarted();
+    const params = { textDocument: { uri: doc.uri.toString() } };
+    if (range) {
+      params.range = {
+        start: { line: range.start.line, character: range.start.character },
+        end: { line: range.end.line, character: range.end.character },
+      };
+    }
+    const res = await this.sendRequest('textDocument/inlayHint', params);
+    if (!Array.isArray(res)) return [];
+    return res.map((h) => {
+      const pos = new this.vscode.Position(Number(h.position?.line ?? 0), Number(h.position?.character ?? 0));
+      if (typeof this.vscode.InlayHint === 'function') {
+        const hint = new this.vscode.InlayHint(pos, String(h.label ?? ''), h.kind);
+        hint.paddingLeft = Boolean(h.paddingLeft);
+        return hint;
+      }
+      return { position: pos, label: String(h.label ?? ''), kind: h.kind, paddingLeft: Boolean(h.paddingLeft) };
+    });
+  }
+
+  async provideCodeActions(doc, range, context = {}) {
+    if (!this.enableQuickFixes || !this._isSupportedDoc(doc)) return [];
+    await this.ensureStarted();
+    const res = await this.sendRequest('textDocument/codeAction', {
+      textDocument: { uri: doc.uri.toString() },
+      range: range
+        ? {
+            start: { line: range.start.line, character: range.start.character },
+            end: { line: range.end.line, character: range.end.character },
+          }
+        : undefined,
+      context: context.only ? { only: context.only } : {},
+    });
+    if (!Array.isArray(res)) return [];
+    return res;
+  }
+
+  async provideDocumentSemanticTokens(doc) {
+    if (!this._isSupportedDoc(doc)) return null;
+    await this.ensureStarted();
+    return this.sendRequest('textDocument/semanticTokens/full', {
+      textDocument: { uri: doc.uri.toString() },
+    });
+  }
+
+  async prepareCallHierarchy(doc, position) {
+    if (!this._isSupportedDoc(doc)) return [];
+    await this.ensureStarted();
+    const res = await this.sendRequest('textDocument/prepareCallHierarchy', {
+      textDocument: { uri: doc.uri.toString() },
+      position: { line: position.line, character: position.character },
+    });
+    return Array.isArray(res) ? res : [];
+  }
+
+  async provideCallHierarchyIncomingCalls(item) {
+    await this.ensureStarted();
+    const res = await this.sendRequest('callHierarchy/incomingCalls', { item });
+    return Array.isArray(res) ? res : [];
+  }
+
+  async provideCallHierarchyOutgoingCalls(item) {
+    await this.ensureStarted();
+    const res = await this.sendRequest('callHierarchy/outgoingCalls', { item });
+    return Array.isArray(res) ? res : [];
+  }
+
   /**
    * Register all workspace document listeners and language feature providers on VS Code.
    * @param {any} context
@@ -681,6 +821,48 @@ class TsfgLspClient extends EventEmitter {
         provideCodeLenses: (doc) => this.provideCodeLenses(doc),
       }),
     ];
+
+    if (typeof this.vscode.languages.registerReferenceProvider === 'function') {
+      regs.push(this.vscode.languages.registerReferenceProvider(selector, {
+        provideReferences: (doc, pos, ctx) => this.provideReferences(doc, pos, ctx),
+      }));
+    }
+    if (typeof this.vscode.languages.registerRenameProvider === 'function') {
+      regs.push(this.vscode.languages.registerRenameProvider(selector, {
+        prepareRename: (doc, pos) => this.prepareRename(doc, pos),
+        provideRenameEdits: (doc, pos, newName) => this.provideRenameEdits(doc, pos, newName),
+      }));
+    }
+    if (typeof this.vscode.languages.registerInlayHintsProvider === 'function') {
+      regs.push(this.vscode.languages.registerInlayHintsProvider(selector, {
+        provideInlayHints: (doc, range) => this.provideInlayHints(doc, range),
+      }));
+    }
+    if (typeof this.vscode.languages.registerCodeActionsProvider === 'function') {
+      regs.push(this.vscode.languages.registerCodeActionsProvider(selector, {
+        provideCodeActions: (doc, range, ctx) => this.provideCodeActions(doc, range, ctx),
+      }));
+    }
+    if (typeof this.vscode.languages.registerCallHierarchyProvider === 'function') {
+      regs.push(this.vscode.languages.registerCallHierarchyProvider(selector, {
+        prepareCallHierarchy: (doc, pos) => this.prepareCallHierarchy(doc, pos),
+        provideCallHierarchyIncomingCalls: (item) => this.provideCallHierarchyIncomingCalls(item),
+        provideCallHierarchyOutgoingCalls: (item) => this.provideCallHierarchyOutgoingCalls(item),
+      }));
+    }
+    if (typeof this.vscode.languages.registerDocumentSemanticTokensProvider === 'function' && typeof this.vscode.SemanticTokensLegend === 'function') {
+      const legend = new this.vscode.SemanticTokensLegend(
+        [
+          'namespace', 'type', 'class', 'enum', 'interface', 'struct',
+          'typeParameter', 'parameter', 'variable', 'property', 'enumMember',
+          'function', 'method', 'decorator',
+        ],
+        ['declaration', 'readonly', 'static', 'modification', 'defaultLibrary'],
+      );
+      regs.push(this.vscode.languages.registerDocumentSemanticTokensProvider(selector, {
+        provideDocumentSemanticTokens: (doc) => this.provideDocumentSemanticTokens(doc),
+      }, legend));
+    }
 
     for (const d of regs) {
       this._disposables.push(d);

@@ -17,6 +17,7 @@ const {
   TsfgTmetaContentProvider,
   TweakPanelController,
 } = require('./disasm-tweak-panel.js');
+const { StageTopologyPanelController } = require('./stage-topology-panel.js');
 
 let activeController = null;
 
@@ -80,6 +81,8 @@ function activate(context, overrides = {}) {
     frontendPath: config.get('frontendPath') || '',
     workspaceRoot,
     enableCodeLens: config.get('lsp.enableCodeLens') !== false,
+    enableInlayHints: config.get('lsp.enableInlayHints') !== false,
+    enableQuickFixes: config.get('lsp.enableQuickFixes') !== false,
     maxReconnectAttempts: config.get('lsp.maxReconnectAttempts') ?? 5,
     outputChannel,
     env,
@@ -99,12 +102,14 @@ function activate(context, overrides = {}) {
   // 3. Virtual Read-Only `.tbc` & `.tmeta` Content Providers + Live `.tweak.json` Webview Panel
   const disasmProvider = new TsfgDisasmContentProvider(vscode, { tsfgcPath, env });
   const tmetaProvider = new TsfgTmetaContentProvider(vscode, { tsfgcPath, env });
+  const topologyController = new StageTopologyPanelController(vscode);
   const tweakController = new TweakPanelController(vscode, {
     defaultRelativePath: config.get('tweak.filePath') || 'tweaks/live.tweak.json',
   });
   context.subscriptions.push(
     disasmProvider,
     tmetaProvider,
+    topologyController,
     tweakController,
     vscode.workspace.registerTextDocumentContentProvider(TBC_SCHEME, disasmProvider),
     vscode.workspace.registerTextDocumentContentProvider(TMETA_SCHEME, tmetaProvider),
@@ -155,6 +160,14 @@ function activate(context, overrides = {}) {
         await vscode.window.showTextDocument(doc, { preview: true, viewColumn: vscode.ViewColumn?.Beside ?? 2 });
       }
       return doc;
+    }),
+
+    vscode.commands.registerCommand('tsfg.showStageTopology', async (targetArg) => {
+      if (targetArg && typeof targetArg === 'object' && targetArg.payload !== undefined && typeof targetArg.fsPath !== 'string') {
+        return topologyController.openFromInput(targetArg.sourceLabel || 'inline.tmeta', targetArg.payload);
+      }
+      const targetPath = coerceFsPath(targetArg, vscode) || workspaceRoot;
+      return topologyController.open(targetPath);
     }),
 
     vscode.commands.registerCommand('tsfg.openTweakPanel', async (tweakPathArg) => {
@@ -224,6 +237,7 @@ function activate(context, overrides = {}) {
     telemetry,
     disasmProvider,
     tmetaProvider,
+    topologyController,
     tweakController,
     readyPromise,
   };
@@ -239,6 +253,7 @@ async function deactivate() {
     ctrl.telemetry?.dispose?.(),
     Promise.resolve(ctrl.disasmProvider?.dispose?.()),
     Promise.resolve(ctrl.tmetaProvider?.dispose?.()),
+    Promise.resolve(ctrl.topologyController?.dispose?.()),
     Promise.resolve(ctrl.tweakController?.dispose?.()),
   ]);
 }
