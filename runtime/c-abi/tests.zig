@@ -4747,3 +4747,250 @@ test "Wave P4-1a: ReplayRing .treplay encode/decode round-trip, hierarchical dig
     try std.testing.expectError(error.FrameNotFound, big_ring.restoreFrame(&big_world, 599));
     try std.testing.expect((cow_ns / frame_count) < 50_000);
 }
+
+test "Wave P4-3c: zero-copy 100k Mat4f column span iterator, 16B alignment, min_changed_tick, zero alloc, and borrow guard" {
+    const CountingAlloc = struct {
+        backing: std.mem.Allocator,
+        alloc_calls: usize = 0,
+        resize_calls: usize = 0,
+        remap_calls: usize = 0,
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+        const vtable = std.mem.Allocator.VTable{
+            .alloc = allocFn,
+            .resize = resizeFn,
+            .remap = remapFn,
+            .free = freeFn,
+        };
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.alloc_calls += 1;
+            return self.backing.rawAlloc(len, alignment, ret_addr);
+        }
+        fn resizeFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.resize_calls += 1;
+            return self.backing.rawResize(buf, alignment, new_len, ret_addr);
+        }
+        fn remapFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.remap_calls += 1;
+            return self.backing.rawRemap(buf, alignment, new_len, ret_addr);
+        }
+        fn freeFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(buf, alignment, ret_addr);
+        }
+    };
+
+    var counter = CountingAlloc{ .backing = std.testing.allocator };
+    const alloc = counter.allocator();
+    const schema = "sha256:4343434343434343434343434343434343434343434343434343434343434343";
+    const eng = try TsfgEngine.create(alloc, 2 * 1024 * 1024, 4096, 1, schema);
+    defer eng.destroy();
+    const h: ?*anyopaque = eng;
+
+    const ecs = @import("../ecs-jobs.zig");
+    const c_ecs = rt.c_ecs;
+    const mat4_cid = try eng.dynamic_world.registerComponentSchema("Mat4f", &.{
+        .{ .name = "m", .kind = .fixed_blob, .byte_size = 64, .align_bytes = 16 },
+    });
+    const tag_cid = try eng.dynamic_world.registerComponentSchema("RenderTag", &.{
+        .{ .name = "kind", .kind = .i32 },
+    });
+    const raw_cid = @as(u32, @intCast(c_ecs.tsfg_ecs_register_component(h, "Mat4Raw", 64, 16)));
+    const extra_cid = try eng.dynamic_world.registerComponentSchema("ExtraFlag", &.{
+        .{ .name = "flag", .kind = .u32 },
+    });
+
+    const mask_a = ecs.DynamicEcsWorld.maskFor(mat4_cid);
+    const mask_b = mask_a | ecs.DynamicEcsWorld.maskFor(tag_cid);
+    const total_a: usize = 60_000;
+    const total_b: usize = 40_000;
+    const total_entities: usize = total_a + total_b;
+    const expected_chunks: u32 = ((total_a + ecs.CHUNK_CAP - 1) / ecs.CHUNK_CAP) + ((total_b + ecs.CHUNK_CAP - 1) / ecs.CHUNK_CAP);
+
+    var first_entity: ecs.EntityHandle = undefined;
+    var mat_bytes: [64]u8 = @splat(0);
+    for ([_]usize{ 0, 5, 10, 15 }) |diag| {
+        std.mem.writeInt(u32, mat_bytes[diag * 4 ..][0..4], @bitCast(@as(f32, 1.0)), .little);
+    }
+
+    for (0..total_a) |i| {
+        const e = try eng.dynamic_world.spawn(mask_a);
+        if (i == 0) first_entity = e;
+        if (i == 0 or i == 10_000 or i == total_a - 1) {
+            std.mem.writeInt(u32, mat_bytes[12 * 4 ..][0..4], @bitCast(@as(f32, @floatFromInt(i))), .little);
+            std.mem.writeInt(u32, mat_bytes[13 * 4 ..][0..4], @bitCast(-@as(f32, @floatFromInt(i))), .little);
+            try eng.dynamic_world.setFieldValue(e, mat4_cid, 0, .{ .fixed_blob = &mat_bytes });
+        }
+    }
+    for (0..total_b) |i| {
+        const e = try eng.dynamic_world.spawn(mask_b);
+        if (i == 0 or i == total_b - 1) {
+            std.mem.writeInt(u32, mat_bytes[12 * 4 ..][0..4], @bitCast(@as(f32, @floatFromInt(total_a + i))), .little);
+            std.mem.writeInt(u32, mat_bytes[13 * 4 ..][0..4], @bitCast(-@as(f32, @floatFromInt(total_a + i))), .little);
+            try eng.dynamic_world.setFieldValue(e, mat4_cid, 0, .{ .fixed_blob = &mat_bytes });
+        }
+    }
+
+    // Arg validation checks
+    const NoopCtx = struct {
+        fn visit(_: *const c_ecs.TsfgEcsColumnSpanView, _: ?*anyopaque) callconv(.c) i32 {
+            return 0;
+        }
+    };
+    var bad_chunks: u32 = 99;
+    var bad_rows: u64 = 99;
+    try std.testing.expectEqual(@as(i32, -1), c_ecs.tsfg_ecs_iter_component_columns_ro(null, mat4_cid, 0, &NoopCtx.visit, null, &bad_chunks, &bad_rows));
+    try std.testing.expectEqual(@as(u32, 0), bad_chunks);
+    try std.testing.expectEqual(@as(u64, 0), bad_rows);
+    try std.testing.expectEqual(@as(i32, -2), c_ecs.tsfg_ecs_iter_component_columns_ro(h, mat4_cid, 0, null, null, &bad_chunks, &bad_rows));
+    try std.testing.expectEqual(@as(i32, -2), c_ecs.tsfg_ecs_iter_component_columns_ro(h, 63, 0, &NoopCtx.visit, null, &bad_chunks, &bad_rows));
+
+    // Full 100k-entity zero-copy, zero-alloc scan + read-borrow guard check on first chunk
+    const ScanCtx = struct {
+        eng: *TsfgEngine,
+        mat4_cid: u32,
+        extra_cid: u32,
+        seen_rows: u64 = 0,
+        seen_chunks: u32 = 0,
+        saw_arch0: bool = false,
+        saw_arch1: bool = false,
+        saw_entity0_value: bool = false,
+        checked_borrow_guard: bool = false,
+        stop_after_one: bool = false,
+        bad_align: bool = false,
+        bad_identity: bool = false,
+        borrow_guard_ok: bool = false,
+
+        fn visit(view: *const c_ecs.TsfgEcsColumnSpanView, raw_ctx: ?*anyopaque) callconv(.c) i32 {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+            if (view.struct_size != @sizeOf(c_ecs.TsfgEcsColumnSpanView)) return -10;
+            if (view.comp_id != self.mat4_cid or view.elem_stride != 64 or view.field_count != 1) return -11;
+            if (view.soa_columns == null or view.soa_column_strides == null) return -12;
+            if (view.soa_column_strides.?[0] != 64) return -13;
+            const soa0 = view.soa_columns.?[0];
+            if ((@intFromPtr(soa0) & 15) != 0) self.bad_align = true;
+            if (view.aos_data == null or (@intFromPtr(view.aos_data.?) & 15) != 0) self.bad_align = true;
+            if (view.archetype_id == 0) self.saw_arch0 = true;
+            if (view.archetype_id == 1) self.saw_arch1 = true;
+
+            // Verify zero-copy pointer identity against the actual backing archetype chunk column!
+            var matched_chunk = false;
+            const arch = &self.eng.dynamic_world.archetypes.items[view.archetype_id];
+            for (arch.chunks.items) |ch| {
+                if (ch.chunk_id == view.chunk_id) {
+                    const col = ch.findColumnConst(self.mat4_cid).?;
+                    if (col.field_buffers[0].ptr != soa0 or col.data.ptr != view.aos_data.?) {
+                        self.bad_identity = true;
+                    }
+                    if (!self.checked_borrow_guard) {
+                        self.checked_borrow_guard = true;
+                        const e0 = view.entities[0];
+                        const eh = ecs.EntityHandle{ .index = e0.index, .generation = e0.generation };
+                        const has_comp_b = self.eng.dynamic_world.hasActiveBorrowsForComponent(self.mat4_cid);
+                        const has_any_b = self.eng.dynamic_world.hasAnyActiveBorrows();
+                        const despawn_res = self.eng.dynamic_world.despawn(eh);
+                        const add_res = self.eng.dynamic_world.addComponent(eh, self.extra_cid, null);
+                        const col_mut = ch.findColumn(self.mat4_cid).?;
+                        const wr_res = col_mut.acquireWrite();
+                        const c_despawn_rc = c_ecs.tsfg_ecs_despawn(self.eng, e0);
+                        self.borrow_guard_ok = has_comp_b and has_any_b and
+                            (despawn_res == error.BorrowConflict) and
+                            (add_res == error.BorrowConflict) and
+                            (wr_res == error.BorrowConflict) and
+                            (c_despawn_rc == -2);
+                    }
+                    matched_chunk = true;
+                    break;
+                }
+            }
+            if (!matched_chunk) return -14;
+
+            if (view.entities[0].index == 0) {
+                const tx_bits = std.mem.readInt(u32, soa0[12 * 4 ..][0..4], .little);
+                const ty_bits = std.mem.readInt(u32, soa0[13 * 4 ..][0..4], .little);
+                const tx: f32 = @bitCast(tx_bits);
+                const ty: f32 = @bitCast(ty_bits);
+                if (tx == 0.0 and ty == 0.0 and view.aos_data.?[0..64].len == 64) {
+                    const m00: f32 = @bitCast(std.mem.readInt(u32, soa0[0..4], .little));
+                    self.saw_entity0_value = (m00 == 1.0);
+                }
+            }
+
+            self.seen_chunks += 1;
+            self.seen_rows += view.row_count;
+            if (self.stop_after_one) return 42;
+            return 0;
+        }
+    };
+
+    var ctx = ScanCtx{ .eng = eng, .mat4_cid = mat4_cid, .extra_cid = extra_cid };
+    const allocs_before = counter.alloc_calls;
+    const resizes_before = counter.resize_calls;
+    const remaps_before = counter.remap_calls;
+    var chunks_out: u32 = 0;
+    var rows_out: u64 = 0;
+    try std.testing.expectEqual(@as(i32, 0), c_ecs.tsfg_ecs_iter_component_columns_ro(h, mat4_cid, 0, &ScanCtx.visit, &ctx, &chunks_out, &rows_out));
+    try std.testing.expectEqual(allocs_before, counter.alloc_calls);
+    try std.testing.expectEqual(resizes_before, counter.resize_calls);
+    try std.testing.expectEqual(remaps_before, counter.remap_calls);
+    try std.testing.expectEqual(expected_chunks, chunks_out);
+    try std.testing.expectEqual(@as(u64, total_entities), rows_out);
+    try std.testing.expectEqual(expected_chunks, ctx.seen_chunks);
+    try std.testing.expectEqual(@as(u64, total_entities), ctx.seen_rows);
+    try std.testing.expect(ctx.saw_arch0 and ctx.saw_arch1);
+    try std.testing.expect(ctx.saw_entity0_value);
+    try std.testing.expect(!ctx.bad_align);
+    try std.testing.expect(!ctx.bad_identity);
+    try std.testing.expect(ctx.borrow_guard_ok);
+    try std.testing.expect(!eng.dynamic_world.hasAnyActiveBorrows());
+
+    // min_changed_tick filters strictly to dirty chunks only
+    const dirty_cutoff = c_ecs.tsfg_ecs_advance_tick(h);
+    std.mem.writeInt(u32, mat_bytes[12 * 4 ..][0..4], @bitCast(@as(f32, 777.0)), .little);
+    try eng.dynamic_world.setFieldValue(first_entity, mat4_cid, 0, .{ .fixed_blob = &mat_bytes });
+    var dirty_ctx = ScanCtx{ .eng = eng, .mat4_cid = mat4_cid, .extra_cid = extra_cid };
+    var dirty_chunks: u32 = 0;
+    var dirty_rows: u64 = 0;
+    try std.testing.expectEqual(@as(i32, 0), c_ecs.tsfg_ecs_iter_component_columns_ro(h, mat4_cid, dirty_cutoff, &ScanCtx.visit, &dirty_ctx, &dirty_chunks, &dirty_rows));
+    try std.testing.expectEqual(@as(u32, 1), dirty_chunks);
+    try std.testing.expectEqual(@as(u64, ecs.CHUNK_CAP), dirty_rows);
+    try std.testing.expectEqual(@as(i32, 0), c_ecs.tsfg_ecs_iter_component_columns_ro(h, mat4_cid, dirty_cutoff + 1000, &ScanCtx.visit, &dirty_ctx, &dirty_chunks, &dirty_rows));
+    try std.testing.expectEqual(@as(u32, 0), dirty_chunks);
+    try std.testing.expectEqual(@as(u64, 0), dirty_rows);
+
+    // Early stop propagates visitor return code and releases read borrow
+    var stop_ctx = ScanCtx{ .eng = eng, .mat4_cid = mat4_cid, .extra_cid = extra_cid, .stop_after_one = true };
+    try std.testing.expectEqual(@as(i32, 42), c_ecs.tsfg_ecs_iter_component_columns_ro(h, mat4_cid, 0, &ScanCtx.visit, &stop_ctx, &chunks_out, &rows_out));
+    try std.testing.expectEqual(@as(u32, 1), chunks_out);
+    try std.testing.expectEqual(@as(u64, ecs.CHUNK_CAP), rows_out);
+    try std.testing.expect(!eng.dynamic_world.hasAnyActiveBorrows());
+
+    // Pre-existing active write borrow causes -3 BorrowConflict cleanly
+    const first_col = eng.dynamic_world.archetypes.items[0].chunks.items[0].findColumn(mat4_cid).?;
+    try first_col.acquireWrite();
+    try std.testing.expectEqual(@as(i32, -3), c_ecs.tsfg_ecs_iter_component_columns_ro(h, mat4_cid, 0, &NoopCtx.visit, null, &chunks_out, &rows_out));
+    first_col.releaseWrite();
+
+    // Raw-byte AoS Mat4f component (field_count == 0, 16B-aligned aos_data)
+    var raw_e: c_ecs.TsfgResourceHandle = undefined;
+    try std.testing.expectEqual(@as(i32, 0), c_ecs.tsfg_ecs_spawn(h, ecs.DynamicEcsWorld.maskFor(raw_cid), &raw_e));
+    const RawCheck = struct {
+        ok: bool = false,
+        fn visit(view: *const c_ecs.TsfgEcsColumnSpanView, raw_ctx: ?*anyopaque) callconv(.c) i32 {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+            self.ok = (view.field_count == 0) and (view.soa_columns == null) and (view.soa_column_strides == null) and
+                (view.elem_stride == 64) and (view.aos_data != null) and ((@intFromPtr(view.aos_data.?) & 15) == 0);
+            return 0;
+        }
+    };
+    var raw_check = RawCheck{};
+    try std.testing.expectEqual(@as(i32, 0), c_ecs.tsfg_ecs_iter_component_columns_ro(h, raw_cid, 0, &RawCheck.visit, &raw_check, &chunks_out, &rows_out));
+    try std.testing.expect(raw_check.ok);
+    try std.testing.expectEqual(@as(u32, 1), chunks_out);
+    try std.testing.expectEqual(@as(u64, 1), rows_out);
+}

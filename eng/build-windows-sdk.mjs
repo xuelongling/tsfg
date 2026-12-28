@@ -126,6 +126,12 @@ const REQUIRED_HEADER_SYMBOLS = [
   'tsfg_rt_vec_op',
   'tsfg_rt_byte_op',
   'tsfg_ecs_cmd_queue_create',
+  'tsfg_ecs_iter_component_columns_ro',
+];
+
+const REQUIRED_EXTRAS_HEADERS = [
+  'tsfg_godot4_multimesh_bridge.hpp',
+  'tsfg_ue5_mass_bridge.hpp',
 ];
 
 const REQUIRED_VAL_HELPERS_SYMBOLS = [
@@ -692,6 +698,7 @@ export async function buildWindowsX64ProductSdk(outDir, opts = {}) {
     cp(bins.runtimeImpLib, path.join(sdkDir, 'lib', 'tsfg_runtime.dll.lib')),
     cp(path.join(REPO_ROOT, 'include', 'tsfg_runtime.h'), path.join(sdkDir, 'include', 'tsfg_runtime.h')),
     cp(path.join(REPO_ROOT, 'include', 'tsfg_val_helpers.h'), path.join(sdkDir, 'include', 'tsfg_val_helpers.h')),
+    cp(path.join(REPO_ROOT, 'include', 'extras'), path.join(sdkDir, 'include', 'extras'), { recursive: true }),
     cp(compiler.coreIrHeader, path.join(sdkDir, 'include', 'tsfg_core_ir.h')),
     cp(path.join(REPO_ROOT, 'compiler', 'stdlib', 'tsfg-prelude.d.ts'), path.join(sdkDir, 'stdlib', 'tsfg-prelude.d.ts')),
     cp(path.join(REPO_ROOT, 'LICENSE'), path.join(sdkDir, 'LICENSE')),
@@ -719,6 +726,11 @@ export async function buildWindowsX64ProductSdk(outDir, opts = {}) {
   for (const sym of REQUIRED_HEADER_SYMBOLS) {
     if (!stagedHeaderText.includes(sym)) {
       throw new Error(`sdk: staged include/tsfg_runtime.h missing required symbol: ${sym}`);
+    }
+  }
+  for (const extra of REQUIRED_EXTRAS_HEADERS) {
+    if (!existsSync(path.join(sdkDir, 'include', 'extras', extra))) {
+      throw new Error(`sdk: staged include/extras/${extra} missing`);
     }
   }
   const stagedValHelpersText = await readFile(path.join(sdkDir, 'include', 'tsfg_val_helpers.h'), 'utf8');
