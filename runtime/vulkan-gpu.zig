@@ -10,6 +10,8 @@ pub const pipeline = @import("gpu/pipeline.zig");
 pub const compute_dispatch = @import("gpu/compute-dispatch.zig");
 pub const shared_atomics = @import("gpu/shared-atomics.zig");
 pub const ecs_gpu_bridge = @import("gpu/ecs-gpu-bridge.zig");
+pub const vulkan_backend_vtable = @import("gpu/vulkan-backend-vtable.zig");
+pub const mirror_columns = @import("gpu/mirror-columns.zig");
 
 pub const GpuError = types.GpuError;
 pub const MAX_KERNEL_BINDINGS = types.MAX_KERNEL_BINDINGS;
@@ -48,8 +50,18 @@ pub const executeEcsMultiPassPipeline = ecs_gpu_bridge.executeEcsMultiPassPipeli
 pub const GpuKernelCell = pipeline.GpuKernelCell;
 pub const VulkanGpuDevice = compute_dispatch.VulkanGpuDevice;
 
+pub const VulkanBackendVtableCtx = vulkan_backend_vtable.VulkanBackendVtableCtx;
+pub const ColumnAuthority = mirror_columns.ColumnAuthority;
+pub const MirrorError = mirror_columns.MirrorError;
+pub const MirrorColumnKey = mirror_columns.MirrorColumnKey;
+pub const MirrorColumnEntry = mirror_columns.MirrorColumnEntry;
+pub const MirrorReadbackReason = mirror_columns.MirrorReadbackReason;
+pub const MirrorTelemetry = mirror_columns.MirrorTelemetry;
+pub const GpuMirrorTable = mirror_columns.GpuMirrorTable;
+
 test {
     _ = @import("gpu/tests.zig");
     _ = @import("gpu/shared-atomics.zig");
     _ = @import("gpu/ecs-gpu-bridge.zig");
+    _ = @import("gpu/mirror-columns.zig");
 }

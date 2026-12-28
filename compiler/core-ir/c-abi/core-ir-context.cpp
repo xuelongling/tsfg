@@ -360,9 +360,11 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
       if (!wantAotEntry && opts.entry_export_name && opts.entry_export_name[0] != '\0') {
         kernelName = opts.entry_export_name;
       }
+      GpuTargetSelection gpuSel;
+      gpuSel.spirv = true;
       SpirvEmitResult spvRes;
       std::string spvErr;
-      if (!emitUnifiedSpirvWithContext(prog, kernelName, mctx, spvRes, spvErr)) {
+      if (!emitUnifiedGpuTargetsWithContext(prog, kernelName, gpuSel, mctx, spvRes, spvErr)) {
         outRes.errorUtf8 = std::move(spvErr);
         return TSFG_CORE_IR_ERR_EMIT;
       }

@@ -50,7 +50,9 @@
       "unified/schema-codec-lower.cpp",
       "unified/schema-codec-versioned-decode.cpp",
       "unified/schema-codec-versioned.cpp",
+      "unified/spirv/spirv-bindless-v3.cpp",
       "unified/spirv/spirv-shared-atomics.cpp",
+      "unified/spirv/spirv-transpile-targets.cpp",
       "unified/value-types-layout.cpp",
       "unified/value-types-lower.cpp",
       "unified/verify-scratch-vec.cpp"
@@ -90,7 +92,9 @@
       "unified/schema-codec-lower.h",
       "unified/schema-codec-versioned-internal.h",
       "unified/schema-codec-versioned.h",
+      "unified/spirv/spirv-bindless-v3.h",
       "unified/spirv/spirv-shared-atomics.h",
+      "unified/spirv/spirv-transpile-targets.h",
       "unified/value-types-lower.h",
       "unified/verify-scratch-vec.h"
     ],

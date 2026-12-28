@@ -2,6 +2,7 @@
 #include "bc-builder.h"
 #include "coro-liveness.h"
 #include "ecs-v3-lower.h"
+#include "spirv/spirv-bindless-v3.h"
 #include "value-types-lower.h"
 
 namespace tsfg::unified::bc {
@@ -1057,21 +1058,10 @@ bool emitUnifiedBytecodeImpl(const HirProgram &prog, const VerifiedEffects &effe
       ecsArr.push_back(std::move(sysObj));
     }
     if (hf.gpuKernel) {
-      llvm::json::Array binds;
-      for (const auto &b : hf.gpuKernel->bindings) {
-        binds.push_back(llvm::json::Object{
-            {"name", b.name},
-            {"binding", static_cast<int64_t>(b.binding)},
-            {"addressSpace", b.addressSpace},
-            {"elementType", b.elementType},
-        });
-      }
-      gpuArr.push_back(llvm::json::Object{
-          {"name", hf.gpuKernel->name},
-          {"functionId", hf.id},
-          {"workgroupSize", static_cast<int64_t>(hf.gpuKernel->workgroupSize)},
-          {"bindings", std::move(binds)},
-      });
+      GpuKernelV3Analysis gkAna;
+      std::vector<HirDiagnostic> gkDiags;
+      (void)analyzeGpuKernelV3(prog, hf, /*wantWgslTarget=*/false, gkAna, gkDiags);
+      gpuArr.push_back(buildTmetaGpuKernelV3Json(hf, *hf.gpuKernel, gkAna));
     }
   }
 

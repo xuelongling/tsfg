@@ -455,3 +455,29 @@ pub export fn tsfg_gpu_reclaim_recorded(handle: ?*anyopaque) callconv(.c) i32 {
     dev.reclaimRecordedResources();
     return 0;
 }
+
+pub export fn tsfg_engine_set_compute_backend(
+    handle: ?*anyopaque,
+    desc_opt: ?*const host_types.TsfgComputeBackendDesc,
+) callconv(.c) i32 {
+    const eng = unwrapEngine(handle) orelse return -1;
+    const desc = desc_opt orelse {
+        eng.compute_backend = null;
+        return 0;
+    };
+    if (desc.struct_size < @sizeOf(host_types.TsfgComputeBackendDesc)) return -2;
+    if (desc.create_pipeline == null or desc.ensure_buffer == null or
+        desc.upload_slice == null or desc.dispatch_3d == null or
+        desc.dispatch_indirect == null or desc.memory_barrier == null or
+        desc.readback_slice == null)
+    {
+        return -2;
+    }
+    eng.compute_backend = desc.*;
+    return 0;
+}
+
+pub export fn tsfg_engine_has_compute_backend(handle: ?*anyopaque) callconv(.c) i32 {
+    const eng = unwrapEngine(handle) orelse return 0;
+    return if (eng.compute_backend != null) 1 else 0;
+}

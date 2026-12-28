@@ -64,13 +64,16 @@ pub const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: u32 = 0x00000001;
 pub const VK_BUFFER_USAGE_TRANSFER_DST_BIT: u32 = 0x00000002;
 pub const VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT: u32 = 0x00000010;
 pub const VK_BUFFER_USAGE_STORAGE_BUFFER_BIT: u32 = 0x00000080;
+pub const VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT: u32 = 0x00000100;
 pub const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 0x00000001;
 pub const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: u32 = 0x00000002;
 pub const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: u32 = 0x00000004;
+pub const VK_ACCESS_INDIRECT_COMMAND_READ_BIT: u32 = 0x00000001;
 pub const VK_ACCESS_SHADER_READ_BIT: u32 = 0x00000020;
 pub const VK_ACCESS_SHADER_WRITE_BIT: u32 = 0x00000040;
 pub const VK_ACCESS_TRANSFER_READ_BIT: u32 = 0x00000800;
 pub const VK_ACCESS_TRANSFER_WRITE_BIT: u32 = 0x00001000;
+pub const VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT: u32 = 0x00000002;
 pub const VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT: u32 = 0x00000800;
 pub const VK_PIPELINE_STAGE_TRANSFER_BIT: u32 = 0x00001000;
 pub const VK_QUEUE_FAMILY_IGNORED: u32 = 0xFFFFFFFF;
@@ -437,6 +440,7 @@ pub const VkFns = struct {
     CmdCopyBuffer: *const fn (VkCommandBuffer, VkBuffer, VkBuffer, u32, *const VkBufferCopy) callconv(VK_CC) void,
     CmdPipelineBarrier: *const fn (VkCommandBuffer, VkFlags, VkFlags, VkFlags, u32, ?*const anyopaque, u32, ?[*]const VkBufferMemoryBarrier, u32, ?*const anyopaque) callconv(VK_CC) void,
     CmdDispatch: *const fn (VkCommandBuffer, u32, u32, u32) callconv(VK_CC) void,
+    CmdDispatchIndirect: ?*const fn (VkCommandBuffer, VkBuffer, VkDeviceSize) callconv(VK_CC) void = null,
     CreateFence: *const fn (VkDevice, *const VkFenceCreateInfo, ?*const anyopaque, *VkFence) callconv(VK_CC) VkResult,
     DestroyFence: *const fn (VkDevice, VkFence, ?*const anyopaque) callconv(VK_CC) void,
     QueueSubmit: *const fn (VkQueue, u32, *const VkSubmitInfo, VkFence) callconv(VK_CC) VkResult,
@@ -518,6 +522,7 @@ fn loadCommonDeviceFns(
         .CmdCopyBuffer = try loadDevFn(@TypeOf(@as(VkFns, undefined).CmdCopyBuffer), gdpa, device, "vkCmdCopyBuffer"),
         .CmdPipelineBarrier = try loadDevFn(@TypeOf(@as(VkFns, undefined).CmdPipelineBarrier), gdpa, device, "vkCmdPipelineBarrier"),
         .CmdDispatch = try loadDevFn(@TypeOf(@as(VkFns, undefined).CmdDispatch), gdpa, device, "vkCmdDispatch"),
+        .CmdDispatchIndirect = if (gdpa(device, "vkCmdDispatchIndirect")) |p| @ptrCast(@alignCast(p)) else null,
         .CreateFence = try loadDevFn(@TypeOf(@as(VkFns, undefined).CreateFence), gdpa, device, "vkCreateFence"),
         .DestroyFence = try loadDevFn(@TypeOf(@as(VkFns, undefined).DestroyFence), gdpa, device, "vkDestroyFence"),
         .QueueSubmit = try loadDevFn(@TypeOf(@as(VkFns, undefined).QueueSubmit), gdpa, device, "vkQueueSubmit"),

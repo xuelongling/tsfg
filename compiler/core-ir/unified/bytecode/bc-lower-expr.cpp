@@ -816,7 +816,9 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
   if (e->kind == "spread") {
     return compileExpr(e->left.get(), dst);
   }
-  if (e->kind == "gpu_builtin" || e->kind == "gpu_shared" || e->kind == "gpu_atomic") {
+  if (e->kind == "gpu_builtin" || e->kind == "gpu_shared" || e->kind == "gpu_atomic" ||
+      e->kind == "gpu_indirect_args" || e->kind == "gpu_subgroup" ||
+      e->kind == "gpu_tex" || e->kind == "gpu_packed") {
     emit(OP_CONST_U32, dst, 0, 0, 0, sp);
     return dst;
   }
