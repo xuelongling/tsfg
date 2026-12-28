@@ -28,6 +28,7 @@ docs/plans/
 | 专项 | 周期 | 当前阶段 | 入口 |
 | :--- | :--- | :--- | :--- |
 | tsfg `v1.0.0` 生产化收口与零拷贝 FFI（P2 + P3） | 2026-12 | Linux x64 全量验收与 Review & Fix 已同步 `origin/dev`（待异构补验归档） | [plan.md](active/2026-12-v1-p2-p3-roadmap/plan.md) / [progress.md](active/2026-12-v1-p2-p3-roadmap/progress.md) |
+| tsfg v1.x 下一代生产力、跨端 GPU 与引擎生态演进（P4） | 2026-12 | Wave P4-0 初始化完成（基线已同步、5 工具链已验收，待进入 Wave P4-1） | [plan.md](active/2026-12-p4-productivity-gpu-ecosystem/plan.md) / [progress.md](active/2026-12-p4-productivity-gpu-ecosystem/progress.md) |
 
 ## 已归档专项（Archive）
 

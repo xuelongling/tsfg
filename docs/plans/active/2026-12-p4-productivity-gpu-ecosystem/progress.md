@@ -1,0 +1,49 @@
+<!-- SPDX-License-Identifier: MIT -->
+
+# P4 Progress Tracker (`2026-12-p4-productivity-gpu-ecosystem`)
+
+- **Master Plan**: [plan.md](plan.md)
+- **Active Branch**: `dev` (daily integration; `dev -> main` remains human-controlled)
+- **Last Updated**: `2026-12-28` (`Wave P4-0` complete)
+
+## 1. Repository Baseline OIDs (`origin/dev`, `--ff-only` verified)
+
+| Repository | Branch | HEAD OID | Working Tree Status |
+| :--- | :--- | :--- | :--- |
+| `tcfg` | `dev` | `956fe7a85191d00cfa96ffac9c111ab786a2e9e4` | Clean before P4-0 plan commit (`Already up to date.`) |
+| `typescript` | `dev` | `8d7e9433bf269c55b7cc77b7ce4cd2a70f3f3120` | Clean (`Already up to date.`) |
+| `.agents` | `dev` | `4606f02f801a267ad9051ac1959ba8fe70250aa1` | Clean (`Already up to date.`) |
+| `dong` (downstream validation) | `dev` | `562e731713f9c14fc9d20989361c73d763189111` | Clean except pre-existing untracked `dong/third_party/harfbuzz` untouched (`Already up to date.`) |
+
+## 2. Wave Status Table (`P4-0`..`P4-5`)
+
+| Wave | Scope | Contract Gate | Status | Commits | Verification Summary |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Wave P4-0** | Repo sync, 5-toolchain qualification, plan & phase docs | `ECP: none` | In review (plan commit pending hash) | Pending P4-0 commit | All 4 repos ff-synced; Go/CMake+Core-IR/Zig/Node/Rust qualified; `ecp-gate` pending on commit |
+| **Wave P4-1** | Time-travel DAP, `tsfgc replay-diff`, Perfetto/Tracy hooks | `ECP: none` | Pending | — | See [phase-1-wave-p4-1-dap-replay-telemetry.md](phases/phase-1-wave-p4-1-dap-replay-telemetry.md) |
+| **Wave P4-2** | Vector/fixed methods & swizzles, contextual literals, `using`, zero-GC containers, `arena.format` | `ECP: none` | Pending | — | See [phase-2-wave-p4-2-ergonomics-value-containers.md](phases/phase-2-wave-p4-2-ergonomics-value-containers.md) |
+| **Wave P4-3** | `VersionedCodec<T>`, full value-domain `bindgen` (`zig`/`rust`), Godot 4 Stage B & UE5 batch bridge | `ECP: none` | Pending | — | See [phase-3-wave-p4-3-versioned-codec-bindgen-render-bridge.md](phases/phase-3-wave-p4-3-versioned-codec-bindgen-render-bridge.md) |
+| **Wave P4-4** | GPU Compute v3, ECS v4 (`Accumulate`, `SpatialGrid`/`FlatBVH`, `race`/`all`), LSP DOD & Wave topology | Two-Stage `ECP 2026-0020` + `ADR-0031` | Pending | — | See [phase-4-wave-p4-4-gpu-v3-ecs-v4-ide.md](phases/phase-4-wave-p4-4-gpu-v3-ecs-v4-ide.md) |
+| **Wave P4-5** | Full cross-repo acceptance, SDK audit, docs refresh & archival | `ECP: none` | Pending | — | Moves effort dir to `docs/plans/archive/` |
+
+## 3. Wave P4-0 Toolchain Qualification Evidence
+
+- **Host Build Volume Free Space**: `836.43 GB` free (`163.57 GB` used).
+- **Go (`<go-closure-2ae2a692>`)**: `go version go1.26.8 windows/amd64`. `go test ./internal/tsfg/... ./cmd/tsfg-frontend/...` exited `0` (`11/11` packages with tests `ok`, `schema` has no test files). Temporary `go build ./cmd/tsfg-frontend` exited `0` at `29,935,616 B` (exact size match with canonical `<sdk-bin>/tsfg-frontend.exe`), temp binary removed.
+- **C++20 / MLIR / Core IR (`<win-closure-a3936599>` + `<mlir-sdk-build>`)**: `clang-cl 22.1.6` (`x86_64-pc-windows-msvc`), `cmake 4.4.3`, `ninja 1.13.2`. `<core-ir-unified-build>/CMakeCache.txt` points to `<win-closure-a3936599>` and `<mlir-sdk-build>` (`CMAKE_BUILD_TYPE=Release`). Prebuilt outputs verified: `bin/tsfg-core-ir.exe` (`57,262,592 B`), `bin/tsfg_core_ir.dll` (`57,204,736 B`, matching `<sdk-bin>/tsfg_core_ir.dll`), `lib/tsfg_core_ir.lib`, `lib/tsfg_core_ir_static.lib`. Import policy check: `SDK ordinary-imports=psapi;shell32;ole32;uuid;advapi32;ws2_32;ntdll;LLVMDemangle`.
+- **Zig (`<win-closure-12ca761a>`)**: `0.17.1`. Both closures (`12ca761a` and `a3936599`) also ship identical `clang-cl 22.1.6`.
+- **Node (`<win-closure-12ca761a>`)**: `v24.20.0`.
+- **Rust (`<cargo-bin>` with `RUSTUP_HOME` & `CARGO_HOME`)**: `stable-x86_64-pc-windows-gnu` (active, default), `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`.
+- **Canonical `<sdk-bin>` Inventory** (`6` binaries):
+  - `tsfg-frontend.exe`: `29,935,616 B`
+  - `tsfg-runtime.exe`: `4,677,632 B`
+  - `tsfg-vm.exe`: `3,367,424 B`
+  - `tsfgc.exe`: `6,990,336 B`
+  - `tsfg_core_ir.dll`: `57,204,736 B`
+  - `tsfg_runtime.dll`: `4,040,192 B`
+
+## 4. Next-Session / Wave Handoff Entrypoint
+
+1. Wave P4-1 starts directly from `tcfg` `dev` (post P4-0 plan commit) and `typescript` `dev` (`8d7e9433`).
+2. Read [phase-1-wave-p4-1-dap-replay-telemetry.md](phases/phase-1-wave-p4-1-dap-replay-telemetry.md) and confirm `0` `contracts/**` diff (`ECP: none`) throughout Waves P4-1..P4-3.
+3. Exact host-local absolute paths for closures are recorded outside Git docs (in session logs / local env config) to preserve zero local-path hygiene under `docs/**`.
