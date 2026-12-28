@@ -302,7 +302,8 @@ void P4Lowerer::scanLocalEscapeExpr(const HirExpr *e, const std::string &name, b
                      e->op == "intersectWith" || e->op == "difference_with" || e->op == "differenceWith");
       if (e->receiver->name == name) {
         if (e->name == "readSpan" || e->op == "readSpan") { escaped = true; return; }
-        if (unsafeBranch && (e->op == "set" || e->op == "add" || e->op == "delete" || e->op == "push" || e->op == "pop")) {
+        if (unsafeBranch && (e->op == "set" || e->op == "add" || e->op == "delete" || e->op == "push" || e->op == "pop" ||
+                             e->op == "clear" || e->op == "toggle" || e->op == "reset" || isBsOp)) {
           escaped = true; return;
         }
         auto selfIt = cands.find(name);
@@ -341,16 +342,21 @@ void P4Lowerer::scanLocalEscapeExpr(const HirExpr *e, const std::string &name, b
     if (e->kind == "assign" && e->left && e->left->kind == "local" && e->left->name == name) {
       escaped = true; return;
     }
-    bool childUnsafe = unsafeBranch || e->kind == "ternary" ||
-                       (e->kind == "binary" && (e->op == "&&" || e->op == "||"));
-    scanLocalEscapeExpr(e->left.get(), name, false, false, escaped, bitSetPeers, cands, childUnsafe);
-    scanLocalEscapeExpr(e->right.get(), name, false, false, escaped, bitSetPeers, cands, childUnsafe);
-    scanLocalEscapeExpr(e->cond.get(), name, false, false, escaped, bitSetPeers, cands, unsafeBranch);
+    if (e->kind == "assign") {
+      // Allow direct mutating call on RHS (`x = sv.pop()` / `ok = fm.delete(k)`), but not nested sub-expressions.
+      scanLocalEscapeExpr(e->left.get(), name, false, false, escaped, bitSetPeers, cands, true);
+      scanLocalEscapeExpr(e->right.get(), name, false, false, escaped, bitSetPeers, cands, unsafeBranch);
+      return;
+    }
+    // Mutating container calls nested inside compound expressions (`return t + sv.pop()`) are not lowered by Path 2.
+    scanLocalEscapeExpr(e->left.get(), name, false, false, escaped, bitSetPeers, cands, true);
+    scanLocalEscapeExpr(e->right.get(), name, false, false, escaped, bitSetPeers, cands, true);
+    scanLocalEscapeExpr(e->cond.get(), name, false, false, escaped, bitSetPeers, cands, true);
     scanLocalEscapeExpr(e->thenExpr.get(), name, false, false, escaped, bitSetPeers, cands, true);
     scanLocalEscapeExpr(e->elseExpr.get(), name, false, false, escaped, bitSetPeers, cands, true);
-    scanLocalEscapeExpr(e->receiver.get(), name, false, false, escaped, bitSetPeers, cands, childUnsafe);
-    for (const auto &a : e->args) scanLocalEscapeExpr(a.get(), name, false, false, escaped, bitSetPeers, cands, childUnsafe);
-    for (const auto &p : e->props) scanLocalEscapeExpr(p.value.get(), name, false, false, escaped, bitSetPeers, cands, childUnsafe);
+    scanLocalEscapeExpr(e->receiver.get(), name, false, false, escaped, bitSetPeers, cands, true);
+    for (const auto &a : e->args) scanLocalEscapeExpr(a.get(), name, false, false, escaped, bitSetPeers, cands, true);
+    for (const auto &p : e->props) scanLocalEscapeExpr(p.value.get(), name, false, false, escaped, bitSetPeers, cands, true);
   }
 
 void P4Lowerer::scanLocalEscapeStmt(const HirStmt &s, const std::string &name,
@@ -361,7 +367,8 @@ void P4Lowerer::scanLocalEscapeStmt(const HirStmt &s, const std::string &name,
     {
       if (escaped) return;
       if (s.kind == "var" && s.name == name) { escaped = true; return; }
-      scanLocalEscapeExpr(s.expr.get(), name, false, false, escaped, bitSetPeers, cands, false);
+      const bool exprUnsafe = !(s.kind == "expr" || s.kind == "var");
+      scanLocalEscapeExpr(s.expr.get(), name, false, false, escaped, bitSetPeers, cands, exprUnsafe);
       scanLocalEscapeExpr(s.cond.get(), name, false, false, escaped, bitSetPeers, cands, s.kind == "while" || s.kind == "for" || s.kind == "do_while");
       scanLocalEscapeExpr(s.update.get(), name, false, false, escaped, bitSetPeers, cands, true);
       if (s.init) scanLocalEscapeStmt(*s.init, name, escaped, bitSetPeers, cands, returnsStrViewShadow);

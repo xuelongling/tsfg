@@ -860,6 +860,7 @@ bool resolveDirectLeafFunctionTarget(const HirProgram &prog, const HirExpr *call
   if (!callee || callee->kind != "function" || callee->exported || callee->isAbi ||
       callee->needsEnv || !callee->captures.empty() || !callee->ownEnvSlots.empty() ||
       callee->ecsSystem.has_value() || callee->gpuKernel.has_value() ||
+      llvm::StringRef(callee->id).starts_with("p4:m_") ||
       hasBlockedInlineMarker(*callee)) {
     return false;
   }

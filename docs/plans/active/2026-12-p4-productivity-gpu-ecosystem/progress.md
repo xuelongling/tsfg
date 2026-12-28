@@ -4,14 +4,14 @@
 
 - **Master Plan**: [plan.md](plan.md)
 - **Active Branch**: `dev` (daily integration; `dev -> main` remains human-controlled)
-- **Last Updated**: `2026-12-28` (`Wave P4-1` merged and verified on `dev`)
+- **Last Updated**: `2026-12-28` (`Wave P4-2` merged, fixed, and verified on `dev`)
 
 ## 1. Repository Baseline OIDs (`origin/dev`, `--ff-only` verified)
 
 | Repository | Branch | HEAD OID | Working Tree Status |
 | :--- | :--- | :--- | :--- |
 | `tcfg` | `dev` | `956fe7a85191d00cfa96ffac9c111ab786a2e9e4` | Clean before P4-0 plan commit (`Already up to date.`) |
-| `typescript` | `dev` | `8d7e9433bf269c55b7cc77b7ce4cd2a70f3f3120` | Clean (`Already up to date.`) |
+| `typescript` | `dev` | `6a6a27e7842b33be1510f84ef4940b9b560e3db5` | Clean (`feat/p4-2a` @ `9cfdce61` merged from `8d7e9433`) |
 | `.agents` | `dev` | `4606f02f801a267ad9051ac1959ba8fe70250aa1` | Clean (`Already up to date.`) |
 | `dong` (downstream validation) | `dev` | `562e731713f9c14fc9d20989361c73d763189111` | Clean except pre-existing untracked `dong/third_party/harfbuzz` untouched (`Already up to date.`) |
 
@@ -20,8 +20,8 @@
 | Wave | Scope | Contract Gate | Status | Commits | Verification Summary |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Wave P4-0** | Repo sync, 5-toolchain qualification, plan & phase docs | `ECP: none` | Complete | `7b3ae714` | All 4 repos ff-synced; Go/CMake+Core-IR/Zig/Node/Rust qualified; `0` `contracts/**` diff |
-| **Wave P4-1** | Time-travel DAP, `tsfgc replay-diff`, Perfetto/Tracy hooks | `ECP: none` | Merged & verified (awaiting final audit) | `6934f788` (`04e7b1ce`), `5a985df1` (`591e42be`), `0ac2ff4b` (`100ee1f0`) + closeout | `runtime` `2,345/2,345` (`0.067–0.077 us/f` pure CoW, `25.828–26.714 us/f` 1 chunk CoW + event/f Debug `< 50 us/f`); `tsfgc` `73/73`; P4-1 E2E `3/3` (`1.64s`); ISA `fma=0/avx=0/vex=0/evex=0`; `HASH_MISMATCH=0`; `ecp-gate` `passed` |
-| **Wave P4-2** | Vector/fixed methods & swizzles, contextual literals, `using`, zero-GC containers, `arena.format` | `ECP: none` | Pending | — | See [phase-2-wave-p4-2-ergonomics-value-containers.md](phases/phase-2-wave-p4-2-ergonomics-value-containers.md) |
+| **Wave P4-1** | Time-travel DAP, `tsfgc replay-diff`, Perfetto/Tracy hooks | `ECP: none` | Complete (signed off) | `6934f788` (`04e7b1ce`), `5a985df1` (`591e42be`), `0ac2ff4b` (`100ee1f0`), `1e51a7c2` | `runtime` `2,345/2,345` (`0.067–0.077 us/f` pure CoW, `25.828–26.714 us/f` 1 chunk CoW + event/f Debug `< 50 us/f`); `tsfgc` `73/73`; P4-1 E2E `3/3` (`1.64s`); ISA `fma=0/avx=0/vex=0/evex=0`; `HASH_MISMATCH=0`; `ecp-gate` `passed` |
+| **Wave P4-2** | Vector/fixed methods & swizzles, contextual literals, `using`, zero-GC containers, `arena.format` | `ECP: none` | Merged & verified (awaiting final audit) | `ts` `6a6a27e7` (`9cfdce61`), `tcfg` `6422f77b` (`c8f91fc4`), `a52e237a` (`08ea12e6`) + closeout | `eng/build-inputs.json` `474` entries; P4-2 E2E `3/3` (`VM === Stencil === AOT`, `gcAllocCount=0`, `arenaUsedBytes=0`, `r01-t-bounds` traps, 3 negative checks); prelude parity `3/3`; `runtime` `2,345/2,345`; `tsfgc` `73/73`; `run-aot-diff` `200/200 MATCH`; ISA `fma=0/avx=0`; `HASH_MISMATCH=0` (`20/20`); `ecp-gate` `passed` |
 | **Wave P4-3** | `VersionedCodec<T>`, full value-domain `bindgen` (`zig`/`rust`), Godot 4 Stage B & UE5 batch bridge | `ECP: none` | Pending | — | See [phase-3-wave-p4-3-versioned-codec-bindgen-render-bridge.md](phases/phase-3-wave-p4-3-versioned-codec-bindgen-render-bridge.md) |
 | **Wave P4-4** | GPU Compute v3, ECS v4 (`Accumulate`, `SpatialGrid`/`FlatBVH`, `race`/`all`), LSP DOD & Wave topology | Two-Stage `ECP 2026-0020` + `ADR-0031` | Pending | — | See [phase-4-wave-p4-4-gpu-v3-ecs-v4-ide.md](phases/phase-4-wave-p4-4-gpu-v3-ecs-v4-ide.md) |
 | **Wave P4-5** | Full cross-repo acceptance, SDK audit, docs refresh & archival | `ECP: none` | Pending | — | Moves effort dir to `docs/plans/archive/` |
@@ -44,6 +44,6 @@
 
 ## 4. Next-Session / Wave Handoff Entrypoint
 
-1. Wave P4-1 merges are integrated on `tcfg` `dev` (`0ac2ff4b` + closeout commit for `eng/build-inputs.json`, `tooling/tsfgc/tests.zig`, `tests/devtools/p4-1-timetravel-replay-diff.test.mjs`, and plan updates).
-2. Wave P4-2 starts from `tcfg` `dev` post P4-1 closeout and `typescript` `dev` (`8d7e9433`). Read [phase-2-wave-p4-2-ergonomics-value-containers.md](phases/phase-2-wave-p4-2-ergonomics-value-containers.md) and confirm `0` `contracts/**` diff (`ECP: none`) throughout Waves P4-1..P4-3.
+1. Wave P4-2 is integrated on `typescript` `dev` (`6a6a27e7`) and `tcfg` `dev` (`a52e237a` + closeout commit registering 5 Core IR files in `eng/build-inputs.json`, adding C ABI/inlining/escape/stencil-slow-op integration fixes, `tests/acceptance/p4-2-ergonomics-and-value-containers.test.mjs`, and plan updates).
+2. Wave P4-3 starts from `tcfg` `dev` post P4-2 closeout and `typescript` `dev` (`6a6a27e7`). Read [phase-3-wave-p4-3-versioned-codec-bindgen-render-bridge.md](phases/phase-3-wave-p4-3-versioned-codec-bindgen-render-bridge.md) and confirm `0` `contracts/**` diff (`ECP: none`) throughout Waves P4-1..P4-3.
 3. Exact host-local absolute paths for closures are recorded outside Git docs (in session logs / local env config) to preserve zero local-path hygiene under `docs/**`.

@@ -7,6 +7,7 @@
 #include "unified/coro-verify.h"
 #include "unified/ecs-v3-lower.h"
 #include "unified/hir-opt-sroa.h"
+#include "unified/p4-value-containers.h"
 #include "unified/rollback-verify.h"
 #include "unified/schema-codec-lower.h"
 #include "unified/value-types-lower.h"
@@ -179,6 +180,14 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
       return TSFG_CORE_IR_ERR_VERIFY;
     }
   }
+  if ((wantBytecode || wantTmeta || wantAotObj || wantAotEntry) &&
+      programHasP4Ergonomics(optProg)) {
+    std::vector<HirDiagnostic> p4Diags;
+    if (!lowerP4ArenaFormatAndGuards(optProg, p4Diags)) {
+      outRes.errorUtf8 = joinDiags(p4Diags, "[tsfg-p4-ergonomics] arena.format / guard lowering failed");
+      return TSFG_CORE_IR_ERR_VERIFY;
+    }
+  }
   bool usedDetMathFixedPrng = false;
   if ((wantBytecode || wantTmeta || wantAotObj || wantAotEntry) &&
       programHasDetMathFixedPrng(optProg)) {
@@ -187,6 +196,14 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
     if (!lowerDetMathFixedPrngInProgram(optProg, dmDiags)) {
       outRes.errorUtf8 = joinDiags(dmDiags, "[tsfg-det-math] deterministic math lowering failed");
       return TSFG_CORE_IR_ERR_EMIT;
+    }
+  }
+  if ((wantBytecode || wantTmeta || wantAotObj || wantAotEntry) &&
+      programHasP4Ergonomics(optProg)) {
+    std::vector<HirDiagnostic> p4Diags;
+    if (!lowerP4ValueContainers(optProg, p4Diags)) {
+      outRes.errorUtf8 = joinDiags(p4Diags, "[tsfg-p4-containers] value container lowering failed");
+      return TSFG_CORE_IR_ERR_VERIFY;
     }
   }
   // Verify coroutines BEFORE value-type lowering so Form B sees pure-value FixedArray/tagged unions;
