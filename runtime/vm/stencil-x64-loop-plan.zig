@@ -431,7 +431,7 @@ pub fn isLoopBodyOpSupported(f: *const bc.VerifiedFunction, pc: usize, ins: Inst
                 else => false,
             };
         },
-        @intFromEnum(Op.str_view_byte_at), @intFromEnum(Op.array_push),
+        @intFromEnum(Op.str_view_byte_at), @intFromEnum(Op.array_push), @intFromEnum(Op.const_null),
         => true,
         @intFromEnum(Op.vec_field_get) => blk: {
             const imm_u: u32 = @bitCast(ins.imm32);
@@ -1274,6 +1274,7 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
                 kinds[ins.a] = .conflict; markKind(&kinds, &freq, ins.b, .i32); markKind(&kinds, &freq, ins.dst, .u32);
                 written[ins.dst] = true;
             },
+            @intFromEnum(Op.const_null) => { kinds[ins.dst] = .conflict; written[ins.dst] = true; },
             @intFromEnum(Op.array_push) => {
                 kinds[ins.a] = .conflict; kinds[ins.b] = .conflict;
                 if (ins.dst != NO_REG8) { markKind(&kinds, &freq, ins.dst, .u32); written[ins.dst] = true; }
@@ -1592,7 +1593,7 @@ pub fn buildLoopPinPlan(f: *const bc.VerifiedFunction, loop: NaturalLoop, is_tgt
             if (lins.op != regtypes.OP_CONST_I32_SS and lins.op != regtypes.OP_CONST_U32_SS and
                 lins.op != regtypes.OP_CONST_BOOL_SS and lins.op != regtypes.OP_CONST_F32_SS and
                 lins.op != regtypes.OP_CONST_F64_SS and lins.op != @intFromEnum(Op.nop) and
-                lins.op != @intFromEnum(Op.fuel) and lins.op != @intFromEnum(Op.br))
+                lins.op != @intFromEnum(Op.fuel) and lins.op != @intFromEnum(Op.br) and lins.op != @intFromEnum(Op.const_null))
             {
                 markRead(&live_in, &li_written, lins.a);
                 markRead(&live_in, &li_written, lins.b);

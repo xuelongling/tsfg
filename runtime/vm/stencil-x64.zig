@@ -413,6 +413,9 @@ pub const StencilCache = struct {
     entries: []StencilFnEntry = &.{},
     flat_pc_offsets: []u64 = &.{},
     retired_offset_lists: std.ArrayList([]u64) = .empty,
+    hot_fns_mask: []u8 = &.{},
+    deferred_any: bool = false,
+    needs_tier_up: bool = false,
     compiled_fns: u32 = 0,
     total_fns: u32 = 0,
     initial_compile_ns: u64 = 0,
@@ -421,47 +424,42 @@ pub const StencilCache = struct {
     fast_code_bytes: u64 = 0,
     cold_code_bytes: u64 = 0,
 
+    pub inline fn recordDeferredCall(self: *StencilCache, fn_idx: u32) void {
+        if (!self.deferred_any or fn_idx >= self.hot_fns_mask.len) return;
+        const v = self.hot_fns_mask[fn_idx];
+        if (v >= 0x80) return;
+        const nv = v + 1;
+        if (nv >= 2) { self.hot_fns_mask[fn_idx] = 0x80; self.needs_tier_up = true; } else self.hot_fns_mask[fn_idx] = nv;
+    }
+
     pub fn deinit(self: *StencilCache, allocator: std.mem.Allocator) void {
-        self.releaseActiveEntries(allocator, true);
-        _ = self.reclaimRetired(allocator, true);
-        self.slabs.deinit(allocator);
-        self.retired_slabs.deinit(allocator);
-        self.retired_offset_lists.deinit(allocator);
+        self.releaseActiveEntries(allocator, true, true); _ = self.reclaimRetired(allocator, true);
+        self.slabs.deinit(allocator); self.retired_slabs.deinit(allocator); self.retired_offset_lists.deinit(allocator);
         self.* = .{};
     }
 
-    fn releaseActiveEntries(self: *StencilCache, allocator: std.mem.Allocator, free_now: bool) void {
+    fn releaseActiveEntries(self: *StencilCache, allocator: std.mem.Allocator, free_now: bool, free_hot_mask: bool) void {
         if (self.flat_pc_offsets.len > 0) {
-            if (free_now) {
-                allocator.free(self.flat_pc_offsets);
-            } else {
-                self.retired_offset_lists.append(allocator, self.flat_pc_offsets) catch allocator.free(self.flat_pc_offsets);
-            }
+            if (free_now) allocator.free(self.flat_pc_offsets) else self.retired_offset_lists.append(allocator, self.flat_pc_offsets) catch allocator.free(self.flat_pc_offsets);
             self.flat_pc_offsets = &.{};
         }
         if (self.entries.len > 0) allocator.free(self.entries);
         self.entries = &.{};
-        for (self.slabs.items) |sl| {
-            if (free_now) {
-                sl.free();
-            } else {
-                self.retired_slabs.append(allocator, sl) catch sl.free();
-            }
-        }
+        for (self.slabs.items) |sl| { if (free_now) sl.free() else self.retired_slabs.append(allocator, sl) catch sl.free(); }
         self.slabs.clearRetainingCapacity();
-        self.compiled_mod = null;
-        self.compiled_epoch = 0;
-        self.attempted = false;
+        if (free_hot_mask) {
+            if (self.hot_fns_mask.len > 0) allocator.free(self.hot_fns_mask);
+            self.hot_fns_mask = &.{}; self.deferred_any = false; self.needs_tier_up = false;
+        }
+        self.compiled_mod = null; self.compiled_epoch = 0; self.attempted = false;
     }
 
     pub fn retireAll(self: *StencilCache, allocator: std.mem.Allocator, can_free_now: bool) void {
-        if (self.entries.len == 0 and self.slabs.items.len == 0) {
-            self.compiled_mod = null;
-            self.compiled_epoch = 0;
-            self.attempted = false;
+        if (self.entries.len == 0 and self.slabs.items.len == 0 and self.hot_fns_mask.len == 0) {
+            self.compiled_mod = null; self.compiled_epoch = 0; self.attempted = false; self.deferred_any = false; self.needs_tier_up = false;
             return;
         }
-        self.releaseActiveEntries(allocator, can_free_now);
+        self.releaseActiveEntries(allocator, can_free_now, true);
         if (can_free_now) _ = self.reclaimRetired(allocator, true);
     }
 
@@ -511,21 +509,27 @@ pub const StencilCache = struct {
     ) ?StencilFn {
         if (comptime !STENCIL_ENABLED_PLATFORM) return null;
         if (self.compiled_mod == mod and self.compiled_epoch == epoch and self.attempted) {
+            if (!self.needs_tier_up or !can_free_now) return self.getPcFn(fn_idx, pc);
+            self.needs_tier_up = false;
+            self.releaseActiveEntries(allocator, true, false);
+            self.attempted = true; self.compiled_mod = mod; self.compiled_epoch = epoch;
+            const t0 = readMonotonicNs();
+            stencilCompileModule(self, allocator, mod, epoch, fn_idx, true) catch {
+                self.releaseActiveEntries(allocator, true, true);
+                self.attempted = true; self.compiled_mod = mod; self.compiled_epoch = epoch;
+                return null;
+            };
+            self.cumulative_compile_ns +|= readMonotonicNs() -| t0;
+            self.compile_ns = self.cumulative_compile_ns;
             return self.getPcFn(fn_idx, pc);
         }
         if (fn_idx >= mod.functions.len or !stencilFnShouldCompile(&mod.functions[fn_idx])) return null;
-        if (self.entries.len > 0 or self.slabs.items.len > 0) {
-            self.retireAll(allocator, can_free_now);
-        }
-        self.attempted = true;
-        self.compiled_mod = mod;
-        self.compiled_epoch = epoch;
+        if (self.entries.len > 0 or self.slabs.items.len > 0 or self.hot_fns_mask.len > 0) self.retireAll(allocator, can_free_now);
+        self.attempted = true; self.compiled_mod = mod; self.compiled_epoch = epoch;
         const start_ns = readMonotonicNs();
-        stencilCompileModule(self, allocator, mod, epoch) catch {
-            self.releaseActiveEntries(allocator, can_free_now);
-            self.attempted = true;
-            self.compiled_mod = mod;
-            self.compiled_epoch = epoch;
+        stencilCompileModule(self, allocator, mod, epoch, fn_idx, false) catch {
+            self.releaseActiveEntries(allocator, can_free_now, true);
+            self.attempted = true; self.compiled_mod = mod; self.compiled_epoch = epoch;
             return null;
         };
         const dt_ns = readMonotonicNs() -| start_ns;
@@ -1214,27 +1218,15 @@ pub fn inst8BranchTarget(f: *const bc.VerifiedFunction, pc: usize, ins: Inst8) ?
     }
 }
 
+fn fnHasLoopBackedge(f: *const bc.VerifiedFunction) bool {
+    for (f.predecoded.inst8_stream, 0..) |ins, pc| { if (inst8BranchTarget(f, pc, ins)) |info| if (info.tgt) |t| if (t <= pc) return true; }
+    return false;
+}
 pub fn stencilFnShouldCompile(f: *const bc.VerifiedFunction) bool {
-    if (f.predecoded.has_tile_program) return false;
-    const ops = f.predecoded.inst8_stream;
-    if (!f.predecoded.has_inst8 or ops.len == 0) return false;
-    if (ops.len > 16384) return false;
-    var has_back = false;
-    var has_init_only = false;
-    for (ops, 0..) |ins, pc| {
-        if (inst8BranchTarget(f, pc, ins)) |info| {
-            if (info.tgt) |t| {
-                if (t <= pc) {
-                    has_back = true;
-                    break;
-                }
-            }
-        }
-        if (ins.op == @intFromEnum(Op.global_set) or ins.op == @intFromEnum(Op.env_new)) {
-            has_init_only = true;
-        }
-    }
-    return has_back or !has_init_only;
+    if (f.predecoded.has_tile_program or !f.predecoded.has_inst8 or f.predecoded.inst8_stream.len == 0 or f.predecoded.inst8_stream.len > 16384) return false;
+    if (fnHasLoopBackedge(f)) return true;
+    for (f.predecoded.inst8_stream) |ins| if (ins.op == @intFromEnum(Op.global_set) or ins.op == @intFromEnum(Op.env_new)) return false;
+    return true;
 }
 
 const InlineAnalysis = struct {
@@ -1648,28 +1640,22 @@ inline fn missFixEq(a: RasMissFixup, b: RasMissFixup) bool {
 }
 
 fn pow2Cap(n: usize) usize {
-    var c: usize = 64;
-    const need = n + (n >> 1) + 16;
+    var c: usize = 64; const need = n + (n >> 1) + 16;
     while (c < need) c <<= 1;
     return c;
 }
-
 const ScratchPool = struct {
     var slot: std.atomic.Value(?[*]u8) = .init(null);
     const DEFAULT_CAP: usize = 512 * 1024;
     fn acquire(min_cap: usize) ?struct { buf: []u8, pooled: bool } {
         if (min_cap <= DEFAULT_CAP) {
             if (slot.swap(null, .acquire)) |p| return .{ .buf = p[0..DEFAULT_CAP], .pooled = true };
-            const s = std.heap.page_allocator.alloc(u8, DEFAULT_CAP) catch return null;
-            return .{ .buf = s, .pooled = true };
+            return .{ .buf = std.heap.page_allocator.alloc(u8, DEFAULT_CAP) catch return null, .pooled = true };
         }
-        const s = std.heap.page_allocator.alloc(u8, min_cap) catch return null;
-        return .{ .buf = s, .pooled = false };
+        return .{ .buf = std.heap.page_allocator.alloc(u8, min_cap) catch return null, .pooled = false };
     }
     fn release(buf: []u8, pooled: bool) void {
-        if (pooled and buf.len == DEFAULT_CAP) {
-            if (slot.cmpxchgStrong(null, buf.ptr, .release, .monotonic) == null) return;
-        }
+        if (pooled and buf.len == DEFAULT_CAP and slot.cmpxchgStrong(null, buf.ptr, .release, .monotonic) == null) return;
         std.heap.page_allocator.free(buf);
     }
 };
@@ -1878,54 +1864,30 @@ fn emitOneFn(
         cb.emitRasProlog(@intCast(fi), f);
         fn_body0_offs[fi] = @intCast(cb.pos);
     }
-    var cur_blk_start: u16 = 0; var cur_blk_cost: u16 = blocks[0].phys_cost;
-    var prev_ended = true; var prev_safe_cond_br = false;
-    var pc: usize = 0;
+    var cur_blk_start: u16 = 0; var cur_blk_cost: u16 = blocks[0].phys_cost; var prev_ended = true; var prev_safe_cond_br = false; var pc: usize = 0;
     while (pc < ops.len) {
         if (is_ras) resumable[pc] = (pc == 0 or is_tgt[pc] or is_leader[pc] or prevOpCanCallFallthrough(ops[pc - 1].op));
         var matched_loop: ?NaturalLoop = null;
         for (loops) |lp| if (lp.hdr_pc == pc) { matched_loop = lp; break; };
-        if (matched_loop) |lp| {
-            if (buildLoopPinPlan(f, lp, is_tgt)) |plan| {
-                bcache.clear();
-                try emitPinnedLoop(cb, ta, mod, @intCast(fi), f, lp, plan, is_tgt, is_leader, pc_offs, hdr_body_offs);
-                var lk = lp.hdr_pc;
-                while (lk <= lp.latch_pc and lk < ops.len) : (lk += 1) {
-                    if (pc_offs[lk] != std.math.maxInt(u64)) emit_pc_offs[lk] = pc_offs[lk];
-                }
-                try loop_interior_ranges.append(ta, .{ .fi = fi, .hdr = lp.hdr_pc, .latch = lp.latch_pc });
-                if (cb.overflow) break;
-                pc = lp.latch_pc + 1; prev_ended = true; prev_safe_cond_br = false;
-                continue;
-            }
-        }
+        if (matched_loop) |lp| if (buildLoopPinPlan(f, lp, is_tgt)) |plan| {
+            bcache.clear(); try emitPinnedLoop(cb, ta, mod, @intCast(fi), f, lp, plan, is_tgt, is_leader, pc_offs, hdr_body_offs);
+            var lk = lp.hdr_pc; while (lk <= lp.latch_pc and lk < ops.len) : (lk += 1) if (pc_offs[lk] != std.math.maxInt(u64)) { emit_pc_offs[lk] = pc_offs[lk]; };
+            try loop_interior_ranges.append(ta, .{ .fi = fi, .hdr = lp.hdr_pc, .latch = lp.latch_pc });
+            if (cb.overflow) break;
+            pc = lp.latch_pc + 1; prev_ended = true; prev_safe_cond_br = false; continue;
+        };
         if (!prev_ended and is_tgt[pc]) {
-            if (cur_blk_cost > blocks[pc].phys_cost) {
-                cb.loadR64(R_RAX, R_FS, OFF_FS_PHYS_OPS); cb.aluR64Imm(0, R_RAX, @intCast(cur_blk_cost - blocks[pc].phys_cost)); cb.storeR64(R_FS, OFF_FS_PHYS_OPS, R_RAX);
-            }
+            if (cur_blk_cost > blocks[pc].phys_cost) { cb.loadR64(R_RAX, R_FS, OFF_FS_PHYS_OPS); cb.aluR64Imm(0, R_RAX, @intCast(cur_blk_cost - blocks[pc].phys_cost)); cb.storeR64(R_FS, OFF_FS_PHYS_OPS, R_RAX); }
             cur_blk_start = @intCast(pc); cur_blk_cost = blocks[pc].phys_cost;
-        } else if (is_leader[pc]) {
-            cur_blk_start = @intCast(pc); cur_blk_cost = blocks[pc].phys_cost;
-        }
-        if (force_clr[pc] or pred_cnt[pc] != 1) {
-            bcache.clear();
-        } else if (is_tgt[pc]) {
+        } else if (is_leader[pc]) { cur_blk_start = @intCast(pc); cur_blk_cost = blocks[pc].phys_cost; }
+        if (force_clr[pc] or pred_cnt[pc] != 1) { bcache.clear(); }
+        else if (is_tgt[pc]) {
             const si = snap_idx[pc];
-            if (si == std.math.maxInt(u32) or si == 0) bcache.clear() else {
-                const sn = snaps.items[si - 1];
-                bcache.restore(snap_pairs.items[sn.start..][0..sn.len]);
-            }
-        } else if (prev_ended and !prev_safe_cond_br) {
-            bcache.clear();
-        }
+            if (si == std.math.maxInt(u32) or si == 0) bcache.clear() else { const sn = snaps.items[si - 1]; bcache.restore(snap_pairs.items[sn.start..][0..sn.len]); }
+        } else if (prev_ended and !prev_safe_cond_br) { bcache.clear(); }
         const packed_off = (@as(u64, cur_blk_start) << 48) | (@as(u64, cur_blk_cost) << 32) | @as(u64, @as(u32, @intCast(cb.pos)));
         emit_pc_offs[pc] = packed_off;
-        if (bcache.has_any) {
-            pc_offs[pc] = std.math.maxInt(u64);
-            if (is_ras) resumable[pc] = false;
-        } else {
-            pc_offs[pc] = packed_off;
-        }
+        if (bcache.has_any) { pc_offs[pc] = std.math.maxInt(u64); if (is_ras) resumable[pc] = false; } else { pc_offs[pc] = packed_off; }
         const ins = ops[pc];
         const safe_br = isSafeBcacheBranchOp(ins.op);
         if (safe_br) {
@@ -1951,10 +1913,7 @@ fn emitOneFn(
 }
 
 fn stencilCompileModule(
-    cache: *StencilCache,
-    alloc: std.mem.Allocator,
-    mod: *const bc.VerifiedModule,
-    epoch: u64,
+    cache: *StencilCache, alloc: std.mem.Allocator, mod: *const bc.VerifiedModule, epoch: u64, req_fn_idx: u32, promote_mode: bool,
 ) !void {
     const fn_count = mod.functions.len;
     if (fn_count == 0) return;
@@ -1968,6 +1927,8 @@ fn stencilCompileModule(
     const fn_eligible = try ta.alloc(bool, fn_count);
     const fn_has_intra_call = try ta.alloc(bool, fn_count);
     const fn_is_intra_target = try ta.alloc(bool, fn_count);
+    const fn_called_in_loop = try ta.alloc(bool, fn_count);
+    const fn_self_rec = try ta.alloc(bool, fn_count);
     const fn_ras_eligible = try ta.alloc(bool, fn_count);
     const fn_returns_ref = try ta.alloc(bool, fn_count);
     const fn_inline_ok = try ta.alloc(bool, fn_count);
@@ -1976,30 +1937,58 @@ fn stencilCompileModule(
     const fn_inline_writes = try ta.alloc(u8, fn_count);
     const fn_fast_offs = try ta.alloc(u32, fn_count);
     const fn_body0_offs = try ta.alloc(u32, fn_count);
-    @memset(fn_has_intra_call, false);
-    @memset(fn_is_intra_target, false);
+    @memset(fn_has_intra_call, false); @memset(fn_is_intra_target, false); @memset(fn_called_in_loop, false); @memset(fn_self_rec, false);
 
-    var compiled_count: u32 = 0;
-    var need_arr_thunk = false;
-    var need_obj_set_thunk = false;
+    var compiled_count: u32 = 0; var need_arr_thunk = false; var need_obj_set_thunk = false;
+    if (!promote_mode) {
+        var elig_cnt: usize = 0; var elig_ops: usize = 0;
+        for (mod.functions, 0..) |*f, i| {
+            const e = stencilFnShouldCompile(f); fn_eligible[i] = e;
+            if (e) { elig_cnt += 1; elig_ops += f.predecoded.inst8_stream.len; }
+        }
+        if (elig_cnt > 12 and elig_ops > 520) {
+            const hm = try alloc.alloc(u8, fn_count);
+            cache.hot_fns_mask = hm;
+            var def_any = false;
+            for (mod.functions, 0..) |*f, i| {
+                if (!fn_eligible[i]) { hm[i] = 0xFF; }
+                else if (i == req_fn_idx or fnHasLoopBackedge(f)) { hm[i] = 0x80; }
+                else { hm[i] = 0; fn_eligible[i] = false; def_any = true; }
+            }
+            cache.deferred_any = def_any;
+        }
+    } else if (cache.hot_fns_mask.len == fn_count) {
+        var def_any = false;
+        for (mod.functions, 0..) |*f, i| {
+            const hv = cache.hot_fns_mask[i];
+            if (hv == 0x80 and stencilFnShouldCompile(f)) { fn_eligible[i] = true; }
+            else { fn_eligible[i] = false; if (hv < 0x80) def_any = true; }
+        }
+        cache.deferred_any = def_any;
+    } else {
+        for (mod.functions, 0..) |*f, i| fn_eligible[i] = stencilFnShouldCompile(f);
+    }
     for (mod.functions, 0..) |*f, i| {
-        const elig = stencilFnShouldCompile(f);
-        fn_eligible[i] = elig;
-        if (elig) {
+        if (fn_eligible[i]) {
             compiled_count += 1;
             const ops = f.predecoded.inst8_stream;
+            const loops_i = if (fnHasLoopBackedge(f)) try findInnermostLoops(ta, f) else &.{};
             for (ops, 0..) |ins, pc_s| {
+                const in_lp = blk: { for (loops_i) |lp| if (pc_s >= lp.hdr_pc and pc_s <= lp.latch_pc) break :blk true; break :blk false; };
                 switch (ins.op) {
                     regtypes.OP_CALL_INTRA_SCALAR_FAST, @intFromEnum(Op.call_direct), @intFromEnum(Op.call_method),
                     => {
                         const tidx = @as(u32, @bitCast(ins.imm32)) & regtypes.CALL_IMM_TARGET_MASK;
                         fn_has_intra_call[i] = true;
-                        if (tidx < fn_count) fn_is_intra_target[tidx] = true;
+                        if (tidx < fn_count) { fn_is_intra_target[tidx] = true; if (in_lp) fn_called_in_loop[tidx] = true; if (tidx == i) fn_self_rec[i] = true; }
                     },
                     @intFromEnum(Op.call_hot) => {
                         const s16 = f.predecoded.fused_stream[pc_s];
                         fn_has_intra_call[i] = true;
-                        if (s16.imm32 >= 0 and @as(u32, @intCast(s16.imm32)) < fn_count) fn_is_intra_target[@intCast(s16.imm32)] = true;
+                        if (s16.imm32 >= 0 and @as(u32, @intCast(s16.imm32)) < fn_count) {
+                            const tidx: usize = @intCast(s16.imm32);
+                            fn_is_intra_target[tidx] = true; if (in_lp) fn_called_in_loop[tidx] = true; if (tidx == i) fn_self_rec[i] = true;
+                        }
                     },
                     @intFromEnum(Op.call_vtable) => {
                         const s16 = f.predecoded.fused_stream[pc_s];
@@ -2008,7 +1997,7 @@ fn stencilCompileModule(
                             const vslot: usize = @intCast(s16.imm32);
                             for (mod.type_table) |te| if (vslot < te.vtable_fn_indices.len) {
                                 const tf = te.vtable_fn_indices[vslot];
-                                if (tf != 0xFFFF_FFFF and tf < fn_count) fn_is_intra_target[tf] = true;
+                                if (tf != 0xFFFF_FFFF and tf < fn_count) { fn_is_intra_target[tf] = true; if (in_lp) fn_called_in_loop[tf] = true; }
                             };
                         }
                     },
@@ -2042,7 +2031,8 @@ fn stencilCompileModule(
             if (ins.op == regtypes.OP_FASTCALL_BUILTIN and @as(u8, @truncate(@as(u32, @bitCast(ins.imm32)))) >= 128) { has_fused_vec_thunk = true; break; }
         };
         const base_ras = fn_eligible[i] and i < 0xFFFF and f.predecoded.vreg_stride == 0 and !f.predecoded.has_uninit_nonparam_scalars and f.handlers.len == 0 and f.predecoded.fused_handlers.len == 0;
-        const is_ras = base_ras and (fn_has_intra_call[i] or fn_is_intra_target[i]);
+        const huge_wrapper = f.reg_count > 128 and !fnHasLoopBackedge(f) and !fn_called_in_loop[i] and !fn_self_rec[i];
+        const is_ras = base_ras and !huge_wrapper and (fn_has_intra_call[i] or fn_is_intra_target[i]);
         fn_ras_eligible[i] = is_ras; fn_returns_ref[i] = fnCanReturnRef(f);
         if (is_ras) {
             has_ras_fns = true;
@@ -2058,7 +2048,7 @@ fn stencilCompileModule(
         fn_inline_ok[i] = ia.ok; fn_inline_cost[i] = ia.worst_cost; fn_inline_fuel[i] = ia.worst_fuel; fn_inline_writes[i] = ia.writes;
         fn_fast_offs[i] = std.math.maxInt(u32); fn_body0_offs[i] = std.math.maxInt(u32);
     }
-    const ras_step_shift: u8 = if (!has_ras_fns or max_ras_aligned > 64) 0 else if (max_ras_aligned <= 16) 4 else if (max_ras_aligned <= 32) 5 else 6;
+    const ras_step_shift: u8 = if (!has_ras_fns or max_ras_aligned > 128) 0 else if (max_ras_aligned <= 16) 4 else if (max_ras_aligned <= 32) 5 else if (max_ras_aligned <= 64) 6 else 7;
 
     const entries = try alloc.alloc(StencilFnEntry, fn_count);
     errdefer alloc.free(entries);
@@ -2097,7 +2087,7 @@ fn stencilCompileModule(
     var snaps: std.ArrayList(BcacheSnap) = .empty;
     var snap_pairs: std.ArrayList(BcachePair) = .empty;
 
-    const est_slab_bytes = @max(SLAB_DEFAULT_BYTES, @min(@as(usize, 8 * 1024 * 1024), ISLAND_BYTES + 4096 + fn_count * 128 + total_inst_est * 188 + 4096));
+    const est_slab_bytes = @max(SLAB_DEFAULT_BYTES, @min(@as(usize, 8 * 1024 * 1024), ISLAND_BYTES + 4096 + fn_count * 8 + compiled_count * 128 + total_inst_est * 188 + 4096));
     const extra_seh_est: usize = (fn_count + 24) * @sizeOf(WinRuntimeFunction) + 80;
     var scratch_cap = est_slab_bytes;
     var ras_ranges: std.ArrayList(RasRange) = .empty;

@@ -1151,6 +1151,8 @@ pub fn emitPinnedLoop(
     const sc0 = plan.scratchGpr(0);
     if (plan.bulk) |bp| {
         try emitBulkPreheaderAndLoop(cb, alloc, mod, fn_idx, f, loop, &plan, bp, blocks, is_tgt, is_leader, flush_idx, sc0);
+    } else if (try loop_ops.tryEmitFillNullPushLoop(cb, alloc, fn_idx, f, loop, &plan, is_tgt, flush_idx)) {
+        // Falls through cleanly on guard miss into the exact single-step loop below.
     }
 
     // 3. EXACT SINGLE-STEP LOOP BODY (backedge jumps straight here — 0 shuffle, 0 reload, 0 NaN wash!)
