@@ -36,10 +36,31 @@ typedef struct TsfgGodotRdAdapterCtx {
     uint32_t buffer_count;
 } TsfgGodotRdAdapterCtx;
 
+static inline int tsfg_godot_rd_range_fits(size_t offset, size_t len, size_t cap) {
+    return offset <= cap && len <= cap - offset;
+}
+
+static inline int32_t tsfg_godot_rd_validate_bg(const TsfgGodotRdAdapterCtx* ctx, const TsfgGpuBindGroupDesc* bg) {
+    if (!bg) return 0;
+    if (bg->binding_count > 0 && !bg->entries) return -2;
+    if (bg->push_constants_len > 0 && !bg->push_constants_ptr) return -2;
+    if ((uint64_t)bg->push_constants_len > (uint64_t)INT64_MAX) return -2;
+    for (uint32_t i = 0; i < bg->binding_count; ++i) {
+        const TsfgGpuBindingEntry* e = &bg->entries[i];
+        if (e->buffer_handle == 0 || e->buffer_handle > ctx->buffer_count) return -2;
+        size_t bsz = ctx->buffer_sizes[e->buffer_handle - 1u];
+        if (e->offset > bsz || e->offset > (size_t)UINT32_MAX) return -2;
+        size_t eff_sz = e->size ? e->size : (bsz - e->offset);
+        if (eff_sz == 0 || eff_sz > (size_t)UINT32_MAX || !tsfg_godot_rd_range_fits(e->offset, eff_sz, bsz)) return -2;
+    }
+    return 0;
+}
+
 static inline int32_t tsfg_godot_rd_create_pipeline(
     void* user_ctx, const TsfgGpuPipelineDesc* desc, uint64_t* out_pipeline) {
     TsfgGodotRdAdapterCtx* ctx = (TsfgGodotRdAdapterCtx*)user_ctx;
     if (!ctx || !desc || !out_pipeline || desc->struct_size < sizeof(TsfgGpuPipelineDesc)) return -2;
+    if (!desc->code_ptr || desc->code_len == 0 || (uint64_t)desc->code_len > (uint64_t)INT64_MAX) return -2;
     if (desc->target_format != TSFG_GPU_TARGET_SPIRV) return -3;
     if (ctx->pipeline_count >= TSFG_GODOT_RD_MAX_PIPELINES) return -4;
 #ifdef TSFG_GPU_GODOT_HAVE_SDK
@@ -54,7 +75,10 @@ static inline int32_t tsfg_godot_rd_create_pipeline(
     godot::RID shader = rd->shader_create_from_spirv(spirv_res);
     if (!shader.is_valid()) return -5;
     godot::RID pipe = rd->compute_pipeline_create(shader);
-    if (!pipe.is_valid()) return -5;
+    if (!pipe.is_valid()) {
+        rd->free_rid(shader);
+        return -5;
+    }
     ctx->shader_rids[ctx->pipeline_count] = shader.get_id();
     ctx->pipeline_rids[ctx->pipeline_count] = pipe.get_id();
 #endif
@@ -66,20 +90,40 @@ static inline int32_t tsfg_godot_rd_ensure_buffer(
     void* user_ctx, uint64_t buffer_key, size_t byte_size, uint32_t usage_flags, uint64_t* out_buffer) {
     (void)usage_flags;
     TsfgGodotRdAdapterCtx* ctx = (TsfgGodotRdAdapterCtx*)user_ctx;
-    if (!ctx || !out_buffer || byte_size == 0) return -2;
+    if (!ctx || !out_buffer || byte_size == 0 || byte_size > (size_t)UINT32_MAX) return -2;
+    uint32_t replace_idx = TSFG_GODOT_RD_MAX_BUFFERS;
     for (uint32_t i = 0; i < ctx->buffer_count; ++i) {
-        if (ctx->buffer_keys[i] == buffer_key && ctx->buffer_sizes[i] >= byte_size) {
-            *out_buffer = (uint64_t)(i + 1u);
-            return 0;
+        if (ctx->buffer_keys[i] == buffer_key) {
+            if (ctx->buffer_sizes[i] >= byte_size) {
+                *out_buffer = (uint64_t)(i + 1u);
+                return 0;
+            }
+            replace_idx = i;
+            break;
         }
     }
-    if (ctx->buffer_count >= TSFG_GODOT_RD_MAX_BUFFERS) return -4;
+    if (replace_idx == TSFG_GODOT_RD_MAX_BUFFERS && ctx->buffer_count >= TSFG_GODOT_RD_MAX_BUFFERS) return -4;
 #ifdef TSFG_GPU_GODOT_HAVE_SDK
     godot::RenderingDevice* rd = static_cast<godot::RenderingDevice*>(ctx->rd);
     if (!rd) return -2;
     godot::RID buf = rd->storage_buffer_create(static_cast<uint32_t>(byte_size));
     if (!buf.is_valid()) return -5;
+    if (replace_idx < ctx->buffer_count) {
+        godot::RID old_buf;
+        old_buf.set_id(ctx->buffer_rids[replace_idx]);
+        if (old_buf.is_valid()) rd->free_rid(old_buf);
+        ctx->buffer_rids[replace_idx] = buf.get_id();
+        ctx->buffer_sizes[replace_idx] = byte_size;
+        *out_buffer = (uint64_t)(replace_idx + 1u);
+        return 0;
+    }
     ctx->buffer_rids[ctx->buffer_count] = buf.get_id();
+#else
+    if (replace_idx < ctx->buffer_count) {
+        ctx->buffer_sizes[replace_idx] = byte_size;
+        *out_buffer = (uint64_t)(replace_idx + 1u);
+        return 0;
+    }
 #endif
     ctx->buffer_keys[ctx->buffer_count] = buffer_key;
     ctx->buffer_sizes[ctx->buffer_count] = byte_size;
@@ -89,11 +133,15 @@ static inline int32_t tsfg_godot_rd_ensure_buffer(
 
 static inline int32_t tsfg_godot_rd_upload_slice(
     void* user_ctx, void* cmd_ctx, uint64_t buffer, size_t dst_offset, const void* src_ptr, size_t byte_len) {
-    (void)cmd_ctx; (void)dst_offset;
+    (void)cmd_ctx;
     TsfgGodotRdAdapterCtx* ctx = (TsfgGodotRdAdapterCtx*)user_ctx;
-    if (!ctx || buffer == 0 || buffer > ctx->buffer_count || !src_ptr || byte_len == 0) return -2;
+    if (!ctx || buffer == 0 || buffer > ctx->buffer_count || !src_ptr) return -2;
+    if (dst_offset > (size_t)UINT32_MAX || byte_len > (size_t)UINT32_MAX ||
+        !tsfg_godot_rd_range_fits(dst_offset, byte_len, ctx->buffer_sizes[buffer - 1u])) return -2;
+    if (byte_len == 0) return 0;
 #ifdef TSFG_GPU_GODOT_HAVE_SDK
     godot::RenderingDevice* rd = static_cast<godot::RenderingDevice*>(ctx->rd);
+    if (!rd) return -2;
     godot::PackedByteArray data;
     data.resize(static_cast<int64_t>(byte_len));
     memcpy(data.ptrw(), src_ptr, byte_len);
@@ -109,12 +157,35 @@ static inline int32_t tsfg_godot_rd_dispatch_3d(
     const TsfgGpuBindGroupDesc* bg, uint32_t gx, uint32_t gy, uint32_t gz) {
     TsfgGodotRdAdapterCtx* ctx = (TsfgGodotRdAdapterCtx*)user_ctx;
     if (!ctx || pipeline == 0 || pipeline > ctx->pipeline_count) return -2;
+    int32_t bg_rc = tsfg_godot_rd_validate_bg(ctx, bg);
+    if (bg_rc != 0) return bg_rc;
 #ifdef TSFG_GPU_GODOT_HAVE_SDK
     godot::RenderingDevice* rd = static_cast<godot::RenderingDevice*>(ctx->rd);
+    if (!rd) return -2;
     int64_t compute_list = static_cast<int64_t>(reinterpret_cast<uintptr_t>(cmd_ctx));
-    godot::RID pipe;
+    godot::RID pipe, shader;
     pipe.set_id(ctx->pipeline_rids[pipeline - 1u]);
+    shader.set_id(ctx->shader_rids[pipeline - 1u]);
+    godot::RID uniform_set;
+    if (bg && bg->binding_count > 0) {
+        godot::TypedArray<godot::RDUniform> uniforms;
+        for (uint32_t i = 0; i < bg->binding_count; ++i) {
+            const TsfgGpuBindingEntry* e = &bg->entries[i];
+            godot::Ref<godot::RDUniform> u;
+            u.instantiate();
+            u->set_uniform_type(e->kind == 1u ? godot::RenderingDevice::UNIFORM_TYPE_UNIFORM_BUFFER
+                                              : godot::RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER);
+            u->set_binding(static_cast<int32_t>(e->binding));
+            godot::RID buf;
+            buf.set_id(ctx->buffer_rids[e->buffer_handle - 1u]);
+            u->add_id(buf);
+            uniforms.push_back(u);
+        }
+        uniform_set = rd->uniform_set_create(uniforms, shader, 0);
+        if (!uniform_set.is_valid()) return -5;
+    }
     rd->compute_list_bind_compute_pipeline(compute_list, pipe);
+    if (uniform_set.is_valid()) rd->compute_list_bind_uniform_set(compute_list, uniform_set, 0);
     if (bg && bg->push_constants_ptr && bg->push_constants_len > 0) {
         godot::PackedByteArray pc;
         pc.resize(static_cast<int64_t>(bg->push_constants_len));
@@ -122,8 +193,9 @@ static inline int32_t tsfg_godot_rd_dispatch_3d(
         rd->compute_list_set_push_constant(compute_list, pc, bg->push_constants_len);
     }
     rd->compute_list_dispatch(compute_list, gx, gy, gz);
+    if (uniform_set.is_valid()) rd->free_rid(uniform_set);
 #else
-    (void)cmd_ctx; (void)bg; (void)gx; (void)gy; (void)gz;
+    (void)cmd_ctx; (void)gx; (void)gy; (void)gz;
 #endif
     return 0;
 }
@@ -131,20 +203,51 @@ static inline int32_t tsfg_godot_rd_dispatch_3d(
 static inline int32_t tsfg_godot_rd_dispatch_indirect(
     void* user_ctx, void* cmd_ctx, uint64_t pipeline,
     const TsfgGpuBindGroupDesc* bg, uint64_t args_buffer, size_t args_offset) {
-    (void)bg;
     TsfgGodotRdAdapterCtx* ctx = (TsfgGodotRdAdapterCtx*)user_ctx;
     if (!ctx || pipeline == 0 || pipeline > ctx->pipeline_count ||
         args_buffer == 0 || args_buffer > ctx->buffer_count) return -2;
+    if (args_offset > (size_t)UINT32_MAX ||
+        !tsfg_godot_rd_range_fits(args_offset, 12u, ctx->buffer_sizes[args_buffer - 1u])) return -2;
+    int32_t bg_rc = tsfg_godot_rd_validate_bg(ctx, bg);
+    if (bg_rc != 0) return bg_rc;
 #ifdef TSFG_GPU_GODOT_HAVE_SDK
     godot::RenderingDevice* rd = static_cast<godot::RenderingDevice*>(ctx->rd);
+    if (!rd) return -2;
     int64_t compute_list = static_cast<int64_t>(reinterpret_cast<uintptr_t>(cmd_ctx));
-    godot::RID pipe, args;
+    godot::RID pipe, shader, args;
     pipe.set_id(ctx->pipeline_rids[pipeline - 1u]);
+    shader.set_id(ctx->shader_rids[pipeline - 1u]);
     args.set_id(ctx->buffer_rids[args_buffer - 1u]);
+    godot::RID uniform_set;
+    if (bg && bg->binding_count > 0) {
+        godot::TypedArray<godot::RDUniform> uniforms;
+        for (uint32_t i = 0; i < bg->binding_count; ++i) {
+            const TsfgGpuBindingEntry* e = &bg->entries[i];
+            godot::Ref<godot::RDUniform> u;
+            u.instantiate();
+            u->set_uniform_type(e->kind == 1u ? godot::RenderingDevice::UNIFORM_TYPE_UNIFORM_BUFFER
+                                              : godot::RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER);
+            u->set_binding(static_cast<int32_t>(e->binding));
+            godot::RID buf;
+            buf.set_id(ctx->buffer_rids[e->buffer_handle - 1u]);
+            u->add_id(buf);
+            uniforms.push_back(u);
+        }
+        uniform_set = rd->uniform_set_create(uniforms, shader, 0);
+        if (!uniform_set.is_valid()) return -5;
+    }
     rd->compute_list_bind_compute_pipeline(compute_list, pipe);
+    if (uniform_set.is_valid()) rd->compute_list_bind_uniform_set(compute_list, uniform_set, 0);
+    if (bg && bg->push_constants_ptr && bg->push_constants_len > 0) {
+        godot::PackedByteArray pc;
+        pc.resize(static_cast<int64_t>(bg->push_constants_len));
+        memcpy(pc.ptrw(), bg->push_constants_ptr, bg->push_constants_len);
+        rd->compute_list_set_push_constant(compute_list, pc, bg->push_constants_len);
+    }
     rd->compute_list_dispatch_indirect(compute_list, args, static_cast<uint32_t>(args_offset));
+    if (uniform_set.is_valid()) rd->free_rid(uniform_set);
 #else
-    (void)cmd_ctx; (void)args_offset;
+    (void)cmd_ctx;
 #endif
     return 0;
 }
@@ -163,9 +266,12 @@ static inline int32_t tsfg_godot_rd_memory_barrier(void* user_ctx, void* cmd_ctx
 
 static inline int32_t tsfg_godot_rd_readback_slice(
     void* user_ctx, void* cmd_ctx, uint64_t buffer, size_t src_offset, void* dst_ptr, size_t byte_len) {
-    (void)cmd_ctx; (void)src_offset;
+    (void)cmd_ctx;
     TsfgGodotRdAdapterCtx* ctx = (TsfgGodotRdAdapterCtx*)user_ctx;
-    if (!ctx || buffer == 0 || buffer > ctx->buffer_count || !dst_ptr || byte_len == 0) return -2;
+    if (!ctx || buffer == 0 || buffer > ctx->buffer_count || !dst_ptr) return -2;
+    if (src_offset > (size_t)UINT32_MAX || byte_len > (size_t)UINT32_MAX ||
+        !tsfg_godot_rd_range_fits(src_offset, byte_len, ctx->buffer_sizes[buffer - 1u])) return -2;
+    if (byte_len == 0) return 0;
 #ifdef TSFG_GPU_GODOT_HAVE_SDK
     godot::RenderingDevice* rd = static_cast<godot::RenderingDevice*>(ctx->rd);
     godot::RID buf;

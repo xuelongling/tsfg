@@ -32,10 +32,22 @@ pub inline fn unpackEntityHandle(packed_h: u64) EntityHandle {
     };
 }
 
+inline fn resolveCellSize(cell_size: f32, fallback: f32) f32 {
+    @setFloatMode(.strict);
+    if (std.math.isFinite(cell_size) and cell_size > 0.0) {
+        const inv = 1.0 / cell_size;
+        if (std.math.isFinite(inv) and inv > 0.0) return cell_size;
+    }
+    return fallback;
+}
+
 inline fn cellCoord(v: f32, inv_cell: f32) i32 {
     @setFloatMode(.strict);
-    if (!std.math.isFinite(v)) return 0;
-    const scaled = @floor(v * inv_cell);
+    if (!std.math.isFinite(v) or !std.math.isFinite(inv_cell)) return 0;
+    const prod = v * inv_cell;
+    if (!std.math.isFinite(prod)) return if (v < 0.0) -1_000_000_000 else 1_000_000_000;
+    const scaled = @floor(prod);
+    if (!std.math.isFinite(scaled)) return 0;
     if (scaled < -1_000_000_000.0) return -1_000_000_000;
     if (scaled > 1_000_000_000.0) return 1_000_000_000;
     return @intFromFloat(scaled);
@@ -102,7 +114,7 @@ pub const Grid2DDataCow = struct {
 
     fn create(allocator: std.mem.Allocator, cell_size: f32, count: usize, version: u64) !*Grid2DDataCow {
         @setFloatMode(.strict);
-        const eff_cs = if (std.math.isFinite(cell_size) and cell_size > 0.0) cell_size else DEFAULT_CELL_SIZE;
+        const eff_cs = resolveCellSize(cell_size, DEFAULT_CELL_SIZE);
         const buckets = if (count == 0) 0 else nextPow2AtLeast(count, MIN_BUCKETS);
         const self = try allocator.create(Grid2DDataCow);
         errdefer allocator.destroy(self);
@@ -162,7 +174,7 @@ pub const SpatialGrid2D = struct {
     stage_h: std.ArrayList(u64) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, cell_size: f32) !SpatialGrid2D {
-        const eff_cs = if (std.math.isFinite(cell_size) and cell_size > 0.0) cell_size else DEFAULT_CELL_SIZE;
+        const eff_cs = resolveCellSize(cell_size, DEFAULT_CELL_SIZE);
         const empty = try Grid2DDataCow.create(allocator, eff_cs, 0, 0);
         return .{
             .allocator = allocator,
@@ -197,16 +209,19 @@ pub const SpatialGrid2D = struct {
     }
 
     pub fn clearStaging(self: *SpatialGrid2D, cell_size: f32) void {
-        if (std.math.isFinite(cell_size) and cell_size > 0.0) self.cell_size = cell_size;
+        self.cell_size = resolveCellSize(cell_size, self.cell_size);
         self.stage_x.clearRetainingCapacity();
         self.stage_y.clearRetainingCapacity();
         self.stage_h.clearRetainingCapacity();
     }
 
     pub fn insertStaging(self: *SpatialGrid2D, packed_handle: u64, x: f32, y: f32) !void {
-        try self.stage_x.append(self.allocator, x);
-        try self.stage_y.append(self.allocator, y);
-        try self.stage_h.append(self.allocator, packed_handle);
+        try self.stage_x.ensureUnusedCapacity(self.allocator, 1);
+        try self.stage_y.ensureUnusedCapacity(self.allocator, 1);
+        try self.stage_h.ensureUnusedCapacity(self.allocator, 1);
+        self.stage_x.appendAssumeCapacity(x);
+        self.stage_y.appendAssumeCapacity(y);
+        self.stage_h.appendAssumeCapacity(packed_handle);
     }
 
     pub fn buildFromStaging(self: *SpatialGrid2D) !usize {
@@ -224,15 +239,13 @@ pub const SpatialGrid2D = struct {
     ) !void {
         @setFloatMode(.strict);
         const n = @min(xs.len, @min(ys.len, handles.len));
-        const eff_cs = if (std.math.isFinite(cell_size) and cell_size > 0.0) cell_size else self.cell_size;
-        self.cell_size = eff_cs;
+        const eff_cs = resolveCellSize(cell_size, self.cell_size);
         const ver = self.next_version;
-        self.next_version +%= 1;
 
         if (n == 0) {
             if (self.data.refcount > 1) {
-                self.cow_detaches += 1;
                 const next = try Grid2DDataCow.create(self.allocator, eff_cs, 0, ver);
+                self.cow_detaches += 1;
                 self.data.release();
                 self.data = next;
             } else {
@@ -241,19 +254,22 @@ pub const SpatialGrid2D = struct {
                 self.data.entity_count = 0;
                 self.data.version = ver;
             }
+            self.cell_size = eff_cs;
+            self.next_version +%= 1;
             return;
         }
 
         const buckets = nextPow2AtLeast(n, MIN_BUCKETS);
         const mask: u32 = @intCast(buckets - 1);
-        var dst: *Grid2DDataCow = self.data;
-        if (dst.refcount > 1 or dst.bucket_count != buckets or dst.sorted_x.len < n) {
-            if (dst.refcount > 1) self.cow_detaches += 1;
-            const fresh = try Grid2DDataCow.create(self.allocator, eff_cs, n, ver);
-            self.data.release();
-            self.data = fresh;
-            dst = fresh;
-        } else {
+        // Allocate scratch & fresh CoW buffer completely BEFORE mutating/releasing `self.data` so OOM leaves old data intact.
+        try self.tmp_buckets.resize(self.allocator, n);
+        const need_fresh = self.data.refcount > 1 or self.data.bucket_count != buckets or self.data.sorted_x.len < n;
+        var fresh_opt: ?*Grid2DDataCow = null;
+        if (need_fresh) {
+            fresh_opt = try Grid2DDataCow.create(self.allocator, eff_cs, n, ver);
+        }
+        const dst: *Grid2DDataCow = fresh_opt orelse self.data;
+        if (fresh_opt == null) {
             dst.cell_size = eff_cs;
             dst.inv_cell = 1.0 / eff_cs;
             dst.entity_count = n;
@@ -261,7 +277,6 @@ pub const SpatialGrid2D = struct {
         }
 
         const inv_cell = dst.inv_cell;
-        try self.tmp_buckets.resize(self.allocator, n);
         const tb = self.tmp_buckets.items[0..n];
         const offsets = dst.offsets;
         @memset(offsets[0 .. buckets + 1], 0);
@@ -294,6 +309,13 @@ pub const SpatialGrid2D = struct {
             dsy[dst_i] = ys[i];
             dsh[dst_i] = handles[i];
         }
+        if (fresh_opt) |fresh| {
+            if (self.data.refcount > 1) self.cow_detaches += 1;
+            self.data.release();
+            self.data = fresh;
+        }
+        self.cell_size = eff_cs;
+        self.next_version +%= 1;
     }
 
     fn scanRangeSimd(self: *SpatialGrid2D, start: usize, end: usize, cx: f32, cy: f32, r2: f32) !void {
@@ -341,7 +363,9 @@ pub const SpatialGrid2D = struct {
     ) !u64 {
         @setFloatMode(.strict);
         self.query_hits.clearRetainingCapacity();
-        if (self.data.entity_count == 0 or !std.math.isFinite(radius) or radius < 0.0) {
+        if (self.data.entity_count == 0 or !std.math.isFinite(cx) or !std.math.isFinite(cy) or
+            !std.math.isFinite(radius) or radius < 0.0)
+        {
             return arena.allocScratchHandle(values.SCRATCH_ELEM_U64, 0, false);
         }
         const r2 = radius * radius;
@@ -391,7 +415,7 @@ pub const Grid3DDataCow = struct {
 
     fn create(allocator: std.mem.Allocator, cell_size: f32, count: usize, version: u64) !*Grid3DDataCow {
         @setFloatMode(.strict);
-        const eff_cs = if (std.math.isFinite(cell_size) and cell_size > 0.0) cell_size else DEFAULT_CELL_SIZE;
+        const eff_cs = resolveCellSize(cell_size, DEFAULT_CELL_SIZE);
         const buckets = if (count == 0) 0 else nextPow2AtLeast(count, MIN_BUCKETS);
         const self = try allocator.create(Grid3DDataCow);
         errdefer allocator.destroy(self);
@@ -454,7 +478,7 @@ pub const SpatialGrid3D = struct {
     stage_h: std.ArrayList(u64) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, cell_size: f32) !SpatialGrid3D {
-        const eff_cs = if (std.math.isFinite(cell_size) and cell_size > 0.0) cell_size else DEFAULT_CELL_SIZE;
+        const eff_cs = resolveCellSize(cell_size, DEFAULT_CELL_SIZE);
         const empty = try Grid3DDataCow.create(allocator, eff_cs, 0, 0);
         return .{
             .allocator = allocator,
@@ -490,7 +514,7 @@ pub const SpatialGrid3D = struct {
     }
 
     pub fn clearStaging(self: *SpatialGrid3D, cell_size: f32) void {
-        if (std.math.isFinite(cell_size) and cell_size > 0.0) self.cell_size = cell_size;
+        self.cell_size = resolveCellSize(cell_size, self.cell_size);
         self.stage_x.clearRetainingCapacity();
         self.stage_y.clearRetainingCapacity();
         self.stage_z.clearRetainingCapacity();
@@ -498,10 +522,14 @@ pub const SpatialGrid3D = struct {
     }
 
     pub fn insertStaging(self: *SpatialGrid3D, packed_handle: u64, x: f32, y: f32, z: f32) !void {
-        try self.stage_x.append(self.allocator, x);
-        try self.stage_y.append(self.allocator, y);
-        try self.stage_z.append(self.allocator, z);
-        try self.stage_h.append(self.allocator, packed_handle);
+        try self.stage_x.ensureUnusedCapacity(self.allocator, 1);
+        try self.stage_y.ensureUnusedCapacity(self.allocator, 1);
+        try self.stage_z.ensureUnusedCapacity(self.allocator, 1);
+        try self.stage_h.ensureUnusedCapacity(self.allocator, 1);
+        self.stage_x.appendAssumeCapacity(x);
+        self.stage_y.appendAssumeCapacity(y);
+        self.stage_z.appendAssumeCapacity(z);
+        self.stage_h.appendAssumeCapacity(packed_handle);
     }
 
     pub fn buildFromStaging(self: *SpatialGrid3D) !usize {
@@ -519,15 +547,13 @@ pub const SpatialGrid3D = struct {
     ) !void {
         @setFloatMode(.strict);
         const n = @min(xs.len, @min(ys.len, @min(zs.len, handles.len)));
-        const eff_cs = if (std.math.isFinite(cell_size) and cell_size > 0.0) cell_size else self.cell_size;
-        self.cell_size = eff_cs;
+        const eff_cs = resolveCellSize(cell_size, self.cell_size);
         const ver = self.next_version;
-        self.next_version +%= 1;
 
         if (n == 0) {
             if (self.data.refcount > 1) {
-                self.cow_detaches += 1;
                 const next = try Grid3DDataCow.create(self.allocator, eff_cs, 0, ver);
+                self.cow_detaches += 1;
                 self.data.release();
                 self.data = next;
             } else {
@@ -536,19 +562,21 @@ pub const SpatialGrid3D = struct {
                 self.data.entity_count = 0;
                 self.data.version = ver;
             }
+            self.cell_size = eff_cs;
+            self.next_version +%= 1;
             return;
         }
 
         const buckets = nextPow2AtLeast(n, MIN_BUCKETS);
         const mask: u32 = @intCast(buckets - 1);
-        var dst: *Grid3DDataCow = self.data;
-        if (dst.refcount > 1 or dst.bucket_count != buckets or dst.sorted_x.len < n) {
-            if (dst.refcount > 1) self.cow_detaches += 1;
-            const fresh = try Grid3DDataCow.create(self.allocator, eff_cs, n, ver);
-            self.data.release();
-            self.data = fresh;
-            dst = fresh;
-        } else {
+        try self.tmp_buckets.resize(self.allocator, n);
+        const need_fresh = self.data.refcount > 1 or self.data.bucket_count != buckets or self.data.sorted_x.len < n;
+        var fresh_opt: ?*Grid3DDataCow = null;
+        if (need_fresh) {
+            fresh_opt = try Grid3DDataCow.create(self.allocator, eff_cs, n, ver);
+        }
+        const dst: *Grid3DDataCow = fresh_opt orelse self.data;
+        if (fresh_opt == null) {
             dst.cell_size = eff_cs;
             dst.inv_cell = 1.0 / eff_cs;
             dst.entity_count = n;
@@ -556,7 +584,6 @@ pub const SpatialGrid3D = struct {
         }
 
         const inv_cell = dst.inv_cell;
-        try self.tmp_buckets.resize(self.allocator, n);
         const tb = self.tmp_buckets.items[0..n];
         const offsets = dst.offsets;
         @memset(offsets[0 .. buckets + 1], 0);
@@ -588,6 +615,13 @@ pub const SpatialGrid3D = struct {
             dsz[dst_i] = zs[i];
             dsh[dst_i] = handles[i];
         }
+        if (fresh_opt) |fresh| {
+            if (self.data.refcount > 1) self.cow_detaches += 1;
+            self.data.release();
+            self.data = fresh;
+        }
+        self.cell_size = eff_cs;
+        self.next_version +%= 1;
     }
 
     fn scanRangeSimd(self: *SpatialGrid3D, start: usize, end: usize, cx: f32, cy: f32, cz: f32, r2: f32) !void {
@@ -639,7 +673,9 @@ pub const SpatialGrid3D = struct {
     ) !u64 {
         @setFloatMode(.strict);
         self.query_hits.clearRetainingCapacity();
-        if (self.data.entity_count == 0 or !std.math.isFinite(radius) or radius < 0.0) {
+        if (self.data.entity_count == 0 or !std.math.isFinite(cx) or !std.math.isFinite(cy) or
+            !std.math.isFinite(cz) or !std.math.isFinite(radius) or radius < 0.0)
+        {
             return arena.allocScratchHandle(values.SCRATCH_ELEM_U64, 0, false);
         }
         const r2 = radius * radius;
@@ -765,4 +801,57 @@ test "Wave P4-4 SpatialGrid2D 100k counting-sort linear rebuild completes cleanl
     const sh = try g.queryRadius(300.0, 300.0, 12.0, &arena);
     const hit_count = try arena.scratchHandleLen(sh);
     try std.testing.expect(hit_count > 0);
+}
+
+test "RF-P4 SpatialGrid: subnormal cell_size, NaN/Inf coords, atomic insertStaging and rebuild OOM safety" {
+    const alloc = std.testing.allocator;
+    var arena = try ValueArena.init(alloc, 65536);
+    defer arena.deinit();
+
+    // Subnormal cell_size where 1.0 / cell_size overflows to +Inf falls back cleanly!
+    const subnormal: f32 = @bitCast(@as(u32, 1));
+    var g = try SpatialGrid2D.init(alloc, subnormal);
+    defer g.deinit();
+    try std.testing.expect(std.math.isFinite(g.cell_size));
+    try std.testing.expect(std.math.isFinite(g.data.inv_cell));
+
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    const xs = [_]f32{ 0.0, nan, inf, -inf, 1e38 };
+    const ys = [_]f32{ 0.0, 0.0, 0.0, 0.0, -1e38 };
+    const hs = [_]u64{ 1, 2, 3, 4, 5 };
+    try g.rebuild(subnormal, &xs, &ys, &hs);
+    try std.testing.expectEqual(@as(usize, 5), g.count());
+    const q_nan = try g.queryRadius(nan, 0.0, 1.0, &arena);
+    try std.testing.expectEqual(@as(u32, 0), try arena.scratchHandleLen(q_nan));
+
+    // OOM inside rebuild leaves existing self.data completely intact!
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = std.math.maxInt(usize) });
+    var goom = try SpatialGrid2D.init(failing.allocator(), 2.0);
+    defer goom.deinit();
+    const ox = [_]f32{ 1.0, 2.0 };
+    const oy = [_]f32{ 1.0, 2.0 };
+    const oh = [_]u64{ 10, 20 };
+    try goom.rebuild(2.0, &ox, &oy, &oh);
+    try std.testing.expectEqual(@as(usize, 2), goom.count());
+    failing.fail_index = failing.alloc_index; // Fail next allocation!
+    const bx = try alloc.alloc(f32, 128);
+    defer alloc.free(bx);
+    const by = try alloc.alloc(f32, 128);
+    defer alloc.free(by);
+    const bh = try alloc.alloc(u64, 128);
+    defer alloc.free(bh);
+    @memset(bx, 0.0);
+    @memset(by, 0.0);
+    for (bh, 0..) |*h, i| h.* = i + 1;
+    try std.testing.expectError(error.OutOfMemory, goom.rebuild(2.0, bx, by, bh));
+    try std.testing.expectEqual(@as(usize, 2), goom.count());
+
+    // Atomic insertStaging OOM keeps stage_x/y/h lengths equal!
+    failing.fail_index = std.math.maxInt(usize);
+    try goom.insertStaging(99, 0.0, 0.0);
+    failing.fail_index = failing.alloc_index + 1; // Let stage_x grow, fail stage_y or stage_h
+    _ = goom.insertStaging(100, 1.0, 1.0) catch {};
+    try std.testing.expectEqual(goom.stage_x.items.len, goom.stage_y.items.len);
+    try std.testing.expectEqual(goom.stage_x.items.len, goom.stage_h.items.len);
 }

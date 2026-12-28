@@ -35,10 +35,30 @@ typedef struct TsfgMetalAdapterCtx {
     uint32_t buffer_count;
 } TsfgMetalAdapterCtx;
 
+static inline int tsfg_mtl_range_fits(size_t offset, size_t len, size_t cap) {
+    return offset <= cap && len <= cap - offset;
+}
+
+static inline int32_t tsfg_mtl_validate_bg(const TsfgMetalAdapterCtx* ctx, const TsfgGpuBindGroupDesc* bg) {
+    if (!bg) return 0;
+    if (bg->binding_count > 0 && !bg->entries) return -2;
+    if (bg->push_constants_len > 0 && !bg->push_constants_ptr) return -2;
+    for (uint32_t i = 0; i < bg->binding_count; ++i) {
+        const TsfgGpuBindingEntry* e = &bg->entries[i];
+        if (e->buffer_handle == 0 || e->buffer_handle > ctx->buffer_count) return -2;
+        size_t bsz = ctx->buffer_sizes[e->buffer_handle - 1u];
+        if (e->offset > bsz) return -2;
+        size_t eff_sz = e->size ? e->size : (bsz - e->offset);
+        if (eff_sz == 0 || !tsfg_mtl_range_fits(e->offset, eff_sz, bsz)) return -2;
+    }
+    return 0;
+}
+
 static inline int32_t tsfg_mtl_create_pipeline(
     void* user_ctx, const TsfgGpuPipelineDesc* desc, uint64_t* out_pipeline) {
     TsfgMetalAdapterCtx* ctx = (TsfgMetalAdapterCtx*)user_ctx;
     if (!ctx || !desc || !out_pipeline || desc->struct_size < sizeof(TsfgGpuPipelineDesc)) return -2;
+    if (!desc->code_ptr || desc->code_len == 0) return -2;
     if (desc->target_format != TSFG_GPU_TARGET_MSL) return -3;
     if (ctx->pipeline_count >= TSFG_MTL_MAX_PIPELINES) return -4;
 #ifdef TSFG_GPU_METAL_HAVE_SDK
@@ -66,18 +86,39 @@ static inline int32_t tsfg_mtl_ensure_buffer(
     (void)usage_flags;
     TsfgMetalAdapterCtx* ctx = (TsfgMetalAdapterCtx*)user_ctx;
     if (!ctx || !out_buffer || byte_size == 0) return -2;
+    uint32_t replace_idx = TSFG_MTL_MAX_BUFFERS;
     for (uint32_t i = 0; i < ctx->buffer_count; ++i) {
-        if (ctx->buffer_keys[i] == buffer_key && ctx->buffer_sizes[i] >= byte_size) {
-            *out_buffer = (uint64_t)(i + 1u);
-            return 0;
+        if (ctx->buffer_keys[i] == buffer_key) {
+            if (ctx->buffer_sizes[i] >= byte_size) {
+                *out_buffer = (uint64_t)(i + 1u);
+                return 0;
+            }
+            replace_idx = i;
+            break;
         }
     }
-    if (ctx->buffer_count >= TSFG_MTL_MAX_BUFFERS) return -4;
+    if (replace_idx == TSFG_MTL_MAX_BUFFERS && ctx->buffer_count >= TSFG_MTL_MAX_BUFFERS) return -4;
 #ifdef TSFG_GPU_METAL_HAVE_SDK
     id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx->device;
     id<MTLBuffer> buf = [dev newBufferWithLength:byte_size options:MTLResourceStorageModeShared];
     if (!buf) return -5;
+    if (replace_idx < ctx->buffer_count) {
+        if (ctx->buffers[replace_idx]) {
+            id<MTLBuffer> old_buf = (__bridge_transfer id<MTLBuffer>)ctx->buffers[replace_idx];
+            (void)old_buf;
+        }
+        ctx->buffers[replace_idx] = (__bridge_retained void*)buf;
+        ctx->buffer_sizes[replace_idx] = byte_size;
+        *out_buffer = (uint64_t)(replace_idx + 1u);
+        return 0;
+    }
     ctx->buffers[ctx->buffer_count] = (__bridge_retained void*)buf;
+#else
+    if (replace_idx < ctx->buffer_count) {
+        ctx->buffer_sizes[replace_idx] = byte_size;
+        *out_buffer = (uint64_t)(replace_idx + 1u);
+        return 0;
+    }
 #endif
     ctx->buffer_keys[ctx->buffer_count] = buffer_key;
     ctx->buffer_sizes[ctx->buffer_count] = byte_size;
@@ -87,9 +128,11 @@ static inline int32_t tsfg_mtl_ensure_buffer(
 
 static inline int32_t tsfg_mtl_upload_slice(
     void* user_ctx, void* cmd_ctx, uint64_t buffer, size_t dst_offset, const void* src_ptr, size_t byte_len) {
-    (void)cmd_ctx; (void)dst_offset;
+    (void)cmd_ctx;
     TsfgMetalAdapterCtx* ctx = (TsfgMetalAdapterCtx*)user_ctx;
-    if (!ctx || buffer == 0 || buffer > ctx->buffer_count || !src_ptr || byte_len == 0) return -2;
+    if (!ctx || buffer == 0 || buffer > ctx->buffer_count || !src_ptr) return -2;
+    if (!tsfg_mtl_range_fits(dst_offset, byte_len, ctx->buffer_sizes[buffer - 1u])) return -2;
+    if (byte_len == 0) return 0;
 #ifdef TSFG_GPU_METAL_HAVE_SDK
     id<MTLBuffer> buf = (__bridge id<MTLBuffer>)ctx->buffers[buffer - 1u];
     memcpy((uint8_t*)buf.contents + dst_offset, src_ptr, byte_len);
@@ -102,18 +145,27 @@ static inline int32_t tsfg_mtl_dispatch_3d(
     const TsfgGpuBindGroupDesc* bg, uint32_t gx, uint32_t gy, uint32_t gz) {
     TsfgMetalAdapterCtx* ctx = (TsfgMetalAdapterCtx*)user_ctx;
     if (!ctx || pipeline == 0 || pipeline > ctx->pipeline_count) return -2;
+    int32_t bg_rc = tsfg_mtl_validate_bg(ctx, bg);
+    if (bg_rc != 0) return bg_rc;
 #ifdef TSFG_GPU_METAL_HAVE_SDK
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)cmd_ctx;
     uint32_t idx = (uint32_t)(pipeline - 1u);
     [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx->pipelines[idx]];
+    if (bg && bg->entries) {
+        for (uint32_t i = 0; i < bg->binding_count; ++i) {
+            const TsfgGpuBindingEntry* e = &bg->entries[i];
+            [enc setBuffer:(__bridge id<MTLBuffer>)ctx->buffers[e->buffer_handle - 1u] offset:e->offset atIndex:e->binding];
+        }
+    }
     if (bg && bg->push_constants_ptr && bg->push_constants_len > 0) {
-        [enc setBytes:bg->push_constants_ptr length:bg->push_constants_len atIndex:1];
+        /* Slot 30 reserved for push constants so bindings 0..29 never collide. */
+        [enc setBytes:bg->push_constants_ptr length:bg->push_constants_len atIndex:30];
     }
     MTLSize tg = MTLSizeMake(gx, gy, gz);
     MTLSize tptg = MTLSizeMake(ctx->wg_x[idx], ctx->wg_y[idx], ctx->wg_z[idx]);
     [enc dispatchThreadgroups:tg threadsPerThreadgroup:tptg];
 #else
-    (void)cmd_ctx; (void)bg; (void)gx; (void)gy; (void)gz;
+    (void)cmd_ctx; (void)gx; (void)gy; (void)gz;
 #endif
     return 0;
 }
@@ -124,18 +176,27 @@ static inline int32_t tsfg_mtl_dispatch_indirect(
     TsfgMetalAdapterCtx* ctx = (TsfgMetalAdapterCtx*)user_ctx;
     if (!ctx || pipeline == 0 || pipeline > ctx->pipeline_count ||
         args_buffer == 0 || args_buffer > ctx->buffer_count) return -2;
+    if (!tsfg_mtl_range_fits(args_offset, 12u, ctx->buffer_sizes[args_buffer - 1u])) return -2;
+    int32_t bg_rc = tsfg_mtl_validate_bg(ctx, bg);
+    if (bg_rc != 0) return bg_rc;
 #ifdef TSFG_GPU_METAL_HAVE_SDK
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)cmd_ctx;
     uint32_t idx = (uint32_t)(pipeline - 1u);
     [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx->pipelines[idx]];
+    if (bg && bg->entries) {
+        for (uint32_t i = 0; i < bg->binding_count; ++i) {
+            const TsfgGpuBindingEntry* e = &bg->entries[i];
+            [enc setBuffer:(__bridge id<MTLBuffer>)ctx->buffers[e->buffer_handle - 1u] offset:e->offset atIndex:e->binding];
+        }
+    }
     if (bg && bg->push_constants_ptr && bg->push_constants_len > 0) {
-        [enc setBytes:bg->push_constants_ptr length:bg->push_constants_len atIndex:1];
+        [enc setBytes:bg->push_constants_ptr length:bg->push_constants_len atIndex:30];
     }
     id<MTLBuffer> args = (__bridge id<MTLBuffer>)ctx->buffers[args_buffer - 1u];
     MTLSize tptg = MTLSizeMake(ctx->wg_x[idx], ctx->wg_y[idx], ctx->wg_z[idx]);
     [enc dispatchThreadgroupsWithIndirectBuffer:args indirectBufferOffset:args_offset threadsPerThreadgroup:tptg];
 #else
-    (void)cmd_ctx; (void)bg; (void)args_offset;
+    (void)cmd_ctx;
 #endif
     return 0;
 }
@@ -153,9 +214,11 @@ static inline int32_t tsfg_mtl_memory_barrier(void* user_ctx, void* cmd_ctx, uin
 
 static inline int32_t tsfg_mtl_readback_slice(
     void* user_ctx, void* cmd_ctx, uint64_t buffer, size_t src_offset, void* dst_ptr, size_t byte_len) {
-    (void)cmd_ctx; (void)src_offset;
+    (void)cmd_ctx;
     TsfgMetalAdapterCtx* ctx = (TsfgMetalAdapterCtx*)user_ctx;
-    if (!ctx || buffer == 0 || buffer > ctx->buffer_count || !dst_ptr || byte_len == 0) return -2;
+    if (!ctx || buffer == 0 || buffer > ctx->buffer_count || !dst_ptr) return -2;
+    if (!tsfg_mtl_range_fits(src_offset, byte_len, ctx->buffer_sizes[buffer - 1u])) return -2;
+    if (byte_len == 0) return 0;
 #ifdef TSFG_GPU_METAL_HAVE_SDK
     id<MTLBuffer> buf = (__bridge id<MTLBuffer>)ctx->buffers[buffer - 1u];
     memcpy(dst_ptr, (const uint8_t*)buf.contents + src_offset, byte_len);

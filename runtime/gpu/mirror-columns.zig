@@ -23,12 +23,18 @@ pub const MirrorError = error{
 };
 
 pub const MirrorColumnKey = struct {
+    world_tag: u64 = 0,
     comp_id: u32,
     field_idx: u32,
     chunk_idx: u32,
 
     pub fn toBufferKey(self: MirrorColumnKey) u64 {
-        return (@as(u64, self.comp_id) << 32) | (@as(u64, self.field_idx) << 16) | self.chunk_idx;
+        const base = (@as(u64, self.comp_id) << 32) | (@as(u64, self.field_idx) << 16) | self.chunk_idx;
+        if (self.world_tag == 0) return base;
+        var h = base ^ (self.world_tag *% 0x9E37_79B9_7F4A_7C15);
+        h = (h ^ (h >> 30)) *% 0xBF58_476D_1CE4_E5B9;
+        h = (h ^ (h >> 27)) *% 0x94D0_49BB_1331_11EB;
+        return h ^ (h >> 31);
     }
 };
 
@@ -97,8 +103,29 @@ pub const GpuMirrorTable = struct {
         byte_len: usize,
         chunk_slot: u32,
     ) MirrorError!usize {
-        for (self.columns.items, 0..) |c, i| {
-            if (c.key.comp_id == key.comp_id and c.key.field_idx == key.field_idx and c.key.chunk_idx == key.chunk_idx) {
+        if (byte_len == 0) return error.SizeMismatch;
+        for (self.columns.items, 0..) |*c, i| {
+            if (c.key.world_tag == key.world_tag and c.key.comp_id == key.comp_id and
+                c.key.field_idx == key.field_idx and c.key.chunk_idx == key.chunk_idx)
+            {
+                if (c.byte_len != byte_len) {
+                    var resized_buf: u64 = 0;
+                    const rc = self.backend.ensure_buffer.?(
+                        self.backend.user_ctx,
+                        key.toBufferKey(),
+                        byte_len,
+                        host_types.TSFG_GPU_BUF_STORAGE | host_types.TSFG_GPU_BUF_UPLOAD | host_types.TSFG_GPU_BUF_READBACK,
+                        &resized_buf,
+                    );
+                    if (rc != 0 or resized_buf == 0) return error.BackendFailed;
+                    c.gpu_buffer = resized_buf;
+                    c.byte_len = byte_len;
+                    c.cpu_dirty = true;
+                    c.gpu_dirty = false;
+                    c.authority = .cpu_authoritative;
+                    c.chunk_slot = chunk_slot;
+                    self.gpu_only_streak = false;
+                }
                 return i;
             }
         }
@@ -144,13 +171,24 @@ pub const GpuMirrorTable = struct {
         push_constants: []const u8,
     ) MirrorError!void {
         if (cpu_slices.len != self.columns.items.len) return error.SizeMismatch;
+        for (written_col_indices) |wi| {
+            if (wi >= self.columns.items.len) return error.InvalidColumn;
+        }
+        for (self.columns.items, 0..) |col, i| {
+            if (col.cpu_dirty and cpu_slices[i].len != col.byte_len) return error.SizeMismatch;
+        }
         const was_gpu_only_streak = self.gpu_only_streak;
 
+        const uploaded_flags = self.allocator.alloc(bool, self.columns.items.len) catch return error.OutOfMemory;
+        defer self.allocator.free(uploaded_flags);
+        @memset(uploaded_flags, false);
+
         var uploaded_any = false;
-        for (self.columns.items, 0..) |*col, i| {
+        var upload_bytes_now: u64 = 0;
+        var upload_calls_now: u64 = 0;
+        for (self.columns.items, 0..) |col, i| {
             if (col.cpu_dirty) {
                 const src = cpu_slices[i];
-                if (src.len != col.byte_len) return error.SizeMismatch;
                 const rc = self.backend.upload_slice.?(
                     self.backend.user_ctx,
                     cmd_ctx,
@@ -160,21 +198,20 @@ pub const GpuMirrorTable = struct {
                     src.len,
                 );
                 if (rc != 0) return error.BackendFailed;
-                col.cpu_dirty = false;
-                if (!col.gpu_dirty) col.authority = .synced;
-                self.telemetry.cpu_to_gpu_bytes += src.len;
-                self.telemetry.upload_calls += 1;
-                if (was_gpu_only_streak) self.telemetry.intermediate_pcie_bytes += src.len;
+                uploaded_flags[i] = true;
+                upload_bytes_now += src.len;
+                upload_calls_now += 1;
                 uploaded_any = true;
             }
         }
+        var barriers_now: u64 = 0;
         if (uploaded_any) {
             if (self.backend.memory_barrier.?(
                 self.backend.user_ctx,
                 cmd_ctx,
                 host_types.TSFG_GPU_BARRIER_TRANSFER_TO_COMPUTE,
             ) != 0) return error.BackendFailed;
-            self.telemetry.barrier_calls += 1;
+            barriers_now += 1;
         }
 
         const entries = self.allocator.alloc(host_types.TsfgGpuBindingEntry, self.columns.items.len) catch return error.OutOfMemory;
@@ -206,18 +243,28 @@ pub const GpuMirrorTable = struct {
             groups[1],
             groups[2],
         ) != 0) return error.BackendFailed;
-        self.telemetry.dispatch_3d_calls += 1;
 
         if (self.backend.memory_barrier.?(
             self.backend.user_ctx,
             cmd_ctx,
             host_types.TSFG_GPU_BARRIER_COMPUTE_TO_COMPUTE,
         ) != 0) return error.BackendFailed;
-        self.telemetry.barrier_calls += 1;
+        barriers_now += 1;
 
+        // Commit dirty flags and telemetry ONLY after upload, barriers, dispatch, and index validation succeed.
+        for (self.columns.items, 0..) |*col, i| {
+            if (uploaded_flags[i]) {
+                col.cpu_dirty = false;
+                if (!col.gpu_dirty) col.authority = .synced;
+            }
+        }
+        self.telemetry.cpu_to_gpu_bytes += upload_bytes_now;
+        self.telemetry.upload_calls += upload_calls_now;
+        if (was_gpu_only_streak) self.telemetry.intermediate_pcie_bytes += upload_bytes_now;
+        self.telemetry.dispatch_3d_calls += 1;
+        self.telemetry.barrier_calls += barriers_now;
         self.telemetry.frame_count += 1;
         for (written_col_indices) |wi| {
-            if (wi >= self.columns.items.len) return error.InvalidColumn;
             self.columns.items[wi].authority = .gpu_authoritative;
             self.columns.items[wi].gpu_dirty = true;
             self.columns.items[wi].cpu_dirty = false;
@@ -305,7 +352,7 @@ pub const GpuMirrorTable = struct {
         upload_directory_once: bool,
     ) MirrorError!void {
         if (chunk_slots.len == 0) return error.InvalidChunkCount;
-        const dir_bytes = chunk_slots.len * @sizeOf(u32);
+        const dir_bytes = std.math.mul(usize, chunk_slots.len, @sizeOf(u32)) catch return error.InvalidChunkCount;
         if (self.directory_buffer == 0 or self.directory_capacity < chunk_slots.len) {
             if (self.backend.ensure_buffer.?(
                 self.backend.user_ctx,
@@ -625,4 +672,41 @@ test "P4-4A: 256-chunk Bindless DispatchIndirect 2-pass keeps 0B CPU pre-pack an
     try std.testing.expectEqual(@as(u64, 0), table.telemetry.inter_frame_readback_wait_bytes);
     try std.testing.expectEqual(@as(u64, 0), table.telemetry.readback_calls);
     try std.testing.expectEqual([3]u32{ 256, 1, 1 }, mock.last_indirect_groups);
+}
+
+test "RF-P4 mirror-columns: registerColumn resize resets cpu_dirty and failed stepGpuFrame leaves state untouched" {
+    const alloc = std.testing.allocator;
+    var mock = MockBackendState{ .allocator = alloc };
+    defer mock.deinit();
+
+    var table = try GpuMirrorTable.init(alloc, mock.desc());
+    defer table.deinit();
+
+    const key = MirrorColumnKey{ .world_tag = 0x1234, .comp_id = 1, .field_idx = 0, .chunk_idx = 0 };
+    const col0 = try table.registerColumn(key, 16, 0);
+    var small: [16]u8 = @splat(1);
+    var pipe: u64 = 0;
+    _ = table.backend.create_pipeline.?(table.backend.user_ctx, &.{}, &pipe);
+    try table.stepGpuFrame(null, pipe, &.{&small}, &.{col0}, .{ 1, 1, 1 }, &.{});
+    try std.testing.expect(!table.columns.items[col0].cpu_dirty);
+    try std.testing.expectEqual(@as(u64, 1), table.telemetry.frame_count);
+
+    // Resize column byte_len -> re-allocates GPU buffer and marks cpu_dirty!
+    const col0_again = try table.registerColumn(key, 32, 0);
+    try std.testing.expectEqual(col0, col0_again);
+    try std.testing.expectEqual(@as(usize, 32), table.columns.items[col0].byte_len);
+    try std.testing.expect(table.columns.items[col0].cpu_dirty);
+    try std.testing.expectEqual(ColumnAuthority.cpu_authoritative, table.columns.items[col0].authority);
+
+    // Passing invalid written_col_indices fails BEFORE upload/dispatch/telemetry commit!
+    var grown: [32]u8 = @splat(2);
+    const uploads_before = table.telemetry.upload_calls;
+    const frames_before = table.telemetry.frame_count;
+    try std.testing.expectError(
+        error.InvalidColumn,
+        table.stepGpuFrame(null, pipe, &.{&grown}, &.{99}, .{ 1, 1, 1 }, &.{}),
+    );
+    try std.testing.expect(table.columns.items[col0].cpu_dirty);
+    try std.testing.expectEqual(uploads_before, table.telemetry.upload_calls);
+    try std.testing.expectEqual(frames_before, table.telemetry.frame_count);
 }

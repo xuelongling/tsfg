@@ -88,15 +88,44 @@ const RayHit = struct {
     }
 };
 
+inline fn finiteInvDir(d: f32) ?f32 {
+    @setFloatMode(.strict);
+    if (!std.math.isFinite(d) or d == 0.0) return null;
+    const inv = 1.0 / d;
+    if (!std.math.isFinite(inv)) return null;
+    return inv;
+}
+
+inline fn rayAabbSlabAxis(o: f32, d: f32, inv_opt: ?f32, bmin: f32, bmax: f32, t_min: *f32, t_max: *f32) bool {
+    @setFloatMode(.strict);
+    if (!std.math.isFinite(o) or !std.math.isFinite(d) or !std.math.isFinite(bmin) or !std.math.isFinite(bmax)) return false;
+    if (bmin > bmax) return false;
+    const inv_d = inv_opt orelse {
+        return o >= bmin and o <= bmax;
+    };
+    const t1 = (bmin - o) * inv_d;
+    const t2 = (bmax - o) * inv_d;
+    if (std.math.isNan(t1) or std.math.isNan(t2)) return false;
+    const lo = if (t1 < t2) t1 else t2;
+    const hi = if (t1 > t2) t1 else t2;
+    if (lo > t_min.*) t_min.* = lo;
+    if (hi < t_max.*) t_max.* = hi;
+    return t_max.* >= t_min.*;
+}
+
 /// Strict IEEE-754 `@Vector(4, f32)` slab ray-vs-AABB test (lane 0=X, 1=Y, 2=Z, 3=0).
 /// Returns entry distance `t_enter >= 0` when `[t_enter, t_exit]` overlaps `[0, max_dist]`.
+/// Rejects NaN/Inf slabs & origins cleanly and avoids `0 * Inf = NaN` for zero/subnormal directions.
 inline fn rayAabbSlabSimd(
     ox: f32,
     oy: f32,
     oz: f32,
-    inv_dx: f32,
-    inv_dy: f32,
-    inv_dz: f32,
+    dx: f32,
+    dy: f32,
+    dz: f32,
+    inv_dx_opt: ?f32,
+    inv_dy_opt: ?f32,
+    inv_dz_opt: ?f32,
     min_x: f32,
     min_y: f32,
     min_z: f32,
@@ -106,36 +135,48 @@ inline fn rayAabbSlabSimd(
     max_dist: f32,
 ) ?f32 {
     @setFloatMode(.strict);
-    const Vec4 = @Vector(4, f32);
-    const orig = Vec4{ ox, oy, oz, 0.0 };
-    const inv_d = Vec4{ inv_dx, inv_dy, inv_dz, 1.0 };
-    const bmin = Vec4{ min_x, min_y, min_z, 0.0 };
-    const bmax = Vec4{ max_x, max_y, max_z, max_dist };
+    if (!std.math.isFinite(min_x) or !std.math.isFinite(min_y) or !std.math.isFinite(min_z) or
+        !std.math.isFinite(max_x) or !std.math.isFinite(max_y) or !std.math.isFinite(max_z) or
+        min_x > max_x or min_y > max_y or min_z > max_z)
+    {
+        return null;
+    }
+    if (inv_dx_opt != null and inv_dy_opt != null and inv_dz_opt != null) {
+        const Vec4 = @Vector(4, f32);
+        const orig = Vec4{ ox, oy, oz, 0.0 };
+        const inv_d = Vec4{ inv_dx_opt.?, inv_dy_opt.?, inv_dz_opt.?, 1.0 };
+        const bmin = Vec4{ min_x, min_y, min_z, 0.0 };
+        const bmax = Vec4{ max_x, max_y, max_z, max_dist };
 
-    const t1 = (bmin - orig) * inv_d;
-    const t2 = (bmax - orig) * inv_d;
-    // Strict IEEE-754 elementwise min/max avoiding any platform-dependent NaN behavior.
-    const tlo: Vec4 = @select(f32, t1 < t2, t1, t2);
-    const thi: Vec4 = @select(f32, t1 > t2, t1, t2);
+        const t1 = (bmin - orig) * inv_d;
+        const t2 = (bmax - orig) * inv_d;
+        if (std.math.isNan(t1[0]) or std.math.isNan(t1[1]) or std.math.isNan(t1[2]) or
+            std.math.isNan(t2[0]) or std.math.isNan(t2[1]) or std.math.isNan(t2[2]))
+        {
+            return null;
+        }
+        const tlo: Vec4 = @select(f32, t1 < t2, t1, t2);
+        const thi: Vec4 = @select(f32, t1 > t2, t1, t2);
 
+        var t_min: f32 = 0.0;
+        if (tlo[0] > t_min) t_min = tlo[0];
+        if (tlo[1] > t_min) t_min = tlo[1];
+        if (tlo[2] > t_min) t_min = tlo[2];
+
+        var t_max: f32 = max_dist;
+        if (thi[0] < t_max) t_max = thi[0];
+        if (thi[1] < t_max) t_max = thi[1];
+        if (thi[2] < t_max) t_max = thi[2];
+
+        if (t_max >= t_min) return t_min;
+        return null;
+    }
     var t_min: f32 = 0.0;
-    if (tlo[0] > t_min) t_min = tlo[0];
-    if (tlo[1] > t_min) t_min = tlo[1];
-    if (tlo[2] > t_min) t_min = tlo[2];
-
     var t_max: f32 = max_dist;
-    if (thi[0] < t_max) t_max = thi[0];
-    if (thi[1] < t_max) t_max = thi[1];
-    if (thi[2] < t_max) t_max = thi[2];
-
-    if (t_max >= t_min) return t_min;
-    return null;
-}
-
-inline fn safeInvDir(d: f32) f32 {
-    @setFloatMode(.strict);
-    if (d == 0.0) return 1.0e30;
-    return 1.0 / d;
+    if (!rayAabbSlabAxis(ox, dx, inv_dx_opt, min_x, max_x, &t_min, &t_max)) return null;
+    if (!rayAabbSlabAxis(oy, dy, inv_dy_opt, min_y, max_y, &t_min, &t_max)) return null;
+    if (!rayAabbSlabAxis(oz, dz, inv_dz_opt, min_z, max_z, &t_min, &t_max)) return null;
+    return t_min;
 }
 
 fn computeBounds(items: []const AabbEntry) struct {
@@ -351,24 +392,38 @@ pub const StaticBVH = struct {
         @setFloatMode(.strict);
         self.hits_tmp.clearRetainingCapacity();
         self.handles_tmp.clearRetainingCapacity();
-        if (self.data.nodes.len == 0 or !std.math.isFinite(max_dist) or max_dist < 0.0) {
+        if (self.data.nodes.len == 0 or
+            !std.math.isFinite(origin[0]) or !std.math.isFinite(origin[1]) or !std.math.isFinite(origin[2]) or
+            !std.math.isFinite(dir[0]) or !std.math.isFinite(dir[1]) or !std.math.isFinite(dir[2]) or
+            !std.math.isFinite(max_dist) or max_dist < 0.0)
+        {
             return arena.allocScratchHandle(values.SCRATCH_ELEM_U64, 0, false);
         }
 
-        const inv_dx = safeInvDir(dir[0]);
-        const inv_dy = safeInvDir(dir[1]);
-        const inv_dz = safeInvDir(dir[2]);
+        const inv_dx_opt = finiteInvDir(dir[0]);
+        const inv_dy_opt = finiteInvDir(dir[1]);
+        const inv_dz_opt = finiteInvDir(dir[2]);
 
-        var stack: [128]u32 = undefined;
+        var inline_stack: [128]u32 = undefined;
+        var heap_stack: std.ArrayList(u32) = .empty;
+        defer heap_stack.deinit(self.allocator);
+        var using_heap = false;
         var sp: usize = 1;
-        stack[0] = 0;
+        inline_stack[0] = 0;
 
-        while (sp > 0) {
-            sp -= 1;
-            const node = self.data.nodes[stack[sp]];
+        while (true) {
+            const node_idx: u32 = if (using_heap)
+                (heap_stack.pop() orelse break)
+            else blk: {
+                if (sp == 0) break;
+                sp -= 1;
+                break :blk inline_stack[sp];
+            };
+            const node = self.data.nodes[node_idx];
             if (rayAabbSlabSimd(
                 origin[0], origin[1], origin[2],
-                inv_dx, inv_dy, inv_dz,
+                dir[0], dir[1], dir[2],
+                inv_dx_opt, inv_dy_opt, inv_dz_opt,
                 node.min_x, node.min_y, node.min_z,
                 node.max_x, node.max_y, node.max_z,
                 max_dist,
@@ -379,7 +434,8 @@ pub const StaticBVH = struct {
                 for (slice) |leaf| {
                     if (rayAabbSlabSimd(
                         origin[0], origin[1], origin[2],
-                        inv_dx, inv_dy, inv_dz,
+                        dir[0], dir[1], dir[2],
+                        inv_dx_opt, inv_dy_opt, inv_dz_opt,
                         leaf.min_x, leaf.min_y, leaf.min_z,
                         leaf.max_x, leaf.max_y, leaf.max_z,
                         max_dist,
@@ -387,10 +443,18 @@ pub const StaticBVH = struct {
                         try self.hits_tmp.append(self.allocator, .{ .t_enter = t_enter, .handle = leaf.handle });
                     }
                 }
-            } else if (sp + 2 <= stack.len) {
-                stack[sp] = node.right_child;
-                stack[sp + 1] = node.first;
+            } else if (!using_heap and sp + 2 <= inline_stack.len) {
+                inline_stack[sp] = node.right_child;
+                inline_stack[sp + 1] = node.first;
                 sp += 2;
+            } else {
+                if (!using_heap) {
+                    try heap_stack.ensureTotalCapacity(self.allocator, sp + 2);
+                    heap_stack.appendSliceAssumeCapacity(inline_stack[0..sp]);
+                    using_heap = true;
+                }
+                try heap_stack.append(self.allocator, node.right_child);
+                try heap_stack.append(self.allocator, node.first);
             }
         }
 
@@ -448,4 +512,64 @@ test "Wave P4-4 StaticBVH: SIMD slab raycast deterministic order, zero-dir axes,
     try std.testing.expectEqual(@as(usize, 5), bvh.count());
     const sh2 = try bvh.raycast(.{ 0.0, 0.0, 0.0 }, .{ 1.0, 0.0, 0.0 }, 15.0, &arena);
     try std.testing.expectEqual(@as(u32, 3), try arena.scratchHandleLen(sh2));
+}
+
+test "RF-P4 StaticBVH: subnormal dir, NaN slab/origin rejected, and deep tree (>128 stack) zero drops" {
+    const allocator = std.testing.allocator;
+    var arena = try ValueArena.init(allocator, 65536);
+    defer arena.deinit();
+
+    var bvh = try StaticBVH.init(allocator);
+    defer bvh.deinit();
+
+    const nan = std.math.nan(f32);
+    const subnormal: f32 = @bitCast(@as(u32, 1));
+    const entries = [_]AabbEntry{
+        .{ .min_x = 1.0, .min_y = -1.0, .min_z = -1.0, .max_x = 3.0, .max_y = 1.0, .max_z = 1.0, .handle = 1 },
+        .{ .min_x = nan, .min_y = -1.0, .min_z = -1.0, .max_x = 3.0, .max_y = 1.0, .max_z = 1.0, .handle = 2 },
+    };
+    try bvh.rebuild(&entries);
+
+    // Subnormal dir.y/dir.z (1.0/subnormal == +Inf) must hit box 1 cleanly and NEVER hit NaN box 2!
+    const sh_sub = try bvh.raycast(.{ 0.0, 0.0, 0.0 }, .{ 1.0, subnormal, -subnormal }, 10.0, &arena);
+    try std.testing.expectEqual(@as(u32, 1), try arena.scratchHandleLen(sh_sub));
+    try std.testing.expectEqual(@as(u64, 1), (try arena.scratchHandleGet(sh_sub, 0)).payload);
+
+    // NaN origin must return 0 hits (never silent hit).
+    const sh_nan = try bvh.raycast(.{ nan, 0.0, 0.0 }, .{ 1.0, 0.0, 0.0 }, 10.0, &arena);
+    try std.testing.expectEqual(@as(u32, 0), try arena.scratchHandleLen(sh_nan));
+
+    // Directly test a synthetic >140-level deep tree exceeding inline_stack[128] to verify heap fallback!
+    // Node `depth + 1` is a miss sentinel pushed as right_child so stack grows past 128 linearly in O(depth).
+    const depth: usize = 160;
+    const miss_idx: u32 = @intCast(depth + 1);
+    const deep_nodes = try allocator.alloc(BvhNode, depth + 2);
+    const deep_leaves = try allocator.alloc(AabbEntry, 1);
+    deep_leaves[0] = .{ .min_x = 1.0, .min_y = -1.0, .min_z = -1.0, .max_x = 2.0, .max_y = 1.0, .max_z = 1.0, .handle = 777 };
+    for (0..depth) |i| {
+        deep_nodes[i] = .{
+            .min_x = 0.0, .min_y = -2.0, .min_z = -2.0,
+            .max_x = 5.0, .max_y = 2.0, .max_z = 2.0,
+            .first = @intCast(i + 1),
+            .right_child = miss_idx,
+            .count = 0,
+        };
+    }
+    deep_nodes[depth] = .{
+        .min_x = 1.0, .min_y = -1.0, .min_z = -1.0,
+        .max_x = 2.0, .max_y = 1.0, .max_z = 1.0,
+        .first = 0, .right_child = 0, .count = 1,
+    };
+    deep_nodes[miss_idx] = .{
+        .min_x = 50.0, .min_y = 50.0, .min_z = 50.0,
+        .max_x = 60.0, .max_y = 60.0, .max_z = 60.0,
+        .first = 0, .right_child = 0, .count = 0,
+    };
+    const deep_cow = try allocator.create(BvhDataCow);
+    deep_cow.* = .{ .allocator = allocator, .refcount = 1, .version = 99, .nodes = deep_nodes, .leaves = deep_leaves };
+    defer deep_cow.release();
+    bvh.restoreCow(deep_cow);
+    const sh_deep = try bvh.raycast(.{ 0.0, 0.0, 0.0 }, .{ 1.0, 0.0, 0.0 }, 10.0, &arena);
+    try std.testing.expectEqual(@as(u32, 1), try arena.scratchHandleLen(sh_deep));
+    try std.testing.expectEqual(@as(u64, 777), (try arena.scratchHandleGet(sh_deep, 0)).payload);
 }
