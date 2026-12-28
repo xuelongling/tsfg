@@ -41,6 +41,12 @@ pub const VEC_OP_QUAT_ROTATE_VEC3: u8 = 21;
 pub const VEC_OP_MAT4_MUL: u8 = 22;
 pub const VEC_OP_MAT4_TRANSPOSE: u8 = 23;
 pub const VEC_OP_MAT4_TRANSFORM_VEC4: u8 = 24;
+pub const VEC_OP_DIV: u8 = 25;
+pub const VEC_OP_MIN: u8 = 26;
+pub const VEC_OP_MAX: u8 = 27;
+pub const VEC_OP_QUAT_NORMALIZE: u8 = 28;
+pub const VEC_OP_QUAT_LERP: u8 = 29;
+pub const VEC_OP_MAT4_TRANSFORM_POINT3: u8 = 30;
 
 pub inline fn isWideVecOp(base_op: u8, kind: u8) bool {
     return switch (base_op) {
@@ -56,13 +62,19 @@ pub inline fn isWideVecOp(base_op: u8, kind: u8) bool {
         VEC_OP_QUAT_MUL,
         VEC_OP_QUAT_SLERP,
         VEC_OP_QUAT_ROTATE_VEC3,
+        VEC_OP_QUAT_NORMALIZE,
+        VEC_OP_QUAT_LERP,
         VEC_OP_MAT4_MUL,
         VEC_OP_MAT4_TRANSPOSE,
         VEC_OP_MAT4_TRANSFORM_VEC4,
+        VEC_OP_MAT4_TRANSFORM_POINT3,
         => true,
         VEC_OP_ADD,
         VEC_OP_SUB,
         VEC_OP_MUL,
+        VEC_OP_DIV,
+        VEC_OP_MIN,
+        VEC_OP_MAX,
         VEC_OP_SCALE,
         VEC_OP_DOT,
         VEC_OP_LENGTH,
@@ -190,6 +202,18 @@ inline fn f32Clamp(x: f32, lo: f32, hi: f32) f32 {
     return x;
 }
 
+inline fn f32Min(a: f32, b: f32) f32 {
+    @setFloatMode(.strict);
+    if (std.math.isNan(a) or std.math.isNan(b)) return @bitCast(values.CANON_NAN_F32_BITS);
+    return if (a < b) a else b;
+}
+
+inline fn f32Max(a: f32, b: f32) f32 {
+    @setFloatMode(.strict);
+    if (std.math.isNan(a) or std.math.isNan(b)) return @bitCast(values.CANON_NAN_F32_BITS);
+    return if (a > b) a else b;
+}
+
 // ============================================================================
 // Pure Value-Plane Vector, Quaternion, and Column-Major Mat4f Operations
 // ============================================================================
@@ -225,6 +249,15 @@ pub fn vec2Sub(a: Vec2f, b: Vec2f) Vec2f {
 }
 pub fn vec2Mul(a: Vec2f, b: Vec2f) Vec2f {
     return .{ .x = f32Mul(a.x, b.x), .y = f32Mul(a.y, b.y) };
+}
+pub fn vec2Div(a: Vec2f, b: Vec2f) Vec2f {
+    return .{ .x = f32Div(a.x, b.x), .y = f32Div(a.y, b.y) };
+}
+pub fn vec2Min(a: Vec2f, b: Vec2f) Vec2f {
+    return .{ .x = f32Min(a.x, b.x), .y = f32Min(a.y, b.y) };
+}
+pub fn vec2Max(a: Vec2f, b: Vec2f) Vec2f {
+    return .{ .x = f32Max(a.x, b.x), .y = f32Max(a.y, b.y) };
 }
 pub fn vec2Scale(v: Vec2f, s: f32) Vec2f {
     return .{ .x = f32Mul(v.x, s), .y = f32Mul(v.y, s) };
@@ -269,6 +302,15 @@ pub fn vec3Sub(a: Vec3f, b: Vec3f) Vec3f {
 }
 pub fn vec3Mul(a: Vec3f, b: Vec3f) Vec3f {
     return .{ .x = f32Mul(a.x, b.x), .y = f32Mul(a.y, b.y), .z = f32Mul(a.z, b.z) };
+}
+pub fn vec3Div(a: Vec3f, b: Vec3f) Vec3f {
+    return .{ .x = f32Div(a.x, b.x), .y = f32Div(a.y, b.y), .z = f32Div(a.z, b.z) };
+}
+pub fn vec3Min(a: Vec3f, b: Vec3f) Vec3f {
+    return .{ .x = f32Min(a.x, b.x), .y = f32Min(a.y, b.y), .z = f32Min(a.z, b.z) };
+}
+pub fn vec3Max(a: Vec3f, b: Vec3f) Vec3f {
+    return .{ .x = f32Max(a.x, b.x), .y = f32Max(a.y, b.y), .z = f32Max(a.z, b.z) };
 }
 pub fn vec3Scale(v: Vec3f, s: f32) Vec3f {
     return .{ .x = f32Mul(v.x, s), .y = f32Mul(v.y, s), .z = f32Mul(v.z, s) };
@@ -327,6 +369,15 @@ pub fn vec4Sub(a: Vec4f, b: Vec4f) Vec4f {
 }
 pub fn vec4Mul(a: Vec4f, b: Vec4f) Vec4f {
     return .{ .x = f32Mul(a.x, b.x), .y = f32Mul(a.y, b.y), .z = f32Mul(a.z, b.z), .w = f32Mul(a.w, b.w) };
+}
+pub fn vec4Div(a: Vec4f, b: Vec4f) Vec4f {
+    return .{ .x = f32Div(a.x, b.x), .y = f32Div(a.y, b.y), .z = f32Div(a.z, b.z), .w = f32Div(a.w, b.w) };
+}
+pub fn vec4Min(a: Vec4f, b: Vec4f) Vec4f {
+    return .{ .x = f32Min(a.x, b.x), .y = f32Min(a.y, b.y), .z = f32Min(a.z, b.z), .w = f32Min(a.w, b.w) };
+}
+pub fn vec4Max(a: Vec4f, b: Vec4f) Vec4f {
+    return .{ .x = f32Max(a.x, b.x), .y = f32Max(a.y, b.y), .z = f32Max(a.z, b.z), .w = f32Max(a.w, b.w) };
 }
 pub fn vec4Scale(v: Vec4f, s: f32) Vec4f {
     return .{ .x = f32Mul(v.x, s), .y = f32Mul(v.y, s), .z = f32Mul(v.z, s), .w = f32Mul(v.w, s) };
@@ -426,6 +477,33 @@ pub fn quatMul(a: Quatf, b: Quatf) Quatf {
         f32Add(f32Mul(a.y, b.y), f32Mul(a.z, b.z)),
     );
     return .{ .x = x, .y = y, .z = z, .w = w };
+}
+
+pub fn quatNormalize(q: Quatf) Quatf {
+    @setFloatMode(.strict);
+    const lsq = vec4Dot(.{ .x = q.x, .y = q.y, .z = q.z, .w = q.w }, .{ .x = q.x, .y = q.y, .z = q.z, .w = q.w });
+    if (std.math.isNan(lsq)) {
+        const nan: f32 = @bitCast(values.CANON_NAN_F32_BITS);
+        return .{ .x = nan, .y = nan, .z = nan, .w = nan };
+    }
+    if (lsq == 0.0) return quatfIdentity();
+    const len = f32Sqrt(lsq);
+    return .{ .x = f32Div(q.x, len), .y = f32Div(q.y, len), .z = f32Div(q.z, len), .w = f32Div(q.w, len) };
+}
+
+pub fn quatLerp(a: Quatf, b_in: Quatf, t: f32) Quatf {
+    @setFloatMode(.strict);
+    const dot = vec4Dot(.{ .x = a.x, .y = a.y, .z = a.z, .w = a.w }, .{ .x = b_in.x, .y = b_in.y, .z = b_in.z, .w = b_in.w });
+    if (std.math.isNan(dot) or std.math.isNan(t)) {
+        const nan: f32 = @bitCast(values.CANON_NAN_F32_BITS);
+        return .{ .x = nan, .y = nan, .z = nan, .w = nan };
+    }
+    const b = if (dot < 0.0)
+        Vec4f{ .x = f32Neg(b_in.x), .y = f32Neg(b_in.y), .z = f32Neg(b_in.z), .w = f32Neg(b_in.w) }
+    else
+        Vec4f{ .x = b_in.x, .y = b_in.y, .z = b_in.z, .w = b_in.w };
+    const v = vec4Lerp(.{ .x = a.x, .y = a.y, .z = a.z, .w = a.w }, b, t);
+    return quatNormalize(.{ .x = v.x, .y = v.y, .z = v.z, .w = v.w });
 }
 
 pub fn quatSlerp(a: Quatf, b_in: Quatf, t: f32) Quatf {
@@ -553,6 +631,11 @@ pub fn mat4TransformVec4(m: Mat4f, v: Vec4f) Vec4f {
         .z = vec4Dot(r2, v),
         .w = vec4Dot(r3, v),
     };
+}
+
+pub fn mat4TransformPoint3(m: Mat4f, p: Vec3f) Vec3f {
+    const r = mat4TransformVec4(m, .{ .x = p.x, .y = p.y, .z = p.z, .w = 1.0 });
+    return .{ .x = r.x, .y = r.y, .z = r.z, ._pad = 0.0 };
 }
 
 pub fn mat4Mul(a: Mat4f, b: Mat4f) Mat4f {
@@ -1194,7 +1277,7 @@ pub fn evalVecOp(store: *VecStore, op_code: u32, args: []const TsfgVal) RuntimeE
             const m = mat4fTRS(try store.loadVec3(a0.payload), try store.loadQuat(a1.payload), try store.loadVec3(a2.payload));
             return .{ .tag = values.TAG_MAT4F, .payload = try store.storeMat4(m) };
         },
-        VEC_OP_ADD, VEC_OP_SUB, VEC_OP_MUL => {
+        VEC_OP_ADD, VEC_OP_SUB, VEC_OP_MUL, VEC_OP_DIV, VEC_OP_MIN, VEC_OP_MAX => {
             const a0 = try requireArg(args, 0);
             const a1 = try requireArg(args, 1);
             return switch (kind) {
@@ -1205,7 +1288,10 @@ pub fn evalVecOp(store: *VecStore, op_code: u32, args: []const TsfgVal) RuntimeE
                     const vr = switch (base_op) {
                         VEC_OP_ADD => vec2Add(va, vb),
                         VEC_OP_SUB => vec2Sub(va, vb),
-                        else => vec2Mul(va, vb),
+                        VEC_OP_MUL => vec2Mul(va, vb),
+                        VEC_OP_DIV => vec2Div(va, vb),
+                        VEC_OP_MIN => vec2Min(va, vb),
+                        else => vec2Max(va, vb),
                     };
                     break :blk .{ .tag = values.TAG_VEC2F, .payload = packVec2f(vr) };
                 },
@@ -1216,7 +1302,10 @@ pub fn evalVecOp(store: *VecStore, op_code: u32, args: []const TsfgVal) RuntimeE
                     const vr = switch (base_op) {
                         VEC_OP_ADD => vec3Add(va, vb),
                         VEC_OP_SUB => vec3Sub(va, vb),
-                        else => vec3Mul(va, vb),
+                        VEC_OP_MUL => vec3Mul(va, vb),
+                        VEC_OP_DIV => vec3Div(va, vb),
+                        VEC_OP_MIN => vec3Min(va, vb),
+                        else => vec3Max(va, vb),
                     };
                     break :blk .{ .tag = values.TAG_VEC3F, .payload = try store.storeVec3(vr) };
                 },
@@ -1227,7 +1316,10 @@ pub fn evalVecOp(store: *VecStore, op_code: u32, args: []const TsfgVal) RuntimeE
                     const vr = switch (base_op) {
                         VEC_OP_ADD => vec4Add(va, vb),
                         VEC_OP_SUB => vec4Sub(va, vb),
-                        else => vec4Mul(va, vb),
+                        VEC_OP_MUL => vec4Mul(va, vb),
+                        VEC_OP_DIV => vec4Div(va, vb),
+                        VEC_OP_MIN => vec4Min(va, vb),
+                        else => vec4Max(va, vb),
                     };
                     break :blk .{ .tag = values.TAG_VEC4F, .payload = try store.storeVec4(vr) };
                 },
@@ -1396,6 +1488,24 @@ pub fn evalVecOp(store: *VecStore, op_code: u32, args: []const TsfgVal) RuntimeE
             if (a0.tag != values.TAG_MAT4F or a1.tag != values.TAG_VEC4F) return error.InvalidHandle;
             return .{ .tag = values.TAG_VEC4F, .payload = try store.storeVec4(mat4TransformVec4(try store.loadMat4(a0.payload), try store.loadVec4(a1.payload))) };
         },
+        VEC_OP_MAT4_TRANSFORM_POINT3 => {
+            const a0 = try requireArg(args, 0);
+            const a1 = try requireArg(args, 1);
+            if (a0.tag != values.TAG_MAT4F or a1.tag != values.TAG_VEC3F) return error.InvalidHandle;
+            return .{ .tag = values.TAG_VEC3F, .payload = try store.storeVec3(mat4TransformPoint3(try store.loadMat4(a0.payload), try store.loadVec3(a1.payload))) };
+        },
+        VEC_OP_QUAT_NORMALIZE => {
+            const a0 = try requireArg(args, 0);
+            if (a0.tag != values.TAG_QUATF) return error.InvalidHandle;
+            return .{ .tag = values.TAG_QUATF, .payload = try store.storeQuat(quatNormalize(try store.loadQuat(a0.payload))) };
+        },
+        VEC_OP_QUAT_LERP => {
+            const a0 = try requireArg(args, 0);
+            const a1 = try requireArg(args, 1);
+            const t = try valToF32(try requireArg(args, 2));
+            if (a0.tag != values.TAG_QUATF or a1.tag != values.TAG_QUATF) return error.InvalidHandle;
+            return .{ .tag = values.TAG_QUATF, .payload = try store.storeQuat(quatLerp(try store.loadQuat(a0.payload), try store.loadQuat(a1.payload), t)) };
+        },
         else => return error.InvalidHandle,
     }
 }
@@ -1499,6 +1609,29 @@ pub inline fn v4MulArr(a: [4]f32, b: [4]f32) [4]f32 {
     return canonF32V4(va * vb);
 }
 
+pub inline fn v4DivArr(a: [4]f32, b: [4]f32) [4]f32 {
+    @setFloatMode(.strict);
+    const va: V4f = a;
+    const vb: V4f = b;
+    return canonF32V4(va / vb);
+}
+
+pub inline fn v4MinArr(a: [4]f32, b: [4]f32) [4]f32 {
+    @setFloatMode(.strict);
+    const va: V4f = a;
+    const vb: V4f = b;
+    const any_nan = (va != va) | (vb != vb);
+    return @select(f32, any_nan, CANON_NAN_V4, @select(f32, va < vb, va, vb));
+}
+
+pub inline fn v4MaxArr(a: [4]f32, b: [4]f32) [4]f32 {
+    @setFloatMode(.strict);
+    const va: V4f = a;
+    const vb: V4f = b;
+    const any_nan = (va != va) | (vb != vb);
+    return @select(f32, any_nan, CANON_NAN_V4, @select(f32, va > vb, va, vb));
+}
+
 pub inline fn v4ScaleArr(a: [4]f32, s: f32) [4]f32 {
     @setFloatMode(.strict);
     const va: V4f = a;
@@ -1522,6 +1655,18 @@ pub inline fn v3SubArr(a: [4]f32, b: [4]f32) [4]f32 {
 
 pub inline fn v3MulArr(a: [4]f32, b: [4]f32) [4]f32 {
     return zeroLane3(v4MulArr(a, b));
+}
+
+pub inline fn v3DivArr(a: [4]f32, b: [4]f32) [4]f32 {
+    return zeroLane3(v4DivArr(a, b));
+}
+
+pub inline fn v3MinArr(a: [4]f32, b: [4]f32) [4]f32 {
+    return zeroLane3(v4MinArr(a, b));
+}
+
+pub inline fn v3MaxArr(a: [4]f32, b: [4]f32) [4]f32 {
+    return zeroLane3(v4MaxArr(a, b));
 }
 
 pub inline fn v3ScaleArr(a: [4]f32, s: f32) [4]f32 {
@@ -1632,6 +1777,27 @@ pub inline fn quatSlerpArr(a: [4]f32, b: [4]f32, t: f32) [4]f32 {
         t,
     );
     return .{ q.x, q.y, q.z, q.w };
+}
+
+pub inline fn quatNormalizeArr(q: [4]f32) [4]f32 {
+    @setFloatMode(.strict);
+    const r = quatNormalize(.{ .x = q[0], .y = q[1], .z = q[2], .w = q[3] });
+    return .{ r.x, r.y, r.z, r.w };
+}
+
+pub inline fn quatLerpArr(a: [4]f32, b: [4]f32, t: f32) [4]f32 {
+    @setFloatMode(.strict);
+    const r = quatLerp(
+        .{ .x = a[0], .y = a[1], .z = a[2], .w = a[3] },
+        .{ .x = b[0], .y = b[1], .z = b[2], .w = b[3] },
+        t,
+    );
+    return .{ r.x, r.y, r.z, r.w };
+}
+
+pub inline fn mat4TransformPoint3Arr(m: *const [4][4]f32, p: [4]f32) [4]f32 {
+    @setFloatMode(.strict);
+    return zeroLane3(mat4TransformVec4Arr(m, .{ p[0], p[1], p[2], 1.0 }));
 }
 
 pub inline fn mat4IdentityArr(dst: *[4][4]f32) void {

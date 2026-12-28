@@ -310,6 +310,19 @@ BoxedVal lowerScratchOpExpr(FnLowerer &fl, const HirExpr *e) {
     mb.b.setInsertionPointToStart(afterBlk);
     return fl.loadSlot(resSlot);
   }
+  if (e->op == "scope_mark") {
+    auto mark64 = mb.callRet("tsfg_rt_scratch_mark_gen", mb.i64Ty, {fl.engArg});
+    fl.emitCheckTrapOnly();
+    return {mb.cI16(TAG_U64), mark64};
+  }
+  if (e->op == "scope_restore") {
+    BoxedVal markVal = fl.lowerExpr(e->receiver.get());
+    if (!fl.isTerminated()) {
+      mb.callRet("tsfg_rt_scratch_rewind_gen", mb.i32Ty, {fl.engArg, markVal.pay});
+      fl.emitCheckTrapOnly();
+    }
+    return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+  }
   if (int32_t wCode = scratchWriteOpCodeFromHir(e->op); wCode >= 0) {
     BoxedVal spanVal = fl.lowerExpr(e->receiver.get());
     if (fl.isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};

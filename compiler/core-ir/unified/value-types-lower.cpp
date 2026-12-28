@@ -1334,13 +1334,19 @@ struct ValueTypesRewriter {
     if (e->kind == "call" && !e->target.empty()) {
       if (const HirFunction *callee = prog.findFunction(e->target)) {
         const bool skipClone = isVtHelperTarget(e->target);
+        const llvm::StringRef targetRef(e->target);
+        const bool isP4Method = targetRef.starts_with("p4:m_");
+        const bool isP4BitSetBinOp = isP4Method && (targetRef.ends_with("_union_with") ||
+                                                     targetRef.ends_with("_intersect_with") ||
+                                                     targetRef.ends_with("_difference_with"));
         for (size_t i = 0; i < e->args.size() && i < callee->params.size(); ++i) {
           std::string pt = callee->params[i].type;
           std::string origArgTy = e->args[i] ? e->args[i]->type : "";
           rewriteExpr(e->args[i], pt);
           e->args[i] = coerceToUnionIfNeeded(std::move(e->args[i]), origArgTy, pt,
                                                e->args[i] ? e->args[i]->span : sp);
-          if (!skipClone) {
+          // P4 container methods mutate receiver arg 0 in place and only read BitSet arg 1.
+          if (!skipClone && !(isP4Method && i == 0) && !(isP4BitSetBinOp && i == 1)) {
             e->args[i] = cloneValueExprIfNeeded(std::move(e->args[i]), pt,
                                                 e->args[i] ? e->args[i]->span : sp);
           }

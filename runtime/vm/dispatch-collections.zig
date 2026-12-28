@@ -89,6 +89,28 @@ pub fn execCollectionOp(
             frame.writeI32(ins.dst, @intCast(cu));
         },
         .str_view => {
+            if (frame.readTag(ins.a) == .scratch_span) {
+                const arena = self.rt.activeArena();
+                const meta = arena.validateScratchHandle(frame.readRaw(ins.a)) catch |err| {
+                    if (err == error.SpanExpired) {
+                        self.trapAt(tctx, 0, 1, "r01-t-span-expired", "r01-strings");
+                    } else {
+                        self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-strings");
+                    }
+                    return .{ .ret = TypedVal.undef() };
+                };
+                if (meta.elem_kind != rt_mod.values.SCRATCH_ELEM_U8) {
+                    self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-strings");
+                    return .{ .ret = TypedVal.undef() };
+                }
+                const s: usize = meta.byte_offset;
+                _ = rt_mod.StringView.fromStrictUtf8(arena.buf[s .. s + @as(usize, meta.byte_len)]) catch {
+                    self.trapAt(tctx, 0, 1, "r01-t-invalid-utf8", "r01-strings");
+                    return .{ .ret = TypedVal.undef() };
+                };
+                frame.mov(ins.dst, ins.a);
+                return .next;
+            }
             var s_slot: ?*gc_mod.GcObject = frame.getStringObj(ins.a) orelse {
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-strings");
                 return .{ .ret = TypedVal.undef() };
@@ -108,6 +130,23 @@ pub fn execCollectionOp(
             }
         },
         .str_view_len => {
+            if (frame.readTag(ins.a) == .scratch_span) {
+                const arena = self.rt.activeArena();
+                const meta = arena.validateScratchHandle(frame.readRaw(ins.a)) catch |err| {
+                    if (err == error.SpanExpired) {
+                        self.trapAt(tctx, 0, 1, "r01-t-span-expired", "r01-strings");
+                    } else {
+                        self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-strings");
+                    }
+                    return .{ .ret = TypedVal.undef() };
+                };
+                if (meta.elem_kind != rt_mod.values.SCRATCH_ELEM_U8) {
+                    self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-strings");
+                    return .{ .ret = TypedVal.undef() };
+                }
+                frame.writeU32(ins.dst, meta.len);
+                return .next;
+            }
             const sobj = frame.getStringObj(ins.a) orelse {
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-strings");
                 return .{ .ret = TypedVal.undef() };
@@ -119,6 +158,33 @@ pub fn execCollectionOp(
             frame.writeU32(ins.dst, blen);
         },
         .str_view_byte_at => {
+            if (frame.readTag(ins.a) == .scratch_span) {
+                const idx_i = frame.readI32(ins.b);
+                if (idx_i < 0) {
+                    self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-strings");
+                    return .{ .ret = TypedVal.undef() };
+                }
+                const arena = self.rt.activeArena();
+                const meta = arena.validateScratchHandle(frame.readRaw(ins.a)) catch |err| {
+                    if (err == error.SpanExpired) {
+                        self.trapAt(tctx, 0, 1, "r01-t-span-expired", "r01-strings");
+                    } else {
+                        self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-strings");
+                    }
+                    return .{ .ret = TypedVal.undef() };
+                };
+                if (meta.elem_kind != rt_mod.values.SCRATCH_ELEM_U8) {
+                    self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-strings");
+                    return .{ .ret = TypedVal.undef() };
+                }
+                const u_idx: u32 = @intCast(idx_i);
+                if (u_idx >= meta.len) {
+                    self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-strings");
+                    return .{ .ret = TypedVal.undef() };
+                }
+                frame.writeU32(ins.dst, arena.buf[@as(usize, meta.byte_offset) + @as(usize, u_idx)]);
+                return .next;
+            }
             const sobj = frame.getStringObj(ins.a) orelse {
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-strings");
                 return .{ .ret = TypedVal.undef() };
@@ -176,6 +242,29 @@ pub fn execCollectionOp(
             self.maybeGcSafepointAt(false, tctx);
         },
         .str_to_string => {
+            if (frame.readTag(ins.a) == .scratch_span) {
+                const arena = self.rt.activeArena();
+                const meta = arena.validateScratchHandle(frame.readRaw(ins.a)) catch |err| {
+                    if (err == error.SpanExpired) {
+                        self.trapAt(tctx, 0, 1, "r01-t-span-expired", "r01-strings");
+                    } else {
+                        self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-strings");
+                    }
+                    return .{ .ret = TypedVal.undef() };
+                };
+                if (meta.elem_kind != rt_mod.values.SCRATCH_ELEM_U8) {
+                    self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-strings");
+                    return .{ .ret = TypedVal.undef() };
+                }
+                const s: usize = meta.byte_offset;
+                const obj = self.rt.allocStringUtf8(arena.buf[s .. s + @as(usize, meta.byte_len)]) catch {
+                    self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
+                    return .{ .ret = TypedVal.undef() };
+                };
+                frame.writeRef(ins.dst, .string, obj);
+                self.maybeGcSafepointAt(false, tctx);
+                return .next;
+            }
             const formatted = self.formatValToStringAt(frame.toTypedVal(ins.a), tctx);
             if (self.failed) return .{ .ret = TypedVal.undef() };
             frame.fromTypedVal(ins.dst, formatted);
@@ -193,6 +282,16 @@ pub fn execCollectionOp(
             self.maybeGcSafepointAt(false, tctx);
         },
         .console_log => {
+            if (frame.readTag(ins.a) == .scratch_span) {
+                const arena = self.rt.activeArena();
+                if (arena.validateScratchHandle(frame.readRaw(ins.a))) |meta| {
+                    if (meta.elem_kind == rt_mod.values.SCRATCH_ELEM_U8) {
+                        const s: usize = meta.byte_offset;
+                        self.rt.writeLog(ins.imm32, arena.buf[s .. s + @as(usize, meta.byte_len)]);
+                        return .next;
+                    }
+                } else |_| {}
+            }
             if (frame.getStringObj(ins.a)) |sobj| {
                 self.rt.writeLog(ins.imm32, sobj.bytes);
             } else {

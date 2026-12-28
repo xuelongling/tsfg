@@ -180,6 +180,16 @@ uint16_t compileScratchOpExpr(FnCompiler &fc, const HirExpr *e, uint16_t dst, co
     fc.patchJump(brAfter, fc.curPc());
     return dst;
   }
+  if (e->op == "scope_mark") {
+    fc.emit(OP_SCRATCH_MARK, dst, 0, 0, 0, sp);
+    return dst;
+  }
+  if (e->op == "scope_restore") {
+    uint16_t markReg = fc.compileExpr(e->receiver.get());
+    fc.emit(OP_SCRATCH_REWIND, 0, markReg, 0, 0, sp);
+    fc.emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+    return dst;
+  }
   if (int32_t wCode = scratchWriteOpCodeFromHir(e->op); wCode >= 0) {
     uint16_t spanR = fc.allocReg();
     uint16_t spanV = fc.compileExpr(e->receiver.get(), spanR);

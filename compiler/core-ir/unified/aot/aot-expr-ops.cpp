@@ -893,15 +893,22 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
         if (isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
         evals.push_back({true, rootVal(rv0, rTy), {}});
       }
+      const llvm::StringRef targetRef(e->target);
+      const bool isP4Method = targetRef.starts_with("p4:m_");
+      const bool isP4BsBin = isP4Method && (targetRef.ends_with("_union_with") ||
+                                            targetRef.ends_with("_intersect_with") ||
+                                            targetRef.ends_with("_difference_with"));
       for (size_t ai = 0; ai < e->args.size(); ++ai) {
         const auto &a = e->args[ai];
         std::string aTy = a ? a->type : "";
-        BoxedVal av = emitObjCloneIfValue(lowerExpr(a.get()), aTy, a.get());
+        const bool skipP4Clone = (isP4Method && ai == 0) || (isP4BsBin && ai == 1);
+        BoxedVal av = skipP4Clone ? lowerExpr(a.get()) : emitObjCloneIfValue(lowerExpr(a.get()), aTy, a.get());
         if (isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
         bool laterMayGc = false;
         for (size_t aj = ai + 1; aj < e->args.size(); ++aj) {
           const auto &na = e->args[aj];
-          if (na && (valueTypeNeedsDefensiveClone(na->type, na.get(), mb.prog) || !exprCannotTriggerGc(na.get()))) {
+          const bool skipNaClone = isP4BsBin && aj == 1;
+          if (na && ((!skipNaClone && valueTypeNeedsDefensiveClone(na->type, na.get(), mb.prog)) || !exprCannotTriggerGc(na.get()))) {
             laterMayGc = true;
             break;
           }
@@ -1451,9 +1458,24 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
     if (e->op == "byte_length") {
       BoxedVal rawRecv = lowerExpr(recvNode);
       return withOptionalRecv(rawRecv, e->optional, e->type, [&](BoxedVal rv) -> BoxedVal {
+        auto isScratch = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, rv.tag, mb.cI16(TAG_SCRATCH_SPAN));
+        auto *scrB = createBlock();
+        auto *strB = createBlock();
+        auto *joinB = createBlock();
+        auto lenSlot = allocLocalSlot("u32");
+        mlir::cf::CondBranchOp::create(mb.b, loc(), isScratch, scrB, strB);
+        mb.b.setInsertionPointToStart(scrB);
+        auto slen = mb.callRet("tsfg_rt_scratch_span_len_h", mb.i32Ty, {engArg, rv.pay});
+        emitCheckTrapOnly();
+        storeSlot(lenSlot, {mb.cI16(TAG_U32), mb.i32ToPay(slen)});
+        mlir::cf::BranchOp::create(mb.b, loc(), joinB);
+        mb.b.setInsertionPointToStart(strB);
         auto blen = mb.callRet("tsfg_rt_string_view_byte_len", mb.i32Ty, {engArg, mb.payToPtr(rv.pay)});
         emitCheckTrapOnly();
-        return {mb.cI16(TAG_U32), mb.i32ToPay(blen)};
+        storeSlot(lenSlot, {mb.cI16(TAG_U32), mb.i32ToPay(blen)});
+        mlir::cf::BranchOp::create(mb.b, loc(), joinB);
+        mb.b.setInsertionPointToStart(joinB);
+        return loadSlot(lenSlot);
       });
     }
     if (e->op == "byte_at") {
@@ -1477,33 +1499,83 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
         if (isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
         BoxedVal freshRecv = idxNoGc ? rv : loadSlot(recvSlot);
         setCurrentDebugLoc(e->span);
-        auto bval = mb.callRet("tsfg_rt_string_view_byte_at", mb.i32Ty,
-                               {engArg, mb.payToPtr(freshRecv.pay), mb.payToI32(idx.pay)});
+        auto isScratch = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, freshRecv.tag, mb.cI16(TAG_SCRATCH_SPAN));
+        auto *scrB = createBlock();
+        auto *strB = createBlock();
+        auto *joinB = createBlock();
+        auto outSlot = allocLocalSlot("u32");
+        auto idx32 = mb.payToI32(idx.pay);
+        mlir::cf::CondBranchOp::create(mb.b, loc(), isScratch, scrB, strB);
+        mb.b.setInsertionPointToStart(scrB);
+        auto isNeg = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, idx32, mb.cI32(0));
+        auto *trapB = createBlock();
+        auto *okB = createBlock();
+        mlir::cf::CondBranchOp::create(mb.b, loc(), isNeg, trapB, okB);
+        mb.b.setInsertionPointToStart(trapB);
+        emitSetTrap(RT_TRAP_BOUNDS);
+        mb.b.setInsertionPointToStart(okB);
+        mb.callVoid("tsfg_rt_scratch_span_get_h", {engArg, freshRecv.pay, idx32, tmpValBuf});
         emitCheckTrapOnly();
-        return {mb.cI16(TAG_U32), mb.i32ToPay(bval)};
+        BoxedVal sbv = mb.loadTsfgVal(tmpValBuf);
+        storeSlot(outSlot, {mb.cI16(TAG_U32), mb.i32ToPay(mb.payToI32(sbv.pay))});
+        mlir::cf::BranchOp::create(mb.b, loc(), joinB);
+        mb.b.setInsertionPointToStart(strB);
+        auto bval = mb.callRet("tsfg_rt_string_view_byte_at", mb.i32Ty,
+                               {engArg, mb.payToPtr(freshRecv.pay), idx32});
+        emitCheckTrapOnly();
+        storeSlot(outSlot, {mb.cI16(TAG_U32), mb.i32ToPay(bval)});
+        mlir::cf::BranchOp::create(mb.b, loc(), joinB);
+        mb.b.setInsertionPointToStart(joinB);
+        return loadSlot(outSlot);
       });
     }
     if (e->op == "to_string") {
-      return lowerExpr(e->left ? e->left.get() : e->receiver.get());
+      BoxedVal src = lowerExpr(e->left ? e->left.get() : e->receiver.get());
+      if (isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+      auto isScratch = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, src.tag, mb.cI16(TAG_SCRATCH_SPAN));
+      auto *scrB = createBlock();
+      auto *joinB = createBlock();
+      auto outSlot = allocLocalSlot("string");
+      storeSlot(outSlot, src);
+      mlir::cf::CondBranchOp::create(mb.b, loc(), isScratch, scrB, joinB);
+      mb.b.setInsertionPointToStart(scrB);
+      mb.declareExtern("tsfg_rt_scratch_span_bytes", mb.ptrTy, {mb.ptrTy, mb.i64Ty, mb.ptrTy});
+      mb.declareExtern("tsfg_rt_alloc_string_utf8", mb.ptrTy, {mb.ptrTy, mb.ptrTy, mb.i32Ty});
+      auto lenBuf = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.i32Ty, mb.cI32(1), 4);
+      auto bytesPtr = mb.callRet("tsfg_rt_scratch_span_bytes", mb.ptrTy, {engArg, src.pay, lenBuf});
+      auto lenVal = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i32Ty, lenBuf);
+      auto sobj = mb.callRet("tsfg_rt_alloc_string_utf8", mb.ptrTy, {engArg, bytesPtr, lenVal});
+      emitCheckTrapOrExc();
+      storeSlot(outSlot, {mb.cI16(TAG_STRING), mb.ptrToPay(sobj)});
+      mlir::cf::BranchOp::create(mb.b, loc(), joinB);
+      mb.b.setInsertionPointToStart(joinB);
+      return loadSlot(outSlot);
     }
     BoxedVal src = lowerExpr(e->left ? e->left.get() : e->receiver.get());
     if (isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+    auto isScratch = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, src.tag, mb.cI16(TAG_SCRATCH_SPAN));
+    auto *strCheckB = createBlock();
+    auto *doneCheckB = createBlock();
+    auto resSlot = allocLocalSlot("StringView");
+    storeSlot(resSlot, src);
+    mlir::cf::CondBranchOp::create(mb.b, loc(), isScratch, doneCheckB, strCheckB);
+    mb.b.setInsertionPointToStart(strCheckB);
     if (e->op == "from_string_lossy") {
       auto p = mb.callRet("tsfg_rt_string_to_lossy_view", mb.ptrTy, {engArg, mb.payToPtr(src.pay)});
       emitCheckTrapOrExc();
-      return {mb.cI16(TAG_STRING), mb.ptrToPay(p)};
-    }
-    if (mb.useLinuxX64FastIntrinsics()) {
+      storeSlot(resSlot, {mb.cI16(TAG_STRING), mb.ptrToPay(p)});
+    } else if (mb.useLinuxX64FastIntrinsics()) {
       setCurrentDebugLoc(e->span);
       mb.callVoid("__tsfg_rt_str_strict_check", {engArg, mb.payToPtr(src.pay)});
       emitCheckTrapOnly();
-      return src;
+    } else {
+      auto svBuf = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, mb.cI32(1), 8);
+      mb.callRet("tsfg_rt_string_to_strict_view", mb.i32Ty, {engArg, mb.payToPtr(src.pay), svBuf});
+      emitCheckTrapOnly();
     }
-    auto srcSlot = rootVal(src, "string");
-    auto svBuf = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, mb.cI32(1), 8);
-    mb.callRet("tsfg_rt_string_to_strict_view", mb.i32Ty, {engArg, mb.payToPtr(loadSlot(srcSlot).pay), svBuf});
-    emitCheckTrapOnly();
-    return loadSlot(srcSlot);
+    mlir::cf::BranchOp::create(mb.b, loc(), doneCheckB);
+    mb.b.setInsertionPointToStart(doneCheckB);
+    return loadSlot(resSlot);
   }
 
   if (e->kind == "str_op") return lowerStrOpExpr(e);

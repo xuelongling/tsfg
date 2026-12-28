@@ -473,7 +473,7 @@ bool verifyCompiledFn(const RawFn &fn, uint32_t wireVer, uint32_t totalFns, uint
       }
     }
     if (ins.op == OP_SCRATCH_WRITE) {
-      if (ins.imm32 < 0 || ins.imm32 > 6 || ins.b != 3 ||
+      if (ins.imm32 < 0 || ins.imm32 > 15 || ins.b != 3 ||
           static_cast<uint32_t>(ins.a) + 3u > fn.regCount) {
         errOut = "[unified-bc-verify] function '" + fn.name + "' invalid scratch_write at pc=" + std::to_string(pc);
         return false;

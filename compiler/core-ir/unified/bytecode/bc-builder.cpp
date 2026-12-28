@@ -463,6 +463,10 @@ std::vector<size_t> FnCompiler::emitLogicalAssignSkipCheck(const std::string &op
 }
 
 void FnCompiler::emitValueCloneIfNeeded(uint16_t dst, uint16_t src, const std::string &type, const HirExpr *srcExpr, const HirSpan &sp) {
+  if (srcExpr && (srcExpr->kind == "null" || srcExpr->kind == "undef")) {
+    if (dst != src) FnCompiler::emit(OP_MOV, dst, src, 0, 0, sp);
+    return;
+  }
   if (valueTypeNeedsDefensiveClone(type, srcExpr, mc.prog)) {
     FnCompiler::emit(OP_CLONE_OBJ, dst, src, 0, 0, sp);
   } else if (dst != src) {

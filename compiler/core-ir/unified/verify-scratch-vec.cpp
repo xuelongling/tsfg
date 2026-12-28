@@ -31,6 +31,15 @@ int32_t scratchWriteOpCodeFromHir(llvm::StringRef op) {
   if (op == "write_f32_le") return 4;
   if (op == "write_f64_le") return 5;
   if (op == "write_utf8") return 6;
+  if (op == "fmt_i64") return 7;
+  if (op == "fmt_u64") return 8;
+  if (op == "fmt_f64") return 9;
+  if (op == "fmt_f32") return 10;
+  if (op == "fmt_fx32") return 11;
+  if (op == "fmt_fx64") return 12;
+  if (op == "fmt_bool") return 13;
+  if (op == "fmt_str_view") return 14;
+  if (op == "fmt_finalize") return 15;
   return -1;
 }
 
@@ -71,6 +80,12 @@ int32_t vecOpCodeFromHir(llvm::StringRef op, llvm::StringRef ownerType) {
   else if (op == "mat4Mul") base = 22;
   else if (op == "mat4Transpose") base = 23;
   else if (op == "mat4TransformVec4") base = 24;
+  else if (op == "vecDiv") base = 25;
+  else if (op == "vecMin") base = 26;
+  else if (op == "vecMax") base = 27;
+  else if (op == "quatNormalize") base = 28;
+  else if (op == "quatLerp") base = 29;
+  else if (op == "mat4TransformPoint3") base = 30;
   if (base < 0) return -1;
 
   int32_t kind = vecKindFromType(ownerType);
@@ -78,8 +93,8 @@ int32_t vecOpCodeFromHir(llvm::StringRef op, llvm::StringRef ownerType) {
     if (base == 0) kind = VEC_KIND_VEC2F;
     else if (base == 1 || base == 13) kind = VEC_KIND_VEC3F;
     else if (base == 2) kind = VEC_KIND_VEC4F;
-    else if (base == 3 || base == 4 || base == 19 || base == 20 || base == 21) kind = VEC_KIND_QUATF;
-    else if (base == 5 || base == 6 || base == 7 || base == 22 || base == 23 || base == 24) kind = VEC_KIND_MAT4F;
+    else if (base == 3 || base == 4 || base == 19 || base == 20 || base == 21 || base == 28 || base == 29) kind = VEC_KIND_QUATF;
+    else if (base == 5 || base == 6 || base == 7 || base == 22 || base == 23 || base == 24 || base == 30) kind = VEC_KIND_MAT4F;
     else return -1;
   }
   return (kind << 8) | base;
@@ -191,6 +206,8 @@ void verifyExpr(const HirExpr *e, std::vector<HirDiagnostic> &diags) {
                      e->type + "'",
                  e->span);
       }
+    } else if (e->op == "scope_mark" || e->op == "scope_restore" || e->op == "format") {
+      // Validated and lowered by `p4-value-containers.cpp` (zero new disk bytecode opcodes).
     } else if (scratchWriteOpCodeFromHir(e->op) >= 0) {
       if (e->receiver && isReadScratchSpanType(stripNullish(e->receiver->type))) {
         pushDiag(diags, "r03-readspan-write", "r01-scratch",

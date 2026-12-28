@@ -616,6 +616,7 @@ mlir::Value FnLowerer::logicalAssignNeedsRhsI1(const std::string &op, BoxedVal c
 }
 
 BoxedVal FnLowerer::emitObjCloneIfValue(BoxedVal v, llvm::StringRef type, const HirExpr *srcExpr) {
+  if (srcExpr && (srcExpr->kind == "null" || srcExpr->kind == "undef")) return v;
   if (!valueTypeNeedsDefensiveClone(type, srcExpr, mb.prog)) return v;
   {
     const auto *td = mb.prog.findType(type);
