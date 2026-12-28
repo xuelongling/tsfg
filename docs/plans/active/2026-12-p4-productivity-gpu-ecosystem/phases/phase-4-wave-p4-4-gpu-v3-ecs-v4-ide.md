@@ -5,7 +5,7 @@
 - **Parent Plan**: [../plan.md](../plan.md)
 - **Tracker**: [../progress.md](../progress.md)
 - **Contract Gate**: Single Two-Stage ECP window (`ECP 2026-0020` committed alone first, then contract bump + `ADR-0031`)
-- **Status**: Pending
+- **Status**: Merged & verified (awaiting final audit)
 - **ROI Tier**: S / A+
 
 ## 1. Objectives & Parallel Subtracks
@@ -48,4 +48,29 @@
 
 ## 5. Verification Log
 
-_Pending execution._
+- **Two-Stage Governance (`ECP 2026-0020`, `tsfg.tmeta 1.6.0`, `ADR-0031`)**:
+  - Proposal-only base: `3cfbabfd49cd2a717bd9306aa50d270ec5bebccb`
+  - Contract bump + `ADR-0031` + mirrors: `3a1d092b0fdf56ef87e24522e3a3e54af3d58bd1` (`tsfg.tmeta` `1.6.0` `schemaHash`: `sha256:8519495b12a2f519e23672f0ab13c7e9a99e7b8cd28ddf64878325618a131465`; `contractSetId`: `sha256:528786714e9c17323d78ee3c795b924ef53f1158382ed1c4511b36f588a15ecd`; `tsfg.r05-bytecode 3.1.0` opcodes `0..195` frozen; `0` `contracts/**` diff since `3a1d092b`).
+- **Integration Commits (`--no-ff`)**:
+  - `typescript` `dev`: `1818e3633e2274b6f541813b667b62eaff0e5f8f` (Track A `21c51b13`), `c020933a36c1867a22cb4f4d6221bfe88b7b66ae` (Track B `07085114`, resolved shared `type_conditional.go`/`type_mapped.go`/`type_resolve.go`), `97e1acbd65c9910692a83f0887c4edb8a4f87a8c` (Track C `d0317fd8`).
+  - `tcfg` `dev`: `71d90de1652678e7364a328dd7eb3af5ac54f424` (Track A `c7b02a6d`), `f98438a29d51a2913aa492b925d4eafa3e8fb814` (Track B `b4bbeb3a`), `1ac80e3543bc6847ec86b5de7eac5477544c538a` (Track C `86fbef0f`), plus closeout commit updating `eng/build-inputs.json` (`502` sorted RFC 8785 JCS entries / `111,243 B`, `0` missing), `eng/build-{windows,linux}-sdk.mjs` (`REQUIRED_EXTRAS_HEADERS` +4 GPU adapters), and plan docs.
+- **Canonical Rebuild & SDK Packaging**:
+  - `tsfg-frontend.exe` (`30,405,632 B`), `tsfg-core-ir.exe` (`58,716,160 B`), `tsfg_core_ir.dll` (`58,653,696 B`, `LLVMipo=0`), `runtime` ReleaseSafe & ReleaseFast (`x86-64-v2`), `tsfgc` ReleaseSafe.
+  - Windows SDK repackaged with `buildWindowsX64ProductSdk(..., { includeToolchain: false, includeLavapipe: false })`: `82` files, stripped `lib/tsfg_runtime.lib` `5,873,664 B`, core runtime+lib set `18,689,540 B` (`17.82 MB < 30 MB`), `SYNC_PAIRS=24 HASH_MISMATCH=0`, `0` stray `zig-out` in `tcfg`.
+- **Test & Gate Results**:
+  - `go test ./internal/tsfg/... ./cmd/tsfg-frontend/...`: `11/11` tested packages PASS (`schema` has no test files).
+  - `tests/gpu/p4-4a-gpu-v3-bindless-indirect.test.mjs`: `3/3` PASS + live Lavapipe Zig tests `2/2` PASS (`vulkan-gpu.test_0`, `gpu.tests.test_0`).
+  - `tests/ecs/p4-4b-ecs-v4-and-coro-race.test.mjs`: `2/2` PASS (`VM === Stencil === AOT`).
+  - `tests/devtools/p4-4c-lsp-dod-and-wave-topology.test.mjs`: `4/4` PASS; `native-lsp-launch.test.mjs`: `3/3` PASS; `vscode-extension-and-cli-dx.test.mjs`: `5/5` PASS.
+  - `tests/devtools/module-graph-and-prelude-parity.test.mjs`: `3/3` PASS.
+  - `runtime` `zig build test --summary all`: `17/17` steps, `2,418/2,418` PASS (`0` fail, `0` leaks).
+  - `tooling/tsfgc` `zig build test --summary all`: `4/4` steps, `76/76` PASS (`0` fail, `0` leaks).
+  - `tests/acceptance/surface/run-aot-diff.mjs`: `200/200 MATCH` (`87.2s`, `0` DIFF/ERR/SKIP).
+  - Win64 PE / ISA: `tsfg-vm.exe` (`647,961` L) `fma=0 avx=0`; `tsfg_runtime.dll` (`791,221` L) `fma=0 avx=0`; `tsfg_runtime.dll` imports `KERNEL32.dll` + `ntdll.dll` only; max `DISPATCH_TABLE*.run` `1,530 B` (`<= 32,768 B`, `182` handlers, `0` `callq`); `docs/benchmarks.md` Round 11 slice intact (`9,798 B`, SHA-256 `10559884f5eb31ea70e3b62ca59a125cde7765e3019953b4aabf4b5d946a795e`).
+- **GPU Backend Verification Scope (Exact)**:
+  - **SPIR-V 1.5**: real MLIR SPIR-V 1.5 + automatic `OpDecorate NonUniform` + `spirv-val --target-env vulkan1.2` PASS.
+  - **HLSL SM 6.6**: real transpilation (`NonUniformResourceIndex` on divergent accesses) + `dxc -T cs_6_6` PASS.
+  - **Vulkan 1.3 / Lavapipe**: live runtime execution PASS (`2/2`).
+  - **MSL 3.0 & WGSL 1.0**: offline source emission verified (Mega-Buffer page-table fallback + WebGPU multi-texture Bindless static reject); no Apple/WebGPU compiler or hardware runs on this host.
+  - **Mirror columns & `DispatchIndirect` 2-pass**: mock 7-function delegate unit tests PASS (`0 B` intermediate PCIe copy across 60 frames; `0 B` CPU pre-pack copy / inter-frame readback wait across 256+ chunks).
+  - **4 SDK adapters (`d3d12`, `metal`, `webgpu`, `godot_rd`)**: syntax-only `clang-cl /W4 /WX /Zs` PASS (C and C++20); no native D3D12/Metal/WebGPU/Godot hardware runs claimed.

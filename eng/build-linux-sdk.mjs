@@ -181,6 +181,10 @@ const REQUIRED_HEADER_SYMBOLS = [
 
 const REQUIRED_EXTRAS_HEADERS = [
   'tsfg_godot4_multimesh_bridge.hpp',
+  'tsfg_gpu_d3d12_adapter.h',
+  'tsfg_gpu_godot_rd_adapter.h',
+  'tsfg_gpu_metal_adapter.h',
+  'tsfg_gpu_webgpu_adapter.h',
   'tsfg_ue5_mass_bridge.hpp',
 ];
 
