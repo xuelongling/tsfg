@@ -170,7 +170,7 @@ const Parser = struct {
     fn skipFieldInitializer(self: *Parser) void {
         while (self.peek().kind != .eof and self.peek().kind != .semi and self.peek().kind != .comma and self.peek().kind != .rbrace) {
             const k = self.peek().kind;
-            if (k == .lparen) self.skipBalanced(.lparen, .rparen) else if (k == .lbrace) self.skipBalanced(.lbrace, .rbrace) else if (k == .lbracket) self.skipBalanced(.lbracket, .rbracket) else _ = self.advance();
+            if (k == .lparen) self.skipBalanced(.lparen, .rparen) else if (k == .lbrace) self.skipBalanced(.lbrace, .rbrace) else if (k == .lbracket) self.skipBalanced(.lbracket, .rbracket) else if (k == .langle) self.skipBalanced(.langle, .rangle) else _ = self.advance();
         }
     }
 
@@ -345,6 +345,7 @@ const Parser = struct {
         has_inline: bool,
         disc_field: ?[]const u8,
         disc_lit: ?[]const u8,
+        disc_is_int: bool,
     } {
         if (self.peek().kind != .lbrace) return null;
         const brace_start = self.pos;
@@ -355,6 +356,7 @@ const Parser = struct {
         var has_inline = false;
         var disc_field: ?[]const u8 = null;
         var disc_lit: ?[]const u8 = null;
+        var disc_is_int = false;
         var valid = true;
 
         while (self.peek().kind != .rbrace and self.peek().kind != .eof) {
@@ -373,7 +375,7 @@ const Parser = struct {
                 const ltok = self.advance();
                 const lit_text = if (ltok.kind == .string) stripQuotes(ltok.text) else ltok.text;
                 if (self.peek().kind == .eq) { _ = self.advance(); self.skipFieldInitializer(); }
-                if (disc_field == null) { disc_field = fname.text; disc_lit = lit_text; }
+                if (disc_field == null) { disc_field = fname.text; disc_lit = lit_text; disc_is_int = ltok.kind == .number; }
                 try fields.append(self.allocator, .{ .name = fname.text, .ty = .u8, .slot_index = fields.items.len, .is_discriminant_literal = true });
                 if (self.peek().kind == .semi or self.peek().kind == .comma) _ = self.advance();
                 continue;
@@ -405,7 +407,7 @@ const Parser = struct {
             return null;
         }
         _ = self.advance();
-        return .{ .fields = try fields.toOwnedSlice(self.allocator), .has_string = has_string, .has_inline = has_inline, .disc_field = disc_field, .disc_lit = disc_lit };
+        return .{ .fields = try fields.toOwnedSlice(self.allocator), .has_string = has_string, .has_inline = has_inline, .disc_field = disc_field, .disc_lit = disc_lit, .disc_is_int = disc_is_int };
     }
 
     fn parseFlatStructDecl(self: *Parser, is_type_alias: bool, is_class: bool, dec: DecoratorFlags) !?StructDecl {
@@ -440,6 +442,8 @@ const Parser = struct {
             .is_type_alias = is_type_alias,
             .is_value_type = dec.is_value or dec.is_component,
             .has_inline_layout = body.has_inline,
+            .disc_lit = body.disc_lit,
+            .disc_is_int = body.disc_is_int,
         };
     }
 
@@ -457,6 +461,7 @@ const Parser = struct {
         var synthetic: std.ArrayList(StructDecl) = .empty;
         errdefer { for (synthetic.items) |s| self.allocator.free(s.fields); synthetic.deinit(self.allocator); }
         var disc_field: ?[]const u8 = null;
+        var any_int_disc = false;
         var ok = true;
 
         while (true) {
@@ -466,11 +471,13 @@ const Parser = struct {
                 const st = self.findStruct(t.text) orelse { ok = false; break; };
                 if (!st.isPureValue()) { ok = false; break; }
                 _ = self.advance();
+                var tv: u16 = @intCast(variants.items.len);
+                if (st.disc_is_int) if (st.disc_lit) |dl| if (std.fmt.parseInt(u16, dl, 0)) |iv| { tv = iv; any_int_disc = true; } else |_| {};
                 try variants.append(self.allocator, .{
                     .member_name = try sanitizeMemberNameAlloc(ta, st.name),
                     .struct_name = st.name,
                     .tag_name = try capitalizeAlloc(ta, st.name),
-                    .tag_value = @intCast(variants.items.len),
+                    .tag_value = tv,
                 });
             } else if (t.kind == .lbrace) {
                 const body = (try self.parseStructFieldsInBraces(false, true)) orelse { ok = false; break; };
@@ -481,12 +488,15 @@ const Parser = struct {
                 try synthetic.append(self.allocator, .{
                     .name = syn_name, .fields = body.fields, .has_string_field = false,
                     .is_value_type = true, .has_inline_layout = true, .is_synthetic_variant = true,
+                    .disc_lit = body.disc_lit, .disc_is_int = body.disc_is_int,
                 });
+                var tv: u16 = @intCast(variants.items.len);
+                if (body.disc_is_int) if (std.fmt.parseInt(u16, body.disc_lit.?, 0)) |iv| { tv = iv; any_int_disc = true; } else |_| {};
                 try variants.append(self.allocator, .{
                     .member_name = try sanitizeMemberNameAlloc(ta, body.disc_lit.?),
                     .struct_name = syn_name,
                     .tag_name = cap_lit,
-                    .tag_value = @intCast(variants.items.len),
+                    .tag_value = tv,
                 });
             } else { ok = false; break; }
             if (self.peek().kind == .pipe) { _ = self.advance(); continue; }
@@ -499,6 +509,14 @@ const Parser = struct {
             synthetic.deinit(self.allocator);
             self.pos = start_pos;
             return null;
+        }
+        if (!any_int_disc) {
+            std.mem.sort(TaggedUnionVariant, variants.items, {}, struct {
+                fn lt(_: void, a: TaggedUnionVariant, b: TaggedUnionVariant) bool {
+                    return std.mem.order(u8, a.struct_name, b.struct_name) == .lt;
+                }
+            }.lt);
+            for (variants.items, 0..) |*v, vi| v.tag_value = @intCast(vi);
         }
         for (variants.items, 0..) |*v, vi| {
             for (variants.items[0..vi]) |prev| {

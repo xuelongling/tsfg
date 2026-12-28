@@ -14,6 +14,242 @@ const DerivedContainer = bg.DerivedContainer;
 const ParsedSpec = bg.ParsedSpec;
 const CGenOpts = bg.CGenOpts;
 
+fn cStructIsInlineFlatOrStr(st: *const StructDecl) bool {
+    for (st.fields) |f| {
+        if (f.is_discriminant_literal) continue;
+        if (!f.ty.isFlatFieldType() or f.ty == .handle) return false;
+    }
+    return true;
+}
+
+fn appendCDecElemStmt(out: *std.ArrayList(u8), allocator: std.mem.Allocator, snake: []const u8, tr: TypeRef, eng_e: []const u8, val_e: []const u8, dst_e: []const u8) !void {
+    switch (tr.ty) {
+        .bool, .u8, .i8, .u16, .i16, .i32, .u32, .i64, .u64, .f32, .f64, .fx32, .fx64, .vec2f => {
+            try out.print(allocator, "{s} = ", .{dst_e});
+            try bg.appendValUnboxExpr(out, allocator, tr.ty, val_e, false);
+            try out.appendSlice(allocator, ";");
+        },
+        .handle => try out.print(allocator, "{{ uint64_t th = tsfg_val_as_u64({s}); {s}.index = (uint32_t)(th & 0xFFFFFFFFULL); {s}.generation = (uint32_t)(th >> 32); }}", .{ val_e, dst_e, dst_e }),
+        .vec3f => try out.print(allocator, "if ({s}.tag == TSFG_TAG_VEC3F) {{ float tv[4] = {{0}}; if (tsfg_rt_vec4_unpack({s}, TSFG_TAG_VEC3F, {s}.tag, {s}.payload, tv)) {{ {s}.x = tv[0]; {s}.y = tv[1]; {s}.z = tv[2]; }} }}", .{ val_e, eng_e, val_e, val_e, dst_e, dst_e, dst_e }),
+        .vec4f, .quatf => try out.print(allocator, "if ({s}.tag == {s}) {{ float tv[4] = {{0}}; if (tsfg_rt_vec4_unpack({s}, {s}, {s}.tag, {s}.payload, tv)) {{ {s}.x = tv[0]; {s}.y = tv[1]; {s}.z = tv[2]; {s}.w = tv[3]; }} }}", .{ val_e, tr.ty.valTagName(), eng_e, tr.ty.valTagName(), val_e, val_e, dst_e, dst_e, dst_e, dst_e }),
+        .mat4f => try out.print(allocator, "if ({s}.tag == TSFG_TAG_MAT4F) {{ float tm[16]; if (tsfg_rt_mat4_unpack({s}, {s}.tag, {s}.payload, tm)) memcpy(&{s}, tm, sizeof(tm)); }}", .{ val_e, eng_e, val_e, val_e, dst_e }),
+        .vec2fx => try out.print(allocator, "{s}_dec_TsfgVec2fx({s}, {s}, &{s});", .{ snake, eng_e, val_e, dst_e }),
+        .vec3fx => try out.print(allocator, "{s}_dec_TsfgVec3fx({s}, {s}, &{s});", .{ snake, eng_e, val_e, dst_e }),
+        .fixed_array, .small_vec, .bit_set, .fixed_map, .fixed_set => {
+            const nm = try bg.formatTypeRefIdentAlloc(allocator, tr);
+            defer allocator.free(nm);
+            try out.print(allocator, "{s}_dec_{s}({s}, {s}, &{s});", .{ snake, nm, eng_e, val_e, dst_e });
+        },
+        .value_struct, .tagged_union => try out.print(allocator, "{s}_dec_{s}({s}, {s}, &{s});", .{ snake, tr.type_name.?, eng_e, val_e, dst_e }),
+        else => {},
+    }
+}
+
+fn appendCEncElemStmt(out: *std.ArrayList(u8), allocator: std.mem.Allocator, snake: []const u8, tr: TypeRef, eng_e: []const u8, src_e: []const u8, out_slot_e: []const u8) !void {
+    switch (tr.ty) {
+        .bool, .u8, .i8, .u16, .i16, .i32, .u32, .i64, .u64, .f32, .f64, .fx32, .fx64, .vec2f => {
+            try out.print(allocator, "*{s} = ", .{out_slot_e});
+            try bg.appendValBoxExpr(out, allocator, tr.ty, src_e, false);
+            try out.appendSlice(allocator, ";");
+        },
+        .handle => try out.print(allocator, "*({s}) = tsfg_val_u64((uint64_t){s}.index | ((uint64_t){s}.generation << 32));", .{ out_slot_e, src_e, src_e }),
+        .vec3f => try out.print(allocator, "{{ TsfgVal tv = tsfg_val_undef(); tv.tag = (uint16_t)TSFG_TAG_VEC3F; tv.payload = tsfg_rt_vec4_pack({s}, {s}.x, {s}.y, {s}.z, 0.0f); *{s} = tv; }}", .{ eng_e, src_e, src_e, src_e, out_slot_e }),
+        .vec4f, .quatf => try out.print(allocator, "{{ TsfgVal tv = tsfg_val_undef(); tv.tag = (uint16_t){s}; tv.payload = tsfg_rt_vec4_pack({s}, {s}.x, {s}.y, {s}.z, {s}.w); *{s} = tv; }}", .{ tr.ty.valTagName(), eng_e, src_e, src_e, src_e, src_e, out_slot_e }),
+        .mat4f => try out.print(allocator, "{{ TsfgVal tv = tsfg_val_undef(); tv.tag = (uint16_t)TSFG_TAG_MAT4F; tv.payload = tsfg_rt_mat4_pack({s}, &{s}.c0.x); *{s} = tv; }}", .{ eng_e, src_e, out_slot_e }),
+        .string => try out.print(allocator, "{{ void* so = tsfg_rt_alloc_string_utf8({s}, (const uint8_t*)({s}.data ? {s}.data : \"\"), {s}.len); *{s} = tsfg_val_string(so); }}", .{ eng_e, src_e, src_e, src_e, out_slot_e }),
+        .vec2fx => try out.print(allocator, "{s}_enc_TsfgVec2fx({s}, &{s}, {s});", .{ snake, eng_e, src_e, out_slot_e }),
+        .vec3fx => try out.print(allocator, "{s}_enc_TsfgVec3fx({s}, &{s}, {s});", .{ snake, eng_e, src_e, out_slot_e }),
+        .fixed_array, .small_vec, .bit_set, .fixed_map, .fixed_set => {
+            const nm = try bg.formatTypeRefIdentAlloc(allocator, tr);
+            defer allocator.free(nm);
+            try out.print(allocator, "{s}_enc_{s}({s}, &{s}, {s});", .{ snake, nm, eng_e, src_e, out_slot_e });
+        },
+        .value_struct, .tagged_union => try out.print(allocator, "{s}_enc_{s}({s}, &{s}, {s});", .{ snake, tr.type_name.?, eng_e, src_e, out_slot_e }),
+        else => try out.print(allocator, "*{s} = tsfg_val_undef();", .{out_slot_e}),
+    }
+}
+
+fn appendCTuUnpack(out: *std.ArrayList(u8), allocator: std.mem.Allocator, ty: bg.HostType, raw: []const u8) !void {
+    switch (ty) {
+        .bool => try out.print(allocator, "({s} != 0ULL)", .{raw}),
+        .u8 => try out.print(allocator, "(uint8_t)({s})", .{raw}),
+        .i8 => try out.print(allocator, "(int8_t)(uint8_t)({s})", .{raw}),
+        .u16 => try out.print(allocator, "(uint16_t)({s})", .{raw}),
+        .i16 => try out.print(allocator, "(int16_t)(uint16_t)({s})", .{raw}),
+        .i32 => try out.print(allocator, "(int32_t)(uint32_t)({s})", .{raw}),
+        .u32 => try out.print(allocator, "(uint32_t)({s})", .{raw}),
+        .f32 => try out.print(allocator, "tsfg_detail_bits_to_f32((uint32_t)({s}))", .{raw}),
+        .fx32 => try out.print(allocator, "((TsfgFx32){{ (int32_t)(uint32_t)({s}) }})", .{raw}),
+        .i64 => try out.print(allocator, "(int64_t)({s})", .{raw}),
+        .u64 => try out.print(allocator, "({s})", .{raw}),
+        .handle => try out.print(allocator, "((TsfgResourceHandle){{ (uint32_t)(({s}) & 0xFFFFFFFFULL), (uint32_t)(({s}) >> 32) }})", .{ raw, raw }),
+        .f64 => try out.print(allocator, "tsfg_detail_bits_to_f64({s})", .{raw}),
+        .fx64 => try out.print(allocator, "((TsfgFx64){{ (int64_t)({s}) }})", .{raw}),
+        else => try out.appendSlice(allocator, "0"),
+    }
+}
+
+fn appendCTuPack(out: *std.ArrayList(u8), allocator: std.mem.Allocator, ty: bg.HostType, expr: []const u8) !void {
+    switch (ty) {
+        .bool => try out.print(allocator, "({s} ? 1ULL : 0ULL)", .{expr}),
+        .u8, .u16, .u32 => try out.print(allocator, "(uint64_t)({s})", .{expr}),
+        .i8, .i16, .i32 => try out.print(allocator, "(uint64_t)(uint32_t)(int32_t)({s})", .{expr}),
+        .f32 => try out.print(allocator, "(uint64_t)tsfg_detail_canon_f32_bits({s})", .{expr}),
+        .fx32 => try out.print(allocator, "(uint64_t)(uint32_t)({s}.raw)", .{expr}),
+        .i64 => try out.print(allocator, "(uint64_t)({s})", .{expr}),
+        .u64 => try out.print(allocator, "({s})", .{expr}),
+        .handle => try out.print(allocator, "((uint64_t){s}.index | ((uint64_t){s}.generation << 32))", .{ expr, expr }),
+        .f64 => try out.print(allocator, "tsfg_detail_canon_f64_bits({s})", .{expr}),
+        .fx64 => try out.print(allocator, "(uint64_t)({s}.raw)", .{expr}),
+        else => try out.appendSlice(allocator, "0ULL"),
+    }
+}
+
+fn emitCMarshalHelpers(out: *std.ArrayList(u8), allocator: std.mem.Allocator, spec: *const ParsedSpec, snake: []const u8, pascal: []const u8) !void {
+    try out.print(allocator, "static inline void {s}_set_ref_field(TsfgEngineHandle eng, const TsfgVal* pslot, uint32_t fi, const TsfgVal* cslot) {{\n    void* o = tsfg_val_as_ptr(*pslot); if (!o) return;\n    tsfg_rt_obj_set_scalar(o, 1u + 2u * fi, (uint64_t)cslot->tag);\n    tsfg_rt_obj_set_scalar(o, 1u + 2u * fi + 1u, 0ULL);\n    tsfg_rt_obj_set_ref(eng, o, fi, tsfg_val_as_ptr(*cslot));\n}}\n", .{snake});
+    if (bg.specUsesVecFx(spec, .vec2fx)) {
+        try out.print(allocator, "static inline void {s}_dec_TsfgVec2fx(TsfgEngineHandle eng, TsfgVal v, TsfgVec2fx* out) {{\n    if (v.tag == TSFG_TAG_REF && v.payload != 0) {{ void* o = tsfg_val_as_ptr(v); out->x = (int32_t)(uint32_t)tsfg_rt_obj_get_scalar(o, 2u); out->y = (int32_t)(uint32_t)tsfg_rt_obj_get_scalar(o, 4u); }} else if (v.tag == TSFG_TAG_U64) {{ out->x = (int32_t)(v.payload & 0xffffffffULL); out->y = (int32_t)(v.payload >> 32); }} else if (v.tag == TSFG_TAG_SCRATCH_SPAN) {{ uint32_t bl = 0u; const uint8_t* bp = tsfg_rt_scratch_span_bytes(eng, v.payload, &bl); if (bp && bl >= sizeof(*out)) memcpy(out, bp, sizeof(*out)); }}\n}}\nstatic inline void {s}_enc_TsfgVec2fx(TsfgEngineHandle eng, const TsfgVec2fx* src, TsfgVal* out_slot) {{\n    void* o = tsfg_rt_alloc_obj(eng, 1ULL, 5u, 2u); if (!o) {{ *out_slot = tsfg_val_undef(); return; }}\n    *out_slot = tsfg_val_ref(o); tsfg_rt_obj_set_scalar(o, 1u, TSFG_TAG_I32); tsfg_rt_obj_set_scalar(o, 2u, (uint64_t)(uint32_t)src->x); tsfg_rt_obj_set_scalar(o, 3u, TSFG_TAG_I32); tsfg_rt_obj_set_scalar(o, 4u, (uint64_t)(uint32_t)src->y);\n}}\n", .{ snake, snake });
+    }
+    if (bg.specUsesVecFx(spec, .vec3fx)) {
+        try out.print(allocator, "static inline void {s}_dec_TsfgVec3fx(TsfgEngineHandle eng, TsfgVal v, TsfgVec3fx* out) {{\n    if (v.tag == TSFG_TAG_REF && v.payload != 0) {{ void* o = tsfg_val_as_ptr(v); out->x = (int32_t)(uint32_t)tsfg_rt_obj_get_scalar(o, 2u); out->y = (int32_t)(uint32_t)tsfg_rt_obj_get_scalar(o, 4u); out->z = (int32_t)(uint32_t)tsfg_rt_obj_get_scalar(o, 6u); }} else if (v.tag == TSFG_TAG_SCRATCH_SPAN) {{ uint32_t bl = 0u; const uint8_t* bp = tsfg_rt_scratch_span_bytes(eng, v.payload, &bl); if (bp && bl >= sizeof(*out)) memcpy(out, bp, sizeof(*out)); }}\n}}\nstatic inline void {s}_enc_TsfgVec3fx(TsfgEngineHandle eng, const TsfgVec3fx* src, TsfgVal* out_slot) {{\n    void* o = tsfg_rt_alloc_obj(eng, 1ULL, 7u, 3u); if (!o) {{ *out_slot = tsfg_val_undef(); return; }}\n    *out_slot = tsfg_val_ref(o); tsfg_rt_obj_set_scalar(o, 1u, TSFG_TAG_I32); tsfg_rt_obj_set_scalar(o, 2u, (uint64_t)(uint32_t)src->x); tsfg_rt_obj_set_scalar(o, 3u, TSFG_TAG_I32); tsfg_rt_obj_set_scalar(o, 4u, (uint64_t)(uint32_t)src->y); tsfg_rt_obj_set_scalar(o, 5u, TSFG_TAG_I32); tsfg_rt_obj_set_scalar(o, 6u, (uint64_t)(uint32_t)src->z);\n}}\n", .{ snake, snake });
+    }
+    var fa_arena = std.heap.ArenaAllocator.init(allocator);
+    defer fa_arena.deinit();
+    const fas = try bg.collectFixedArraysAlloc(allocator, fa_arena.allocator(), spec);
+    defer allocator.free(fas);
+    for (fas) |fa| {
+        var eb: std.ArrayList(u8) = .empty;
+        defer eb.deinit(allocator);
+        try appendCFieldBaseType(&eb, allocator, fa.tr.elem.?.*, pascal);
+        var dims: std.ArrayList(u8) = .empty;
+        defer dims.deinit(allocator);
+        try appendCArrayDims(&dims, allocator, fa.tr.elem.?.*);
+        try out.print(allocator, "static inline void {s}_dec_{s}(TsfgEngineHandle eng, TsfgVal v, {s} (*out)[{d}]{s}) {{\n    if ((v.tag == TSFG_TAG_ARRAY || v.tag == TSFG_TAG_SPAN) && v.payload != 0) {{ void* a = tsfg_val_as_ptr(v); uint32_t n = tsfg_rt_array_len(a); if (n > {d}u) n = {d}u; for (uint32_t i = 0u; i < n; ++i) {{ TsfgVal ev = tsfg_rt_array_get(eng, a, i); ", .{ snake, fa.name, eb.items, fa.tr.array_len, dims.items, fa.tr.array_len, fa.tr.array_len });
+        try appendCDecElemStmt(out, allocator, snake, fa.tr.elem.?.*, "eng", "ev", "(*out)[i]");
+        try out.appendSlice(allocator, " } } else if (v.tag == TSFG_TAG_SCRATCH_SPAN) { uint32_t bl = 0u; const uint8_t* bp = tsfg_rt_scratch_span_bytes(eng, v.payload, &bl); if (bp && bl >= sizeof(*out)) memcpy(out, bp, sizeof(*out)); }\n}\n");
+        try out.print(allocator, "static inline void {s}_enc_{s}(TsfgEngineHandle eng, const {s} (*src)[{d}]{s}, TsfgVal* out_slot) {{\n    TsfgVal tmp[2] = {{ tsfg_val_undef(), tsfg_val_undef() }}; TsfgAotShadowFrame sf = {{ 0u, 0u, 0u, (uint8_t*)tmp, sizeof(tmp), NULL }}; tsfg_rt_push_shadow_frame(eng, &sf);\n    void* a = tsfg_rt_alloc_array(eng, 0u); if (!a) {{ tsfg_rt_pop_shadow_frame(eng, &sf); *out_slot = tsfg_val_undef(); return; }} tmp[0] = tsfg_val_array(a);\n    for (uint32_t i = 0u; i < {d}u; ++i) {{ ", .{ snake, fa.name, eb.items, fa.tr.array_len, dims.items, fa.tr.array_len });
+        try appendCEncElemStmt(out, allocator, snake, fa.tr.elem.?.*, "eng", "(*src)[i]", "&tmp[1]");
+        try out.appendSlice(allocator, " if (tmp[0].payload != 0) tsfg_rt_array_push(eng, tsfg_val_as_ptr(tmp[0]), tmp[1]); }\n    *out_slot = tmp[0]; tsfg_rt_pop_shadow_frame(eng, &sf);\n}\n");
+    }
+    for (spec.derived_containers) |dc| switch (dc.kind) {
+        .small_vec => {
+            try out.print(allocator, "static inline void {s}_dec_{s}(TsfgEngineHandle eng, TsfgVal v, {s}* out) {{\n    if (v.tag == TSFG_TAG_REF && v.payload != 0) {{ void* o = tsfg_val_as_ptr(v); void* a = tsfg_rt_obj_get_ref(o, 0u); if (a) {{ uint32_t n = tsfg_rt_array_len(a); if (n > {d}u) n = {d}u; for (uint32_t i = 0u; i < n; ++i) {{ TsfgVal ev = tsfg_rt_array_get(eng, a, i); ", .{ snake, dc.name, dc.name, dc.tr.array_len, dc.tr.array_len });
+            try appendCDecElemStmt(out, allocator, snake, dc.tr.elem.?.*, "eng", "ev", "out->data[i]");
+            try out.print(allocator, " }} }} out->len = (uint32_t)tsfg_rt_obj_get_scalar(o, 4u); if (out->len > {d}u) out->len = {d}u; }} else if (v.tag == TSFG_TAG_SCRATCH_SPAN) {{ uint32_t bl = 0u; const uint8_t* bp = tsfg_rt_scratch_span_bytes(eng, v.payload, &bl); if (bp && bl >= sizeof(*out)) memcpy(out, bp, sizeof(*out)); }}\n}}\n", .{ dc.tr.array_len, dc.tr.array_len });
+            try out.print(allocator, "static inline void {s}_enc_{s}(TsfgEngineHandle eng, const {s}* src, TsfgVal* out_slot) {{\n    TsfgVal tmp[3] = {{ tsfg_val_undef(), tsfg_val_undef(), tsfg_val_undef() }}; TsfgAotShadowFrame sf = {{ 0u, 0u, 0u, (uint8_t*)tmp, sizeof(tmp), NULL }}; tsfg_rt_push_shadow_frame(eng, &sf);\n    void* o = tsfg_rt_alloc_obj(eng, 1ULL, 5u, 2u); if (!o) {{ tsfg_rt_pop_shadow_frame(eng, &sf); *out_slot = tsfg_val_undef(); return; }} tmp[0] = tsfg_val_ref(o);\n    void* a = tsfg_rt_alloc_array(eng, 0u); if (!a) {{ *out_slot = tmp[0]; tsfg_rt_pop_shadow_frame(eng, &sf); return; }} tmp[1] = tsfg_val_array(a);\n    for (uint32_t i = 0u; i < {d}u; ++i) {{ ", .{ snake, dc.name, dc.name, dc.tr.array_len });
+            try appendCEncElemStmt(out, allocator, snake, dc.tr.elem.?.*, "eng", "src->data[i]", "&tmp[2]");
+            try out.print(allocator, " if (tmp[1].payload != 0) tsfg_rt_array_push(eng, tsfg_val_as_ptr(tmp[1]), tmp[2]); }} {s}_set_ref_field(eng, &tmp[0], 0u, &tmp[1]);\n    if (tmp[0].payload != 0) {{ void* op = tsfg_val_as_ptr(tmp[0]); tsfg_rt_obj_set_scalar(op, 3u, TSFG_TAG_U32); tsfg_rt_obj_set_scalar(op, 4u, src->len); }} *out_slot = tmp[0]; tsfg_rt_pop_shadow_frame(eng, &sf);\n}}\n", .{snake});
+        },
+        .bit_set => {
+            try out.print(allocator, "static inline void {s}_dec_{s}(TsfgEngineHandle eng, TsfgVal v, {s}* out) {{\n    if (v.tag == TSFG_TAG_REF && v.payload != 0) {{ void* a = tsfg_rt_obj_get_ref(tsfg_val_as_ptr(v), 0u); if (a) {{ uint32_t n = tsfg_rt_array_len(a); if (n > {d}u) n = {d}u; for (uint32_t i = 0u; i < n; ++i) out->words[i] = tsfg_val_as_u64(tsfg_rt_array_get(eng, a, i)); }} }} else if (v.tag == TSFG_TAG_SCRATCH_SPAN) {{ uint32_t bl = 0u; const uint8_t* bp = tsfg_rt_scratch_span_bytes(eng, v.payload, &bl); if (bp && bl >= sizeof(*out)) memcpy(out, bp, sizeof(*out)); }}\n}}\n", .{ snake, dc.name, dc.name, dc.word_count, dc.word_count });
+            try out.print(allocator, "static inline void {s}_enc_{s}(TsfgEngineHandle eng, const {s}* src, TsfgVal* out_slot) {{\n    TsfgVal tmp[2] = {{ tsfg_val_undef(), tsfg_val_undef() }}; TsfgAotShadowFrame sf = {{ 0u, 0u, 0u, (uint8_t*)tmp, sizeof(tmp), NULL }}; tsfg_rt_push_shadow_frame(eng, &sf);\n    void* o = tsfg_rt_alloc_obj(eng, 1ULL, 3u, 1u); if (!o) {{ tsfg_rt_pop_shadow_frame(eng, &sf); *out_slot = tsfg_val_undef(); return; }} tmp[0] = tsfg_val_ref(o);\n    void* a = tsfg_rt_alloc_array(eng, 0u); if (!a) {{ *out_slot = tmp[0]; tsfg_rt_pop_shadow_frame(eng, &sf); return; }} tmp[1] = tsfg_val_array(a);\n    for (uint32_t i = 0u; i < {d}u; ++i) if (tmp[1].payload != 0) tsfg_rt_array_push(eng, tsfg_val_as_ptr(tmp[1]), tsfg_val_u64(src->words[i]));\n    {s}_set_ref_field(eng, &tmp[0], 0u, &tmp[1]); *out_slot = tmp[0]; tsfg_rt_pop_shadow_frame(eng, &sf);\n}}\n", .{ snake, dc.name, dc.name, dc.word_count, snake });
+        },
+        .fixed_map => {
+            try out.print(allocator, "static inline void {s}_dec_{s}(TsfgEngineHandle eng, TsfgVal v, {s}* out) {{\n    if (v.tag == TSFG_TAG_REF && v.payload != 0) {{ void* o = tsfg_val_as_ptr(v); void* a0 = tsfg_rt_obj_get_ref(o, 0u); if (a0) {{ uint32_t n = tsfg_rt_array_len(a0); if (n > {d}u) n = {d}u; for (uint32_t i = 0u; i < n; ++i) {{ TsfgVal ev = tsfg_rt_array_get(eng, a0, i); ", .{ snake, dc.name, dc.name, dc.tr.array_len, dc.tr.array_len });
+            try appendCDecElemStmt(out, allocator, snake, dc.tr.elem.?.*, "eng", "ev", "out->keys[i]");
+            try out.print(allocator, " }} }} void* a1 = tsfg_rt_obj_get_ref(o, 1u); if (a1) {{ uint32_t n = tsfg_rt_array_len(a1); if (n > {d}u) n = {d}u; for (uint32_t i = 0u; i < n; ++i) {{ TsfgVal ev = tsfg_rt_array_get(eng, a1, i); ", .{ dc.tr.array_len, dc.tr.array_len });
+            try appendCDecElemStmt(out, allocator, snake, dc.tr.val.?.*, "eng", "ev", "out->vals[i]");
+            try out.print(allocator, " }} }} void* a2 = tsfg_rt_obj_get_ref(o, 2u); if (a2) tsfg_rt_array_copy_u8(a2, out->states, {d}u); out->size = (uint32_t)tsfg_rt_obj_get_scalar(o, 8u); }} else if (v.tag == TSFG_TAG_SCRATCH_SPAN) {{ uint32_t bl = 0u; const uint8_t* bp = tsfg_rt_scratch_span_bytes(eng, v.payload, &bl); if (bp && bl >= sizeof(*out)) memcpy(out, bp, sizeof(*out)); }}\n}}\n", .{dc.tr.array_len});
+            try out.print(allocator, "static inline void {s}_enc_{s}(TsfgEngineHandle eng, const {s}* src, TsfgVal* out_slot) {{\n    TsfgVal tmp[3] = {{ tsfg_val_undef(), tsfg_val_undef(), tsfg_val_undef() }}; TsfgAotShadowFrame sf = {{ 0u, 0u, 0u, (uint8_t*)tmp, sizeof(tmp), NULL }}; tsfg_rt_push_shadow_frame(eng, &sf);\n    void* o = tsfg_rt_alloc_obj(eng, 1ULL, 9u, 4u); if (!o) {{ tsfg_rt_pop_shadow_frame(eng, &sf); *out_slot = tsfg_val_undef(); return; }} tmp[0] = tsfg_val_ref(o);\n    for (uint32_t fi = 0u; fi < 3u; ++fi) {{ void* a = tsfg_rt_alloc_array(eng, 0u); if (!a) {{ *out_slot = tmp[0]; tsfg_rt_pop_shadow_frame(eng, &sf); return; }} tmp[1] = tsfg_val_array(a); for (uint32_t i = 0u; i < {d}u; ++i) {{ if (fi == 0u) {{ ", .{ snake, dc.name, dc.name, dc.tr.array_len });
+            try appendCEncElemStmt(out, allocator, snake, dc.tr.elem.?.*, "eng", "src->keys[i]", "&tmp[2]");
+            try out.appendSlice(allocator, " } else if (fi == 1u) { ");
+            try appendCEncElemStmt(out, allocator, snake, dc.tr.val.?.*, "eng", "src->vals[i]", "&tmp[2]");
+            try out.print(allocator, " }} else tmp[2] = tsfg_val_u32(src->states[i]); if (tmp[1].payload != 0) tsfg_rt_array_push(eng, tsfg_val_as_ptr(tmp[1]), tmp[2]); }} {s}_set_ref_field(eng, &tmp[0], fi, &tmp[1]); }}\n    if (tmp[0].payload != 0) {{ void* op = tsfg_val_as_ptr(tmp[0]); tsfg_rt_obj_set_scalar(op, 7u, TSFG_TAG_U32); tsfg_rt_obj_set_scalar(op, 8u, src->size); }} *out_slot = tmp[0]; tsfg_rt_pop_shadow_frame(eng, &sf);\n}}\n", .{snake});
+        },
+        .fixed_set => {
+            try out.print(allocator, "static inline void {s}_dec_{s}(TsfgEngineHandle eng, TsfgVal v, {s}* out) {{\n    if (v.tag == TSFG_TAG_REF && v.payload != 0) {{ void* o = tsfg_val_as_ptr(v); void* a0 = tsfg_rt_obj_get_ref(o, 0u); if (a0) {{ uint32_t n = tsfg_rt_array_len(a0); if (n > {d}u) n = {d}u; for (uint32_t i = 0u; i < n; ++i) {{ TsfgVal ev = tsfg_rt_array_get(eng, a0, i); ", .{ snake, dc.name, dc.name, dc.tr.array_len, dc.tr.array_len });
+            try appendCDecElemStmt(out, allocator, snake, dc.tr.elem.?.*, "eng", "ev", "out->keys[i]");
+            try out.print(allocator, " }} }} void* a1 = tsfg_rt_obj_get_ref(o, 1u); if (a1) tsfg_rt_array_copy_u8(a1, out->states, {d}u); out->size = (uint32_t)tsfg_rt_obj_get_scalar(o, 6u); }} else if (v.tag == TSFG_TAG_SCRATCH_SPAN) {{ uint32_t bl = 0u; const uint8_t* bp = tsfg_rt_scratch_span_bytes(eng, v.payload, &bl); if (bp && bl >= sizeof(*out)) memcpy(out, bp, sizeof(*out)); }}\n}}\n", .{dc.tr.array_len});
+            try out.print(allocator, "static inline void {s}_enc_{s}(TsfgEngineHandle eng, const {s}* src, TsfgVal* out_slot) {{\n    TsfgVal tmp[3] = {{ tsfg_val_undef(), tsfg_val_undef(), tsfg_val_undef() }}; TsfgAotShadowFrame sf = {{ 0u, 0u, 0u, (uint8_t*)tmp, sizeof(tmp), NULL }}; tsfg_rt_push_shadow_frame(eng, &sf);\n    void* o = tsfg_rt_alloc_obj(eng, 1ULL, 7u, 3u); if (!o) {{ tsfg_rt_pop_shadow_frame(eng, &sf); *out_slot = tsfg_val_undef(); return; }} tmp[0] = tsfg_val_ref(o);\n    for (uint32_t fi = 0u; fi < 2u; ++fi) {{ void* a = tsfg_rt_alloc_array(eng, 0u); if (!a) {{ *out_slot = tmp[0]; tsfg_rt_pop_shadow_frame(eng, &sf); return; }} tmp[1] = tsfg_val_array(a); for (uint32_t i = 0u; i < {d}u; ++i) {{ if (fi == 0u) {{ ", .{ snake, dc.name, dc.name, dc.tr.array_len });
+            try appendCEncElemStmt(out, allocator, snake, dc.tr.elem.?.*, "eng", "src->keys[i]", "&tmp[2]");
+            try out.print(allocator, " }} else tmp[2] = tsfg_val_u32(src->states[i]); if (tmp[1].payload != 0) tsfg_rt_array_push(eng, tsfg_val_as_ptr(tmp[1]), tmp[2]); }} {s}_set_ref_field(eng, &tmp[0], fi, &tmp[1]); }}\n    if (tmp[0].payload != 0) {{ void* op = tsfg_val_as_ptr(tmp[0]); tsfg_rt_obj_set_scalar(op, 5u, TSFG_TAG_U32); tsfg_rt_obj_set_scalar(op, 6u, src->size); }} *out_slot = tmp[0]; tsfg_rt_pop_shadow_frame(eng, &sf);\n}}\n", .{snake});
+        },
+    };
+    for (spec.structs) |st| {
+        const ms = st.maxSlotCount();
+        try out.print(allocator, "static inline void {s}_dec_{s}(TsfgEngineHandle eng, TsfgVal v, {s}* out) {{\n    if (v.tag == TSFG_TAG_REF && v.payload != 0) {{ void* o = tsfg_val_as_ptr(v);\n", .{ snake, st.name, st.name });
+        for (st.fields) |fld| {
+            if (fld.is_discriminant_literal or fld.ty == .string) continue;
+            var fnb: std.ArrayList(u8) = .empty;
+            defer fnb.deinit(allocator);
+            try bg.appendSanitizedIdent(&fnb, allocator, fld.name);
+            const dst = try allocator.print("out->{s}", .{fnb.items});
+            defer allocator.free(dst);
+            const tr = fld.type_ref orelse TypeRef{ .ty = fld.ty };
+            if (tr.ty.isInlineContainer() or tr.ty == .value_struct or tr.ty == .tagged_union or tr.ty == .vec2fx or tr.ty == .vec3fx) {
+                try out.print(allocator, "        {{ uint16_t ct = (uint16_t)tsfg_rt_obj_get_scalar(o, {d}u); void* cp = tsfg_rt_obj_get_ref(o, {d}u); TsfgVal fv = tsfg_val_undef(); fv.tag = cp ? (ct ? ct : {s}) : ct; fv.payload = cp ? (uint64_t)(uintptr_t)cp : tsfg_rt_obj_get_scalar(o, {d}u); ", .{ 1 + 2 * fld.slot_index, fld.slot_index, if (tr.ty == .fixed_array) "TSFG_TAG_ARRAY" else "TSFG_TAG_REF", 1 + 2 * fld.slot_index + 1 });
+            } else try out.print(allocator, "        {{ TsfgVal fv = tsfg_val_undef(); fv.tag = (uint16_t)tsfg_rt_obj_get_scalar(o, {d}u); fv.payload = tsfg_rt_obj_get_scalar(o, {d}u); ", .{ 1 + 2 * fld.slot_index, 1 + 2 * fld.slot_index + 1 });
+            try appendCDecElemStmt(out, allocator, snake, tr, "eng", "fv", dst);
+            try out.appendSlice(allocator, " }\n");
+        }
+        if (!st.has_string_field) try out.appendSlice(allocator, "    } else if (v.tag == TSFG_TAG_SCRATCH_SPAN) { uint32_t bl = 0u; const uint8_t* bp = tsfg_rt_scratch_span_bytes(eng, v.payload, &bl); if (bp && bl >= sizeof(*out)) memcpy(out, bp, sizeof(*out)); }\n}\n") else try out.appendSlice(allocator, "    }\n}\n");
+        try out.print(allocator, "static inline void {s}_enc_{s}(TsfgEngineHandle eng, const {s}* src, TsfgVal* out_slot) {{\n    TsfgVal tmp[2] = {{ tsfg_val_undef(), tsfg_val_undef() }}; TsfgAotShadowFrame sf = {{ 0u, 0u, 0u, (uint8_t*)tmp, sizeof(tmp), NULL }}; tsfg_rt_push_shadow_frame(eng, &sf);\n    void* o = tsfg_rt_alloc_obj(eng, 1ULL, {d}u, {d}u); if (!o) {{ tsfg_rt_pop_shadow_frame(eng, &sf); *out_slot = tsfg_val_undef(); return; }} tmp[0] = tsfg_val_ref(o);\n", .{ snake, st.name, st.name, 1 + 2 * ms, ms });
+        for (st.fields) |fld| {
+            if (fld.is_discriminant_literal) continue;
+            var fnb: std.ArrayList(u8) = .empty;
+            defer fnb.deinit(allocator);
+            try bg.appendSanitizedIdent(&fnb, allocator, fld.name);
+            const se = try allocator.print("src->{s}", .{fnb.items});
+            defer allocator.free(se);
+            const tr = fld.type_ref orelse TypeRef{ .ty = fld.ty };
+            try out.appendSlice(allocator, "    ");
+            try appendCEncElemStmt(out, allocator, snake, tr, "eng", se, "&tmp[1]");
+            if (tr.ty == .string or tr.ty.isInlineContainer() or tr.ty == .value_struct or tr.ty == .tagged_union or tr.ty == .vec2fx or tr.ty == .vec3fx) {
+                try out.print(allocator, " {s}_set_ref_field(eng, &tmp[0], {d}u, &tmp[1]);\n", .{ snake, fld.slot_index });
+            } else try out.print(allocator, " if (tmp[0].payload != 0) {{ void* op = tsfg_val_as_ptr(tmp[0]); tsfg_rt_obj_set_scalar(op, {d}u, (uint64_t)tmp[1].tag); tsfg_rt_obj_set_scalar(op, {d}u, tmp[1].payload); }}\n", .{ 1 + 2 * fld.slot_index, 1 + 2 * fld.slot_index + 1 });
+        }
+        try out.appendSlice(allocator, "    *out_slot = tmp[0]; tsfg_rt_pop_shadow_frame(eng, &sf);\n}\n");
+    }
+    for (spec.tagged_unions) |*u| {
+        var plan = try bg.buildTuPlanAlloc(allocator, spec, u);
+        defer plan.deinit(allocator);
+        try out.print(allocator, "static inline void {s}_dec_{s}(TsfgEngineHandle eng, TsfgVal v, {s}* out) {{\n    if (v.tag == TSFG_TAG_REF && v.payload != 0) {{ void* o = tsfg_val_as_ptr(v); out->tag = ({s})tsfg_rt_obj_get_scalar(o, 2u); switch (out->tag) {{\n", .{ snake, u.name, u.name, if (plan.tag_is_u16) "uint16_t" else "uint8_t" });
+        for (plan.variants) |vp| {
+            const vtd = spec.findStruct(vp.struct_name) orelse continue;
+            var mnb: std.ArrayList(u8) = .empty;
+            defer mnb.deinit(allocator);
+            try bg.appendSanitizedIdent(&mnb, allocator, vp.variant.member_name);
+            try out.print(allocator, "        case {d}u: {{\n", .{vp.variant.tag_value});
+            for (vp.leaves) |lf| {
+                var fnb: std.ArrayList(u8) = .empty;
+                defer fnb.deinit(allocator);
+                try bg.appendSanitizedIdent(&fnb, allocator, vtd.fields[lf.field_idx].name);
+                const raw = try allocator.print("tsfg_rt_obj_get_scalar(o, {d}u)", .{1 + 2 * lf.word_slot + 1});
+                defer allocator.free(raw);
+                try out.print(allocator, "            out->payload.{s}.{s}{s} = ", .{ mnb.items, fnb.items, lf.leaf_path });
+                try appendCTuUnpack(out, allocator, lf.leaf_ty, raw);
+                try out.appendSlice(allocator, ";\n");
+            }
+            try out.appendSlice(allocator, "            break; }\n");
+        }
+        try out.appendSlice(allocator, "        default: break; } } else if (v.tag == TSFG_TAG_SCRATCH_SPAN) { uint32_t bl = 0u; const uint8_t* bp = tsfg_rt_scratch_span_bytes(eng, v.payload, &bl); if (bp && bl >= sizeof(*out)) memcpy(out, bp, sizeof(*out)); }\n}\n");
+        const nf = 1 + plan.word_count;
+        try out.print(allocator, "static inline void {s}_enc_{s}(TsfgEngineHandle eng, const {s}* src, TsfgVal* out_slot) {{\n    void* o = tsfg_rt_alloc_obj(eng, 1ULL, {d}u, {d}u); if (!o) {{ *out_slot = tsfg_val_undef(); return; }} *out_slot = tsfg_val_ref(o);\n    tsfg_rt_obj_set_scalar(o, 1u, TSFG_TAG_U32); tsfg_rt_obj_set_scalar(o, 2u, (uint64_t)src->tag);\n", .{ snake, u.name, u.name, 1 + 2 * nf, nf });
+        for (plan.word_is_u64, 0..) |is64, wi| try out.print(allocator, "    tsfg_rt_obj_set_scalar(o, {d}u, {s}); tsfg_rt_obj_set_scalar(o, {d}u, 0ULL);\n", .{ 1 + 2 * (1 + wi), if (is64) "TSFG_TAG_U64" else "TSFG_TAG_U32", 1 + 2 * (1 + wi) + 1 });
+        try out.appendSlice(allocator, "    switch (src->tag) {\n");
+        for (plan.variants) |vp| {
+            const vtd = spec.findStruct(vp.struct_name) orelse continue;
+            var mnb: std.ArrayList(u8) = .empty;
+            defer mnb.deinit(allocator);
+            try bg.appendSanitizedIdent(&mnb, allocator, vp.variant.member_name);
+            try out.print(allocator, "        case {d}u:\n", .{vp.variant.tag_value});
+            for (vp.leaves) |lf| {
+                var fnb: std.ArrayList(u8) = .empty;
+                defer fnb.deinit(allocator);
+                try bg.appendSanitizedIdent(&fnb, allocator, vtd.fields[lf.field_idx].name);
+                const expr = try allocator.print("src->payload.{s}.{s}{s}", .{ mnb.items, fnb.items, lf.leaf_path });
+                defer allocator.free(expr);
+                try out.print(allocator, "            tsfg_rt_obj_set_scalar(o, {d}u, ", .{1 + 2 * lf.word_slot + 1});
+                try appendCTuPack(out, allocator, lf.leaf_ty, expr);
+                try out.appendSlice(allocator, ");\n");
+            }
+            try out.appendSlice(allocator, "            break;\n");
+        }
+        try out.appendSlice(allocator, "        default: break; }\n}\n");
+    }
+    try out.append(allocator, '\n');
+}
+
 fn emitCStaticAssertSizeAlign(out: *std.ArrayList(u8), allocator: std.mem.Allocator, name: []const u8, size: usize, alignment: usize, payload_offset: ?usize) !void {
     try out.appendSlice(allocator, "#if defined(__cplusplus)\n");
     try out.print(allocator, "static_assert(sizeof({s}) == {d}u, \"{s} size mismatch\");\n", .{ name, size, name });
@@ -389,6 +625,7 @@ pub fn generateCHeaderWithOptionsAlloc(allocator: std.mem.Allocator, spec: *cons
     }
     try out.print(allocator, "}} {s}HostVtable;\n\ntypedef struct {s}HostContext {{\n    const {s}HostVtable* vtable;\n    void* user_data;\n}} {s}HostContext;\n\n", .{ pfx.pascal, pfx.pascal, pfx.pascal, pfx.pascal });
     try out.print(allocator, "static inline {s}ByteSlice {s}_decode_scratch_span(TsfgEngineHandle eng, const TsfgVal* args, uint32_t argc, uint32_t idx) {{\n    {s}ByteSlice s = {{ NULL, 0u }};\n    if (args != NULL && idx < argc && args[idx].tag == TSFG_TAG_SCRATCH_SPAN) {{\n        uint32_t len = 0u;\n        const uint8_t* ptr = tsfg_rt_scratch_span_bytes(eng, args[idx].payload, &len);\n        if (ptr) {{ s.data = ptr; s.len = len; }}\n    }}\n    return s;\n}}\n\n", .{ pfx.pascal, pfx.snake, pfx.pascal });
+    try emitCMarshalHelpers(&out, allocator, spec, pfx.snake, pfx.pascal);
 
     for (spec.functions) |f| try emitCTrampoline(&out, allocator, spec, f, pfx.snake, pfx.pascal);
 
@@ -450,8 +687,8 @@ fn emitCTrampoline(out: *std.ArrayList(u8), allocator: std.mem.Allocator, spec: 
                 }
             },
             .mat4f => try out.print(allocator, "    TsfgMat4f p{d}; memset(&p{d}, 0, sizeof(p{d}));\n    if (args != NULL && argc > {d}u && args[{d}].tag == TSFG_TAG_MAT4F) {{\n        float m16[16];\n        if (tsfg_rt_mat4_unpack(eng, args[{d}].tag, args[{d}].payload, m16)) memcpy(&p{d}, m16, sizeof(m16));\n    }}\n", .{ idx, idx, idx, idx, idx, idx, idx, idx }),
-            .vec2fx => try out.print(allocator, "    TsfgVec2fx p{d} = {{ 0, 0 }};\n    if (args != NULL && argc > {d}u) {{ uint64_t b = tsfg_val_as_u64(args[{d}]); p{d}.x = (int32_t)(b & 0xffffffffULL); p{d}.y = (int32_t)(b >> 32); }}\n", .{ idx, idx, idx, idx, idx }),
-            .vec3fx => try out.print(allocator, "    TsfgVec3fx p{d} = {{ 0, 0, 0 }};\n    if (args != NULL && argc > {d}u && args[{d}].tag == TSFG_TAG_SCRATCH_SPAN) {{\n        uint32_t bl = 0u; const uint8_t* bp = tsfg_rt_scratch_span_bytes(eng, args[{d}].payload, &bl);\n        if (bp && bl >= sizeof(p{d})) memcpy(&p{d}, bp, sizeof(p{d}));\n    }}\n", .{ idx, idx, idx, idx, idx, idx, idx }),
+            .vec2fx => try out.print(allocator, "    TsfgVec2fx p{d} = {{ 0, 0 }};\n    if (args != NULL && argc > {d}u) {s}_dec_TsfgVec2fx(eng, args[{d}], &p{d});\n", .{ idx, idx, snake, idx, idx }),
+            .vec3fx => try out.print(allocator, "    TsfgVec3fx p{d} = {{ 0, 0, 0 }};\n    if (args != NULL && argc > {d}u) {s}_dec_TsfgVec3fx(eng, args[{d}], &p{d});\n", .{ idx, idx, snake, idx, idx }),
             .string => {
                 try out.print(allocator, "    char p{d}_sbuf[256]; char* p{d}_hbuf = NULL; {s}StrView p{d} = {{ \"\", 0u }};\n", .{ idx, idx, pascal, idx });
                 try out.print(allocator, "    if (args != NULL && argc > {d}u && args[{d}].tag == TSFG_TAG_STRING && args[{d}].payload != 0) {{\n        void* s_obj = tsfg_val_as_ptr(args[{d}]);\n        if (s_obj) {{\n            size_t need = tsfg_rt_string_copy_utf8_lossy(s_obj, (uint8_t*)p{d}_sbuf, sizeof(p{d}_sbuf));\n            if (need <= sizeof(p{d}_sbuf)) {{ p{d}.data = p{d}_sbuf; p{d}.len = (uint32_t)need; }} else {{\n                p{d}_hbuf = (char*)malloc(need);\n                if (!p{d}_hbuf) {{\n", .{ idx, idx, idx, idx, idx, idx, idx, idx, idx, idx, idx, idx });
@@ -476,16 +713,25 @@ fn emitCTrampoline(out: *std.ArrayList(u8), allocator: std.mem.Allocator, spec: 
                 has_scratch = true;
                 const sn = try spanTypeNameAlloc(allocator, pascal, tr);
                 defer allocator.free(sn);
+                const elem_tr = tr.elem.?.*;
                 var et_buf: std.ArrayList(u8) = .empty;
                 defer et_buf.deinit(allocator);
-                try appendCFieldBaseType(&et_buf, allocator, tr.elem.?.*, pascal);
-                try out.print(allocator, "    {s} p{d} = {{ NULL, 0u }};\n    if (args != NULL && argc > {d}u && args[{d}].tag == TSFG_TAG_SCRATCH_SPAN) {{\n        uint32_t bl = 0u; const uint8_t* bp = tsfg_rt_scratch_span_bytes(eng, args[{d}].payload, &bl);\n        if (bp && (bl % sizeof({s})) == 0u && (((uintptr_t)bp) % _Alignof({s})) == 0u) {{\n            p{d}.data = ({s}{s}*)(uintptr_t)bp; p{d}.len = bl / (uint32_t)sizeof({s});\n        }}\n    }}\n", .{ sn, idx, idx, idx, idx, et_buf.items, et_buf.items, idx, if (p.ty == .read_span or p.ty == .read_scratch_span) "const " else "", et_buf.items, idx, et_buf.items });
+                try appendCFieldBaseType(&et_buf, allocator, elem_tr, pascal);
+                try out.print(allocator,
+                    "    {[sn]s} p{[i]d} = {{ NULL, 0u }}; {[et]s} p{[i]d}_sbuf[64]; {[et]s}* p{[i]d}_hbuf = NULL; TsfgVal p{[i]d}_sp_slot[1]; p{[i]d}_sp_slot[0] = tsfg_val_undef(); TsfgAotShadowFrame p{[i]d}_sf = {{ 0u, 0u, 0u, (uint8_t*)p{[i]d}_sp_slot, sizeof(p{[i]d}_sp_slot), NULL }}; bool p{[i]d}_pinned = false; uint32_t p{[i]d}_slen = 0u;\n    if (args != NULL && argc > {[i]d}u && args[{[i]d}].tag == TSFG_TAG_SPAN && args[{[i]d}].payload != 0) {{\n        p{[i]d}_sp_slot[0] = args[{[i]d}]; tsfg_rt_push_shadow_frame(eng, &p{[i]d}_sf); p{[i]d}_pinned = true;\n        p{[i]d}_slen = tsfg_rt_span_len(eng, tsfg_val_as_ptr(p{[i]d}_sp_slot[0]));\n        {[et]s}* buf = p{[i]d}_sbuf;\n        if (p{[i]d}_slen > 64u) {{ p{[i]d}_hbuf = ({[et]s}*)calloc(p{[i]d}_slen, sizeof({[et]s})); if (!p{[i]d}_hbuf) {{ tsfg_rt_pop_shadow_frame(eng, &p{[i]d}_sf); ",
+                    .{ .sn = sn, .i = idx, .et = et_buf.items },
+                );
+                for (heap_bufs.items) |bn| try out.print(allocator, "if ({s}) free({s}); ", .{ bn, bn });
+                try out.print(allocator, "if (out_val) *out_val = tsfg_val_undef(); tsfg_rt_set_trap(eng, TSFG_TRAP_OOM); return TSFG_TRAP_OOM; }} buf = p{[i]d}_hbuf; }} else if (p{[i]d}_slen > 0u) memset(p{[i]d}_sbuf, 0, p{[i]d}_slen * sizeof({[et]s}));\n        for (uint32_t si = 0u; si < p{[i]d}_slen; ++si) {{ TsfgVal ev = tsfg_rt_span_get_unchecked(eng, tsfg_val_as_ptr(p{[i]d}_sp_slot[0]), si); ", .{ .i = idx, .et = et_buf.items });
+                try appendCDecElemStmt(out, allocator, snake, elem_tr, "eng", "ev", "buf[si]");
+                try out.print(allocator, " }}\n        p{[i]d}.data = buf; p{[i]d}.len = p{[i]d}_slen;\n    }} else if (args != NULL && argc > {[i]d}u && args[{[i]d}].tag == TSFG_TAG_SCRATCH_SPAN) {{\n        uint32_t bl = 0u; const uint8_t* bp = tsfg_rt_scratch_span_bytes(eng, args[{[i]d}].payload, &bl);\n        if (bp && (bl % sizeof({[et]s})) == 0u && (((uintptr_t)bp) % _Alignof({[et]s})) == 0u) {{\n            p{[i]d}.data = ({[c]s}{[et]s}*)(uintptr_t)bp; p{[i]d}.len = bl / (uint32_t)sizeof({[et]s});\n        }}\n    }}\n", .{ .i = idx, .et = et_buf.items, .c = if (p.ty == .read_span or p.ty == .read_scratch_span) "const " else "" });
+                try heap_bufs.append(allocator, try allocator.print("p{d}_hbuf", .{idx}));
             },
             .arr_u64, .arr_i32, .arr_u32, .arr_i64, .arr_f32, .arr_f64 => try out.print(allocator, "    void* p{d} = (args != NULL && argc > {d}u && (args[{d}].tag == TSFG_TAG_ARRAY || args[{d}].tag == TSFG_TAG_SPAN)) ? tsfg_val_as_ptr(args[{d}]) : NULL;\n", .{ idx, idx, idx, idx, idx }),
             .value_struct => {
                 const st = spec.findStruct(p.struct_name.?) orelse unreachable;
                 try out.print(allocator, "    {s} p{d}; memset(&p{d}, 0, sizeof(p{d}));\n", .{ st.name, idx, idx, idx });
-                if (st.isFlatMarshalable() or st.has_string_field) {
+                if (cStructIsInlineFlatOrStr(st)) {
                     for (st.fields, 0..) |fld, fi| if (fld.ty == .string) {
                         try out.print(allocator, "    char p{d}_f{d}_sbuf[256]; char* p{d}_f{d}_hbuf = NULL; p{d}.", .{ idx, fi, idx, fi, idx });
                         try bg.appendSanitizedIdent(out, allocator, fld.name);
@@ -515,13 +761,25 @@ fn emitCTrampoline(out: *std.ArrayList(u8), allocator: std.mem.Allocator, spec: 
                     }
                     try out.appendSlice(allocator, "        }\n    }\n");
                 } else {
-                    try out.print(allocator, "    if (args != NULL && argc > {d}u && args[{d}].tag == TSFG_TAG_SCRATCH_SPAN) {{\n        uint32_t bl = 0u; const uint8_t* bp = tsfg_rt_scratch_span_bytes(eng, args[{d}].payload, &bl);\n        if (bp && bl >= sizeof(p{d})) memcpy(&p{d}, bp, sizeof(p{d}));\n    }}\n", .{ idx, idx, idx, idx, idx, idx });
+                    for (st.fields, 0..) |fld, fi| if (fld.ty == .string) {
+                        try out.print(allocator, "    char p{[i]d}_f{[f]d}_sbuf[256]; char* p{[i]d}_f{[f]d}_hbuf = NULL; if (args != NULL && argc > {[i]d}u && args[{[i]d}].tag == TSFG_TAG_REF && args[{[i]d}].payload != 0) {{ void* s_f{[f]d} = tsfg_rt_obj_get_ref(tsfg_val_as_ptr(args[{[i]d}]), {[sl]d}u); if (s_f{[f]d}) {{ size_t need = tsfg_rt_string_copy_utf8_lossy(s_f{[f]d}, (uint8_t*)p{[i]d}_f{[f]d}_sbuf, 256u); if (need <= 256u) {{ p{[i]d}.", .{ .i = idx, .f = fi, .sl = fld.slot_index });
+                        try bg.appendSanitizedIdent(out, allocator, fld.name);
+                        try out.print(allocator, ".data = p{[i]d}_f{[f]d}_sbuf; p{[i]d}.", .{ .i = idx, .f = fi });
+                        try bg.appendSanitizedIdent(out, allocator, fld.name);
+                        try out.print(allocator, ".len = (uint32_t)need; }} else {{ p{[i]d}_f{[f]d}_hbuf = (char*)malloc(need); if (p{[i]d}_f{[f]d}_hbuf) {{ tsfg_rt_string_copy_utf8_lossy(s_f{[f]d}, (uint8_t*)p{[i]d}_f{[f]d}_hbuf, need); p{[i]d}.", .{ .i = idx, .f = fi });
+                        try bg.appendSanitizedIdent(out, allocator, fld.name);
+                        try out.print(allocator, ".data = p{d}_f{d}_hbuf; p{d}.", .{ idx, fi, idx });
+                        try bg.appendSanitizedIdent(out, allocator, fld.name);
+                        try out.appendSlice(allocator, ".len = (uint32_t)need; } } } }\n");
+                        try heap_bufs.append(allocator, try allocator.print("p{d}_f{d}_hbuf", .{ idx, fi }));
+                    };
+                    try out.print(allocator, "    if (args != NULL && argc > {d}u) {s}_dec_{s}(eng, args[{d}], &p{d});\n", .{ idx, snake, st.name, idx, idx });
                 }
             },
             .tagged_union, .fixed_array, .small_vec, .bit_set, .fixed_map, .fixed_set => {
                 const tn = if (p.ty == .tagged_union) try allocator.dupe(u8, p.struct_name.?) else try bg.containerNameAlloc(allocator, tr);
                 defer allocator.free(tn);
-                try out.print(allocator, "    {s} p{d}; memset(&p{d}, 0, sizeof(p{d}));\n    if (args != NULL && argc > {d}u && args[{d}].tag == TSFG_TAG_SCRATCH_SPAN) {{\n        uint32_t bl = 0u; const uint8_t* bp = tsfg_rt_scratch_span_bytes(eng, args[{d}].payload, &bl);\n        if (bp && bl >= sizeof(p{d})) memcpy(&p{d}, bp, sizeof(p{d}));\n    }}\n", .{ tn, idx, idx, idx, idx, idx, idx, idx, idx, idx });
+                try out.print(allocator, "    {s} p{d}; memset(&p{d}, 0, sizeof(p{d}));\n    if (args != NULL && argc > {d}u) {s}_dec_{s}(eng, args[{d}], &p{d});\n", .{ tn, idx, idx, idx, idx, snake, tn, idx, idx });
             },
             .void => {},
         }
@@ -547,6 +805,19 @@ fn emitCTrampoline(out: *std.ArrayList(u8), allocator: std.mem.Allocator, spec: 
     }
     try out.appendSlice(allocator, ");\n");
     try emitCBoxReturn(out, allocator, f.ret);
+    for (f.params, 0..) |p, idx| if (p.ty == .mut_span or p.ty == .scratch_span) {
+        const tr = p.type_ref orelse TypeRef{ .ty = p.ty };
+        try out.print(allocator, "    if (p{d}_pinned && p{d}_sp_slot[0].payload != 0 && tsfg_rt_span_is_mutable(eng, tsfg_val_as_ptr(p{d}_sp_slot[0])) != 0) {{\n        TsfgVal wb_slot[1]; wb_slot[0] = tsfg_val_undef(); TsfgAotShadowFrame wb_sf = {{ 0u, 0u, 0u, (uint8_t*)wb_slot, sizeof(wb_slot), NULL }}; tsfg_rt_push_shadow_frame(eng, &wb_sf);\n        for (uint32_t wi = 0u; wi < p{d}_slen; ++wi) {{ ", .{ idx, idx, idx, idx });
+        try appendCEncElemStmt(out, allocator, snake, tr.elem.?.*, "eng", "p_wb_item", "&wb_slot[0]");
+        const wb_repl = try allocator.print("p{d}.data[wi]", .{idx});
+        defer allocator.free(wb_repl);
+        const pos = std.mem.lastIndexOf(u8, out.items, "p_wb_item").?;
+        try out.replaceRange(allocator, pos, "p_wb_item".len, wb_repl);
+        try out.print(allocator, " if (p{d}_sp_slot[0].payload != 0) tsfg_rt_span_set_unchecked(eng, tsfg_val_as_ptr(p{d}_sp_slot[0]), wi, wb_slot[0]); }}\n        tsfg_rt_pop_shadow_frame(eng, &wb_sf);\n    }}\n", .{ idx, idx });
+    };
+    for (f.params, 0..) |p, idx| if (p.ty == .read_span or p.ty == .mut_span or p.ty == .read_scratch_span or p.ty == .scratch_span) {
+        try out.print(allocator, "    if (p{d}_pinned) tsfg_rt_pop_shadow_frame(eng, &p{d}_sf);\n", .{ idx, idx });
+    };
     for (heap_bufs.items) |bn| try out.print(allocator, "    if ({s}) free({s});\n", .{ bn, bn });
     try out.appendSlice(allocator, "    return tsfg_rt_get_trap(eng);\n}\n\n");
 }
@@ -619,11 +890,19 @@ fn emitCExports(
     }
     try out.print(allocator, "    if ({s}!mod) return -1;\n", .{if (is_comp) "!comp || " else "!eng || "});
     if (filtered.items.len > 0) {
-        try out.appendSlice(allocator, "    uint32_t idx = 0u;\n");
-        for (filtered.items) |ex| {
-            try out.print(allocator, "    if (tsfg_module_find_export(mod, \"{s}\", &idx) == 0) {{ out->fn_", .{ex.name});
-            try bg.appendSanitizedIdent(out, allocator, ex.name);
-            try out.appendSlice(allocator, " = idx; out->bound_count += 1u; }\n");
+        if (is_comp) {
+            for (filtered.items, 0..) |ex, fi| {
+                try out.appendSlice(allocator, "    out->fn_");
+                try bg.appendSanitizedIdent(out, allocator, ex.name);
+                try out.print(allocator, " = {d}u; out->bound_count += 1u;\n", .{fi});
+            }
+        } else {
+            try out.appendSlice(allocator, "    uint32_t idx = 0u;\n");
+            for (filtered.items) |ex| {
+                try out.print(allocator, "    if (tsfg_module_find_export(mod, \"{s}\", &idx) == 0) {{ out->fn_", .{ex.name});
+                try bg.appendSanitizedIdent(out, allocator, ex.name);
+                try out.appendSlice(allocator, " = idx; out->bound_count += 1u; }\n");
+            }
         }
     }
     try out.appendSlice(allocator, "    return 0;\n}\n\n");
@@ -666,7 +945,7 @@ fn emitCExports(
         try out.print(allocator, "    if (!tsfg__exp || {s}!tsfg__exp->mod || tsfg__exp->fn_{s} == {s}_INVALID_FN_IDX) return -1;\n", .{ if (is_comp) "!tsfg__exp->comp || " else "!tsfg__exp->eng || ", en, upper });
         if (is_comp) try out.appendSlice(allocator, "    if (tsfg_compartment_is_tripped(tsfg__exp->comp)) return TSFG_TRAP_CAPABILITY_DENIED;\n");
 
-        if (ex.canUseFastEvalI32()) {
+        if (!is_comp and ex.canUseFastEvalI32()) {
             try out.print(allocator, "    int32_t tsfg__i32_out = 0;\n    int32_t tsfg__rc = {s}({s}tsfg__exp->mod, tsfg__exp->fn_{s}", .{ if (is_comp) "tsfg_compartment_call_i32" else "tsfg_module_eval_i32", if (is_comp) "tsfg__exp->comp, " else "", en });
             if (ex.params.len >= 1) { try out.appendSlice(allocator, ", (int32_t)"); try bg.appendSanitizedIdent(out, allocator, ex.params[0].name); } else try out.appendSlice(allocator, ", 0");
             if (ex.params.len >= 2) { try out.appendSlice(allocator, ", (int32_t)"); try bg.appendSanitizedIdent(out, allocator, ex.params[1].name); } else try out.appendSlice(allocator, ", 0");
@@ -677,29 +956,26 @@ fn emitCExports(
         }
 
         var has_managed = false;
-        var has_scratch = false;
         for (ex.params) |p| {
-            if (p.ty == .string or p.ty == .value_struct) has_managed = true;
-            if (p.ty.isInlineContainer() or p.ty == .tagged_union or p.ty == .vec3fx) has_scratch = true;
+            if (p.ty == .string or p.ty == .value_struct or p.ty.isInlineContainer() or p.ty == .tagged_union or p.ty == .vec2fx or p.ty == .vec3fx) has_managed = true;
         }
         if (ex.params.len > 0) {
             try out.print(allocator, "    TsfgVal tsfg__args[{d}]; memset(tsfg__args, 0, sizeof(tsfg__args));\n", .{ex.params.len});
-            if (has_scratch) try out.appendSlice(allocator, "    uint64_t tsfg__mark = tsfg__exp->eng ? tsfg_rt_scratch_mark_gen(tsfg__exp->eng) : 0ULL;\n");
             if (has_managed) try out.appendSlice(allocator, "    if (tsfg__exp->eng) tsfg_rt_clear_trap_if_idle(tsfg__exp->eng);\n    bool tsfg__alloc_err = false;\n    TsfgAotShadowFrame tsfg__sf = { 0u, 0u, 0u, (uint8_t*)tsfg__args, sizeof(tsfg__args), NULL };\n    if (tsfg__exp->eng) tsfg_rt_push_shadow_frame(tsfg__exp->eng, &tsfg__sf);\n");
             for (ex.params, 0..) |p, idx| {
                 var pnm_buf: std.ArrayList(u8) = .empty;
                 defer pnm_buf.deinit(allocator);
                 try bg.appendSanitizedIdent(&pnm_buf, allocator, p.name);
                 const pn = pnm_buf.items;
+                const tr = p.type_ref orelse TypeRef{ .ty = p.ty, .type_name = p.struct_name };
                 switch (p.ty) {
                     .string => try out.print(allocator, "    {{ void* so = tsfg__exp->eng ? tsfg_rt_alloc_string_utf8(tsfg__exp->eng, (const uint8_t*)({s}.data ? {s}.data : \"\"), {s}.len) : NULL; if (!so) tsfg__alloc_err = true; tsfg__args[{d}] = tsfg_val_string(so); }}\n", .{ pn, pn, pn, idx }),
                     .vec3f => try out.print(allocator, "    if (tsfg__exp->eng) {{ tsfg__args[{d}].tag = (uint16_t)TSFG_TAG_VEC3F; tsfg__args[{d}].payload = tsfg_rt_vec4_pack(tsfg__exp->eng, {s}.x, {s}.y, {s}.z, 0.0f); }}\n", .{ idx, idx, pn, pn, pn }),
                     .vec4f, .quatf => try out.print(allocator, "    if (tsfg__exp->eng) {{ tsfg__args[{d}].tag = (uint16_t){s}; tsfg__args[{d}].payload = tsfg_rt_vec4_pack(tsfg__exp->eng, {s}.x, {s}.y, {s}.z, {s}.w); }}\n", .{ idx, p.ty.valTagName(), idx, pn, pn, pn, pn }),
                     .mat4f => try out.print(allocator, "    if (tsfg__exp->eng) {{ tsfg__args[{d}].tag = (uint16_t)TSFG_TAG_MAT4F; tsfg__args[{d}].payload = tsfg_rt_mat4_pack(tsfg__exp->eng, &{s}.c0.x); }}\n", .{ idx, idx, pn }),
-                    .vec2fx => try out.print(allocator, "    tsfg__args[{d}] = tsfg_val_u64((uint64_t)(uint32_t){s}.x | ((uint64_t)(uint32_t){s}.y << 32));\n", .{ idx, pn, pn }),
                     .value_struct => {
                         const st = spec.findStruct(p.struct_name.?) orelse unreachable;
-                        if (st.isFlatMarshalable() or st.has_string_field) {
+                        if (cStructIsInlineFlatOrStr(st)) {
                             try out.print(allocator, "    if ({s} != NULL && tsfg__exp->eng) {{\n        void* o = tsfg_rt_alloc_obj(tsfg__exp->eng, 1ULL, {d}u, {d}u);\n        if (!o) tsfg__alloc_err = true;\n        tsfg__args[{d}] = tsfg_val_ref(o);\n        if (o != NULL) {{\n", .{ pn, 1 + 2 * st.fields.len, st.fields.len, idx });
                             for (st.fields) |fld| {
                                 var fnb: std.ArrayList(u8) = .empty;
@@ -717,11 +993,16 @@ fn emitCExports(
                             }
                             try out.print(allocator, "        }}\n    }} else {{ tsfg__args[{d}] = tsfg_val_null(); }}\n", .{idx});
                         } else {
-                            try out.print(allocator, "    if ({s} != NULL && tsfg__exp->eng) {{ uint64_t h = tsfg_rt_scratch_alloc_span_h(tsfg__exp->eng, 0u, (uint32_t)sizeof(*{s}), 1u); uint32_t bl = 0u; uint8_t* dst = (uint8_t*)tsfg_rt_scratch_span_bytes(tsfg__exp->eng, h, &bl); if (dst && bl >= sizeof(*{s})) memcpy(dst, {s}, sizeof(*{s})); tsfg__args[{d}] = tsfg_val_scratch_span(h); }}\n", .{ pn, pn, pn, pn, pn, idx });
+                            try out.print(allocator, "    if ({s} != NULL && tsfg__exp->eng) {s}_enc_{s}(tsfg__exp->eng, {s}, &tsfg__args[{d}]); else tsfg__args[{d}] = tsfg_val_null();\n", .{ pn, snake, st.name, pn, idx, idx });
                         }
                     },
-                    .tagged_union, .fixed_array, .small_vec, .bit_set, .fixed_map, .fixed_set => try out.print(allocator, "    if ({s} != NULL && tsfg__exp->eng) {{ uint64_t h = tsfg_rt_scratch_alloc_span_h(tsfg__exp->eng, 0u, (uint32_t)sizeof(*{s}), 1u); uint32_t bl = 0u; uint8_t* dst = (uint8_t*)tsfg_rt_scratch_span_bytes(tsfg__exp->eng, h, &bl); if (dst && bl >= sizeof(*{s})) memcpy(dst, {s}, sizeof(*{s})); tsfg__args[{d}] = tsfg_val_scratch_span(h); }}\n", .{ pn, pn, pn, pn, pn, idx }),
-                    .vec3fx => try out.print(allocator, "    if (tsfg__exp->eng) {{ uint64_t h = tsfg_rt_scratch_alloc_span_h(tsfg__exp->eng, 0u, (uint32_t)sizeof({s}), 1u); uint32_t bl = 0u; uint8_t* dst = (uint8_t*)tsfg_rt_scratch_span_bytes(tsfg__exp->eng, h, &bl); if (dst && bl >= sizeof({s})) memcpy(dst, &{s}, sizeof({s})); tsfg__args[{d}] = tsfg_val_scratch_span(h); }}\n", .{ pn, pn, pn, pn, idx }),
+                    .tagged_union, .fixed_array, .small_vec, .bit_set, .fixed_map, .fixed_set => {
+                        const tn = if (p.ty == .tagged_union) try allocator.dupe(u8, p.struct_name.?) else try bg.containerNameAlloc(allocator, tr);
+                        defer allocator.free(tn);
+                        try out.print(allocator, "    if ({s} != NULL && tsfg__exp->eng) {s}_enc_{s}(tsfg__exp->eng, {s}, &tsfg__args[{d}]); else tsfg__args[{d}] = tsfg_val_null();\n", .{ pn, snake, tn, pn, idx, idx });
+                    },
+                    .vec2fx => try out.print(allocator, "    if (tsfg__exp->eng) {s}_enc_TsfgVec2fx(tsfg__exp->eng, &{s}, &tsfg__args[{d}]);\n", .{ snake, pn, idx }),
+                    .vec3fx => try out.print(allocator, "    if (tsfg__exp->eng) {s}_enc_TsfgVec3fx(tsfg__exp->eng, &{s}, &tsfg__args[{d}]);\n", .{ snake, pn, idx }),
                     else => { try out.print(allocator, "    tsfg__args[{d}] = ", .{idx}); try bg.appendValBoxExpr(out, allocator, p.ty, pn, false); try out.appendSlice(allocator, ";\n"); },
                 }
             }
@@ -740,10 +1021,10 @@ fn emitCExports(
             .vec3f => try out.appendSlice(allocator, "    if (tsfg__rc == 0 && tsfg__out_ret != NULL && tsfg__exp->eng) { float xyzw[4] = {0}; memset(tsfg__out_ret, 0, sizeof(*tsfg__out_ret)); if (tsfg_rt_vec4_unpack(tsfg__exp->eng, TSFG_TAG_VEC3F, tsfg__ret.tag, tsfg__ret.payload, xyzw)) { tsfg__out_ret->x = xyzw[0]; tsfg__out_ret->y = xyzw[1]; tsfg__out_ret->z = xyzw[2]; } }\n"),
             .vec4f, .quatf => try out.print(allocator, "    if (tsfg__rc == 0 && tsfg__out_ret != NULL && tsfg__exp->eng) {{ float xyzw[4] = {{0}}; memset(tsfg__out_ret, 0, sizeof(*tsfg__out_ret)); if (tsfg_rt_vec4_unpack(tsfg__exp->eng, {s}, tsfg__ret.tag, tsfg__ret.payload, xyzw)) {{ tsfg__out_ret->x = xyzw[0]; tsfg__out_ret->y = xyzw[1]; tsfg__out_ret->z = xyzw[2]; tsfg__out_ret->w = xyzw[3]; }} }}\n", .{ex.ret.valTagName()}),
             .mat4f => try out.appendSlice(allocator, "    if (tsfg__rc == 0 && tsfg__out_ret != NULL && tsfg__exp->eng) { float m16[16]; memset(tsfg__out_ret, 0, sizeof(*tsfg__out_ret)); if (tsfg_rt_mat4_unpack(tsfg__exp->eng, tsfg__ret.tag, tsfg__ret.payload, m16)) memcpy(tsfg__out_ret, m16, sizeof(m16)); }\n"),
-            .vec2fx => try out.appendSlice(allocator, "    if (tsfg__rc == 0 && tsfg__out_ret != NULL) { uint64_t b = tsfg_val_as_u64(tsfg__ret); tsfg__out_ret->x = (int32_t)(b & 0xffffffffULL); tsfg__out_ret->y = (int32_t)(b >> 32); }\n"),
+            .vec2fx => try out.print(allocator, "    if (tsfg__rc == 0 && tsfg__out_ret != NULL) {{ memset(tsfg__out_ret, 0, sizeof(*tsfg__out_ret)); {s}_dec_TsfgVec2fx(tsfg__exp->eng, tsfg__ret, tsfg__out_ret); }}\n", .{snake}),
             .value_struct => {
                 const st = spec.findStruct(ex.ret_struct_name.?) orelse unreachable;
-                if (st.isFlatMarshalable()) {
+                if (cStructIsInlineFlatOrStr(st) and !st.has_string_field) {
                     try out.appendSlice(allocator, "    if (tsfg__rc == 0 && tsfg__out_ret != NULL) { memset(tsfg__out_ret, 0, sizeof(*tsfg__out_ret)); if (tsfg__ret.tag == TSFG_TAG_REF && tsfg__ret.payload != 0) { void* ro = tsfg_val_as_ptr(tsfg__ret); if (ro) {\n");
                     for (st.fields) |fld| {
                         try out.print(allocator, "        {{ TsfgVal fv = tsfg_val_undef(); fv.tag = (uint16_t)tsfg_rt_obj_get_scalar(ro, {d}u); fv.payload = tsfg_rt_obj_get_scalar(ro, {d}u); tsfg__out_ret->", .{ 1 + 2 * fld.slot_index, 1 + 2 * fld.slot_index + 1 });
@@ -754,10 +1035,16 @@ fn emitCExports(
                     }
                     try out.appendSlice(allocator, "    } } }\n");
                 } else {
-                    try out.appendSlice(allocator, "    if (tsfg__rc == 0 && tsfg__out_ret != NULL && tsfg__exp->eng) { memset(tsfg__out_ret, 0, sizeof(*tsfg__out_ret)); if (tsfg__ret.tag == TSFG_TAG_SCRATCH_SPAN) { uint32_t bl = 0u; const uint8_t* bp = tsfg_rt_scratch_span_bytes(tsfg__exp->eng, tsfg__ret.payload, &bl); if (bp && bl >= sizeof(*tsfg__out_ret)) memcpy(tsfg__out_ret, bp, sizeof(*tsfg__out_ret)); } }\n");
+                    try out.print(allocator, "    if (tsfg__rc == 0 && tsfg__out_ret != NULL) {{ memset(tsfg__out_ret, 0, sizeof(*tsfg__out_ret)); {s}_dec_{s}(tsfg__exp->eng, tsfg__ret, tsfg__out_ret); }}\n", .{ snake, st.name });
                 }
             },
-            .tagged_union, .fixed_array, .small_vec, .bit_set, .fixed_map, .fixed_set, .vec3fx => try out.appendSlice(allocator, "    if (tsfg__rc == 0 && tsfg__out_ret != NULL && tsfg__exp->eng) { memset(tsfg__out_ret, 0, sizeof(*tsfg__out_ret)); if (tsfg__ret.tag == TSFG_TAG_SCRATCH_SPAN) { uint32_t bl = 0u; const uint8_t* bp = tsfg_rt_scratch_span_bytes(tsfg__exp->eng, tsfg__ret.payload, &bl); if (bp && bl >= sizeof(*tsfg__out_ret)) memcpy(tsfg__out_ret, bp, sizeof(*tsfg__out_ret)); } }\n"),
+            .tagged_union => try out.print(allocator, "    if (tsfg__rc == 0 && tsfg__out_ret != NULL) {{ memset(tsfg__out_ret, 0, sizeof(*tsfg__out_ret)); {s}_dec_{s}(tsfg__exp->eng, tsfg__ret, tsfg__out_ret); }}\n", .{ snake, ex.ret_struct_name.? }),
+            .fixed_array, .small_vec, .bit_set, .fixed_map, .fixed_set => {
+                const cn = try bg.formatTypeRefIdentAlloc(allocator, ex.ret_type_ref.?);
+                defer allocator.free(cn);
+                try out.print(allocator, "    if (tsfg__rc == 0 && tsfg__out_ret != NULL) {{ memset(tsfg__out_ret, 0, sizeof(*tsfg__out_ret)); {s}_dec_{s}(tsfg__exp->eng, tsfg__ret, tsfg__out_ret); }}\n", .{ snake, cn });
+            },
+            .vec3fx => try out.print(allocator, "    if (tsfg__rc == 0 && tsfg__out_ret != NULL) {{ memset(tsfg__out_ret, 0, sizeof(*tsfg__out_ret)); {s}_dec_TsfgVec3fx(tsfg__exp->eng, tsfg__ret, tsfg__out_ret); }}\n", .{snake}),
             else => {
                 try out.appendSlice(allocator, "    if (tsfg__rc == 0 && tsfg__out_ret != NULL) *tsfg__out_ret = ");
                 try bg.appendValUnboxExpr(out, allocator, ex.ret, "tsfg__ret", false);
@@ -765,7 +1052,6 @@ fn emitCExports(
             },
         }
         if (ex.params.len > 0 and has_managed) try out.appendSlice(allocator, "    if (tsfg__exp->eng) tsfg_rt_pop_shadow_frame(tsfg__exp->eng, &tsfg__sf);\n");
-        if (ex.params.len > 0 and has_scratch) try out.appendSlice(allocator, "    if (tsfg__exp->eng) tsfg_rt_scratch_rewind_gen(tsfg__exp->eng, tsfg__mark);\n");
         try out.appendSlice(allocator, "    return tsfg__rc;\n}\n\n");
     }
 }
@@ -800,10 +1086,23 @@ test "bindgen-c emits fixed C arrays, tagged union payload, and _Static_assert s
     try std.testing.expect(std.mem.indexOf(u8, c_hdr, "_Static_assert(sizeof(VecBag) == 24u, \"VecBag size mismatch\");") != null);
     try std.testing.expect(std.mem.indexOf(u8, c_hdr, "_Static_assert(_Alignof(VecBag) == 4u, \"VecBag align mismatch\");") != null);
     try std.testing.expect(std.mem.indexOf(u8, c_hdr, "typedef enum ShapeTag {") != null);
-    try std.testing.expect(std.mem.indexOf(u8, c_hdr, "ShapeTag_Circle = 0,") != null);
-    try std.testing.expect(std.mem.indexOf(u8, c_hdr, "ShapeTag_Box = 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c_hdr, "ShapeTag_Box = 0,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c_hdr, "ShapeTag_Circle = 1") != null);
     try std.testing.expect(std.mem.indexOf(u8, c_hdr, "_Static_assert(sizeof(Shape) == 12u, \"Shape size mismatch\");") != null);
     try std.testing.expect(std.mem.indexOf(u8, c_hdr, "_Static_assert(offsetof(Shape, payload) == 4u, \"Shape payload offset mismatch\");") != null);
+
+    // Numeric discriminants preserve literal tag values without alphabetical renumbering.
+    const num_src =
+        \\@value export class AltA { readonly kind: 10; x: f32; }
+        \\@value export class AltB { readonly kind: 2; y: f32; }
+        \\export type NumU = AltA | AltB;
+    ;
+    var num_spec = (try bg.parseHostSourceAlloc(alloc, num_src)).ok;
+    defer num_spec.deinit();
+    const num_c = try generateCHeaderAlloc(alloc, &num_spec, "num.ts", "num");
+    defer alloc.free(num_c);
+    try std.testing.expect(std.mem.indexOf(u8, num_c, "NumUTag_AltA = 10,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, num_c, "NumUTag_AltB = 2") != null);
 
     var big_src: std.ArrayList(u8) = .empty;
     defer big_src.deinit(alloc);

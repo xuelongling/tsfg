@@ -85,48 +85,12 @@ pub const HostType = enum {
     }
 };
 
-pub const TypeRef = struct {
-    ty: HostType,
-    type_name: ?[]const u8 = null,
-    elem: ?*const TypeRef = null,
-    val: ?*const TypeRef = null,
-    array_len: u32 = 0,
-};
-
-pub const TypeLayout = struct {
-    size: usize,
-    alignment: usize,
-};
-
-pub const ConstDecl = struct {
-    name: []const u8,
-    ty: ?HostType,
-    raw_value: []const u8,
-    is_negative: bool = false,
-    is_float: bool = false,
-    is_bool: bool = false,
-    is_hex: bool = false,
-};
-
-pub const EnumMember = struct {
-    name: []const u8,
-    value: i64,
-    raw_value: ?[]const u8 = null,
-};
-
-pub const EnumDecl = struct {
-    name: []const u8,
-    members: []EnumMember,
-};
-
-pub const StructField = struct {
-    name: []const u8,
-    ty: HostType,
-    type_ref: ?TypeRef = null,
-    slot_index: usize = 0,
-    byte_offset: usize = 0,
-    is_discriminant_literal: bool = false,
-};
+pub const TypeRef = struct { ty: HostType, type_name: ?[]const u8 = null, elem: ?*const TypeRef = null, val: ?*const TypeRef = null, array_len: u32 = 0 };
+pub const TypeLayout = struct { size: usize, alignment: usize };
+pub const ConstDecl = struct { name: []const u8, ty: ?HostType, raw_value: []const u8, is_negative: bool = false, is_float: bool = false, is_bool: bool = false, is_hex: bool = false };
+pub const EnumMember = struct { name: []const u8, value: i64, raw_value: ?[]const u8 = null };
+pub const EnumDecl = struct { name: []const u8, members: []EnumMember };
+pub const StructField = struct { name: []const u8, ty: HostType, type_ref: ?TypeRef = null, slot_index: usize = 0, byte_offset: usize = 0, is_discriminant_literal: bool = false };
 
 pub const StructDecl = struct {
     name: []const u8,
@@ -136,6 +100,8 @@ pub const StructDecl = struct {
     is_value_type: bool = false,
     has_inline_layout: bool = false,
     is_synthetic_variant: bool = false,
+    disc_lit: ?[]const u8 = null,
+    disc_is_int: bool = false,
     byte_size: usize = 0,
     alignment: usize = 1,
 
@@ -154,47 +120,19 @@ pub const StructDecl = struct {
         }
         return true;
     }
+    pub fn hasStringField(self: *const StructDecl) bool { return self.has_string_field; }
+    pub fn maxSlotCount(self: *const StructDecl) usize { return structMaxSlot(self); }
+    pub fn isScalarOrMathStruct(self: *const StructDecl) bool {
+        for (self.fields) |f| if (!f.is_discriminant_literal and (f.ty.isInlineContainer() or f.ty == .tagged_union or f.ty == .value_struct or f.ty == .vec2fx or f.ty == .vec3fx or f.ty == .string)) return false;
+        return true;
+    }
 };
 
-pub const TaggedUnionVariant = struct {
-    member_name: []const u8,
-    struct_name: []const u8,
-    tag_name: []const u8,
-    tag_value: u16,
-};
-
-pub const TaggedUnionDecl = struct {
-    name: []const u8,
-    variants: []TaggedUnionVariant,
-    discriminant_field: ?[]const u8 = null,
-    tag_width_bytes: u8 = 1,
-    payload_offset: usize = 1,
-    payload_size: usize = 1,
-    payload_align: usize = 1,
-    byte_size: usize = 2,
-    alignment: usize = 1,
-};
-
+pub const TaggedUnionVariant = struct { member_name: []const u8, struct_name: []const u8, tag_name: []const u8, tag_value: u16 };
+pub const TaggedUnionDecl = struct { name: []const u8, variants: []TaggedUnionVariant, discriminant_field: ?[]const u8 = null, tag_width_bytes: u8 = 1, payload_offset: usize = 1, payload_size: usize = 1, payload_align: usize = 1, byte_size: usize = 2, alignment: usize = 1 };
 pub const DerivedContainerKind = enum { small_vec, bit_set, fixed_map, fixed_set };
-
-pub const DerivedContainer = struct {
-    kind: DerivedContainerKind,
-    name: []const u8,
-    tr: TypeRef,
-    byte_size: usize = 0,
-    alignment: usize = 1,
-    len_or_vals_offset: usize = 0,
-    extra_offset: usize = 0,
-    extra_offset2: usize = 0,
-    word_count: u32 = 0,
-};
-
-pub const ParamDecl = struct {
-    name: []const u8,
-    ty: HostType,
-    struct_name: ?[]const u8 = null,
-    type_ref: ?TypeRef = null,
-};
+pub const DerivedContainer = struct { kind: DerivedContainerKind, name: []const u8, tr: TypeRef, byte_size: usize = 0, alignment: usize = 1, len_or_vals_offset: usize = 0, extra_offset: usize = 0, extra_offset2: usize = 0, word_count: u32 = 0 };
+pub const ParamDecl = struct { name: []const u8, ty: HostType, struct_name: ?[]const u8 = null, type_ref: ?TypeRef = null };
 
 pub const FnDecl = struct {
     name: []const u8,
@@ -218,35 +156,10 @@ pub const FnDecl = struct {
     }
 };
 
-pub const CppGenOpts = struct {
-    namespace: ?[]const u8 = null,
-    class_name: ?[]const u8 = null,
-    emit_exports: bool = false,
-    exports_class: ?[]const u8 = null,
-    exports_prefix: ?[]const u8 = null,
-    emit_compartment: bool = false,
-};
-
-pub const CGenOpts = struct {
-    prefix: ?[]const u8 = null,
-    emit_exports: bool = false,
-    exports_prefix: ?[]const u8 = null,
-    emit_compartment: bool = false,
-};
-
-pub const ZigGenOpts = struct {
-    prefix: ?[]const u8 = null,
-    emit_exports: bool = false,
-    exports_prefix: ?[]const u8 = null,
-    emit_compartment: bool = false,
-};
-
-pub const RustGenOpts = struct {
-    prefix: ?[]const u8 = null,
-    emit_exports: bool = false,
-    exports_prefix: ?[]const u8 = null,
-    emit_compartment: bool = false,
-};
+pub const CppGenOpts = struct { namespace: ?[]const u8 = null, class_name: ?[]const u8 = null, emit_exports: bool = false, exports_class: ?[]const u8 = null, exports_prefix: ?[]const u8 = null, emit_compartment: bool = false };
+pub const CGenOpts = struct { prefix: ?[]const u8 = null, emit_exports: bool = false, exports_prefix: ?[]const u8 = null, emit_compartment: bool = false };
+pub const ZigGenOpts = struct { prefix: ?[]const u8 = null, emit_exports: bool = false, exports_prefix: ?[]const u8 = null, emit_compartment: bool = false };
+pub const RustGenOpts = struct { prefix: ?[]const u8 = null, emit_exports: bool = false, exports_prefix: ?[]const u8 = null, emit_compartment: bool = false };
 
 pub const ParsedSpec = struct {
     allocator: std.mem.Allocator,
@@ -332,53 +245,142 @@ pub fn formatTypeRefIdentAlloc(allocator: std.mem.Allocator, tr: TypeRef) ![]u8 
     return buf.toOwnedSlice(allocator);
 }
 
+pub const TuLeaf = struct {
+    field_idx: usize,
+    leaf_path: []const u8,
+    leaf_ty: HostType,
+    word_slot: u32,
+    is_u64: bool,
+};
+pub const TuVariantPlan = struct { variant: TaggedUnionVariant, struct_name: []const u8, leaves: []TuLeaf };
+pub const TuPlan = struct {
+    tag_is_u16: bool,
+    word_count: u32,
+    word_is_u64: []bool,
+    variants: []TuVariantPlan,
+    pub fn deinit(self: *TuPlan, allocator: std.mem.Allocator) void {
+        for (self.variants) |vp| {
+            for (vp.leaves) |lf| allocator.free(lf.leaf_path);
+            allocator.free(vp.leaves);
+        }
+        allocator.free(self.variants);
+        allocator.free(self.word_is_u64);
+    }
+};
+
+fn collectTuLeavesRec(
+    allocator: std.mem.Allocator,
+    spec: *const ParsedSpec,
+    tr: TypeRef,
+    prefix: []const u8,
+    out_ty: *std.ArrayList(HostType),
+    out_paths: *std.ArrayList([]u8),
+) !void {
+    const appendLeaf = struct {
+        fn add(a: std.mem.Allocator, tys: *std.ArrayList(HostType), ps: *std.ArrayList([]u8), pfx: []const u8, suffix: []const u8, ty: HostType) !void {
+            try tys.append(a, ty);
+            try ps.append(a, if (suffix.len == 0) try a.dupe(u8, pfx) else try a.print("{s}.{s}", .{ pfx, suffix }));
+        }
+    }.add;
+    switch (tr.ty) {
+        .bool, .u8, .i8, .u16, .i16, .i32, .u32, .f32, .fx32, .i64, .u64, .f64, .fx64, .handle => try appendLeaf(allocator, out_ty, out_paths, prefix, "", tr.ty),
+        .vec2f => { try appendLeaf(allocator, out_ty, out_paths, prefix, "x", .f32); try appendLeaf(allocator, out_ty, out_paths, prefix, "y", .f32); },
+        .vec3f => { try appendLeaf(allocator, out_ty, out_paths, prefix, "x", .f32); try appendLeaf(allocator, out_ty, out_paths, prefix, "y", .f32); try appendLeaf(allocator, out_ty, out_paths, prefix, "z", .f32); },
+        .vec4f, .quatf => { inline for (.{ "x", "y", "z", "w" }) |k| try appendLeaf(allocator, out_ty, out_paths, prefix, k, .f32); },
+        .mat4f => { inline for (.{ "c0", "c1", "c2", "c3" }) |col| inline for (.{ "x", "y", "z", "w" }) |k| try appendLeaf(allocator, out_ty, out_paths, prefix, col ++ "." ++ k, .f32); },
+        .vec2fx => { try appendLeaf(allocator, out_ty, out_paths, prefix, "x", .i32); try appendLeaf(allocator, out_ty, out_paths, prefix, "y", .i32); },
+        .vec3fx => { try appendLeaf(allocator, out_ty, out_paths, prefix, "x", .i32); try appendLeaf(allocator, out_ty, out_paths, prefix, "y", .i32); try appendLeaf(allocator, out_ty, out_paths, prefix, "z", .i32); },
+        .value_struct => if (spec.findStruct(tr.type_name orelse "")) |st| for (st.fields) |f| {
+            if (f.is_discriminant_literal) continue;
+            const sub = if (prefix.len == 0) try allocator.dupe(u8, f.name) else try allocator.print("{s}.{s}", .{ prefix, f.name });
+            defer allocator.free(sub);
+            try collectTuLeavesRec(allocator, spec, f.type_ref orelse .{ .ty = f.ty }, sub, out_ty, out_paths);
+        },
+        else => {},
+    }
+}
+
+pub fn buildTuPlanAlloc(allocator: std.mem.Allocator, spec: *const ParsedSpec, u: *const TaggedUnionDecl) !TuPlan {
+    const sorted = try allocator.dupe(TaggedUnionVariant, u.variants);
+    defer allocator.free(sorted);
+    std.mem.sort(TaggedUnionVariant, sorted, {}, struct {
+        fn lt(_: void, a: TaggedUnionVariant, b: TaggedUnionVariant) bool {
+            if (a.tag_value != b.tag_value) return a.tag_value < b.tag_value;
+            return std.mem.order(u8, a.struct_name, b.struct_name) == .lt;
+        }
+    }.lt);
+    var word_is_u64: std.ArrayList(bool) = .empty;
+    errdefer word_is_u64.deinit(allocator);
+    var u32_slots: std.ArrayList(u32) = .empty;
+    defer u32_slots.deinit(allocator);
+    var u64_slots: std.ArrayList(u32) = .empty;
+    defer u64_slots.deinit(allocator);
+    var vplans: std.ArrayList(TuVariantPlan) = .empty;
+    errdefer {
+        for (vplans.items) |vp| { for (vp.leaves) |lf| allocator.free(lf.leaf_path); allocator.free(vp.leaves); }
+        vplans.deinit(allocator);
+    }
+    for (sorted) |v| {
+        var leaves: std.ArrayList(TuLeaf) = .empty;
+        errdefer { for (leaves.items) |lf| allocator.free(lf.leaf_path); leaves.deinit(allocator); }
+        var used32: usize = 0;
+        var used64: usize = 0;
+        if (spec.findStruct(v.struct_name)) |vtd| for (vtd.fields, 0..) |f, fi| {
+            if (f.is_discriminant_literal) continue;
+            if (u.discriminant_field) |df| if (std.mem.eql(u8, f.name, df)) continue;
+            var ltys: std.ArrayList(HostType) = .empty;
+            defer ltys.deinit(allocator);
+            var lpaths: std.ArrayList([]u8) = .empty;
+            defer { for (lpaths.items) |p| allocator.free(p); lpaths.deinit(allocator); }
+            try collectTuLeavesRec(allocator, spec, f.type_ref orelse .{ .ty = f.ty }, "", &ltys, &lpaths);
+            for (ltys.items, lpaths.items) |lty, lp| {
+                const is64 = switch (lty) { .i64, .u64, .f64, .fx64, .handle => true, else => false };
+                var ws: u32 = 0;
+                if (is64) {
+                    if (used64 < u64_slots.items.len) ws = u64_slots.items[used64] else {
+                        ws = @intCast(1 + word_is_u64.items.len);
+                        try word_is_u64.append(allocator, true);
+                        try u64_slots.append(allocator, ws);
+                    }
+                    used64 += 1;
+                } else {
+                    if (used32 < u32_slots.items.len) ws = u32_slots.items[used32] else {
+                        ws = @intCast(1 + word_is_u64.items.len);
+                        try word_is_u64.append(allocator, false);
+                        try u32_slots.append(allocator, ws);
+                    }
+                    used32 += 1;
+                }
+                try leaves.append(allocator, .{ .field_idx = fi, .leaf_path = try allocator.dupe(u8, lp), .leaf_ty = lty, .word_slot = ws, .is_u64 = is64 });
+            }
+        };
+        try vplans.append(allocator, .{ .variant = v, .struct_name = v.struct_name, .leaves = try leaves.toOwnedSlice(allocator) });
+    }
+    const wc: u32 = @intCast(word_is_u64.items.len);
+    return .{ .tag_is_u16 = u.tag_width_bytes == 2, .word_count = wc, .word_is_u64 = try word_is_u64.toOwnedSlice(allocator), .variants = try vplans.toOwnedSlice(allocator) };
+}
+
+pub fn structMaxSlot(st: *const StructDecl) usize {
+    var m: usize = 0;
+    for (st.fields) |f| if (!f.is_discriminant_literal and f.slot_index + 1 > m) { m = f.slot_index + 1; };
+    return @max(m, st.fields.len);
+}
+
 pub fn appendTypeRefIdent(out: *std.ArrayList(u8), allocator: std.mem.Allocator, tr: TypeRef) !void {
     switch (tr.ty) {
-        .bool => try out.appendSlice(allocator, "bool"),
-        .u8 => try out.appendSlice(allocator, "u8"),
-        .i8 => try out.appendSlice(allocator, "i8"),
-        .u16 => try out.appendSlice(allocator, "u16"),
-        .i16 => try out.appendSlice(allocator, "i16"),
-        .i32 => try out.appendSlice(allocator, "i32"),
-        .u32 => try out.appendSlice(allocator, "u32"),
-        .i64 => try out.appendSlice(allocator, "i64"),
-        .u64 => try out.appendSlice(allocator, "u64"),
-        .f32 => try out.appendSlice(allocator, "f32"),
-        .f64 => try out.appendSlice(allocator, "f64"),
-        .vec2f => try out.appendSlice(allocator, "Vec2f"),
-        .vec3f => try out.appendSlice(allocator, "Vec3f"),
-        .vec4f => try out.appendSlice(allocator, "Vec4f"),
-        .quatf => try out.appendSlice(allocator, "Quatf"),
-        .mat4f => try out.appendSlice(allocator, "Mat4f"),
-        .fx32 => try out.appendSlice(allocator, "Fx32"),
-        .fx64 => try out.appendSlice(allocator, "Fx64"),
-        .vec2fx => try out.appendSlice(allocator, "Vec2fx"),
-        .vec3fx => try out.appendSlice(allocator, "Vec3fx"),
-        .handle => try out.appendSlice(allocator, "Handle"),
+        .bool => try out.appendSlice(allocator, "bool"), .u8 => try out.appendSlice(allocator, "u8"), .i8 => try out.appendSlice(allocator, "i8"),
+        .u16 => try out.appendSlice(allocator, "u16"), .i16 => try out.appendSlice(allocator, "i16"), .i32 => try out.appendSlice(allocator, "i32"),
+        .u32 => try out.appendSlice(allocator, "u32"), .i64 => try out.appendSlice(allocator, "i64"), .u64 => try out.appendSlice(allocator, "u64"),
+        .f32 => try out.appendSlice(allocator, "f32"), .f64 => try out.appendSlice(allocator, "f64"), .vec2f => try out.appendSlice(allocator, "Vec2f"),
+        .vec3f => try out.appendSlice(allocator, "Vec3f"), .vec4f => try out.appendSlice(allocator, "Vec4f"), .quatf => try out.appendSlice(allocator, "Quatf"),
+        .mat4f => try out.appendSlice(allocator, "Mat4f"), .fx32 => try out.appendSlice(allocator, "Fx32"), .fx64 => try out.appendSlice(allocator, "Fx64"),
+        .vec2fx => try out.appendSlice(allocator, "Vec2fx"), .vec3fx => try out.appendSlice(allocator, "Vec3fx"), .handle => try out.appendSlice(allocator, "Handle"),
         .value_struct, .tagged_union => try out.appendSlice(allocator, tr.type_name orelse "Val"),
-        .fixed_array => {
-            try out.appendSlice(allocator, "Arr_");
-            try appendTypeRefIdent(out, allocator, tr.elem.?.*);
-            try out.print(allocator, "_{d}", .{tr.array_len});
-        },
-        .small_vec => {
-            try out.appendSlice(allocator, "SmallVec_");
-            try appendTypeRefIdent(out, allocator, tr.elem.?.*);
-            try out.print(allocator, "_{d}", .{tr.array_len});
-        },
+        .fixed_array => { try out.appendSlice(allocator, "Arr_"); try appendTypeRefIdent(out, allocator, tr.elem.?.*); try out.print(allocator, "_{d}", .{tr.array_len}); },
+        .small_vec => { try out.appendSlice(allocator, "SmallVec_"); try appendTypeRefIdent(out, allocator, tr.elem.?.*); try out.print(allocator, "_{d}", .{tr.array_len}); },
         .bit_set => try out.print(allocator, "BitSet_{d}", .{tr.array_len}),
-        .fixed_map => {
-            try out.appendSlice(allocator, "FixedMap_");
-            try appendTypeRefIdent(out, allocator, tr.elem.?.*);
-            try out.append(allocator, '_');
-            try appendTypeRefIdent(out, allocator, tr.val.?.*);
-            try out.print(allocator, "_{d}", .{tr.array_len});
-        },
-        .fixed_set => {
-            try out.appendSlice(allocator, "FixedSet_");
-            try appendTypeRefIdent(out, allocator, tr.elem.?.*);
-            try out.print(allocator, "_{d}", .{tr.array_len});
-        },
+        .fixed_map => { try out.appendSlice(allocator, "FixedMap_"); try appendTypeRefIdent(out, allocator, tr.elem.?.*); try out.append(allocator, '_'); try appendTypeRefIdent(out, allocator, tr.val.?.*); try out.print(allocator, "_{d}", .{tr.array_len}); },
+        .fixed_set => { try out.appendSlice(allocator, "FixedSet_"); try appendTypeRefIdent(out, allocator, tr.elem.?.*); try out.print(allocator, "_{d}", .{tr.array_len}); },
         else => try out.appendSlice(allocator, "u8"),
     }
 }
@@ -691,25 +693,43 @@ pub fn collectDerivedContainersAlloc(
 
 pub fn isCKeyword(name: []const u8) bool {
     const kws = [_][]const u8{
-        "alignas",   "alignof",  "and",        "and_eq",   "asm",       "auto",
-        "bitand",    "bitor",    "bool",       "break",    "case",      "catch",
-        "char",      "char8_t",  "char16_t",   "char32_t", "class",     "co_await",
-        "co_return", "co_yield", "compl",      "concept",  "const",     "consteval",
-        "constexpr", "constinit", "continue",  "decltype", "default",   "delete",
-        "do",        "double",   "else",       "enum",     "explicit",  "export",
-        "extern",    "false",    "final",      "float",    "for",       "friend",
-        "goto",      "if",       "inline",     "int",      "long",      "mutable",
-        "namespace", "new",      "noexcept",   "not",      "not_eq",    "nullptr",
-        "operator",  "or",       "or_eq",      "override", "private",   "protected",
-        "public",    "register", "requires",   "restrict", "return",    "short",
-        "signed",    "sizeof",   "static",     "struct",   "switch",    "template",
-        "this",      "thread_local", "throw",  "true",     "try",       "typedef",
-        "typeid",    "typename", "union",      "unsigned", "using",     "virtual",
-        "void",      "volatile", "wchar_t",    "while",    "xor",       "xor_eq",
+        "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor", "bool", "break", "case", "catch",
+        "char", "char8_t", "char16_t", "char32_t", "class", "co_await", "co_return", "co_yield", "compl", "concept",
+        "const", "consteval", "constexpr", "constinit", "continue", "decltype", "default", "delete", "do", "double",
+        "else", "enum", "explicit", "export", "extern", "false", "final", "float", "for", "friend", "goto", "if",
+        "inline", "int", "long", "mutable", "namespace", "new", "noexcept", "not", "not_eq", "nullptr", "operator",
+        "or", "or_eq", "override", "private", "protected", "public", "register", "requires", "restrict", "return",
+        "short", "signed", "sizeof", "static", "struct", "switch", "template", "this", "thread_local", "throw",
+        "true", "try", "typedef", "typeid", "typename", "union", "unsigned", "using", "virtual", "void", "volatile",
+        "wchar_t", "while", "xor", "xor_eq",
     };
     for (kws) |kw| if (std.mem.eql(u8, name, kw)) return true;
     return false;
 }
+
+pub fn collectFixedArraysAlloc(allocator: std.mem.Allocator, type_arena: std.mem.Allocator, spec: *const ParsedSpec) ![]DerivedContainer {
+    var list: std.ArrayList(DerivedContainer) = .empty;
+    errdefer list.deinit(allocator);
+    const Col = struct {
+        a: std.mem.Allocator, ta: std.mem.Allocator, spec: *const ParsedSpec, list: *std.ArrayList(DerivedContainer),
+        fn visit(self: *const @This(), tr: TypeRef) anyerror!void {
+            if (tr.elem) |e| try self.visit(e.*);
+            if (tr.val) |v| try self.visit(v.*);
+            if (tr.ty != .fixed_array) return;
+            const nm = try formatTypeRefIdentAlloc(self.ta, tr);
+            for (self.list.items) |it| if (std.mem.eql(u8, it.name, nm)) return;
+            try self.list.append(self.a, .{ .kind = .small_vec, .name = nm, .tr = tr });
+        }
+    };
+    const c = Col{ .a = allocator, .ta = type_arena, .spec = spec, .list = &list };
+    for (spec.derived_containers) |dc| { if (dc.tr.elem) |e| try c.visit(e.*); if (dc.tr.val) |v| try c.visit(v.*); }
+    for (spec.structs) |s| for (s.fields) |f| if (!f.is_discriminant_literal) try c.visit(f.type_ref orelse .{ .ty = f.ty });
+    for (spec.functions) |f| { for (f.params) |p| try c.visit(p.type_ref orelse .{ .ty = p.ty }); try c.visit(f.ret_type_ref orelse .{ .ty = f.ret }); }
+    for (spec.exports) |f| { for (f.params) |p| try c.visit(p.type_ref orelse .{ .ty = p.ty }); try c.visit(f.ret_type_ref orelse .{ .ty = f.ret }); }
+    return list.toOwnedSlice(allocator);
+}
+
+pub fn specUsesVecFx(spec: *const ParsedSpec, target: HostType) bool { return specHasType(spec, target); }
 
 pub fn isScriptExportsReserved(name: []const u8) bool {
     const reserved = [_][]const u8{
