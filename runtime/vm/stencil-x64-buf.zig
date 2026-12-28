@@ -105,6 +105,7 @@ pub const StencilCodeBuf = struct {
     ras_miss_desc_stub_off: u32 = 0,
     ras_miss_desc_stub_end: u32 = 0,
     norm_exit_desc_stub_off: u32 = 0,
+    norm_exit_desc_stub_rsp_end: u32 = 0,
     norm_exit_desc_stub_end: u32 = 0,
     fix_ncold_calls: u32 = std.math.maxInt(u32),
     fix_ncold_descs: u32 = std.math.maxInt(u32),
@@ -1864,7 +1865,7 @@ pub const StencilCodeBuf = struct {
         self.jmpIsland(.ret_state);
     }
 
-    // Shared cold-exit descriptor unpackers (SEH kind=4: UWOP_ALLOC_SMALL 8, prolog 0 B).
+    // Shared cold-exit descriptor unpacker (SEH kind=4 until rsp restored, then kind=0).
     pub fn emitNormExitDescStub(self: *StencilCodeBuf, alloc: std.mem.Allocator) !void {
         while ((self.pos & 15) != 0) self.b(0x90);
         self.norm_exit_desc_stub_off = @intCast(self.pos);
@@ -1894,6 +1895,7 @@ pub const StencilCodeBuf = struct {
         self.self_fixups.items[isl_fix].exact_off = 0;
         self.addR64R64(R_RAX, R_R10);
         self.aluR64Imm(0, 4, 8); // add $8, %rsp (discard call ret_addr)
+        self.norm_exit_desc_stub_rsp_end = @intCast(self.pos);
         self.jmpReg(R_RAX);
         self.norm_exit_desc_stub_end = @intCast(self.pos);
     }

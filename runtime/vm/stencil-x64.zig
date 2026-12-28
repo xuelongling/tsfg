@@ -108,7 +108,7 @@ pub const WinUnwindInfoAlloc = extern struct {
 pub const RasRange = extern struct {
     begin_off: u32,
     end_off: u32,
-    /// 0 = leaf (0B), 1 = alloc40 (prolog 4B), 2 = alloc104 (prolog 4B), 3 = alloc40 cold (prolog 0B)
+    /// 0 = leaf (0B), 1 = alloc40 (prolog 4B), 2 = alloc104 (prolog 4B), 3 = alloc40 cold (prolog 0B), 4 = alloc8 cold (prolog 0B)
     kind: u8,
     pad0: u8 = 0,
     pad1: u16 = 0,
@@ -2164,7 +2164,8 @@ fn stencilCompileModule(
         if (has_non_ras_fns) {
             try cb.emitNormExitDescStub(ta);
             if (!has_ras_fns and !has_fused_vec_thunk) try ras_ranges.append(ta, .{ .begin_off = 0, .end_off = cb.norm_exit_desc_stub_off, .kind = 0 });
-            try ras_ranges.append(ta, .{ .begin_off = cb.norm_exit_desc_stub_off, .end_off = cb.norm_exit_desc_stub_end, .kind = 4 });
+            try ras_ranges.append(ta, .{ .begin_off = cb.norm_exit_desc_stub_off, .end_off = cb.norm_exit_desc_stub_rsp_end, .kind = 4 });
+            try ras_ranges.append(ta, .{ .begin_off = cb.norm_exit_desc_stub_rsp_end, .end_off = cb.norm_exit_desc_stub_end, .kind = 0 });
         }
 
         var bcache = BlockCache{};

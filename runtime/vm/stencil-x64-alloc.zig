@@ -1911,7 +1911,9 @@ pub fn tryEmitInlineCompactPairChase(
     const tag_byte: u8 = @truncate((imm_u >> 16) & 0x7F);
     const woff_disp: i32 = @as(i32, ops[8].b) * 8;
     const entry_cost: u32 = @as(u32, caller_bc_cost) + blocks[0].phys_cost;
-    const loop_cost: u32 = blocks[3].phys_cost;
+    const chase_cost: u32 = @as(u32, blocks[5].phys_cost) + blocks[8].phys_cost + blocks[3].phys_cost;
+    const ret_false_cost: u32 = blocks[11].phys_cost;
+    const ret_true_cost: u32 = @as(u32, blocks[5].phys_cost) + blocks[6].phys_cost;
     const miss_fix = sx.RasMissFixup{
         .patch_off = 0,
         .fn_idx = caller_fn_idx,
@@ -1963,16 +1965,9 @@ pub fn tryEmitInlineCompactPairChase(
     try cb.emitRasMissJcc(alloc, CC_E, miss_fix);
     cb.patchRel32Here(skip_ef);
 
-    // Pre-verify loop fuel/phys_ops cleanly: run chasing loop in %r10 (x) and %r11 (y) with ZERO R_VALS traffic!
-    // Count iterations in %esi? Wait: preserve exact fuel & phys_ops if we bail on compact-header mismatch!
-    // Use %r8 = x_cur, %r9 = y_cur, %esi = iter_count (max fuel/phys_ops check happens per iteration or upfront).
-    // Even simpler: keep %r10=x, %r11=y, %rcx=iter_cnt=0, %rax=scratch.
-    // On any unexpected header or fuel exhaustion: bail BEFORE committing fuel/phys_ops?
-    // Every iteration decrements %r15 by 1 and adds loop_cost to %rdx only if header matches;
-    // since chase is 100% read-only, save initial %r15 in %r8 before loop!
+    // Save initial fuel in %r8 so any bail restores R_FUEL/phys_ops untouched.
     cb.movR64R64(R_R8, R_FUEL);
     cb.movR64R64(R_RDX, R_RAX); // running phys_ops
-    // Deduct entry fuel if enabled.
     cb.cmpMem8Imm8(R_FS, sx.OFF_FS_FUEL_ENABLED, 0);
     const sf0 = cb.jccRel32(CC_E);
     cb.aluR64Imm(5, R_FUEL, 1);
@@ -2006,35 +2001,34 @@ pub fn tryEmitInlineCompactPairChase(
     cb.andR32Imm32(R_RAX, 0xFF00_FFFF);
     cb.aluR32Imm(7, R_RAX, @bitCast(tid_and_shape));
     const bail_h4 = cb.jccRel32(CC_NE);
-    // Advance phys_ops & check limit
-    cb.aluR64Imm(0, R_RDX, @intCast(loop_cost));
+    cb.aluR64Imm(0, R_RDX, @intCast(chase_cost));
     cb.cmpR64Mem(R_RDX, R_FS, sx.OFF_FS_PHYS_LIMIT);
     const bail_po = cb.jccRel32(CC_A);
-    // Pointer chase in GPRs!
     cb.loadR64(R_R10, R_R10, woff_disp);
     cb.loadR64(R_R11, R_R11, woff_disp);
     const back_jmp = cb.jmpRel32();
     const back_rel: i64 = @as(i64, @intCast(lp_top)) - (@as(i64, back_jmp) + 4);
     std.mem.writeInt(i32, cb.buf[back_jmp..][0..4], @intCast(back_rel), .little);
 
-    // Return true / false
+    // Return true / false (charge exit blocks[5]+blocks[6] or blocks[11] before writing dst).
     cb.patchRel32Here(ret_true);
+    cb.aluR64Imm(0, R_RDX, @intCast(ret_true_cost));
+    cb.cmpR64Mem(R_RDX, R_FS, sx.OFF_FS_PHYS_LIMIT);
+    const bail_po_t = cb.jccRel32(CC_A);
     cb.storeImm32_64(R_VALS, @as(i32, dst) * 8, 1);
     const rt_done = cb.jmpRel32();
     cb.patchRel32Here(ret_false);
+    cb.aluR64Imm(0, R_RDX, @intCast(ret_false_cost));
+    cb.cmpR64Mem(R_RDX, R_FS, sx.OFF_FS_PHYS_LIMIT);
+    const bail_po_f = cb.jccRel32(CC_A);
     cb.storeImm32_64(R_VALS, @as(i32, dst) * 8, 0);
     cb.patchRel32Here(rt_done);
     cb.storeImm8(R_TAGS, @intCast(dst), @intFromEnum(ValTag.bool));
     cb.storeR64(R_FS, sx.OFF_FS_PHYS_OPS, R_RDX);
     const ok_end = cb.jmpRel32();
 
-    // Bail handler: restore R_FUEL (%r15) cleanly and fall back to normal direct RAS call!
-    cb.patchRel32Here(bail_fuel);
-    cb.patchRel32Here(bail_h1);
-    cb.patchRel32Here(bail_h2);
-    cb.patchRel32Here(bail_h3);
-    cb.patchRel32Here(bail_h4);
-    cb.patchRel32Here(bail_po);
+    // Bail handler: restore R_FUEL and fall back to normal direct RAS call.
+    for ([_]u32{ bail_fuel, bail_h1, bail_h2, bail_h3, bail_h4, bail_po, bail_po_t, bail_po_f }) |bj| cb.patchRel32Here(bj);
     cb.movR64R64(R_FUEL, R_R8);
     try cb.emitRasMissJmp(alloc, miss_fix);
     cb.patchRel32Here(ok_end);
