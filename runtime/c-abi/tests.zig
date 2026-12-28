@@ -4469,3 +4469,281 @@ test "Compartment regressions: re-entrant destroy in on_trip_cb, Op.host_call tr
     try std.testing.expectEqual(rt.TRAP_CAPABILITY_DENIED, c_comp.tsfg_compartment_call(comp_deny, mod_deny, "run", null, 0, &deny_out));
     try std.testing.expect(c_comp.tsfg_compartment_load_module(comp_dyn, bc_dyn.ptr, bc_dyn.len) == null);
 }
+
+test "Wave P4-1a: TsfgProfilerHooks C-ABI, GC/ECS/GPU/compartment telemetry, Perfetto JSON, and replay C-ABI" {
+    const alloc = std.testing.allocator;
+    const profiler = @import("../tsfg-profiler.zig");
+    const c_eng = @import("engine.zig");
+    const c_ecs = @import("ecs-abi.zig");
+    const c_comp = @import("compartment-abi.zig");
+    const ecs = @import("../ecs-jobs.zig");
+
+    const schema = "sha256:9999999999999999999999999999999999999999999999999999999999999999";
+    const eng = try TsfgEngine.create(alloc, 1024 * 1024, 65536, 1, schema);
+    defer eng.destroy();
+    const eng_h: ?*anyopaque = eng;
+
+    const RecorderCtx = struct {
+        zone_begins: usize = 0,
+        zone_ends: usize = 0,
+        counters: usize = 0,
+        frame_marks: usize = 0,
+        saw_gc_minor: bool = false,
+        saw_gpu_pass: bool = false,
+        saw_ecs_sys: bool = false,
+        saw_ecs_rows: u64 = 0,
+        saw_comp_fuel: bool = false,
+
+        fn onBegin(ud: ?*anyopaque, name: [*]const u8, name_len: u32, cat: [*:0]const u8, _: u32, extra: u64) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.zone_begins += 1;
+            const n = name[0..name_len];
+            const c = std.mem.span(cat);
+            if (std.mem.eql(u8, c, "gc") and std.mem.eql(u8, n, "gc_minor")) self.saw_gc_minor = true;
+            if (std.mem.eql(u8, c, "gpu") and std.mem.eql(u8, n, "gpu.boids_pass")) self.saw_gpu_pass = true;
+            if (std.mem.eql(u8, c, "ecs") and std.mem.eql(u8, n, "move_sys")) {
+                self.saw_ecs_sys = true;
+                self.saw_ecs_rows = extra;
+            }
+        }
+        fn onEnd(ud: ?*anyopaque, _: [*]const u8, _: u32, _: u32, _: u64) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.zone_ends += 1;
+        }
+        fn onCounter(ud: ?*anyopaque, name: [*]const u8, name_len: u32, _: i64, _: u32) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.counters += 1;
+            if (std.mem.eql(u8, name[0..name_len], "compartment.fuel_remaining")) self.saw_comp_fuel = true;
+        }
+        fn onFrame(ud: ?*anyopaque, _: u32, _: u64) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.frame_marks += 1;
+        }
+    };
+
+    var rec_ctx = RecorderCtx{};
+    var bad_hooks = profiler.TsfgProfilerHooks{ .struct_size = 8 };
+    try std.testing.expectEqual(@as(i32, -2), c_eng.tsfg_engine_set_profiler_hooks(eng_h, &bad_hooks));
+
+    const hooks = profiler.TsfgProfilerHooks{
+        .struct_size = @sizeOf(profiler.TsfgProfilerHooks),
+        .user_ctx = &rec_ctx,
+        .on_zone_begin = &RecorderCtx.onBegin,
+        .on_zone_end = &RecorderCtx.onEnd,
+        .on_counter = &RecorderCtx.onCounter,
+        .on_frame_mark = &RecorderCtx.onFrame,
+    };
+    try std.testing.expectEqual(@as(i32, 0), c_eng.tsfg_engine_set_profiler_hooks(eng_h, &hooks));
+
+    // GC minor evacuation fires hooks even when internal JSON TraceRecorder is disabled.
+    _ = try eng.rt.gc.allocCompact8(7, false, 1, 0);
+    try eng.rt.gc.collectMinor();
+    try std.testing.expect(rec_ctx.saw_gc_minor);
+
+    // GPU pass timestamp helper + compartment fuel/memory counters + frame mark.
+    c_eng.tsfg_profiler_record_zone(eng_h, "gpu", "gpu.boids_pass", 42_000, 1024);
+    try std.testing.expect(rec_ctx.saw_gpu_pass);
+
+    const pol = c_comp.TsfgCompartmentPolicy{
+        .struct_size = @sizeOf(c_comp.TsfgCompartmentPolicy),
+        .max_heap_bytes = 256 * 1024,
+        .frame_fuel_limit = 5000,
+        .max_call_depth = 16,
+    };
+    const comp = c_comp.tsfg_compartment_create(eng_h, &pol).?;
+    defer c_comp.tsfg_compartment_destroy(comp);
+    c_eng.tsfg_profiler_emit_compartment_counters(eng_h);
+    try std.testing.expect(rec_ctx.saw_comp_fuel);
+    c_eng.tsfg_profiler_frame_mark(eng_h, 7, 16_666_000);
+    try std.testing.expectEqual(@as(usize, 1), rec_ctx.frame_marks);
+
+    // Profiled stage pipeline passes exact matching entity row count in extra_u64.
+    const pos_cid = try eng.dynamic_world.registerComponentSchema("Pos", &.{.{ .name = "x", .kind = .f32 }});
+    const mask = ecs.DynamicEcsWorld.maskFor(pos_cid);
+    const e0 = try eng.dynamic_world.spawn(mask);
+    _ = try eng.dynamic_world.spawn(mask);
+    _ = try eng.dynamic_world.spawn(mask);
+    try eng.dynamic_world.setFieldF32(e0, pos_cid, 0, 1.0);
+    var resources = ecs.ResourceStore.init(alloc);
+    defer resources.deinit();
+    const Sys = struct {
+        fn run(_: ?*anyopaque, _: *ecs.DynamicEcsWorld, _: *ecs.ResourceStore) ecs.EcsError!void {}
+    };
+    const sys_descs = [_]ecs.StageSystemDesc{
+        .{ .name = "move_sys", .stage = .Update, .accesses = &.{.{ .comp_id = pos_cid, .access = .write }}, .run_fn = &Sys.run },
+    };
+    var sched = try ecs.buildStageSchedule(alloc, &sys_descs, null);
+    defer sched.deinit();
+    eng.rt.trace.setEnabled(true);
+    _ = try ecs.executeStagePipelineProfiled(&eng.dynamic_world, &resources, &sched, &eng.rt.trace);
+    try std.testing.expect(rec_ctx.saw_ecs_sys);
+    try std.testing.expectEqual(@as(u64, 3), rec_ctx.saw_ecs_rows);
+    try std.testing.expectEqual(rec_ctx.zone_begins, rec_ctx.zone_ends);
+
+    // Detach cleanly -> zero further callbacks invoked.
+    const begins_before = rec_ctx.zone_begins;
+    try std.testing.expectEqual(@as(i32, 0), c_eng.tsfg_engine_set_profiler_hooks(eng_h, null));
+    eng.rt.trace.setEnabled(false);
+    c_eng.tsfg_profiler_record_zone(eng_h, "gpu", "ignored", 10, 0);
+    try std.testing.expectEqual(begins_before, rec_ctx.zone_begins);
+
+    // Perfetto JSON writer emits valid JSON with displayTimeUnit=ns and X/C/i events.
+    var json_buf: std.Io.Writer.Allocating = .init(alloc);
+    defer json_buf.deinit();
+    const sample_events = [_]profiler.TraceEvent{
+        .{ .category = "ecs", .name = "move_sys", .ts_us = 10, .dur_us = 25, .pid = 1, .tid = 2, .detail_i64 = 3, .ph = 'X' },
+        .{ .category = "counter", .name = "compartment.fuel_remaining", .ts_us = 15, .dur_us = 0, .pid = 1, .tid = 0, .detail_i64 = 5000, .ph = 'C' },
+        .{ .category = "frame", .name = "frame_mark", .ts_us = 16666, .dur_us = 0, .pid = 1, .tid = 0, .detail_i64 = 7, .ph = 'i' },
+    };
+    try profiler.writePerfettoJson(&json_buf.writer, &sample_events);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, json_buf.written(), .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("ns", parsed.value.object.get("displayTimeUnit").?.string);
+    try std.testing.expectEqual(@as(usize, 3), parsed.value.object.get("traceEvents").?.array.items.len);
+
+    // C-ABI ReplayRing lifecycle + .treplay export & decode round-trip.
+    const replay_h = c_ecs.tsfg_ecs_replay_create(eng_h, 600, 0xCAFE_1234, 1).?;
+    defer c_ecs.tsfg_ecs_replay_destroy(eng_h, replay_h);
+    try std.testing.expectEqual(@as(i32, 0), c_ecs.tsfg_ecs_replay_capture_base(eng_h, replay_h));
+    try std.testing.expectEqual(@as(i32, 0), c_ecs.tsfg_ecs_replay_record_event(replay_h, 0, 1, 77, "fire", 4));
+    try std.testing.expectEqual(@as(i32, 0), c_ecs.tsfg_ecs_replay_record_frame(eng_h, replay_h, 0));
+    var h0: u64 = 0;
+    try std.testing.expectEqual(@as(i32, 0), c_ecs.tsfg_ecs_replay_get_frame_hash(replay_h, 0, &h0));
+    try std.testing.expectEqual(eng.dynamic_world.stateHash(), h0);
+
+    try eng.dynamic_world.setFieldF32(e0, pos_cid, 0, 99.0);
+    try std.testing.expectEqual(@as(i32, 0), c_ecs.tsfg_ecs_replay_record_frame(eng_h, replay_h, 1));
+    try std.testing.expectEqual(@as(u32, 2), c_ecs.tsfg_ecs_replay_active_frames(replay_h));
+    try std.testing.expectEqual(@as(i32, 0), c_ecs.tsfg_ecs_replay_restore_frame(eng_h, replay_h, 0));
+    try std.testing.expectEqual(@as(f32, 1.0), try eng.dynamic_world.getFieldF32(e0, pos_cid, 0));
+
+    var out_ptr: ?[*]u8 = null;
+    var out_len: usize = 0;
+    try std.testing.expectEqual(@as(i32, 0), c_ecs.tsfg_ecs_replay_export(eng_h, replay_h, &out_ptr, &out_len));
+    defer rt.tsfg_engine_free_buffer(eng_h, out_ptr, out_len + 0);
+    var decoded = try ecs.decodeTReplay(alloc, out_ptr.?[0..out_len]);
+    defer decoded.deinit();
+    try std.testing.expectEqual(@as(u64, 0xCAFE_1234), decoded.world_seed);
+    try std.testing.expectEqual(@as(usize, 1), decoded.events.len);
+    try std.testing.expectEqualStrings("fire", decoded.events[0].raw_bytes);
+}
+
+test "Wave P4-1a: ReplayRing .treplay encode/decode round-trip, hierarchical digest diff, and 100k x 600f bench" {
+    const alloc = std.testing.allocator;
+    const ecs = @import("../ecs-jobs.zig");
+    const profiler = @import("../tsfg-profiler.zig");
+
+    var world = ecs.DynamicEcsWorld.init(alloc);
+    defer world.deinit();
+    const stats_cid = try world.registerComponentSchema("Stats", &.{
+        .{ .name = "hp", .kind = .i32 },
+        .{ .name = "speed", .kind = .f32 },
+    });
+    const mask = ecs.DynamicEcsWorld.maskFor(stats_cid);
+    const e0 = try world.spawn(mask);
+    const e1 = try world.spawn(mask);
+    try world.setFieldI32(e0, stats_cid, 0, 100);
+    try world.setFieldF32(e0, stats_cid, 1, 3.5);
+    try world.setFieldI32(e1, stats_cid, 0, 200);
+    try world.setFieldF32(e1, stats_cid, 1, 7.0);
+
+    var ring = try ecs.ReplayRing.init(alloc, ecs.DEFAULT_REPLAY_RING_CAP, 0xDEAD_BEEF_CAFE_BABE, .full_hierarchy);
+    defer ring.deinitWithWorld(&world);
+    try ring.captureBaseSnapshot(&world);
+
+    const sys_specs = [_]ecs.SystemCaptureSpec{.{ .name = "damage_sys", .comp_ids = &.{stats_cid} }};
+    const stage_specs = [_]ecs.StageCaptureSpec{.{ .name = "FixedUpdate", .systems = &sys_specs }};
+    try ring.recordFrameWithSpecs(&world, 0, &.{
+        .{ .event_kind = .input, .key_or_id = 42, .raw_bytes = "jump" },
+    }, &stage_specs);
+    try world.setFieldI32(e1, stats_cid, 0, 201);
+    try ring.recordFrameWithSpecs(&world, 1, &.{
+        .{ .event_kind = .host_call, .key_or_id = 9, .raw_bytes = "hit" },
+    }, &stage_specs);
+
+    const encoded = try ring.exportTReplay(alloc);
+    defer alloc.free(encoded);
+    try std.testing.expectEqualStrings(ecs.TREPLAY_MAGIC, encoded[0..8]);
+    try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, encoded[8..12], .little));
+
+    var decoded = try ecs.decodeTReplay(alloc, encoded);
+    defer decoded.deinit();
+    try std.testing.expectEqual(@as(u32, 0), decoded.start_frame);
+    try std.testing.expectEqual(@as(u32, 2), decoded.frame_count);
+    try std.testing.expectEqual(@as(u64, 0xDEAD_BEEF_CAFE_BABE), decoded.world_seed);
+    try std.testing.expectEqual(ecs.ReplayDigestMode.full_hierarchy, decoded.digest_mode);
+    try std.testing.expectEqual(@as(usize, 2), decoded.events.len);
+    try std.testing.expectEqualStrings("jump", decoded.events[0].raw_bytes);
+    try std.testing.expectEqualStrings("hit", decoded.events[1].raw_bytes);
+
+    var restored = try decoded.restoreBaseSnapshot(alloc);
+    defer restored.deinit();
+    try std.testing.expectEqual(decoded.digests[0].frame_hash, restored.stateHash());
+
+    const diff = ecs.findFirstDivergentField(&decoded.digests[0], &decoded.digests[1]).?;
+    try std.testing.expectEqualStrings("FixedUpdate", diff.stage_name);
+    try std.testing.expectEqualStrings("damage_sys", diff.system_name);
+    try std.testing.expectEqual(e1.index, diff.entity_index);
+    try std.testing.expectEqualStrings("hp", diff.field_name);
+    try std.testing.expectEqual(@as(?u32, 0), diff.first_diff_bit);
+
+    try ring.restoreFrame(&world, 0);
+    try std.testing.expectEqual(decoded.digests[0].frame_hash, world.stateHash());
+    try std.testing.expectEqual(@as(i32, 200), try world.getFieldI32(e1, stats_cid, 0));
+
+    var bad = try alloc.dupe(u8, encoded);
+    defer alloc.free(bad);
+    bad[0] = 'X';
+    try std.testing.expectError(error.InvalidMagic, ecs.decodeTReplay(alloc, bad));
+    bad[0] = 'T';
+    std.mem.writeInt(u32, bad[8..12], 99, .little);
+    try std.testing.expectError(error.UnsupportedVersion, ecs.decodeTReplay(alloc, bad));
+    std.mem.writeInt(u32, bad[8..12], 1, .little);
+    std.mem.writeInt(u32, bad[44..48], 1, .little);
+    try std.testing.expectError(error.CorruptReplay, ecs.decodeTReplay(alloc, bad));
+    try std.testing.expectError(error.CorruptReplay, ecs.decodeTReplay(alloc, encoded[0 .. encoded.len - 1]));
+
+    // 100k-entity 600-frame overhead measurement (digest_mode == .none).
+    var big_world = ecs.DynamicEcsWorld.init(alloc);
+    defer big_world.deinit();
+    const pos_cid = try big_world.registerComponentSchema("Position", &.{
+        .{ .name = "x", .kind = .f32 },
+        .{ .name = "y", .kind = .f32 },
+    });
+    const big_mask = ecs.DynamicEcsWorld.maskFor(pos_cid);
+    const total_entities: usize = 100_000;
+    var first_entity: ecs.EntityHandle = undefined;
+    for (0..total_entities) |i| {
+        const e = try big_world.spawn(big_mask);
+        if (i == 0) first_entity = e;
+        if (i % 1000 == 0) try big_world.setFieldF32(e, pos_cid, 0, @floatFromInt(i));
+    }
+    var big_ring = try ecs.ReplayRing.init(alloc, ecs.DEFAULT_REPLAY_RING_CAP, 1337, .none);
+    defer big_ring.deinitWithWorld(&big_world);
+    const frame_count: u32 = 600;
+    const t0 = profiler.nowTicks();
+    var f: u32 = 0;
+    while (f < frame_count) : (f += 1) try big_ring.recordFrame(&big_world, f, &.{});
+    const elapsed_ns = profiler.ticksToNs(profiler.nowTicks() - t0);
+    const us_per_frame = @as(f64, @floatFromInt(elapsed_ns)) / (@as(f64, @floatFromInt(frame_count)) * 1000.0);
+    std.debug.print("\n[p4-1a bench] ReplayRing 100k x 600f (digest=none): {d:.3} us/frame ({d} ns/frame total={d} us)\n", .{
+        us_per_frame, elapsed_ns / frame_count, elapsed_ns / 1000,
+    });
+    try std.testing.expectEqual(@as(usize, ecs.DEFAULT_REPLAY_RING_CAP), big_ring.activeFrameCount());
+    try std.testing.expect((elapsed_ns / frame_count) < 50_000);
+
+    const t1 = profiler.nowTicks();
+    var f2: u32 = 600;
+    while (f2 < 1200) : (f2 += 1) {
+        try big_ring.recordFrame(&big_world, f2, &.{.{ .event_kind = .input, .key_or_id = f2, .raw_bytes = "in" }});
+        try big_world.setFieldF32(first_entity, pos_cid, 0, @floatFromInt(f2));
+    }
+    const cow_ns = profiler.ticksToNs(profiler.nowTicks() - t1);
+    const cow_us_per_frame = @as(f64, @floatFromInt(cow_ns)) / (@as(f64, @floatFromInt(frame_count)) * 1000.0);
+    std.debug.print("[p4-1a bench] ReplayRing 100k x 600f (1 chunk CoW + event/f): {d:.3} us/frame ({d} ns/frame total={d} us)\n", .{
+        cow_us_per_frame, cow_ns / frame_count, cow_ns / 1000,
+    });
+    try std.testing.expectEqual(@as(usize, ecs.DEFAULT_REPLAY_RING_CAP), big_ring.activeFrameCount());
+    try std.testing.expectError(error.FrameNotFound, big_ring.restoreFrame(&big_world, 599));
+    try std.testing.expect((cow_ns / frame_count) < 50_000);
+}

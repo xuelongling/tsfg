@@ -1079,6 +1079,85 @@ TSFG_RT_API int32_t               tsfg_compartment_call_i32(TsfgCompartmentHandl
 TSFG_RT_API int32_t               tsfg_compartment_call(TsfgCompartmentHandle comp, TsfgModuleHandle mod, const char* export_name, const TsfgVal* args, uint32_t argc, TsfgVal* out_val);
 TSFG_RT_API size_t                tsfg_compartment_get_last_error(TsfgCompartmentHandle comp, char* out_buf, size_t out_cap);
 
+/* ========================================================================= */
+/* Wave P4-1: Opt-In Zero-Overhead Profiler Hooks (Perfetto / Tracy)         */
+/* ========================================================================= */
+typedef void (*TsfgProfilerZoneBeginFn)(
+    void*       user_ctx,
+    const char* name,
+    uint32_t    name_len,
+    const char* category,
+    uint32_t    tid,
+    uint64_t    extra_u64
+);
+typedef void (*TsfgProfilerZoneEndFn)(
+    void*       user_ctx,
+    const char* name,
+    uint32_t    name_len,
+    uint32_t    tid,
+    uint64_t    extra_u64
+);
+typedef void (*TsfgProfilerCounterFn)(
+    void*       user_ctx,
+    const char* name,
+    uint32_t    name_len,
+    int64_t     value_i64,
+    uint32_t    tid
+);
+typedef void (*TsfgProfilerFrameMarkFn)(
+    void*    user_ctx,
+    uint32_t frame_idx,
+    uint64_t frame_ns
+);
+
+typedef struct TsfgProfilerHooks {
+    uint32_t                struct_size;
+    uint32_t                flags;
+    void*                   user_ctx;
+    TsfgProfilerZoneBeginFn on_zone_begin;
+    TsfgProfilerZoneEndFn   on_zone_end;
+    TsfgProfilerCounterFn   on_counter;
+    TsfgProfilerFrameMarkFn on_frame_mark;
+} TsfgProfilerHooks;
+
+/* Passing NULL detaches cleanly with zero production hot-path overhead. */
+TSFG_RT_API int32_t tsfg_engine_set_profiler_hooks(TsfgEngineHandle eng, const TsfgProfilerHooks* hooks);
+TSFG_RT_API void    tsfg_profiler_record_zone(TsfgEngineHandle eng, const char* category, const char* name, uint64_t duration_ns, uint64_t extra_u64);
+TSFG_RT_API void    tsfg_profiler_record_counter(TsfgEngineHandle eng, const char* name, int64_t value_i64);
+TSFG_RT_API void    tsfg_profiler_frame_mark(TsfgEngineHandle eng, uint32_t frame_idx, uint64_t frame_ns);
+TSFG_RT_API void    tsfg_profiler_emit_compartment_counters(TsfgEngineHandle eng);
+
+/* ========================================================================= */
+/* Wave P4-1: ECS Flight Recorder, ReplayRing & `.treplay` ("TSFGREP1") ABI  */
+/* ========================================================================= */
+typedef struct TsfgEcsReplayOpaque* TsfgEcsReplayHandle;
+
+enum TsfgReplayDigestMode {
+    TSFG_REPLAY_DIGEST_NONE           = 0,
+    TSFG_REPLAY_DIGEST_FRAME_HASH     = 1,
+    TSFG_REPLAY_DIGEST_FULL_HIERARCHY = 2
+};
+
+enum TsfgReplayEventKind {
+    TSFG_REPLAY_EVENT_CUSTOM    = 0,
+    TSFG_REPLAY_EVENT_INPUT     = 1,
+    TSFG_REPLAY_EVENT_HOST_CALL = 2,
+    TSFG_REPLAY_EVENT_RNG_SEED  = 3,
+    TSFG_REPLAY_EVENT_SPAWN     = 4,
+    TSFG_REPLAY_EVENT_DESPAWN   = 5
+};
+
+TSFG_RT_API TsfgEcsReplayHandle tsfg_ecs_replay_create(TsfgEngineHandle eng, uint32_t capacity, uint64_t world_seed, uint32_t digest_mode);
+TSFG_RT_API void                tsfg_ecs_replay_destroy(TsfgEngineHandle eng, TsfgEcsReplayHandle replay);
+TSFG_RT_API int32_t             tsfg_ecs_replay_set_digest_mode(TsfgEcsReplayHandle replay, uint32_t digest_mode);
+TSFG_RT_API int32_t             tsfg_ecs_replay_capture_base(TsfgEngineHandle eng, TsfgEcsReplayHandle replay);
+TSFG_RT_API int32_t             tsfg_ecs_replay_record_event(TsfgEcsReplayHandle replay, uint32_t frame_idx, uint16_t event_kind, uint64_t key_or_id, const uint8_t* raw_bytes, uint32_t raw_len);
+TSFG_RT_API int32_t             tsfg_ecs_replay_record_frame(TsfgEngineHandle eng, TsfgEcsReplayHandle replay, uint32_t frame_idx);
+TSFG_RT_API int32_t             tsfg_ecs_replay_restore_frame(TsfgEngineHandle eng, TsfgEcsReplayHandle replay, uint32_t frame_idx);
+TSFG_RT_API int32_t             tsfg_ecs_replay_get_frame_hash(TsfgEcsReplayHandle replay, uint32_t frame_idx, uint64_t* out_hash);
+TSFG_RT_API uint32_t            tsfg_ecs_replay_active_frames(TsfgEcsReplayHandle replay);
+TSFG_RT_API int32_t             tsfg_ecs_replay_export(TsfgEngineHandle eng, TsfgEcsReplayHandle replay, uint8_t** out_ptr, size_t* out_len);
+
 #ifdef __cplusplus
 }
 #endif

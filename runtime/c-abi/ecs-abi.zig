@@ -253,7 +253,13 @@ pub export fn tsfg_ecs_cmd_replay(
 ) callconv(.c) i32 {
     const eng = unwrapEngine(handle) orelse return -1;
     const q = unwrapCmdQueue(queue_raw) orelse return -2;
-    const st = q.replayDeterministic(&eng.dynamic_world) catch return -3;
+    const prof = if (eng.rt.trace.isActive()) &eng.rt.trace else null;
+    const t0 = if (prof) |p| p.beginZone("ecs", "ecs.cmd_replay", 0) else 0;
+    const st = q.replayDeterministic(&eng.dynamic_world) catch {
+        if (prof) |p| p.endZone(t0, "ecs", "ecs.cmd_replay", 0);
+        return -3;
+    };
+    if (prof) |p| p.endZone(t0, "ecs", "ecs.cmd_replay", st.replayed);
     if (out_stats) |os| {
         os.* = .{
             .recorded = st.recorded,
@@ -268,5 +274,140 @@ pub export fn tsfg_ecs_cmd_replay(
             .replay_tick = st.replay_tick,
         };
     }
+    return 0;
+}
+
+// ============================================================================
+// Wave P4-1: ECS Flight Recorder, ReplayRing & `.treplay` C-ABI Helpers
+// ============================================================================
+fn unwrapReplayRing(ptr: ?*anyopaque) ?*ecs.ReplayRing {
+    const raw = ptr orelse return null;
+    return @ptrCast(@alignCast(raw));
+}
+
+pub export fn tsfg_ecs_replay_create(
+    handle: ?*anyopaque,
+    capacity: u32,
+    world_seed: u64,
+    digest_mode: u32,
+) callconv(.c) ?*anyopaque {
+    const eng = unwrapEngine(handle) orelse return null;
+    const mode = ecs.ReplayDigestMode.fromU32(digest_mode) orelse return null;
+    const cap: usize = if (capacity == 0) ecs.DEFAULT_REPLAY_RING_CAP else @intCast(capacity);
+    const ring = eng.allocator.create(ecs.ReplayRing) catch return null;
+    ring.* = ecs.ReplayRing.init(eng.allocator, cap, world_seed, mode) catch {
+        eng.allocator.destroy(ring);
+        return null;
+    };
+    return ring;
+}
+
+pub export fn tsfg_ecs_replay_destroy(
+    handle: ?*anyopaque,
+    replay_raw: ?*anyopaque,
+) callconv(.c) void {
+    const eng = unwrapEngine(handle) orelse return;
+    const ring = unwrapReplayRing(replay_raw) orelse return;
+    ring.deinitWithWorld(&eng.dynamic_world);
+    eng.allocator.destroy(ring);
+}
+
+pub export fn tsfg_ecs_replay_set_digest_mode(
+    replay_raw: ?*anyopaque,
+    digest_mode: u32,
+) callconv(.c) i32 {
+    const ring = unwrapReplayRing(replay_raw) orelse return -1;
+    const mode = ecs.ReplayDigestMode.fromU32(digest_mode) orelse return -2;
+    ring.setDigestMode(mode);
+    return 0;
+}
+
+pub export fn tsfg_ecs_replay_capture_base(
+    handle: ?*anyopaque,
+    replay_raw: ?*anyopaque,
+) callconv(.c) i32 {
+    const eng = unwrapEngine(handle) orelse return -1;
+    const ring = unwrapReplayRing(replay_raw) orelse return -2;
+    ring.captureBaseSnapshot(&eng.dynamic_world) catch return -3;
+    return 0;
+}
+
+pub export fn tsfg_ecs_replay_record_event(
+    replay_raw: ?*anyopaque,
+    frame_idx: u32,
+    event_kind: u16,
+    key_or_id: u64,
+    raw_bytes: ?[*]const u8,
+    raw_len: u32,
+) callconv(.c) i32 {
+    const ring = unwrapReplayRing(replay_raw) orelse return -1;
+    const kind = ecs.ReplayEventKind.fromU16(event_kind) orelse return -2;
+    if (raw_len > 0 and raw_bytes == null) return -2;
+    const slice: []const u8 = if (raw_len > 0) raw_bytes.?[0..raw_len] else &.{};
+    ring.recordEvent(frame_idx, .{ .event_kind = kind, .key_or_id = key_or_id, .raw_bytes = slice }) catch return -3;
+    return 0;
+}
+
+pub export fn tsfg_ecs_replay_record_frame(
+    handle: ?*anyopaque,
+    replay_raw: ?*anyopaque,
+    frame_idx: u32,
+) callconv(.c) i32 {
+    const eng = unwrapEngine(handle) orelse return -1;
+    const ring = unwrapReplayRing(replay_raw) orelse return -2;
+    const prof = if (eng.rt.trace.isActive()) &eng.rt.trace else null;
+    const t0 = if (prof) |p| p.beginZone("ecs", "ecs.replay_record_frame", @intCast(eng.dynamic_world.live_count)) else 0;
+    defer if (prof) |p| p.endZone(t0, "ecs", "ecs.replay_record_frame", @intCast(eng.dynamic_world.live_count));
+    ring.recordFrame(&eng.dynamic_world, frame_idx, &.{}) catch return -3;
+    return 0;
+}
+
+pub export fn tsfg_ecs_replay_restore_frame(
+    handle: ?*anyopaque,
+    replay_raw: ?*anyopaque,
+    frame_idx: u32,
+) callconv(.c) i32 {
+    const eng = unwrapEngine(handle) orelse return -1;
+    const ring = unwrapReplayRing(replay_raw) orelse return -2;
+    ring.restoreFrame(&eng.dynamic_world, frame_idx) catch |err| {
+        return if (err == error.FrameNotFound) -4 else -3;
+    };
+    return 0;
+}
+
+pub export fn tsfg_ecs_replay_get_frame_hash(
+    replay_raw: ?*anyopaque,
+    frame_idx: u32,
+    out_hash: ?*u64,
+) callconv(.c) i32 {
+    const ring = unwrapReplayRing(replay_raw) orelse return -1;
+    const out = out_hash orelse return -2;
+    const fd = ring.frameDigest(frame_idx) orelse return -4;
+    out.* = fd.frame_hash;
+    return 0;
+}
+
+pub export fn tsfg_ecs_replay_active_frames(replay_raw: ?*anyopaque) callconv(.c) u32 {
+    const ring = unwrapReplayRing(replay_raw) orelse return 0;
+    return @intCast(ring.activeFrameCount());
+}
+
+pub export fn tsfg_ecs_replay_export(
+    handle: ?*anyopaque,
+    replay_raw: ?*anyopaque,
+    out_ptr: ?*?[*]u8,
+    out_len: ?*usize,
+) callconv(.c) i32 {
+    const eng = unwrapEngine(handle) orelse return -1;
+    const ring = unwrapReplayRing(replay_raw) orelse return -2;
+    const dst_ptr = out_ptr orelse return -2;
+    const dst_len = out_len orelse return -2;
+    const encoded = ring.exportTReplay(eng.allocator) catch return -3;
+    eng.owned_c_buffers.put(eng.allocator, @intFromPtr(encoded.ptr), encoded.len) catch {
+        eng.allocator.free(encoded);
+        return -3;
+    };
+    dst_ptr.* = encoded.ptr;
+    dst_len.* = encoded.len;
     return 0;
 }
