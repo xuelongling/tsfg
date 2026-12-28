@@ -433,6 +433,26 @@ uint16_t resolveCallbackArity(const HirExpr *cbExpr, const HirProgram &prog,
 int32_t arrayFastKindForElemTypeBc(llvm::StringRef elemTy, const HirProgram &prog);
 bool verifyCompiledFn(const RawFn &fn, uint32_t wireVer, uint32_t totalFns, uint32_t strPoolSize, std::string &errOut);
 
+struct DodLayoutSummary {
+  uint64_t byteSize = 0;
+  uint64_t alignment = 1;
+  uint64_t paddingBytes = 0;
+  uint64_t soaCols = 0;
+};
+
+struct DodLayoutEntry {
+  std::string typeName;
+  std::string kind;
+  DodLayoutSummary sum;
+};
+
+uint64_t alignUpU64(uint64_t value, uint64_t align);
+std::pair<uint64_t, uint64_t> computeTypeSizeAlignPair(llvm::StringRef rawType, const HirProgram &prog,
+                                                       std::set<std::string> &visiting);
+llvm::json::Array finalizeDodLayoutsJson(std::vector<DodLayoutEntry> &entries,
+                                         const HirProgram &prog,
+                                         const CoroModuleInfo *coroInfo);
+
 struct ModuleCompiler {
   const HirProgram &prog;
   const BytecodeEmitOptions &opts;

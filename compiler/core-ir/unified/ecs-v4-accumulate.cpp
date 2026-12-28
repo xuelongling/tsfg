@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "ecs-v4-accumulate.h"
 #include <algorithm>
+#include <cstring>
 #include <set>
 #include <tuple>
 
@@ -32,20 +33,40 @@ bool isAccOpName(llvm::StringRef op, std::string &opKindOut, uint32_t &opCodeOut
   return false;
 }
 
-bool isNumericAccFieldType(llvm::StringRef rawTy) {
-  std::string s = stripNullish(rawTy);
-  llvm::StringRef t = llvm::StringRef(s).trim();
+llvm::StringRef stripAccTypeDecorations(llvm::StringRef rawTy) {
+  llvm::StringRef t = rawTy.trim();
   t.consume_front("ro:deep:");
   t.consume_front("ro:");
-  return t == "f32" || t == "f64" || t == "number" ||
-         t == "i8" || t == "i16" || t == "i32" || t == "i64" || t == "isize" ||
-         t == "u8" || t == "u16" || t == "u32" || t == "u64" || t == "usize";
+  return t;
 }
 
-bool isFloatAccFieldType(llvm::StringRef rawTy) {
+const char *accScalarSuffix(llvm::StringRef rawTy) {
   std::string s = stripNullish(rawTy);
-  llvm::StringRef t = llvm::StringRef(s).trim();
-  return t == "f32" || t == "f64" || t == "number";
+  llvm::StringRef t = stripAccTypeDecorations(s);
+  if (t == "i8") return "i8";
+  if (t == "i16") return "i16";
+  if (t == "i32") return "i32";
+  if (t == "i64" || t == "isize") return "i64";
+  if (t == "u8") return "u8";
+  if (t == "u16") return "u16";
+  if (t == "u32") return "u32";
+  if (t == "u64" || t == "usize") return "u64";
+  if (t == "f32") return "f32";
+  if (t == "f64" || t == "number") return "f64";
+  return nullptr;
+}
+
+int accVecComponentCount(llvm::StringRef rawTy) {
+  std::string s = stripNullish(rawTy);
+  llvm::StringRef t = stripAccTypeDecorations(s);
+  if (t == "Vec2f") return 2;
+  if (t == "Vec3f") return 3;
+  if (t == "Vec4f") return 4;
+  return 0;
+}
+
+bool isNumericOrVecAccFieldType(llvm::StringRef rawTy) {
+  return accScalarSuffix(rawTy) != nullptr || accVecComponentCount(rawTy) > 0;
 }
 
 bool exprHasAcc(const HirExpr *e) {
@@ -115,11 +136,99 @@ std::unique_ptr<HirExpr> mkExternCall(const std::string &sym, const std::string 
   return e;
 }
 
+std::unique_ptr<HirExpr> mkLocalVar(const std::string &name, const std::string &ty, const HirSpan &sp) {
+  auto e = std::make_unique<HirExpr>();
+  e->kind = "local"; e->name = name; e->type = ty; e->span = sp;
+  return e;
+}
+
+std::unique_ptr<HirExpr> mkAccScratchWrite(const std::string &op, const std::string &bufName,
+                                           std::unique_ptr<HirExpr> off, std::unique_ptr<HirExpr> val,
+                                           const HirSpan &sp) {
+  auto e = std::make_unique<HirExpr>();
+  e->kind = "scratch_op"; e->op = op; e->type = "u32";
+  e->receiver = mkLocalVar(bufName, "ScratchSpan<u8>", sp);
+  e->args.push_back(std::move(off));
+  e->args.push_back(std::move(val));
+  e->span = sp;
+  return e;
+}
+
+HirStmt mkAccVar(const std::string &name, const std::string &ty, bool mut,
+                 std::unique_ptr<HirExpr> init, const HirSpan &sp) {
+  HirStmt s;
+  s.kind = "var"; s.name = name; s.type = ty; s.mutableVar = mut; s.expr = std::move(init); s.span = sp;
+  return s;
+}
+
+HirStmt mkAccAssign(const std::string &name, const std::string &ty,
+                    std::unique_ptr<HirExpr> rhs, const HirSpan &sp) {
+  auto a = std::make_unique<HirExpr>();
+  a->kind = "assign"; a->op = "="; a->type = ty;
+  a->left = mkLocalVar(name, ty, sp); a->right = std::move(rhs); a->span = sp;
+  HirStmt s; s.kind = "expr"; s.expr = std::move(a); s.span = sp;
+  return s;
+}
+
+void emitCompNameScratchStmts(std::vector<HirStmt> &out, const std::string &markName,
+                               const std::string &bufName, const std::string &posName,
+                               llvm::StringRef compName, const HirSpan &sp) {
+  auto mk = std::make_unique<HirExpr>();
+  mk->kind = "scratch_op"; mk->op = "scope_mark"; mk->type = "u64"; mk->span = sp;
+  out.push_back(mkAccVar(markName, "u64", false, std::move(mk), sp));
+
+  auto al = std::make_unique<HirExpr>();
+  al->kind = "scratch_op"; al->op = "alloc_span"; al->ownerType = "u8"; al->type = "ScratchSpan<u8>";
+  al->args.push_back(mkU32Lit(static_cast<uint32_t>(compName.size()), sp)); al->span = sp;
+  out.push_back(mkAccVar(bufName, "ScratchSpan<u8>", false, std::move(al), sp));
+  out.push_back(mkAccVar(posName, "u32", true, mkU32Lit(0, sp), sp));
+
+  size_t i = 0;
+  while (i < compName.size()) {
+    size_t rem = compName.size() - i;
+    if (rem >= 8) {
+      uint64_t v = 0; std::memcpy(&v, compName.data() + i, 8);
+      out.push_back(mkAccAssign(posName, "u32", mkAccScratchWrite("write_u64_le", bufName, mkLocalVar(posName, "u32", sp), mkU64Lit(v, sp), sp), sp));
+      i += 8;
+    } else if (rem >= 4) {
+      uint32_t v = 0; std::memcpy(&v, compName.data() + i, 4);
+      out.push_back(mkAccAssign(posName, "u32", mkAccScratchWrite("write_u32_le", bufName, mkLocalVar(posName, "u32", sp), mkU32Lit(v, sp), sp), sp));
+      i += 4;
+    } else if (rem >= 2) {
+      uint16_t v = 0; std::memcpy(&v, compName.data() + i, 2);
+      auto lit = mkU32Lit(v, sp); lit->type = "u16";
+      out.push_back(mkAccAssign(posName, "u32", mkAccScratchWrite("write_u16_le", bufName, mkLocalVar(posName, "u32", sp), std::move(lit), sp), sp));
+      i += 2;
+    } else {
+      auto lit = mkU32Lit(static_cast<uint8_t>(compName[i]), sp); lit->type = "u8";
+      out.push_back(mkAccAssign(posName, "u32", mkAccScratchWrite("write_u8", bufName, mkLocalVar(posName, "u32", sp), std::move(lit), sp), sp));
+      ++i;
+    }
+  }
+  HirStmt fin;
+  fin.kind = "expr";
+  fin.expr = mkAccScratchWrite("fmt_finalize", bufName, mkLocalVar(posName, "u32", sp), mkU32Lit(0, sp), sp);
+  fin.span = sp;
+  out.push_back(std::move(fin));
+}
+
+void emitScopeRestoreStmt(std::vector<HirStmt> &out, const std::string &markName, const HirSpan &sp) {
+  auto r = std::make_unique<HirExpr>();
+  r->kind = "scratch_op"; r->op = "scope_restore"; r->type = "void";
+  r->receiver = mkLocalVar(markName, "u64", sp); r->span = sp;
+  HirStmt s; s.kind = "expr"; s.expr = std::move(r); s.span = sp;
+  out.push_back(std::move(s));
+}
+
 struct AccRewriteCtx {
   const HirProgram &prog;
   std::string systemName;
   uint32_t systemIdx = 0;
   uint32_t seq = 0;
+  uint32_t emitSeq = 0;
+  uint64_t standaloneBatchOrder = 0;
+  uint32_t loopOrderSeq = 0;
+  std::string activeChunkOrderVar;
   std::vector<AccumulateQueryMeta> &queries;
   std::vector<HirDiagnostic> &diags;
 
@@ -127,7 +236,15 @@ struct AccRewriteCtx {
     queries.push_back({systemName, compName, fieldName, opKind});
   }
 
+  std::unique_ptr<HirExpr> mkChunkOrderExpr(const HirSpan &sp) {
+    if (!activeChunkOrderVar.empty()) {
+      return mkLocalVar(activeChunkOrderVar, "u64", sp);
+    }
+    return mkU64Lit(standaloneBatchOrder++, sp);
+  }
+
   void rewriteStmts(std::vector<HirStmt> &stmts) {
+    static constexpr const char *kVecComps[4] = {"x", "y", "z", "w"};
     std::vector<HirStmt> out;
     out.reserve(stmts.size());
     for (auto &s : stmts) {
@@ -146,54 +263,99 @@ struct AccRewriteCtx {
                            "> requires a @component or @value type", sp);
             continue;
           }
-          std::string entTmp = "__acc_ent_" + std::to_string(seq);
-          std::string valTmp = "__acc_val_" + std::to_string(seq);
-          ++seq;
+          const uint32_t bindId = seq++;
+          std::string entTmp = "__acc_ent_" + std::to_string(bindId);
+          std::string valTmp = "__acc_val_" + std::to_string(bindId);
+          std::string mkTmp = "__acc_mk_" + std::to_string(bindId);
+          std::string bufTmp = "__acc_comp_" + std::to_string(bindId);
+          std::string posTmp = "__acc_pos_" + std::to_string(bindId);
           std::unique_ptr<HirExpr> entArg = s.expr->args.size() >= 1 ? std::move(s.expr->args[0]) : mkU64Lit(0, sp);
           std::unique_ptr<HirExpr> valArg = s.expr->args.size() >= 2 ? std::move(s.expr->args[1]) : nullptr;
-          HirStmt entBind;
-          entBind.kind = "var"; entBind.name = entTmp; entBind.type = entArg->type.empty() ? "u64" : entArg->type;
-          entBind.expr = std::move(entArg); entBind.span = sp;
-          out.push_back(std::move(entBind));
+          std::string entTy = entArg->type.empty() ? "u64" : entArg->type;
+          out.push_back(mkAccVar(entTmp, std::move(entTy), false, std::move(entArg), sp));
           if (valArg) {
-            HirStmt valBind;
-            valBind.kind = "var"; valBind.name = valTmp; valBind.type = td->id;
-            valBind.expr = std::move(valArg); valBind.span = sp;
-            out.push_back(std::move(valBind));
+            out.push_back(mkAccVar(valTmp, td->id, false, std::move(valArg), sp));
           }
+          auto chunkOrdExpr = mkChunkOrderExpr(sp);
+          std::string chunkOrdTmp = "__acc_co_" + std::to_string(bindId);
+          const bool hasEmitCall = (valArg != nullptr || s.expr->args.size() >= 2);
+          if (hasEmitCall) {
+            out.push_back(mkAccVar(chunkOrdTmp, "u64", false, std::move(chunkOrdExpr), sp));
+            emitCompNameScratchStmts(out, mkTmp, bufTmp, posTmp, compName, sp);
+          }
+
           bool anyNumeric = false;
+          uint32_t scalarFieldId = 0;
           for (const auto &f : td->fields) {
             if (f.isStatic) continue;
-            if (!isNumericAccFieldType(f.type)) continue;
-            anyNumeric = true;
-            recordMeta(compName, f.name, opKind);
-            if (!valArg && s.expr->args.size() < 2) {
-              // Emitted only when delta expression exists; otherwise keep metadata only.
+            const int vecLen = accVecComponentCount(f.type);
+            if (vecLen > 0) {
+              anyNumeric = true;
+              for (int vi = 0; vi < vecLen; ++vi) {
+                recordMeta(compName, f.name + "." + kVecComps[vi], opKind);
+                if (hasEmitCall) {
+                  auto fldGet = std::make_unique<HirExpr>();
+                  fldGet->kind = "prop_get"; fldGet->receiver = mkLocalVar(valTmp, td->id, sp);
+                  fldGet->ownerType = td->id; fldGet->name = f.name; fldGet->fieldIndex = f.index;
+                  fldGet->type = f.type; fldGet->span = sp;
+
+                  auto compGet = std::make_unique<HirExpr>();
+                  compGet->kind = "prop_get"; compGet->receiver = std::move(fldGet);
+                  compGet->ownerType = stripAccTypeDecorations(f.type).str();
+                  compGet->name = kVecComps[vi]; compGet->fieldIndex = vi;
+                  compGet->type = "f32"; compGet->span = sp;
+
+                  std::vector<std::unique_ptr<HirExpr>> cArgs;
+                  cArgs.push_back(mkU32Lit(systemIdx, sp));
+                  cArgs.push_back(mkLocalVar(chunkOrdTmp, "u64", sp));
+                  cArgs.push_back(mkU32Lit(emitSeq++, sp));
+                  cArgs.push_back(mkLocalVar(entTmp, "u64", sp));
+                  cArgs.push_back(mkU32Lit(scalarFieldId, sp));
+                  cArgs.push_back(mkU32Lit(opCode, sp));
+                  cArgs.push_back(std::move(compGet));
+                  cArgs.push_back(mkLocalVar(bufTmp, "ScratchSpan<u8>", sp));
+                  HirStmt callSt;
+                  callSt.kind = "expr";
+                  callSt.expr = mkExternCall("__tsfg_p4_acc_emit_f32", "void", std::move(cArgs), sp);
+                  callSt.span = sp;
+                  out.push_back(std::move(callSt));
+                }
+                ++scalarFieldId;
+              }
               continue;
             }
-            const bool isFlt = isFloatAccFieldType(f.type);
-            std::string sym = isFlt ? "__tsfg_p4_acc_emit_f32" : "__tsfg_p4_acc_emit_i32";
-            auto entLocal = std::make_unique<HirExpr>();
-            entLocal->kind = "local"; entLocal->name = entTmp; entLocal->type = "u64"; entLocal->span = sp;
-            auto fldRecv = std::make_unique<HirExpr>();
-            fldRecv->kind = "local"; fldRecv->name = valTmp; fldRecv->type = td->id; fldRecv->span = sp;
-            auto fldGet = std::make_unique<HirExpr>();
-            fldGet->kind = "prop_get"; fldGet->receiver = std::move(fldRecv);
-            fldGet->ownerType = td->id; fldGet->name = f.name; fldGet->fieldIndex = f.index;
-            fldGet->type = f.type; fldGet->span = sp;
-            std::vector<std::unique_ptr<HirExpr>> cArgs;
-            cArgs.push_back(mkU32Lit(systemIdx, sp));
-            cArgs.push_back(mkU64Lit(0, sp));
-            cArgs.push_back(mkU32Lit(static_cast<uint32_t>(f.index), sp));
-            cArgs.push_back(std::move(entLocal));
-            cArgs.push_back(mkU32Lit(static_cast<uint32_t>(f.index), sp));
-            cArgs.push_back(mkU32Lit(opCode, sp));
-            cArgs.push_back(isFlt ? std::move(fldGet) : std::move(fldGet));
-            HirStmt callSt;
-            callSt.kind = "expr";
-            callSt.expr = mkExternCall(sym, "void", std::move(cArgs), sp);
-            callSt.span = sp;
-            out.push_back(std::move(callSt));
+            const char *suffix = accScalarSuffix(f.type);
+            if (!suffix) {
+              ++scalarFieldId;
+              continue;
+            }
+            anyNumeric = true;
+            recordMeta(compName, f.name, opKind);
+            if (hasEmitCall) {
+              std::string sym = std::string("__tsfg_p4_acc_emit_") + suffix;
+              auto fldGet = std::make_unique<HirExpr>();
+              fldGet->kind = "prop_get"; fldGet->receiver = mkLocalVar(valTmp, td->id, sp);
+              fldGet->ownerType = td->id; fldGet->name = f.name; fldGet->fieldIndex = f.index;
+              fldGet->type = f.type; fldGet->span = sp;
+              std::vector<std::unique_ptr<HirExpr>> cArgs;
+              cArgs.push_back(mkU32Lit(systemIdx, sp));
+              cArgs.push_back(mkLocalVar(chunkOrdTmp, "u64", sp));
+              cArgs.push_back(mkU32Lit(emitSeq++, sp));
+              cArgs.push_back(mkLocalVar(entTmp, "u64", sp));
+              cArgs.push_back(mkU32Lit(scalarFieldId, sp));
+              cArgs.push_back(mkU32Lit(opCode, sp));
+              cArgs.push_back(std::move(fldGet));
+              cArgs.push_back(mkLocalVar(bufTmp, "ScratchSpan<u8>", sp));
+              HirStmt callSt;
+              callSt.kind = "expr";
+              callSt.expr = mkExternCall(sym, "void", std::move(cArgs), sp);
+              callSt.span = sp;
+              out.push_back(std::move(callSt));
+            }
+            ++scalarFieldId;
+          }
+          if (hasEmitCall) {
+            emitScopeRestoreStmt(out, mkTmp, sp);
           }
           if (!anyNumeric) {
             addAccDiag(diags, "r10-ecs-accumulate-nonnumeric",
@@ -202,6 +364,24 @@ struct AccRewriteCtx {
           }
           continue;
         }
+      }
+      if (s.kind == "ecs_for_query" && stmtHasAcc(s)) {
+        const HirSpan sp = s.span;
+        const uint32_t lid = loopOrderSeq++;
+        std::string ordVar = "__acc_chunk_ord_" + std::to_string(lid);
+        out.push_back(mkAccVar(ordVar, "u64", true, mkU64Lit(static_cast<uint64_t>(lid) << 32, sp), sp));
+        std::string savedVar = activeChunkOrderVar;
+        activeChunkOrderVar = ordVar;
+        rewriteStmts(s.body);
+        activeChunkOrderVar = std::move(savedVar);
+        auto inc = std::make_unique<HirExpr>();
+        inc->kind = "binary"; inc->op = "+"; inc->type = "u64";
+        inc->left = mkLocalVar(ordVar, "u64", sp);
+        inc->right = mkU64Lit(1, sp);
+        inc->span = sp;
+        s.body.insert(s.body.begin(), mkAccAssign(ordVar, "u64", std::move(inc), sp));
+        out.push_back(std::move(s));
+        continue;
       }
       if (s.init) {
         std::vector<HirStmt> one;
@@ -273,9 +453,16 @@ bool verifyAndLowerEcsV4Accumulate(HirProgram &prog,
           continue;
         }
         bool hasNum = false;
+        static constexpr const char *kVecComps[4] = {"x", "y", "z", "w"};
         for (const auto &f : td->fields) {
           if (f.isStatic) continue;
-          if (isNumericAccFieldType(f.type)) {
+          const int vecLen = accVecComponentCount(f.type);
+          if (vecLen > 0) {
+            hasNum = true;
+            for (int vi = 0; vi < vecLen; ++vi) {
+              outInfo.queries.push_back({sysName, compName, f.name + "." + kVecComps[vi], "add"});
+            }
+          } else if (accScalarSuffix(f.type) != nullptr) {
             hasNum = true;
             outInfo.queries.push_back({sysName, compName, f.name, "add"});
           }
@@ -288,7 +475,7 @@ bool verifyAndLowerEcsV4Accumulate(HirProgram &prog,
       }
     }
 
-    AccRewriteCtx ctx{prog, sysName, sysIdx, 0, outInfo.queries, diags};
+    AccRewriteCtx ctx{prog, sysName, sysIdx, 0, 0, 0, 0, "", outInfo.queries, diags};
     ctx.rewriteStmts(fn.body);
     if (fn.ecsSystem.has_value()) ++sysIdx;
   }

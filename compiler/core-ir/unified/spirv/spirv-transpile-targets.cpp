@@ -76,6 +76,13 @@ struct TargetEmitter {
   int tempCounter = 0;
 
   std::map<std::string, const GpuBindingLayoutV3 *> bindingsByName;
+  struct BindlessAliasInfo {
+    const GpuBindingLayoutV3 *binding = nullptr;
+    std::string wgslPageVar;
+    std::string hlslHandleVar;
+    std::string mslPtrVar;
+  };
+  std::map<std::string, BindlessAliasInfo> bindlessLocalAliases;
   std::map<std::string, std::string> sharedLocalToName;
   std::map<std::string, std::string> sharedElemTypes;
   std::map<std::string, uint32_t> bindlessBaseIndex;
@@ -198,9 +205,12 @@ struct TargetEmitter {
     uint32_t base = bindlessBaseIndex[b.name];
     std::string rawSlot = std::to_string(base) + "u + (" + idxStr + ")";
     std::string slotExpr = divergent ? ("NonUniformResourceIndex(" + rawSlot + ")") : rawSlot;
+    std::string bufType = (b.access == "readonly")
+                              ? ("StructuredBuffer<" + mapTy(b.elementType) + ">")
+                              : ("RWStructuredBuffer<" + mapTy(b.elementType) + ">");
     std::string ty = (b.kind == "bindless_texture_2d_array")
                          ? "Texture2D<float4>"
-                         : ("RWStructuredBuffer<" + mapTy(b.elementType) + ">");
+                         : bufType;
     std::string tmp = "_tsfg_res_" + std::to_string(tempCounter++);
     for (int i = 0; i < indent; ++i) stmtPrelude << "  ";
     stmtPrelude << ty << " " << tmp << " = ResourceDescriptorHeap[" << slotExpr << "];\n";
@@ -394,11 +404,27 @@ struct TargetEmitter {
         std::string idx = emitExpr(!e->args.empty() ? e->args[0].get() : e->right.get());
         auto sit = sharedLocalToName.find(e->receiver->name);
         if (sit != sharedLocalToName.end()) return "tsfg_wg_" + sit->second + "[" + idx + "]";
+        auto ait = bindlessLocalAliases.find(e->receiver->name);
+        if (ait != bindlessLocalAliases.end() && ait->second.binding) {
+          if (lang == GpuTargetLang::Wgsl) {
+            std::string megaVar = megaBufVarByType[ait->second.binding->elementType];
+            return megaVar + "[" + ait->second.wgslPageVar + " + (" + idx + ")]";
+          }
+          if (lang == GpuTargetLang::Hlsl) {
+            return ait->second.hlslHandleVar + "[" + idx + "]";
+          }
+          return ait->second.mslPtrVar + "[" + idx + "]";
+        }
         auto bit = bindingsByName.find(e->receiver->name);
         if (bit != bindingsByName.end()) {
           if (bit->second->isBindless) {
             if (lang == GpuTargetLang::Hlsl) {
               return emitHlslBindlessResourceExpr(*bit->second, idx, isBindlessAccessDivergent(e));
+            }
+            if (lang == GpuTargetLang::Wgsl && bit->second->kind == "bindless_buffer_array") {
+              uint32_t tblOff = megaBufBaseTypeOffset[bit->second->name];
+              std::string pageIdx = (tblOff == 0) ? idx : (std::to_string(tblOff) + "u + (" + idx + ")");
+              return "tsfg_page_table[" + pageIdx + "]";
             }
             return emitBindingExpr(*bit->second) + "[" + idx + "]";
           }
@@ -419,6 +445,17 @@ struct TargetEmitter {
         std::string op = e->op.empty() ? "=" : e->op;
         auto sit = sharedLocalToName.find(e->receiver->name);
         if (sit != sharedLocalToName.end()) return "tsfg_wg_" + sit->second + "[" + idx + "] " + op + " " + rhs;
+        auto ait = bindlessLocalAliases.find(e->receiver->name);
+        if (ait != bindlessLocalAliases.end() && ait->second.binding) {
+          if (lang == GpuTargetLang::Wgsl) {
+            std::string megaVar = megaBufVarByType[ait->second.binding->elementType];
+            return megaVar + "[" + ait->second.wgslPageVar + " + (" + idx + ")] " + op + " " + rhs;
+          }
+          if (lang == GpuTargetLang::Hlsl) {
+            return ait->second.hlslHandleVar + "[" + idx + "] " + op + " " + rhs;
+          }
+          return ait->second.mslPtrVar + "[" + idx + "] " + op + " " + rhs;
+        }
         auto bit = bindingsByName.find(e->receiver->name);
         if (bit != bindingsByName.end()) return emitBindingExpr(*bit->second) + "[" + idx + "] " + op + " " + rhs;
       }
@@ -487,6 +524,44 @@ struct TargetEmitter {
   void emitStmt(const HirStmt &s) {
     if (s.kind == "var") {
       if (s.expr && s.expr->kind == "gpu_shared") return;
+      if (s.expr && s.expr->kind == "local") {
+        auto ait = bindlessLocalAliases.find(s.expr->name);
+        if (ait != bindlessLocalAliases.end()) {
+          bindlessLocalAliases[s.name] = ait->second;
+          return;
+        }
+      }
+      if (s.expr && s.expr->kind == "elem_get" && s.expr->receiver && s.expr->receiver->kind == "local") {
+        auto bit = bindingsByName.find(s.expr->receiver->name);
+        if (bit != bindingsByName.end() && bit->second->kind == "bindless_buffer_array") {
+          const auto &b = *bit->second;
+          std::string slotIdx = emitExpr(!s.expr->args.empty() ? s.expr->args[0].get() : s.expr->right.get());
+          if (lang == GpuTargetLang::Wgsl) {
+            uint32_t tblOff = megaBufBaseTypeOffset[b.name];
+            std::string pageIdx = (tblOff == 0) ? slotIdx : (std::to_string(tblOff) + "u + (" + slotIdx + ")");
+            std::string pageVar = "_tsfg_page_" + std::to_string(tempCounter++);
+            flushStmtPrelude();
+            emitIndent();
+            out << "let " << pageVar << ": u32 = tsfg_page_table[" << pageIdx << "];\n";
+            bindlessLocalAliases[s.name] = {&b, pageVar, "", ""};
+            return;
+          }
+          if (lang == GpuTargetLang::Hlsl) {
+            std::string resVar = emitHlslBindlessResourceExpr(b, slotIdx, isBindlessAccessDivergent(s.expr.get()));
+            flushStmtPrelude();
+            bindlessLocalAliases[s.name] = {&b, "", resVar, ""};
+            return;
+          }
+          std::string ptrVar = "_tsfg_buf_" + std::to_string(tempCounter++);
+          flushStmtPrelude();
+          emitIndent();
+          out << "device " << (b.access == "readonly" ? "const " : "")
+              << mapTy(b.elementType) << "* " << ptrVar << " = tsfg_args."
+              << b.name << "[" << slotIdx << "];\n";
+          bindlessLocalAliases[s.name] = {&b, "", "", ptrVar};
+          return;
+        }
+      }
       std::string init = s.expr ? emitExpr(s.expr.get()) : "0";
       flushStmtPrelude();
       emitIndent();

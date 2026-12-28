@@ -10,6 +10,8 @@ namespace tsfg::unified {
 
 namespace {
 
+constexpr uint32_t kSpvDecorationNonUniform = 5300u;
+
 void addV3Diag(std::vector<HirDiagnostic> &diags, llvm::StringRef code,
                std::string msg, const HirSpan &span) {
   HirDiagnostic d;
@@ -65,6 +67,8 @@ struct DivergenceAnalyzer {
   std::vector<HirDiagnostic> &diags;
 
   std::map<std::string, const GpuBindingLayoutV3 *> bindingsByName;
+  std::map<std::string, const GpuBindingLayoutV3 *> bindlessAliasByVar;
+  std::set<std::string> writtenBindlessBindings;
   std::map<std::string, bool> varDivergent;
   int controlDivergentDepth = 0;
   bool recordResults = false;
@@ -84,23 +88,35 @@ struct DivergenceAnalyzer {
 
   bool isBindlessReceiver(const HirExpr *recv, const GpuBindingLayoutV3 **outBinding = nullptr) const {
     if (!recv) return false;
-    if (isBindlessBuffersType(recv->type) || isBindlessTextures2DType(recv->type)) {
-      if (outBinding) {
-        std::string nm = unwrapBindingName(recv);
-        auto it = bindingsByName.find(nm);
-        *outBinding = (it != bindingsByName.end()) ? it->second : nullptr;
-      }
-      return true;
-    }
     std::string nm = unwrapBindingName(recv);
     if (!nm.empty()) {
+      auto ait = bindlessAliasByVar.find(nm);
+      if (ait != bindlessAliasByVar.end()) {
+        if (outBinding) *outBinding = ait->second;
+        return true;
+      }
       auto it = bindingsByName.find(nm);
       if (it != bindingsByName.end() && it->second->isBindless) {
         if (outBinding) *outBinding = it->second;
         return true;
       }
     }
+    if (isBindlessBuffersType(recv->type) || isBindlessTextures2DType(recv->type)) {
+      if (outBinding) *outBinding = nullptr;
+      return true;
+    }
     return false;
+  }
+
+  const GpuBindingLayoutV3 *resolveBindlessHandleBinding(const HirExpr *e) const {
+    const GpuBindingLayoutV3 *bl = nullptr;
+    if (isBindlessHandleExpr(e, &bl) && bl) return bl;
+    std::string nm = unwrapBindingName(e);
+    if (!nm.empty()) {
+      auto ait = bindlessAliasByVar.find(nm);
+      if (ait != bindlessAliasByVar.end()) return ait->second;
+    }
+    return nullptr;
   }
 
   bool isBindlessHandleExpr(const HirExpr *e, const GpuBindingLayoutV3 **outBinding = nullptr) const {
@@ -210,7 +226,21 @@ struct DivergenceAnalyzer {
         return true; // buffer/texture loads are treated as thread-varying sources
       }
 
-      // Nested `chunks[chunkId][elemIdx]` (receiver is `elem_get` on BindlessBuffers).
+      // Nested `chunks[chunkId][elemIdx]` or aliased `b[elemIdx]` (where `b = chunks[chunkId]`).
+      if (const GpuBindingLayoutV3 *aliasBl = resolveBindlessHandleBinding(e->receiver.get())) {
+        if (e->receiver && e->receiver->kind == "elem_get") {
+          evalExpr(e->receiver.get());
+        }
+        if (e->kind == "elem_set") {
+          writtenBindlessBindings.insert(aliasBl->name);
+          if (isIndirectDispatchArgsType(e->type)) {
+            analysis.indirectDispatch = true;
+          }
+        }
+        (void)rhsDiv;
+        return true;
+      }
+
       if (isBindlessHandleExpr(e->receiver.get(), &bindlessBind)) {
         evalExpr(e->receiver.get());
         if (e->kind == "elem_set" && isIndirectDispatchArgsType(e->type)) {
@@ -238,6 +268,11 @@ struct DivergenceAnalyzer {
       return total;
     }
     if (e->kind == "gpu_atomic" || e->kind == "gpu_subgroup") {
+      if (e->kind == "gpu_atomic") {
+        if (const GpuBindingLayoutV3 *ab = resolveBindlessHandleBinding(e->receiver.get())) {
+          writtenBindlessBindings.insert(ab->name);
+        }
+      }
       evalExpr(e->receiver.get());
       for (const auto &a : e->args) evalExpr(a.get());
       return true;
@@ -282,6 +317,11 @@ struct DivergenceAnalyzer {
                   s.span);
       }
       if (s.type == "f16") analysis.usesFloat16 = true;
+      if (s.expr) {
+        if (const GpuBindingLayoutV3 *bl = resolveBindlessHandleBinding(s.expr.get())) {
+          bindlessAliasByVar[s.name] = bl;
+        }
+      }
       bool rhsDiv = s.expr ? evalExpr(s.expr.get()) : false;
       setVarDiv(s.name, rhsDiv || (controlDivergentDepth > 0));
       return;
@@ -575,9 +615,15 @@ bool analyzeGpuKernelV3(const HirProgram &prog, const HirFunction &fn,
 
   for (auto &lay : out.descriptorBindings) {
     lay.nonUniformIndex = out.nonUniformBindings.count(lay.name) > 0;
+    if (lay.kind == "bindless_buffer_array" && !analyzer.writtenBindlessBindings.count(lay.name)) {
+      lay.access = "readonly";
+    }
   }
   for (auto &lay : out.allBindings) {
     lay.nonUniformIndex = out.nonUniformBindings.count(lay.name) > 0;
+    if (lay.kind == "bindless_buffer_array" && !analyzer.writtenBindlessBindings.count(lay.name)) {
+      lay.access = "readonly";
+    }
   }
   if (out.usesSubgroups || out.usesFloat16 || out.usesPackedHalf || out.indirectDispatch) {
     out.usesV3Features = true;
@@ -666,7 +712,7 @@ bool patchSpirvBinaryNonUniform(std::vector<uint32_t> &words,
           builtInByVar[target] = words[ir.offset + 3];
         } else if (dec == 2) { // Block
           blockDecorated.insert(target);
-        } else if (dec == 5300) { // NonUniform
+        } else if (dec == kSpvDecorationNonUniform) { // NonUniform
           existingNonUniform.insert(target);
         }
       }
@@ -861,7 +907,7 @@ bool patchSpirvBinaryNonUniform(std::vector<uint32_t> &words,
     if (!existingNonUniform.count(id)) {
       newDecs.push_back((3u << 16) | 71u); // OpDecorate
       newDecs.push_back(id);
-      newDecs.push_back(5300u); // NonUniform
+      newDecs.push_back(kSpvDecorationNonUniform); // NonUniform
       nonUniformDecoratedOut++;
     }
   }
