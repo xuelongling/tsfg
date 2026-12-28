@@ -100,6 +100,18 @@ pub const StencilCodeBuf = struct {
     ras_exit_fast_off: u32 = 0,
     ras_exit_stub_off: u32 = 0,
     ras_exit_stub_end: u32 = 0,
+    ras_exit_desc_stub_off: u32 = 0,
+    ras_exit_desc_stub_end: u32 = 0,
+    ras_miss_desc_stub_off: u32 = 0,
+    ras_miss_desc_stub_end: u32 = 0,
+    norm_exit_desc_stub_off: u32 = 0,
+    norm_exit_desc_stub_end: u32 = 0,
+    fix_ncold_calls: u32 = std.math.maxInt(u32),
+    fix_ncold_descs: u32 = std.math.maxInt(u32),
+    fix_rcold_calls: u32 = std.math.maxInt(u32),
+    fix_rcold_descs: u32 = std.math.maxInt(u32),
+    fix_rmiss_calls: u32 = std.math.maxInt(u32),
+    fix_rmiss_descs: u32 = std.math.maxInt(u32),
     ras_step_shift: u8 = 0,
     in_ras: bool = false,
     ras_fn_idx: u32 = 0,
@@ -126,39 +138,50 @@ pub const StencilCodeBuf = struct {
     }
 
     pub inline fn b(self: *StencilCodeBuf, v: u8) void {
-        if (self.pos < self.buf.len) {
-            self.buf[self.pos] = v;
-        } else {
-            self.overflow = true;
-        }
-        self.pos += 1;
+        const p = self.pos;
+        if (p < self.buf.len) self.buf.ptr[p] = v else self.overflow = true;
+        self.pos = p + 1;
     }
 
     pub inline fn i32le(self: *StencilCodeBuf, v: i32) void {
-        if (self.pos + 4 <= self.buf.len) {
-            std.mem.writeInt(i32, self.buf[self.pos..][0..4], v, .little);
-        } else {
-            self.overflow = true;
-        }
-        self.pos += 4;
+        const p = self.pos;
+        if (p + 4 <= self.buf.len) std.mem.writeInt(i32, self.buf.ptr[p..][0..4], v, .little) else self.overflow = true;
+        self.pos = p + 4;
     }
 
     pub inline fn u32le(self: *StencilCodeBuf, v: u32) void {
-        if (self.pos + 4 <= self.buf.len) {
-            std.mem.writeInt(u32, self.buf[self.pos..][0..4], v, .little);
-        } else {
-            self.overflow = true;
-        }
-        self.pos += 4;
+        const p = self.pos;
+        if (p + 4 <= self.buf.len) std.mem.writeInt(u32, self.buf.ptr[p..][0..4], v, .little) else self.overflow = true;
+        self.pos = p + 4;
     }
 
     pub inline fn u64le(self: *StencilCodeBuf, v: u64) void {
-        if (self.pos + 8 <= self.buf.len) {
-            std.mem.writeInt(u64, self.buf[self.pos..][0..8], v, .little);
-        } else {
-            self.overflow = true;
+        const p = self.pos;
+        if (p + 8 <= self.buf.len) std.mem.writeInt(u64, self.buf.ptr[p..][0..8], v, .little) else self.overflow = true;
+        self.pos = p + 8;
+    }
+
+    inline fn put(self: *StencilCodeBuf, bytes: []const u8) void {
+        const p = self.pos;
+        if (p + bytes.len <= self.buf.len) @memcpy(self.buf.ptr[p..][0..bytes.len], bytes) else self.overflow = true;
+        self.pos = p + bytes.len;
+    }
+
+    inline fn writeDispFast(ptr: [*]u8, pos: usize, reg: u8, base: u8, disp: i32) usize {
+        const p = pos;
+        const reg_lo = reg & 7;
+        const base_lo = base & 7;
+        if (base_lo == 4) {
+            if (disp == 0) { ptr[p] = (reg_lo << 3) | 4; ptr[p + 1] = 0x24; return p + 2; }
+            if (disp >= -128 and disp <= 127) { ptr[p] = 0x40 | (reg_lo << 3) | 4; ptr[p + 1] = 0x24; ptr[p + 2] = @bitCast(@as(i8, @intCast(disp))); return p + 3; }
+            ptr[p] = 0x80 | (reg_lo << 3) | 4; ptr[p + 1] = 0x24; std.mem.writeInt(i32, ptr[p + 2 ..][0..4], disp, .little); return p + 6;
         }
-        self.pos += 8;
+        if (disp == 0) {
+            if (base_lo == 5) { ptr[p] = 0x40 | (reg_lo << 3) | 5; ptr[p + 1] = 0; return p + 2; }
+            ptr[p] = (reg_lo << 3) | base_lo; return p + 1;
+        }
+        if (disp >= -128 and disp <= 127) { ptr[p] = 0x40 | (reg_lo << 3) | base_lo; ptr[p + 1] = @bitCast(@as(i8, @intCast(disp))); return p + 2; }
+        ptr[p] = 0x80 | (reg_lo << 3) | base_lo; std.mem.writeInt(i32, ptr[p + 1 ..][0..4], disp, .little); return p + 5;
     }
 
     pub inline fn rexOpt(self: *StencilCodeBuf, w: u1, reg: u8, idx: u8, rm: u8, force: bool) void {
@@ -220,314 +243,168 @@ pub const StencilCodeBuf = struct {
         self.modrmSibDisp(reg, base, idx, scale_shift, 0);
     }
 
-    // GPR moves / loads / stores
-    pub fn loadR64(self: *StencilCodeBuf, dst: u8, base: u8, disp: i32) void {
-        self.rexOpt(1, dst, 0, base, true);
-        self.b(0x8B);
-        self.modrmDisp(dst, base, disp);
+    // GPR moves / loads / stores (single bounds check per insn)
+    inline fn memOp(self: *StencilCodeBuf, w: u1, op_b: u8, reg: u8, base: u8, disp: i32, force: bool) void {
+        const p = self.pos;
+        if (p + 8 <= self.buf.len) {
+            const ptr = self.buf.ptr;
+            var q = p;
+            const rex: u8 = 0x40 | (@as(u8, w) << 3) | ((reg >> 3) << 2) | (base >> 3);
+            if (force or rex != 0x40) { ptr[q] = rex; q += 1; }
+            ptr[q] = op_b; q += 1;
+            self.pos = writeDispFast(ptr, q, reg, base, disp);
+        } else {
+            self.overflow = true; self.pos = p + 8;
+        }
     }
-    pub fn storeR64(self: *StencilCodeBuf, base: u8, disp: i32, src: u8) void {
-        self.rexOpt(1, src, 0, base, true);
-        self.b(0x89);
-        self.modrmDisp(src, base, disp);
-    }
-    pub fn loadR32(self: *StencilCodeBuf, dst: u8, base: u8, disp: i32) void {
-        self.rexOpt(0, dst, 0, base, false);
-        self.b(0x8B);
-        self.modrmDisp(dst, base, disp);
-    }
-    pub fn storeR32(self: *StencilCodeBuf, base: u8, disp: i32, src: u8) void {
-        self.rexOpt(0, src, 0, base, false);
-        self.b(0x89);
-        self.modrmDisp(src, base, disp);
-    }
+    pub fn loadR64(self: *StencilCodeBuf, dst: u8, base: u8, disp: i32) void { self.memOp(1, 0x8B, dst, base, disp, true); }
+    pub fn storeR64(self: *StencilCodeBuf, base: u8, disp: i32, src: u8) void { self.memOp(1, 0x89, src, base, disp, true); }
+    pub fn loadR32(self: *StencilCodeBuf, dst: u8, base: u8, disp: i32) void { self.memOp(0, 0x8B, dst, base, disp, false); }
+    pub fn storeR32(self: *StencilCodeBuf, base: u8, disp: i32, src: u8) void { self.memOp(0, 0x89, src, base, disp, false); }
+    pub fn storeU8(self: *StencilCodeBuf, base: u8, disp: i32, src: u8) void { self.memOp(0, 0x88, src, base, disp, src >= 4); }
+    pub fn leaR64(self: *StencilCodeBuf, dst: u8, base: u8, disp: i32) void { self.memOp(1, 0x8D, dst, base, disp, true); }
     pub fn storeR16(self: *StencilCodeBuf, base: u8, disp: i32, src: u8) void {
-        self.b(0x66);
-        self.rexOpt(0, src, 0, base, false);
-        self.b(0x89);
-        self.modrmDisp(src, base, disp);
+        self.b(0x66); self.memOp(0, 0x89, src, base, disp, false);
     }
     pub fn loadU8z(self: *StencilCodeBuf, dst: u8, base: u8, disp: i32) void {
-        self.rexOpt(0, dst, 0, base, false);
-        self.b(0x0F); self.b(0xB6);
-        self.modrmDisp(dst, base, disp);
+        const p = self.pos;
+        if (p + 9 <= self.buf.len) {
+            const ptr = self.buf.ptr; var q = p;
+            const rex: u8 = 0x40 | ((dst >> 3) << 2) | (base >> 3);
+            if (rex != 0x40) { ptr[q] = rex; q += 1; }
+            ptr[q] = 0x0F; ptr[q + 1] = 0xB6; q += 2;
+            self.pos = writeDispFast(ptr, q, dst, base, disp);
+        } else { self.overflow = true; self.pos = p + 9; }
     }
     pub fn loadU16z(self: *StencilCodeBuf, dst: u8, base: u8, disp: i32) void {
-        self.rexOpt(0, dst, 0, base, false);
-        self.b(0x0F); self.b(0xB7);
-        self.modrmDisp(dst, base, disp);
-    }
-    pub fn storeU8(self: *StencilCodeBuf, base: u8, disp: i32, src: u8) void {
-        self.rexOpt(0, src, 0, base, src >= 4);
-        self.b(0x88);
-        self.modrmDisp(src, base, disp);
+        const p = self.pos;
+        if (p + 9 <= self.buf.len) {
+            const ptr = self.buf.ptr; var q = p;
+            const rex: u8 = 0x40 | ((dst >> 3) << 2) | (base >> 3);
+            if (rex != 0x40) { ptr[q] = rex; q += 1; }
+            ptr[q] = 0x0F; ptr[q + 1] = 0xB7; q += 2;
+            self.pos = writeDispFast(ptr, q, dst, base, disp);
+        } else { self.overflow = true; self.pos = p + 9; }
     }
     pub fn storeImm8(self: *StencilCodeBuf, base: u8, disp: i32, imm: u8) void {
-        self.rexOpt(0, 0, 0, base, false);
-        self.b(0xC6);
-        self.modrmDisp(0, base, disp);
-        self.b(imm);
+        const p = self.pos;
+        if (p + 9 <= self.buf.len) {
+            const ptr = self.buf.ptr; var q = p;
+            if (base >= 8) { ptr[q] = 0x41; q += 1; }
+            ptr[q] = 0xC6; q = writeDispFast(ptr, q + 1, 0, base, disp); ptr[q] = imm; self.pos = q + 1;
+        } else { self.overflow = true; self.pos = p + 9; }
     }
     pub fn storeImm16(self: *StencilCodeBuf, base: u8, disp: i32, imm: u16) void {
-        self.b(0x66);
-        self.rexOpt(0, 0, 0, base, false);
-        self.b(0xC7);
-        self.modrmDisp(0, base, disp);
+        self.b(0x66); self.rexOpt(0, 0, 0, base, false); self.b(0xC7); self.modrmDisp(0, base, disp);
         self.b(@truncate(imm)); self.b(@truncate(imm >> 8));
     }
     pub fn storeImm32_64(self: *StencilCodeBuf, base: u8, disp: i32, imm: i32) void {
-        self.rexOpt(1, 0, 0, base, true);
-        self.b(0xC7);
-        self.modrmDisp(0, base, disp);
-        self.i32le(imm);
+        const p = self.pos;
+        if (p + 12 <= self.buf.len) {
+            const ptr = self.buf.ptr; ptr[p] = 0x48 | (base >> 3); ptr[p + 1] = 0xC7;
+            const q = writeDispFast(ptr, p + 2, 0, base, disp);
+            std.mem.writeInt(i32, ptr[q..][0..4], imm, .little); self.pos = q + 4;
+        } else { self.overflow = true; self.pos = p + 12; }
     }
     pub fn storeImm32_32(self: *StencilCodeBuf, base: u8, disp: i32, imm: u32) void {
-        self.rexOpt(0, 0, 0, base, false);
-        self.b(0xC7);
-        self.modrmDisp(0, base, disp);
-        self.u32le(imm);
+        const p = self.pos;
+        if (p + 12 <= self.buf.len) {
+            const ptr = self.buf.ptr; var q = p;
+            if (base >= 8) { ptr[q] = 0x41; q += 1; }
+            ptr[q] = 0xC7; q = writeDispFast(ptr, q + 1, 0, base, disp);
+            std.mem.writeInt(u32, ptr[q..][0..4], imm, .little); self.pos = q + 4;
+        } else { self.overflow = true; self.pos = p + 12; }
     }
     pub fn movImm32z(self: *StencilCodeBuf, dst: u8, imm: u32) void {
-        if (imm == 0) {
-            self.xorR32R32(dst, dst);
-        } else {
-            self.rexOpt(0, 0, 0, dst, false);
-            self.b(0xB8 | (dst & 7));
-            self.u32le(imm);
-        }
+        if (imm == 0) { self.xorR32R32(dst, dst); return; }
+        const p = self.pos;
+        if (p + 6 <= self.buf.len) {
+            const ptr = self.buf.ptr; var q = p;
+            if (dst >= 8) { ptr[q] = 0x41; q += 1; }
+            ptr[q] = 0xB8 | (dst & 7); std.mem.writeInt(u32, ptr[q + 1 ..][0..4], imm, .little); self.pos = q + 5;
+        } else { self.overflow = true; self.pos = p + 6; }
     }
     pub fn movImm64(self: *StencilCodeBuf, dst: u8, imm: u64) void {
-        self.rexOpt(1, 0, 0, dst, true);
-        self.b(0xB8 | (dst & 7));
-        self.u64le(imm);
+        const p = self.pos;
+        if (p + 10 <= self.buf.len) {
+            const ptr = self.buf.ptr; ptr[p] = 0x48 | (dst >> 3); ptr[p + 1] = 0xB8 | (dst & 7);
+            std.mem.writeInt(u64, ptr[p + 2 ..][0..8], imm, .little); self.pos = p + 10;
+        } else { self.overflow = true; self.pos = p + 10; }
     }
     pub fn movR32R32(self: *StencilCodeBuf, dst: u8, src: u8) void {
-        // Do NOT elide `dst == src`: `mov %r32, %r32` is required to zero-extend u32 -> u64.
-        self.rexOpt(0, src, 0, dst, false);
-        self.b(0x89); self.b(0xC0 | ((src & 7) << 3) | (dst & 7));
+        const p = self.pos;
+        if (p + 3 <= self.buf.len) {
+            const ptr = self.buf.ptr; var q = p;
+            const rex: u8 = 0x40 | ((src >> 3) << 2) | (dst >> 3);
+            if (rex != 0x40) { ptr[q] = rex; q += 1; }
+            ptr[q] = 0x89; ptr[q + 1] = 0xC0 | ((src & 7) << 3) | (dst & 7); self.pos = q + 2;
+        } else { self.overflow = true; self.pos = p + 3; }
     }
     pub fn movR64R64(self: *StencilCodeBuf, dst: u8, src: u8) void {
         if (dst == src) return;
-        self.rexOpt(1, src, 0, dst, true);
-        self.b(0x89); self.b(0xC0 | ((src & 7) << 3) | (dst & 7));
+        const p = self.pos;
+        if (p + 3 <= self.buf.len) {
+            const ptr = self.buf.ptr;
+            ptr[p] = 0x48 | ((src >> 3) << 2) | (dst >> 3);
+            ptr[p + 1] = 0x89; ptr[p + 2] = 0xC0 | ((src & 7) << 3) | (dst & 7); self.pos = p + 3;
+        } else { self.overflow = true; self.pos = p + 3; }
     }
-    pub fn leaR64(self: *StencilCodeBuf, dst: u8, base: u8, disp: i32) void {
-        self.rexOpt(1, dst, 0, base, true);
-        self.b(0x8D);
-        self.modrmDisp(dst, base, disp);
-    }
-    pub fn leaR64Idx(self: *StencilCodeBuf, dst: u8, base: u8, idx: u8, scale_shift: u2, disp: i32) void {
-        self.rexOpt(1, dst, idx, base, true);
-        self.b(0x8D);
-        self.modrmSibDisp(dst, base, idx, scale_shift, disp);
-    }
-    pub fn cmpMem16Imm(self: *StencilCodeBuf, base: u8, disp: i32, imm: u16) void {
-        self.b(0x66);
-        self.rexOpt(0, 0, 0, base, false);
-        self.b(0x81);
-        self.modrmDisp(7, base, disp);
-        self.b(@truncate(imm)); self.b(@truncate(imm >> 8));
-    }
-    pub fn loadIdxR32(self: *StencilCodeBuf, dst: u8, base: u8, idx: u8) void {
-        self.rexOpt(0, dst, idx, base, false);
-        self.b(0x8B);
-        self.modrmSib(dst, base, idx, 2);
-    }
-    pub fn loadIdxR64(self: *StencilCodeBuf, dst: u8, base: u8, idx: u8) void {
-        self.rexOpt(1, dst, idx, base, true);
-        self.b(0x8B);
-        self.modrmSib(dst, base, idx, 3);
-    }
-    pub fn loadIdxU8z(self: *StencilCodeBuf, dst: u8, base: u8, idx: u8) void {
-        self.rexOpt(0, dst, idx, base, false);
-        self.b(0x0F); self.b(0xB6);
-        self.modrmSib(dst, base, idx, 0);
-    }
-    pub fn storeIdxR32(self: *StencilCodeBuf, base: u8, idx: u8, src: u8) void {
-        self.rexOpt(0, src, idx, base, false);
-        self.b(0x89);
-        self.modrmSib(src, base, idx, 2);
-    }
-    pub fn storeIdxR64(self: *StencilCodeBuf, base: u8, idx: u8, src: u8) void {
-        self.rexOpt(1, src, idx, base, true);
-        self.b(0x89);
-        self.modrmSib(src, base, idx, 3);
-    }
-    pub fn storeIdxU8(self: *StencilCodeBuf, base: u8, idx: u8, src: u8) void {
-        self.rexOpt(0, src, idx, base, src >= 4);
-        self.b(0x88);
-        self.modrmSib(src, base, idx, 0);
-    }
+    pub fn leaR64Idx(self: *StencilCodeBuf, dst: u8, base: u8, idx: u8, scale_shift: u2, disp: i32) void { self.rexOpt(1, dst, idx, base, true); self.b(0x8D); self.modrmSibDisp(dst, base, idx, scale_shift, disp); }
+    pub fn cmpMem16Imm(self: *StencilCodeBuf, base: u8, disp: i32, imm: u16) void { self.b(0x66); self.rexOpt(0, 0, 0, base, false); self.b(0x81); self.modrmDisp(7, base, disp); self.b(@truncate(imm)); self.b(@truncate(imm >> 8)); }
+    pub fn loadIdxR32(self: *StencilCodeBuf, dst: u8, base: u8, idx: u8) void { self.rexOpt(0, dst, idx, base, false); self.b(0x8B); self.modrmSib(dst, base, idx, 2); }
+    pub fn loadIdxR64(self: *StencilCodeBuf, dst: u8, base: u8, idx: u8) void { self.rexOpt(1, dst, idx, base, true); self.b(0x8B); self.modrmSib(dst, base, idx, 3); }
+    pub fn loadIdxU8z(self: *StencilCodeBuf, dst: u8, base: u8, idx: u8) void { self.rexOpt(0, dst, idx, base, false); self.b(0x0F); self.b(0xB6); self.modrmSib(dst, base, idx, 0); }
+    pub fn storeIdxR32(self: *StencilCodeBuf, base: u8, idx: u8, src: u8) void { self.rexOpt(0, src, idx, base, false); self.b(0x89); self.modrmSib(src, base, idx, 2); }
+    pub fn storeIdxR64(self: *StencilCodeBuf, base: u8, idx: u8, src: u8) void { self.rexOpt(1, src, idx, base, true); self.b(0x89); self.modrmSib(src, base, idx, 3); }
+    pub fn storeIdxU8(self: *StencilCodeBuf, base: u8, idx: u8, src: u8) void { self.rexOpt(0, src, idx, base, src >= 4); self.b(0x88); self.modrmSib(src, base, idx, 0); }
 
-    // ALU
-    pub fn aluR32Mem(self: *StencilCodeBuf, op_byte: u8, dst: u8, base: u8, disp: i32) void {
-        self.rexOpt(0, dst, 0, base, false);
-        self.b(op_byte);
-        self.modrmDisp(dst, base, disp);
-    }
+    // ALU (fast single-bounds-check encoders for hottest ops)
+    pub fn aluR32Mem(self: *StencilCodeBuf, op_byte: u8, dst: u8, base: u8, disp: i32) void { self.memOp(0, op_byte, dst, base, disp, false); }
     pub fn aluR32Imm(self: *StencilCodeBuf, ext: u8, dst: u8, imm: i32) void {
-        self.rexOpt(0, 0, 0, dst, false);
-        if (imm >= -128 and imm <= 127) {
-            self.b(0x83); self.b(0xC0 | (ext << 3) | (dst & 7)); self.b(@bitCast(@as(i8, @intCast(imm))));
-        } else {
-            self.b(0x81); self.b(0xC0 | (ext << 3) | (dst & 7));
-            self.i32le(imm);
-        }
+        const p = self.pos;
+        if (p + 7 <= self.buf.len) {
+            const ptr = self.buf.ptr; var q = p;
+            if (dst >= 8) { ptr[q] = 0x41; q += 1; }
+            if (imm >= -128 and imm <= 127) { ptr[q] = 0x83; ptr[q + 1] = 0xC0 | (ext << 3) | (dst & 7); ptr[q + 2] = @bitCast(@as(i8, @intCast(imm))); self.pos = q + 3; } else { ptr[q] = 0x81; ptr[q + 1] = 0xC0 | (ext << 3) | (dst & 7); std.mem.writeInt(i32, ptr[q + 2 ..][0..4], imm, .little); self.pos = q + 6; }
+        } else { self.overflow = true; self.pos = p + 7; }
     }
     pub fn aluR64Imm(self: *StencilCodeBuf, ext: u8, dst: u8, imm: i32) void {
-        self.rexOpt(1, 0, 0, dst, true);
-        if (imm >= -128 and imm <= 127) {
-            self.b(0x83); self.b(0xC0 | (ext << 3) | (dst & 7)); self.b(@bitCast(@as(i8, @intCast(imm))));
-        } else {
-            self.b(0x81); self.b(0xC0 | (ext << 3) | (dst & 7));
-            self.i32le(imm);
-        }
+        const p = self.pos;
+        if (p + 7 <= self.buf.len) {
+            const ptr = self.buf.ptr; ptr[p] = 0x48 | (dst >> 3);
+            if (imm >= -128 and imm <= 127) { ptr[p + 1] = 0x83; ptr[p + 2] = 0xC0 | (ext << 3) | (dst & 7); ptr[p + 3] = @bitCast(@as(i8, @intCast(imm))); self.pos = p + 4; } else { ptr[p + 1] = 0x81; ptr[p + 2] = 0xC0 | (ext << 3) | (dst & 7); std.mem.writeInt(i32, ptr[p + 3 ..][0..4], imm, .little); self.pos = p + 7; }
+        } else { self.overflow = true; self.pos = p + 7; }
     }
-    pub fn addR64R64(self: *StencilCodeBuf, dst: u8, src: u8) void {
-        self.rexOpt(1, src, 0, dst, true);
-        self.b(0x01); self.b(0xC0 | ((src & 7) << 3) | (dst & 7));
-    }
-    pub fn addR64Mem(self: *StencilCodeBuf, dst: u8, base: u8, disp: i32) void {
-        self.rexOpt(1, dst, 0, base, true);
-        self.b(0x03);
-        self.modrmDisp(dst, base, disp);
-    }
-    pub fn subR32R32(self: *StencilCodeBuf, dst: u8, src: u8) void {
-        self.rexOpt(0, src, 0, dst, false);
-        self.b(0x29); self.b(0xC0 | ((src & 7) << 3) | (dst & 7));
-    }
-    pub fn imulR32Mem(self: *StencilCodeBuf, dst: u8, base: u8, disp: i32) void {
-        self.rexOpt(0, dst, 0, base, false);
-        self.b(0x0F); self.b(0xAF);
-        self.modrmDisp(dst, base, disp);
-    }
-    pub fn imulR32Imm(self: *StencilCodeBuf, dst: u8, imm: i32) void {
-        self.rexOpt(0, dst, 0, dst, false);
-        if (imm >= -128 and imm <= 127) {
-            self.b(0x6B); self.b(0xC0 | ((dst & 7) << 3) | (dst & 7)); self.b(@bitCast(@as(i8, @intCast(imm))));
-        } else {
-            self.b(0x69); self.b(0xC0 | ((dst & 7) << 3) | (dst & 7));
-            self.i32le(imm);
-        }
-    }
-    pub fn imulR64Imm(self: *StencilCodeBuf, dst: u8, src: u8, imm: i32) void {
-        self.rexOpt(1, dst, 0, src, true);
-        if (imm >= -128 and imm <= 127) {
-            self.b(0x6B); self.b(0xC0 | ((dst & 7) << 3) | (src & 7)); self.b(@bitCast(@as(i8, @intCast(imm))));
-        } else {
-            self.b(0x69); self.b(0xC0 | ((dst & 7) << 3) | (src & 7));
-            self.i32le(imm);
-        }
-    }
-    pub fn negR32(self: *StencilCodeBuf, r: u8) void {
-        self.rexOpt(0, 0, 0, r, false);
-        self.b(0xF7); self.b(0xD8 | (r & 7));
-    }
-    pub fn xorR32R32(self: *StencilCodeBuf, dst: u8, src: u8) void {
-        self.rexOpt(0, src, 0, dst, false);
-        self.b(0x31); self.b(0xC0 | ((src & 7) << 3) | (dst & 7));
-    }
-    pub fn xorR64R64(self: *StencilCodeBuf, dst: u8, src: u8) void {
-        self.rexOpt(1, src, 0, dst, true);
-        self.b(0x31); self.b(0xC0 | ((src & 7) << 3) | (dst & 7));
-    }
-    pub fn orR64R64(self: *StencilCodeBuf, dst: u8, src: u8) void {
-        self.rexOpt(1, src, 0, dst, true);
-        self.b(0x09); self.b(0xC0 | ((src & 7) << 3) | (dst & 7));
-    }
-    pub fn andR64R64(self: *StencilCodeBuf, dst: u8, src: u8) void {
-        self.rexOpt(1, src, 0, dst, true);
-        self.b(0x21); self.b(0xC0 | ((src & 7) << 3) | (dst & 7));
-    }
-    pub fn btR64R64(self: *StencilCodeBuf, base_r: u8, bit_r: u8) void {
-        self.rexOpt(1, bit_r, 0, base_r, true);
-        self.b(0x0F); self.b(0xA3); self.b(0xC0 | ((bit_r & 7) << 3) | (base_r & 7));
-    }
-    pub fn jmpIsland(self: *StencilCodeBuf, slot: IslandSlot) void {
-        const island_off: i64 = @intCast(@as(usize, @intFromEnum(slot)) * 16);
-        self.b(0xE9);
-        const rel: i64 = island_off - (@as(i64, @intCast(self.pos)) + 4);
-        self.i32le(@intCast(rel));
-    }
-    pub fn loadIdxR64Scale(self: *StencilCodeBuf, dst: u8, base: u8, idx: u8, scale_shift: u2) void {
-        self.rexOpt(1, dst, idx, base, true);
-        self.b(0x8B);
-        self.modrmSib(dst, base, idx, scale_shift);
-    }
-    pub fn loadIdxR32Scale(self: *StencilCodeBuf, dst: u8, base: u8, idx: u8, scale_shift: u2) void {
-        self.rexOpt(0, dst, idx, base, false);
-        self.b(0x8B);
-        self.modrmSib(dst, base, idx, scale_shift);
-    }
-    pub fn loadIdxU8Scale(self: *StencilCodeBuf, dst: u8, base: u8, idx: u8, scale_shift: u2) void {
-        self.rexOpt(0, dst, idx, base, false);
-        self.b(0x0F); self.b(0xB6);
-        self.modrmSib(dst, base, idx, scale_shift);
-    }
-    pub fn loadIdxI8Scale(self: *StencilCodeBuf, dst: u8, base: u8, idx: u8, scale_shift: u2) void {
-        self.rexOpt(0, dst, idx, base, false);
-        self.b(0x0F); self.b(0xBE);
-        self.modrmSib(dst, base, idx, scale_shift);
-    }
-    pub fn loadIdxU16Scale(self: *StencilCodeBuf, dst: u8, base: u8, idx: u8, scale_shift: u2) void {
-        self.rexOpt(0, dst, idx, base, false);
-        self.b(0x0F); self.b(0xB7);
-        self.modrmSib(dst, base, idx, scale_shift);
-    }
-    pub fn storeIdxR32Scale(self: *StencilCodeBuf, base: u8, idx: u8, scale_shift: u2, src: u8) void {
-        self.rexOpt(0, src, idx, base, false);
-        self.b(0x89);
-        self.modrmSib(src, base, idx, scale_shift);
-    }
-    pub fn storeIdxU16Scale(self: *StencilCodeBuf, base: u8, idx: u8, scale_shift: u2, src: u8) void {
-        self.b(0x66);
-        self.rexOpt(0, src, idx, base, false);
-        self.b(0x89);
-        self.modrmSib(src, base, idx, scale_shift);
-    }
-    pub fn bswapR32(self: *StencilCodeBuf, r: u8) void {
-        self.rexOpt(0, 0, 0, r, false);
-        self.b(0x0F); self.b(0xC8 | (r & 7));
-    }
-    pub fn rolR16Imm8(self: *StencilCodeBuf, r: u8, imm: u8) void {
-        self.b(0x66);
-        self.rexOpt(0, 0, 0, r, false);
-        self.b(0xC1); self.b(0xC0 | (r & 7)); self.b(imm);
-    }
-    pub fn movsxI8R32(self: *StencilCodeBuf, dst: u8, src: u8) void {
-        self.rexOpt(0, dst, 0, src, src >= 4);
-        self.b(0x0F); self.b(0xBE); self.b(0xC0 | ((dst & 7) << 3) | (src & 7));
-    }
-    pub fn movsxI16R32(self: *StencilCodeBuf, dst: u8, src: u8) void {
-        self.rexOpt(0, dst, 0, src, false);
-        self.b(0x0F); self.b(0xBF); self.b(0xC0 | ((dst & 7) << 3) | (src & 7));
-    }
-    pub fn storeIdxU8Scale(self: *StencilCodeBuf, base: u8, idx: u8, scale_shift: u2, src: u8) void {
-        self.rexOpt(0, src, idx, base, src >= 4);
-        self.b(0x88);
-        self.modrmSib(src, base, idx, scale_shift);
-    }
-    pub fn andR32Imm32(self: *StencilCodeBuf, r: u8, imm: u32) void {
-        self.aluR32Imm(4, r, @bitCast(imm));
-    }
-    pub fn cmpR32R32(self: *StencilCodeBuf, a: u8, b_r: u8) void {
-        self.rexOpt(0, b_r, 0, a, false);
-        self.b(0x39); self.b(0xC0 | ((b_r & 7) << 3) | (a & 7));
-    }
-    pub fn cmpR64R64(self: *StencilCodeBuf, a: u8, b_r: u8) void {
-        self.rexOpt(1, b_r, 0, a, true);
-        self.b(0x39); self.b(0xC0 | ((b_r & 7) << 3) | (a & 7));
-    }
-    pub fn cmpR64Mem(self: *StencilCodeBuf, a: u8, base: u8, disp: i32) void {
-        self.rexOpt(1, a, 0, base, true);
-        self.b(0x3B);
-        self.modrmDisp(a, base, disp);
-    }
-    pub fn cmpR32Mem(self: *StencilCodeBuf, a: u8, base: u8, disp: i32) void {
-        self.rexOpt(0, a, 0, base, false);
-        self.b(0x3B);
-        self.modrmDisp(a, base, disp);
-    }
+    pub fn addR64R64(self: *StencilCodeBuf, dst: u8, src: u8) void { self.rexOpt(1, src, 0, dst, true); self.b(0x01); self.b(0xC0 | ((src & 7) << 3) | (dst & 7)); }
+    pub fn addR64Mem(self: *StencilCodeBuf, dst: u8, base: u8, disp: i32) void { self.memOp(1, 0x03, dst, base, disp, true); }
+    pub fn subR32R32(self: *StencilCodeBuf, dst: u8, src: u8) void { self.rexOpt(0, src, 0, dst, false); self.b(0x29); self.b(0xC0 | ((src & 7) << 3) | (dst & 7)); }
+    pub fn imulR32Mem(self: *StencilCodeBuf, dst: u8, base: u8, disp: i32) void { self.rexOpt(0, dst, 0, base, false); self.b(0x0F); self.b(0xAF); self.modrmDisp(dst, base, disp); }
+    pub fn imulR32Imm(self: *StencilCodeBuf, dst: u8, imm: i32) void { self.rexOpt(0, dst, 0, dst, false); if (imm >= -128 and imm <= 127) { self.b(0x6B); self.b(0xC0 | ((dst & 7) << 3) | (dst & 7)); self.b(@bitCast(@as(i8, @intCast(imm)))); } else { self.b(0x69); self.b(0xC0 | ((dst & 7) << 3) | (dst & 7)); self.i32le(imm); } }
+    pub fn imulR64Imm(self: *StencilCodeBuf, dst: u8, src: u8, imm: i32) void { self.rexOpt(1, dst, 0, src, true); if (imm >= -128 and imm <= 127) { self.b(0x6B); self.b(0xC0 | ((dst & 7) << 3) | (src & 7)); self.b(@bitCast(@as(i8, @intCast(imm)))); } else { self.b(0x69); self.b(0xC0 | ((dst & 7) << 3) | (src & 7)); self.i32le(imm); } }
+    pub fn negR32(self: *StencilCodeBuf, r: u8) void { self.rexOpt(0, 0, 0, r, false); self.b(0xF7); self.b(0xD8 | (r & 7)); }
+    pub fn xorR32R32(self: *StencilCodeBuf, dst: u8, src: u8) void { self.rexOpt(0, src, 0, dst, false); self.b(0x31); self.b(0xC0 | ((src & 7) << 3) | (dst & 7)); }
+    pub fn xorR64R64(self: *StencilCodeBuf, dst: u8, src: u8) void { self.rexOpt(1, src, 0, dst, true); self.b(0x31); self.b(0xC0 | ((src & 7) << 3) | (dst & 7)); }
+    pub fn orR64R64(self: *StencilCodeBuf, dst: u8, src: u8) void { self.rexOpt(1, src, 0, dst, true); self.b(0x09); self.b(0xC0 | ((src & 7) << 3) | (dst & 7)); }
+    pub fn andR64R64(self: *StencilCodeBuf, dst: u8, src: u8) void { self.rexOpt(1, src, 0, dst, true); self.b(0x21); self.b(0xC0 | ((src & 7) << 3) | (dst & 7)); }
+    pub fn btR64R64(self: *StencilCodeBuf, base_r: u8, bit_r: u8) void { self.rexOpt(1, bit_r, 0, base_r, true); self.b(0x0F); self.b(0xA3); self.b(0xC0 | ((bit_r & 7) << 3) | (base_r & 7)); }
+    pub fn jmpIsland(self: *StencilCodeBuf, slot: IslandSlot) void { self.b(0xE9); self.i32le(@intCast(@as(i64, @intCast(@as(usize, @intFromEnum(slot)) * 16)) - (@as(i64, @intCast(self.pos)) + 4))); }
+    pub fn loadIdxR64Scale(self: *StencilCodeBuf, dst: u8, base: u8, idx: u8, scale_shift: u2) void { self.rexOpt(1, dst, idx, base, true); self.b(0x8B); self.modrmSib(dst, base, idx, scale_shift); }
+    pub fn loadIdxR32Scale(self: *StencilCodeBuf, dst: u8, base: u8, idx: u8, scale_shift: u2) void { self.rexOpt(0, dst, idx, base, false); self.b(0x8B); self.modrmSib(dst, base, idx, scale_shift); }
+    pub fn loadIdxU8Scale(self: *StencilCodeBuf, dst: u8, base: u8, idx: u8, scale_shift: u2) void { self.rexOpt(0, dst, idx, base, false); self.b(0x0F); self.b(0xB6); self.modrmSib(dst, base, idx, scale_shift); }
+    pub fn loadIdxI8Scale(self: *StencilCodeBuf, dst: u8, base: u8, idx: u8, scale_shift: u2) void { self.rexOpt(0, dst, idx, base, false); self.b(0x0F); self.b(0xBE); self.modrmSib(dst, base, idx, scale_shift); }
+    pub fn loadIdxU16Scale(self: *StencilCodeBuf, dst: u8, base: u8, idx: u8, scale_shift: u2) void { self.rexOpt(0, dst, idx, base, false); self.b(0x0F); self.b(0xB7); self.modrmSib(dst, base, idx, scale_shift); }
+    pub fn storeIdxR32Scale(self: *StencilCodeBuf, base: u8, idx: u8, scale_shift: u2, src: u8) void { self.rexOpt(0, src, idx, base, false); self.b(0x89); self.modrmSib(src, base, idx, scale_shift); }
+    pub fn storeIdxU16Scale(self: *StencilCodeBuf, base: u8, idx: u8, scale_shift: u2, src: u8) void { self.b(0x66); self.rexOpt(0, src, idx, base, false); self.b(0x89); self.modrmSib(src, base, idx, scale_shift); }
+    pub fn bswapR32(self: *StencilCodeBuf, r: u8) void { self.rexOpt(0, 0, 0, r, false); self.b(0x0F); self.b(0xC8 | (r & 7)); }
+    pub fn rolR16Imm8(self: *StencilCodeBuf, r: u8, imm: u8) void { self.b(0x66); self.rexOpt(0, 0, 0, r, false); self.b(0xC1); self.b(0xC0 | (r & 7)); self.b(imm); }
+    pub fn movsxI8R32(self: *StencilCodeBuf, dst: u8, src: u8) void { self.rexOpt(0, dst, 0, src, src >= 4); self.b(0x0F); self.b(0xBE); self.b(0xC0 | ((dst & 7) << 3) | (src & 7)); }
+    pub fn movsxI16R32(self: *StencilCodeBuf, dst: u8, src: u8) void { self.rexOpt(0, dst, 0, src, false); self.b(0x0F); self.b(0xBF); self.b(0xC0 | ((dst & 7) << 3) | (src & 7)); }
+    pub fn storeIdxU8Scale(self: *StencilCodeBuf, base: u8, idx: u8, scale_shift: u2, src: u8) void { self.rexOpt(0, src, idx, base, src >= 4); self.b(0x88); self.modrmSib(src, base, idx, scale_shift); }
+    pub fn andR32Imm32(self: *StencilCodeBuf, r: u8, imm: u32) void { self.aluR32Imm(4, r, @bitCast(imm)); }
+    pub fn cmpR32R32(self: *StencilCodeBuf, a: u8, b_r: u8) void { self.rexOpt(0, b_r, 0, a, false); self.b(0x39); self.b(0xC0 | ((b_r & 7) << 3) | (a & 7)); }
+    pub fn cmpR64R64(self: *StencilCodeBuf, a: u8, b_r: u8) void { self.rexOpt(1, b_r, 0, a, true); self.b(0x39); self.b(0xC0 | ((b_r & 7) << 3) | (a & 7)); }
+    pub fn cmpR64Mem(self: *StencilCodeBuf, a: u8, base: u8, disp: i32) void { self.memOp(1, 0x3B, a, base, disp, true); }
+    pub fn cmpR32Mem(self: *StencilCodeBuf, a: u8, base: u8, disp: i32) void { self.memOp(0, 0x3B, a, base, disp, false); }
     pub fn cmpMem64Imm32(self: *StencilCodeBuf, base: u8, disp: i32, imm: i32) void {
         self.rexOpt(1, 0, 0, base, true);
         if (imm >= -128 and imm <= 127) {
@@ -1026,6 +903,11 @@ pub const StencilCodeBuf = struct {
     }
 
     pub fn emitLeafThunks(self: *StencilCodeBuf) void {
+        self.emitLeafThunksFiltered(true, true, true);
+    }
+
+    pub fn emitLeafThunksFiltered(self: *StencilCodeBuf, need_arr: bool, need_obj_get: bool, need_obj_set: bool) void {
+        if (!need_arr and !need_obj_get and !need_obj_set) return;
         while ((self.pos & 15) != 0) self.b(0x90);
         const C = struct {
             const meta = blk: {
@@ -1050,18 +932,26 @@ pub const StencilCodeBuf = struct {
                 break :blk tmp[0..meta.len].*;
             };
         };
-        const n = C.meta.len;
-        if (self.pos + n <= self.buf.len) {
-            @memcpy(self.buf[self.pos..][0..n], C.bytes[0..n]);
+        if (need_arr) {
+            while ((self.pos & 15) != 0) self.b(0x90);
+            const ab = C.bytes[C.meta.off_arr_get..C.meta.off_obj_get];
             const base: u32 = @intCast(self.pos);
-            self.thunk_arr_span_get = base + C.meta.off_arr_get;
-            self.thunk_arr_span_set = base + C.meta.off_arr_set;
-            self.thunk_gcobj_field_get = base + C.meta.off_obj_get;
-            self.thunk_gcobj_field_set = base + C.meta.off_obj_set;
-        } else {
-            self.overflow = true;
+            self.put(ab);
+            self.thunk_arr_span_get = base;
+            self.thunk_arr_span_set = base + (C.meta.off_arr_set - C.meta.off_arr_get);
         }
-        self.pos += n;
+        if (need_obj_get) {
+            while ((self.pos & 15) != 0) self.b(0x90);
+            const gb = C.bytes[C.meta.off_obj_get..C.meta.off_obj_set];
+            self.thunk_gcobj_field_get = @intCast(self.pos);
+            self.put(gb);
+        }
+        if (need_obj_set) {
+            while ((self.pos & 15) != 0) self.b(0x90);
+            const sb = C.bytes[C.meta.off_obj_set..C.meta.len];
+            self.thunk_gcobj_field_set = @intCast(self.pos);
+            self.put(sb);
+        }
     }
 
     fn emitLeafThunksUncached(self: *StencilCodeBuf) void {
@@ -1547,20 +1437,21 @@ pub const StencilCodeBuf = struct {
         self.movImm32z(R_R11, 1); self.retInsn();
     }
 
-    pub fn emitCallRetThunks(self: *StencilCodeBuf, alloc: std.mem.Allocator, mod: *const bc.VerifiedModule, epoch: u64, hook_info: HotHookCheckInfo) !void {
+    pub fn emitCallRetThunks(self: *StencilCodeBuf, alloc: std.mem.Allocator, mod: *const bc.VerifiedModule, epoch: u64, hook_info: HotHookCheckInfo, need_call: bool) !void {
         // Reserve 4-byte-per-function entry offset table + fast_entry offset table inside slab (patched after Phase 1).
         while ((self.pos & 15) != 0) self.b(0x90);
         self.fn_table_off = @intCast(self.pos);
         const tbl_bytes = mod.functions.len * 4;
-        var bi: usize = 0;
-        while (bi < tbl_bytes) : (bi += 1) self.b(0xFF);
+        if (self.pos + tbl_bytes <= self.buf.len) @memset(self.buf[self.pos..][0..tbl_bytes], 0xFF) else self.overflow = true;
+        self.pos += tbl_bytes;
         while ((self.pos & 15) != 0) self.b(0x90);
         self.fast_entry_table_off = @intCast(self.pos);
-        bi = 0;
-        while (bi < tbl_bytes) : (bi += 1) self.b(0xFF);
+        if (self.pos + tbl_bytes <= self.buf.len) @memset(self.buf[self.pos..][0..tbl_bytes], 0xFF) else self.overflow = true;
+        self.pos += tbl_bytes;
 
-        // ------------------------------------------------------------------
-        // thunk_call_intra (entered via `jmp` from stencilEmitInst; %rsi..%rbx free!)
+        if (need_call) {
+            // ------------------------------------------------------------------
+            // thunk_call_intra (entered via `jmp` from stencilEmitInst; %rsi..%rbx free!)
         //   Caller pre-filled: fs.callee_idx, fs.arg_base, fs.argc, fs.dst,
         //                      fs.blk_start, fs.blk_cost
         //   Regs in: %r8d = call_pc, %r9 = caller_ret_addr
@@ -1830,8 +1721,9 @@ pub const StencilCodeBuf = struct {
         self.movImm64(R_RAX, @intFromPtr(mod)); self.storeR64(R_FS, sx.OFF_FS_CALLEE_MOD, R_RAX);
         self.storeImm32_32(R_FS, sx.OFF_FS_HOT_SLOT, 0xFFFF_FFFF); self.storeImm8(R_FS, sx.OFF_FS_OVERLAP, 0);
         self.storeImm8(R_FS, sx.OFF_FS_PREPEND_ENV, 0); self.storeImm32_64(R_FS, sx.OFF_FS_ENV_OBJ, 0);
-        self.loadR64(R_IP, R_FS, sx.OFF_FS_OPS_BASE); self.movR32R32(R_R8, R_R8); self.leaR64Idx(R_IP, R_IP, R_R8, 3, 0);
-        self.jmpIsland(.call_push);
+            self.loadR64(R_IP, R_FS, sx.OFF_FS_OPS_BASE); self.movR32R32(R_R8, R_R8); self.leaR64Idx(R_IP, R_IP, R_R8, 3, 0);
+            self.jmpIsland(.call_push);
+        }
 
         // ------------------------------------------------------------------
         // thunk_ret_intra (entered via `jmp` from Op.ret; handles scalar & ref/OOP frames!)
@@ -1972,18 +1864,140 @@ pub const StencilCodeBuf = struct {
         self.jmpIsland(.ret_state);
     }
 
+    // Shared cold-exit descriptor unpackers (SEH kind=4: UWOP_ALLOC_SMALL 8, prolog 0 B).
+    pub fn emitNormExitDescStub(self: *StencilCodeBuf, alloc: std.mem.Allocator) !void {
+        while ((self.pos & 15) != 0) self.b(0x90);
+        self.norm_exit_desc_stub_off = @intCast(self.pos);
+        self.loadR64(R_R10, 4, 0); // ret_addr = calls_start + idx*5 + 5
+        self.fix_ncold_calls = @intCast(try self.emitMovImm64SelfFixup(alloc, R_RAX));
+        self.b(0x49); self.b(0x29); self.b(0xC2); // sub %rax, %r10
+        self.movR32R32(R_R10, R_R10);
+        self.movImm32z(R_R11, 0xCCCC_CCCD);
+        self.b(0x4D); self.b(0x0F); self.b(0xAF); self.b(0xD3); // imul %r11, %r10
+        self.shrR64Imm8(R_R10, 34); // idx = delta / 5
+        self.fix_ncold_descs = @intCast(try self.emitMovImm64SelfFixup(alloc, R_RAX));
+        self.loadIdxR64Scale(R_R10, R_RAX, R_R10, 3); // d = u64[idx]
+        // d: bc_pc:14 | bs:14 << 14 | bc_cost:15 << 28 | slot:5 << 43 | set_deopt:1 << 48 | deopt_pc:14 << 49
+        self.movR64R64(R_R11, R_R10); self.shrR64Imm8(R_R11, 14); self.andR32Imm32(R_R11, 0x3FFF);
+        self.storeR64(R_FS, sx.OFF_FS_BLK_START, R_R11);
+        self.movR64R64(R_R11, R_R10); self.shrR64Imm8(R_R11, 28); self.andR32Imm32(R_R11, 0x7FFF);
+        self.storeR64(R_FS, sx.OFF_FS_BLK_COST, R_R11);
+        self.b(0x49); self.b(0x0F); self.b(0xBA); self.b(0xE2); self.b(48); // btq $48, %r10
+        const skip_d = self.jccRel32(CC_AE); // jnc
+        self.movR64R64(R_R11, R_R10); self.shrR64Imm8(R_R11, 49); self.andR32Imm32(R_R11, 0x3FFF);
+        self.storeR64(R_FS, sx.OFF_FS_DEOPT_TGT_PC, R_R11);
+        self.patchRel32Here(skip_d);
+        self.movR32R32(R_R11, R_R10); self.andR32Imm32(R_R11, 0x3FFF);
+        self.loadR64(R_IP, R_FS, sx.OFF_FS_OPS_BASE); self.leaR64Idx(R_IP, R_IP, R_R11, 3, 0);
+        self.shrR64Imm8(R_R10, 43); self.andR32Imm32(R_R10, 0x1F); self.shlR64Imm8(R_R10, 4);
+        const isl_fix = try self.emitMovImm64SelfFixup(alloc, R_RAX);
+        self.self_fixups.items[isl_fix].exact_off = 0;
+        self.addR64R64(R_RAX, R_R10);
+        self.aluR64Imm(0, 4, 8); // add $8, %rsp (discard call ret_addr)
+        self.jmpReg(R_RAX);
+        self.norm_exit_desc_stub_end = @intCast(self.pos);
+    }
+
+    pub fn emitRasExitDescStub(self: *StencilCodeBuf, alloc: std.mem.Allocator) !void {
+        while ((self.pos & 15) != 0) self.b(0x90);
+        self.ras_exit_desc_stub_off = @intCast(self.pos);
+        self.loadR64(R_R10, 4, 0); // ret_addr = rcalls_start + idx*5 + 5
+        self.fix_rcold_calls = @intCast(try self.emitMovImm64SelfFixup(alloc, R_RAX));
+        self.b(0x49); self.b(0x29); self.b(0xC2); // sub %rax, %r10
+        self.movR32R32(R_R10, R_R10);
+        self.movImm32z(R_R11, 0xCCCC_CCCD);
+        self.b(0x4D); self.b(0x0F); self.b(0xAF); self.b(0xD3); // imul %r11, %r10
+        self.shrR64Imm8(R_R10, 34); // idx = delta / 5
+        self.fix_rcold_descs = @intCast(try self.emitMovImm64SelfFixup(alloc, R_RAX));
+        self.loadIdxR64Scale(R_R10, R_RAX, R_R10, 3); // d = u64[idx]
+        // d: fn_idx:16 | bc_pc:14 << 16 | bs:14 << 30 | bc_cost:15 << 44 | slot:5 << 59 (set_deopt=0)
+        self.movR32R32(R_RAX, R_R10); self.andR32Imm32(R_RAX, 0xFFFF);
+        self.movR64R64(R_RDX, R_R10); self.shrR64Imm8(R_RDX, 16); self.andR32Imm32(R_RDX, 0x3FFF);
+        self.movR64R64(R_RCX_TMP, R_R10); self.shrR64Imm8(R_RCX_TMP, 30); self.andR32Imm32(R_RCX_TMP, 0x3FFF);
+        self.movR64R64(R_R11, R_R10); self.shrR64Imm8(R_R11, 44); self.andR32Imm32(R_R11, 0x7FFF);
+        self.shlR64Imm8(R_R11, 16); self.orR64R64(R_RCX_TMP, R_R11);
+        self.shrR64Imm8(R_R10, 59); self.shlR64Imm8(R_R10, 32); self.orR64R64(R_RCX_TMP, R_R10);
+        // Keep the 8 B return address pushed by `call ras_exit_desc_stub`: `ras_exit_fast`/`ras_exit_stub` expect `call`'s 8 B slot (104+8=112).
+        self.jmpRel32Off(self.ras_exit_fast_off);
+        self.ras_exit_desc_stub_end = @intCast(self.pos);
+    }
+
+    // Compact RAS call-miss unpacker (SEH kind=0 leaf: preserves `call`'s 8 B return slot for `ras_exit_fast`/`ras_exit_stub`).
+    // w0: fn_idx:16 | bc_pc:14<<16 | bs:14<<30 | bc_cost:15<<44 | is_dyn:1<<59
+    // w1: target_idx:16 | arg_base:16<<16 | argc:16<<32 | dst:16<<48
+    pub fn emitRasMissDescStub(self: *StencilCodeBuf, alloc: std.mem.Allocator, mod: *const bc.VerifiedModule) !void {
+        while ((self.pos & 15) != 0) self.b(0x90);
+        self.ras_miss_desc_stub_off = @intCast(self.pos);
+        self.movR32R32(R_R9, R_RAX); // preserve dynamic target_idx (%eax) in %r9d!
+        self.loadR64(R_R10, 4, 0);
+        self.fix_rmiss_calls = @intCast(try self.emitMovImm64SelfFixup(alloc, R_RAX));
+        self.b(0x49); self.b(0x29); self.b(0xC2); // sub %rax, %r10
+        self.movR32R32(R_R10, R_R10);
+        self.movImm32z(R_R11, 0xCCCC_CCCD);
+        self.b(0x4D); self.b(0x0F); self.b(0xAF); self.b(0xD3); // imul %r11, %r10
+        self.shrR64Imm8(R_R10, 34); // idx = delta / 5
+        self.shlR64Imm8(R_R10, 4); // idx * 16
+        self.fix_rmiss_descs = @intCast(try self.emitMovImm64SelfFixup(alloc, R_RAX));
+        self.addR64R64(R_R10, R_RAX); // %r10 = &desc[idx]
+        self.movImm64(R_RAX, @intFromPtr(mod)); self.storeR64(R_FS, sx.OFF_FS_CALLEE_MOD, R_RAX);
+        self.loadR64(R_RDX, R_R10, 0); // w0
+        self.loadR64(R_RCX_TMP, R_R10, 8); // w1
+        self.b(0x48); self.b(0x0F); self.b(0xBA); self.b(0xE2); self.b(59); // btq $59, %rdx (is_dyn)
+        const is_dyn_j = self.jccRel32(CC_B);
+        self.movR32R32(R_R9, R_RCX_TMP); self.andR32Imm32(R_R9, 0xFFFF); // static target_idx
+        self.patchRel32Here(is_dyn_j);
+        self.storeR32(R_FS, sx.OFF_FS_CALLEE_IDX, R_R9);
+        self.storeImm32_32(R_FS, sx.OFF_FS_HOT_SLOT, 0xFFFF_FFFF);
+        self.shrR64Imm8(R_RCX_TMP, 16); self.storeR16(R_FS, sx.OFF_FS_ARG_BASE, R_RCX_TMP);
+        self.shrR64Imm8(R_RCX_TMP, 16); self.storeR16(R_FS, sx.OFF_FS_ARGC, R_RCX_TMP);
+        self.shrR64Imm8(R_RCX_TMP, 16); self.storeR16(R_FS, sx.OFF_FS_DST, R_RCX_TMP);
+        self.storeImm8(R_FS, sx.OFF_FS_OVERLAP, 0); self.storeImm8(R_FS, sx.OFF_FS_PREPEND_ENV, 0);
+        self.storeImm32_64(R_FS, sx.OFF_FS_ENV_OBJ, 0);
+        // Unpack w0 (%rdx) into ras_exit_fast ABI: %eax=fn_idx, %edx=bc_pc, %rcx=bs|(bc_cost<<16)|(call_push<<32)
+        self.movR32R32(R_RAX, R_RDX); self.andR32Imm32(R_RAX, 0xFFFF);
+        self.movR64R64(R_RCX_TMP, R_RDX); self.shrR64Imm8(R_RCX_TMP, 30); self.andR32Imm32(R_RCX_TMP, 0x3FFF);
+        self.movR64R64(R_R11, R_RDX); self.shrR64Imm8(R_R11, 44); self.andR32Imm32(R_R11, 0x7FFF);
+        self.shlR64Imm8(R_R11, 16); self.orR64R64(R_RCX_TMP, R_R11);
+        self.movImm64(R_R11, @as(u64, @intFromEnum(IslandSlot.call_push)) << 32); self.orR64R64(R_RCX_TMP, R_R11);
+        self.shrR64Imm8(R_RDX, 16); self.andR32Imm32(R_RDX, 0x3FFF);
+        self.jmpRel32Off(self.ras_exit_fast_off);
+        self.ras_miss_desc_stub_end = @intCast(self.pos);
+    }
+
+    pub fn emitCallRel32Batch(self: *StencilCodeBuf, tgt_off: u32, count: usize) void {
+        const bytes = count * 5;
+        if (self.pos + bytes > self.buf.len) { self.overflow = true; self.pos += bytes; return; }
+        var p = self.pos;
+        const t: i64 = @intCast(tgt_off);
+        const ptr = self.buf.ptr;
+        for (0..count) |_| {
+            ptr[p] = 0xE8;
+            std.mem.writeInt(i32, ptr[p + 1 ..][0..4], @intCast(t - (@as(i64, @intCast(p)) + 5)), .little);
+            p += 5;
+        }
+        self.pos = p;
+    }
+    pub fn emitU64Batch(self: *StencilCodeBuf, items: anytype) void {
+        const bytes = items.len * 8;
+        if (self.pos + bytes > self.buf.len) { self.overflow = true; self.pos += bytes; return; }
+        var p = self.pos;
+        const ptr = self.buf.ptr;
+        for (items) |cf| {
+            std.mem.writeInt(u64, ptr[p..][0..8], cf.desc, .little);
+            p += 8;
+        }
+        self.pos = p;
+    }
     // Branch fixup helpers
     pub fn jmpRel32(self: *StencilCodeBuf) u32 {
-        self.b(0xE9);
-        const off: u32 = @intCast(self.pos);
-        self.i32le(0);
-        return off;
+        const p = self.pos;
+        if (p + 5 <= self.buf.len) { self.buf.ptr[p] = 0xE9; std.mem.writeInt(i32, self.buf.ptr[p + 1 ..][0..4], 0, .little); } else self.overflow = true;
+        self.pos = p + 5; return @intCast(p + 1);
     }
     pub fn jccRel32(self: *StencilCodeBuf, cc: u8) u32 {
-        self.b(0x0F); self.b(cc);
-        const off: u32 = @intCast(self.pos);
-        self.i32le(0);
-        return off;
+        const p = self.pos;
+        if (p + 6 <= self.buf.len) { self.buf.ptr[p] = 0x0F; self.buf.ptr[p + 1] = cc; std.mem.writeInt(i32, self.buf.ptr[p + 2 ..][0..4], 0, .little); } else self.overflow = true;
+        self.pos = p + 6; return @intCast(p + 2);
     }
     pub fn patchRel32Here(self: *StencilCodeBuf, patch_off: u32) void {
         if (patch_off + 4 <= self.buf.len) {

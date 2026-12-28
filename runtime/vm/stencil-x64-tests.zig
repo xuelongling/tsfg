@@ -1537,3 +1537,197 @@ test "Wave 2 (v9-cv): callTrsSkinDirect x86_64_sysv parity, 0 VecStore allocs, a
     tags[7] = .i32;
     try std.testing.expectEqual(@as(u8, 0), sx.callTrsSkinDirect(&fs, &vals, &tags, &v_desc));
 }
+
+test "Wave V10 (v10-cb): BlockCache snapshot/restore, single-pred preservation, and merge-target clear" {
+    const alloc = std.testing.allocator;
+    var bc_state = BlockCache{};
+    try std.testing.expect(!bc_state.has_any);
+    try std.testing.expect(!bc_state.checkOrRecordCompact(3, 0x0100_0005));
+    try std.testing.expect(bc_state.has_any);
+    try std.testing.expect(bc_state.checkOrRecordCompact(3, 0x0100_0005));
+    var pairs: std.ArrayList(sx.BcachePair) = .empty;
+    defer pairs.deinit(alloc);
+    const sn = (try bc_state.snapshot(alloc, &pairs)).?;
+    try std.testing.expectEqual(@as(u16, 1), sn.len);
+    bc_state.invalidate(3);
+    try std.testing.expect(!bc_state.checkOrRecordCompact(3, 0x0100_0005));
+    bc_state.clear();
+    try std.testing.expect(!bc_state.has_any);
+    bc_state.restore(pairs.items[sn.start..][0..sn.len]);
+    try std.testing.expect(bc_state.has_any);
+    try std.testing.expect(bc_state.checkOrRecordCompact(3, 0x0100_0005));
+
+    if (comptime !STENCIL_ENABLED_PLATFORM) return;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 256);
+    defer rt.destroy();
+    const vm_eval = @import("eval-bridge.zig");
+    // CompactObj8 (2 scalar fields -> fits inline!). Keep fn non-RAS so getPcFn returns raw body offset (or null if bcache-warm!).
+    // pc=0: fuel, 1: new_obj(r1), 2: const 10(r2), 3: field_set r1.f0=r2, 4: const 20(r3), 5: field_set r1.f1=r3,
+    // 6: field_get r4=r1.f0 (warms bcache[r1]), 7: cond_br r0 -> pc 10 (single-pred then!),
+    // 8 (else, pred=1): field_get r5=r1.f1, 9: br -> pc 11 (merge!),
+    // 10 (then, pred=1): field_get r5=r1.f1,
+    // 11 (merge, pred=2): add_i32 r6=r4+r5, 12: ret r6.
+    const ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, // 0
+        .{ .op = .new_obj, .dst = 1, .a = 2, .b = 0, .imm32 = 501 }, // 1
+        .{ .op = .const_i32, .dst = 2, .imm32 = 10 }, // 2
+        .{ .op = .field_set, .a = 1, .b = 0, .dst = 2 }, // 3
+        .{ .op = .const_i32, .dst = 3, .imm32 = 20 }, // 4
+        .{ .op = .field_set, .a = 1, .b = 1, .dst = 3 }, // 5
+        .{ .op = .field_get, .dst = 4, .a = 1, .b = 0 }, // 6
+        .{ .op = .cond_br, .a = 0, .imm32 = 10 }, // 7
+        .{ .op = .field_get, .dst = 5, .a = 1, .b = 1 }, // 8 (else, single-pred)
+        .{ .op = .br, .imm32 = 11 }, // 9
+        .{ .op = .field_get, .dst = 5, .a = 1, .b = 1 }, // 10 (then, single-pred)
+        .{ .op = .add_i32, .dst = 6, .a = 4, .b = 5 }, // 11 (merge, pred=2)
+        .{ .op = .ret, .a = 6 }, // 12
+    };
+    var fid: [32]u8 = @splat(0);
+    fid[0] = 244;
+    const bytes = try bc.encodeModule(alloc, .{
+        .module_id = @splat(0xFB),
+        .abi_hash = @as([32]u8, @splat(0xF2)),
+        .static_schema_hash = @as([32]u8, @splat(0xF3)),
+        .type_table = &.{.{ .numeric_type_id = 501, .kind = .class, .scalar_fields = 2, .ref_fields = 0 }},
+        .functions = &.{.{ .function_id = fid, .param_count = 1, .reg_count = 7, .ops = &ops }},
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xF2)));
+    defer mod.deinit();
+
+    var cache: StencilCache = .{};
+    defer cache.deinit(alloc);
+    try std.testing.expect(cache.ensureModulePcFn(alloc, &mod, 1, 0, 0, true) != null);
+    // Find fused PCs of the single-pred else/then field_get and the merge add_i32.
+    const fops = mod.functions[0].predecoded.inst8_stream;
+    var found_merge = false;
+    for (fops, 0..) |ins, pc| {
+        if (ins.op == @intFromEnum(Op.add_i32) or ins.op == regtypes.OP_ADD_I32_SS) {
+            try std.testing.expect(cache.getPcFn(0, pc) != null);
+            found_merge = true;
+        } else if (pc > 0 and (ins.op == regtypes.OP_FIELD_GET_COMPACT_SCALAR)) {
+            if (fops[pc - 1].op == @intFromEnum(Op.cond_br) or fops[pc - 1].op == @intFromEnum(Op.br)) {
+                try std.testing.expect(cache.getPcFn(0, pc) == null);
+            }
+        }
+    }
+    try std.testing.expect(found_merge);
+
+    for ([_]bool{ false, true }) |cond| {
+        const arg = TypedVal.fromBool(cond);
+        const r_un = vm_eval.eval_bytecode(rt, &mod, fid, &.{arg}, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = false, .enable_stencil = false });
+        const r_st = vm_eval.eval_bytecode(rt, &mod, fid, &.{arg}, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = true, .enable_stencil = true });
+        try std.testing.expectEqual(types.OutcomeStatus.ok, r_un.status);
+        try std.testing.expectEqual(r_un.status, r_st.status);
+        try std.testing.expectEqual(@as(i32, 30), r_st.value.asI32());
+        try std.testing.expectEqual(r_un.fuel_consumed, r_st.fuel_consumed);
+        const exact = r_st.fuel_consumed;
+        const r_ok = vm_eval.eval_bytecode(rt, &mod, fid, &.{arg}, &rt.capabilities, .{ .semantic_fuel = exact, .use_superinstructions = true, .enable_stencil = true });
+        const r_tr = vm_eval.eval_bytecode(rt, &mod, fid, &.{arg}, &rt.capabilities, .{ .semantic_fuel = exact - 1, .use_superinstructions = true, .enable_stencil = true });
+        try std.testing.expectEqual(types.OutcomeStatus.ok, r_ok.status);
+        try std.testing.expectEqual(types.OutcomeStatus.trap, r_tr.status);
+        try std.testing.expectEqualStrings("r01-t-fuel", r_tr.code);
+    }
+}
+
+test "Wave V10 (v10-cb): compact cold-exit / ras_miss_desc_stub nested RAS, exactFuel, and SEH unwind" {
+    if (comptime !STENCIL_ENABLED_PLATFORM) return;
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 256);
+    defer rt.destroy();
+    const vm_eval = @import("eval-bridge.zig");
+    // fn 0: init-only callee (skipped by stencilFnShouldCompile -> forces ras_miss_desc_stub / call_push at depth >= 2!).
+    const cold_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 5 },
+        .{ .op = .global_set, .a = 1, .imm32 = 0 },
+        .{ .op = .add_i32, .dst = 2, .a = 0, .b = 1 },
+        .{ .op = .ret, .a = 2 },
+    };
+    // fn 1: recursive RAS fn calling fn 1 down to 0, then calling ineligible fn 0 (triggers m_compact at nested depth!).
+    const rec_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, // 0
+        .{ .op = .const_i32, .dst = 1, .imm32 = 0 }, // 1
+        .{ .op = .le_i32, .dst = 2, .a = 0, .b = 1 }, // 2
+        .{ .op = .cond_br, .a = 2, .imm32 = 8 }, // 3
+        .{ .op = .const_i32, .dst = 3, .imm32 = 1 }, // 4
+        .{ .op = .sub_i32, .dst = 4, .a = 0, .b = 3 }, // 5
+        .{ .op = .call_direct, .dst = 5, .a = 4, .b = 1, .imm32 = 1 }, // 6
+        .{ .op = .ret, .a = 5 }, // 7
+        .{ .op = .call_direct, .dst = 6, .a = 0, .b = 1, .imm32 = 0 }, // 8 -> cold fn 0!
+        .{ .op = .ret, .a = 6 }, // 9
+    };
+    var fid0: [32]u8 = @splat(0); var fid1: [32]u8 = @splat(0);
+    fid0[0] = 245; fid1[0] = 246;
+    const bytes = try bc.encodeModule(alloc, .{
+        .module_id = @splat(0xFC),
+        .abi_hash = @as([32]u8, @splat(0xF2)),
+        .static_schema_hash = @as([32]u8, @splat(0xF3)),
+        .global_count = 1,
+        .functions = &.{
+            .{ .function_id = fid0, .param_count = 1, .reg_count = 3, .ops = &cold_ops },
+            .{ .function_id = fid1, .param_count = 1, .reg_count = 7, .ops = &rec_ops },
+        },
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xF2)));
+    defer mod.deinit();
+
+    const arg = TypedVal.fromI32(4);
+    const r_un = vm_eval.eval_bytecode(rt, &mod, fid1, &.{arg}, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = false, .enable_stencil = false });
+    const r_st = vm_eval.eval_bytecode(rt, &mod, fid1, &.{arg}, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = true, .enable_stencil = true });
+    try std.testing.expectEqual(types.OutcomeStatus.ok, r_un.status);
+    try std.testing.expectEqual(r_un.status, r_st.status);
+    try std.testing.expectEqual(@as(i32, 5), r_st.value.asI32());
+    try std.testing.expectEqual(r_un.fuel_consumed, r_st.fuel_consumed);
+    const exact = r_st.fuel_consumed;
+    const r_ok = vm_eval.eval_bytecode(rt, &mod, fid1, &.{arg}, &rt.capabilities, .{ .semantic_fuel = exact, .use_superinstructions = true, .enable_stencil = true });
+    const r_tr = vm_eval.eval_bytecode(rt, &mod, fid1, &.{arg}, &rt.capabilities, .{ .semantic_fuel = exact - 1, .use_superinstructions = true, .enable_stencil = true });
+    try std.testing.expectEqual(types.OutcomeStatus.ok, r_ok.status);
+    try std.testing.expectEqual(types.OutcomeStatus.trap, r_tr.status);
+    try std.testing.expectEqualStrings("r01-t-fuel", r_tr.code);
+
+    if (builtin.target.os.tag == .windows) {
+        var cache: StencilCache = .{};
+        defer cache.deinit(alloc);
+        try std.testing.expect(cache.ensureModulePcFn(alloc, &mod, 1, 1, 0, true) != null);
+        const slab = cache.slabs.items[0];
+        const Win = struct {
+            extern "kernel32" fn RtlLookupFunctionEntry(ControlPc: u64, ImageBase: *u64, HistoryTable: ?*anyopaque) callconv(.winapi) ?*const sx.WinRuntimeFunction;
+        };
+        const tbl: [*]const sx.WinRuntimeFunction = @ptrCast(@alignCast(slab.seh_table.?));
+        const base = @intFromPtr(slab.ptr);
+        for (0..slab.seh_count) |ri| {
+            var ib: u64 = 0;
+            try std.testing.expect(Win.RtlLookupFunctionEntry(base + tbl[ri].begin_address, &ib, null) != null);
+            try std.testing.expectEqual(base, ib);
+        }
+    }
+}
+
+test "Wave V10 (v10-cb): emitCallRetThunks(need_call=false) skips thunk_call_intra cleanly" {
+    const alloc = std.testing.allocator;
+    const ops = [_]bc.RawOpSpec{ .{ .op = .fuel, .a = 1 }, .{ .op = .ret } };
+    var fid: [32]u8 = @splat(0);
+    fid[0] = 247;
+    const bytes = try bc.encodeModule(alloc, .{
+        .module_id = @splat(0xFD),
+        .abi_hash = @as([32]u8, @splat(0xF2)),
+        .static_schema_hash = @as([32]u8, @splat(0xF3)),
+        .functions = &.{.{ .function_id = fid, .param_count = 0, .reg_count = 1, .ops = &ops }},
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xF2)));
+    defer mod.deinit();
+
+    var buf: [4096]u8 = @splat(0);
+    var cb = StencilCodeBuf{ .buf = &buf, .pos = 0 };
+    defer cb.self_fixups.deinit(alloc);
+    try cb.emitCallRetThunks(alloc, &mod, 1, probeHotHookLayout(), false);
+    try std.testing.expect(!cb.overflow);
+    try std.testing.expectEqual(std.math.maxInt(u32), cb.thunk_call_intra);
+    try std.testing.expect(cb.thunk_ret_intra < cb.pos);
+    for (cb.self_fixups.items) |sf| {
+        try std.testing.expect(sf.patch_off + 8 <= cb.pos);
+    }
+}
