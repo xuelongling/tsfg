@@ -411,3 +411,112 @@ pub export fn tsfg_ecs_replay_export(
     dst_len.* = encoded.len;
     return 0;
 }
+
+// ============================================================================
+// Wave P4-3c: Zero-Copy Read-Only Archetype Column Span Iterator C-ABI
+// ============================================================================
+const MAX_STACK_COLUMN_FIELDS: usize = 128;
+
+pub const TsfgEcsColumnSpanView = extern struct {
+    struct_size: u32,
+    archetype_id: u32,
+    chunk_id: u64,
+    row_count: u32,
+    comp_id: u32,
+    elem_stride: u32,
+    field_count: u32,
+    last_changed_tick: u64,
+    entities: [*]const TsfgResourceHandle,
+    aos_data: ?[*]const u8,
+    soa_columns: ?[*]const [*]const u8,
+    soa_column_strides: ?[*]const usize,
+};
+
+pub const TsfgEcsColumnSpanVisitorFn = *const fn (
+    view: *const TsfgEcsColumnSpanView,
+    user_ctx: ?*anyopaque,
+) callconv(.c) i32;
+
+comptime {
+    if (@sizeOf(ecs.EntityHandle) != @sizeOf(TsfgResourceHandle) or
+        @offsetOf(ecs.EntityHandle, "index") != @offsetOf(TsfgResourceHandle, "index") or
+        @offsetOf(ecs.EntityHandle, "generation") != @offsetOf(TsfgResourceHandle, "generation"))
+    {
+        @compileError("ecs.EntityHandle must match TsfgResourceHandle ABI layout");
+    }
+}
+
+pub export fn tsfg_ecs_iter_component_columns_ro(
+    handle: ?*anyopaque,
+    comp_id: u32,
+    min_changed_tick: u64,
+    visitor: ?TsfgEcsColumnSpanVisitorFn,
+    user_ctx: ?*anyopaque,
+    out_chunks_visited: ?*u32,
+    out_rows_visited: ?*u64,
+) callconv(.c) i32 {
+    if (out_chunks_visited) |p| p.* = 0;
+    if (out_rows_visited) |p| p.* = 0;
+
+    const eng = unwrapEngine(handle) orelse return -1;
+    const visit_fn = visitor orelse return -2;
+    const world = &eng.dynamic_world;
+    if (comp_id >= world.schemas.items.len) return -2;
+
+    const prof = if (eng.rt.trace.isActive()) &eng.rt.trace else null;
+    const t0 = if (prof) |p| p.beginZone("ecs", "ecs.iter_component_columns_ro", comp_id) else 0;
+    var chunks_visited: u32 = 0;
+    var rows_visited: u64 = 0;
+    defer {
+        if (out_chunks_visited) |p| p.* = chunks_visited;
+        if (out_rows_visited) |p| p.* = rows_visited;
+        if (prof) |p| p.endZone(t0, "ecs", "ecs.iter_component_columns_ro", rows_visited);
+    }
+
+    const req_bit = ecs.DynamicEcsWorld.maskFor(comp_id);
+    var soa_ptrs: [MAX_STACK_COLUMN_FIELDS][*]const u8 = undefined;
+    var soa_strides: [MAX_STACK_COLUMN_FIELDS]usize = undefined;
+
+    for (world.archetypes.items, 0..) |*arch, arch_idx| {
+        if ((arch.mask & req_bit) == 0) continue;
+        if (arch_idx > std.math.maxInt(u32)) return -2;
+        for (arch.chunks.items) |chunk| {
+            if (chunk.len == 0) continue;
+            const col = chunk.findColumn(comp_id) orelse continue;
+            if (col.last_changed_tick < min_changed_tick) continue;
+            if (col.stride > std.math.maxInt(u32) or chunk.len > std.math.maxInt(u32)) return -2;
+
+            const fcount = col.field_buffers.len;
+            if (fcount > MAX_STACK_COLUMN_FIELDS or fcount != col.field_specs.len) return -2;
+
+            col.acquireRead() catch return -3;
+            defer col.releaseRead();
+
+            for (0..fcount) |fi| {
+                soa_ptrs[fi] = col.field_buffers[fi].ptr;
+                soa_strides[fi] = col.field_specs[fi].fieldColStride();
+            }
+
+            const view = TsfgEcsColumnSpanView{
+                .struct_size = @sizeOf(TsfgEcsColumnSpanView),
+                .archetype_id = @intCast(arch_idx),
+                .chunk_id = chunk.chunk_id,
+                .row_count = @intCast(chunk.len),
+                .comp_id = comp_id,
+                .elem_stride = @intCast(col.stride),
+                .field_count = @intCast(fcount),
+                .last_changed_tick = col.last_changed_tick,
+                .entities = @ptrCast(&chunk.entities[0]),
+                .aos_data = if (col.data.len > 0) col.data.ptr else null,
+                .soa_columns = if (fcount > 0) @ptrCast(&soa_ptrs[0]) else null,
+                .soa_column_strides = if (fcount > 0) @ptrCast(&soa_strides[0]) else null,
+            };
+
+            chunks_visited += 1;
+            rows_visited += chunk.len;
+            const rc = visit_fn(&view, user_ctx);
+            if (rc != 0) return rc;
+        }
+    }
+    return 0;
+}

@@ -890,6 +890,43 @@ int32_t tsfg_ecs_dispatch_chunk_wave(
     TsfgEcsCmdReplayStats* out_replay_stats
 );
 
+typedef struct TsfgEcsColumnSpanView {
+    uint32_t                  struct_size;
+    uint32_t                  archetype_id;
+    uint64_t                  chunk_id;
+    uint32_t                  row_count;
+    uint32_t                  comp_id;
+    uint32_t                  elem_stride;
+    uint32_t                  field_count;
+    uint64_t                  last_changed_tick;
+    const TsfgResourceHandle* entities;
+    const uint8_t*            aos_data;
+    const uint8_t* const*     soa_columns;
+    const size_t*             soa_column_strides;
+} TsfgEcsColumnSpanView;
+
+/* Return 0 to continue iteration; any non-zero value stops early and is propagated. */
+typedef int32_t (*TsfgEcsColumnSpanVisitorFn)(
+    const TsfgEcsColumnSpanView* view,
+    void* user_ctx
+);
+
+/* Zero-copy, zero-allocation read-only Archetype column span iterator.
+ * Acquires a read borrow guard on each matching chunk column while invoking `visitor`
+ * (blocking structural mutations on that chunk), skipping chunks with
+ * `last_changed_tick < min_changed_tick`.
+ * Return codes: 0 ok, -1 invalid engine, -2 invalid arg/comp_id/field_count,
+ * -3 BorrowConflict (active writer on a matching column), or visitor's non-zero code. */
+TSFG_RT_API int32_t tsfg_ecs_iter_component_columns_ro(
+    TsfgEngineHandle eng,
+    uint32_t comp_id,
+    uint64_t min_changed_tick,
+    TsfgEcsColumnSpanVisitorFn visitor,
+    void* user_ctx,
+    uint32_t* out_chunks_visited,
+    uint64_t* out_rows_visited
+);
+
 /* ========================================================================= */
 /* S8 External Vulkan 1.3 Zero-Copy Buffer Interop & Compute Dispatch C-ABI  */
 /* ========================================================================= */
