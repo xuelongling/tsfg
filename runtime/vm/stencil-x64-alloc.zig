@@ -624,9 +624,12 @@ fn emitGcObjHdrGuard(
             cb.cmpMem32Imm32(R_R10, sx.OFF_OBJ_ID + 4, 0x8000_0000);
             try cb.emitColdJcc(alloc, CC_AE, pc, bs, bc_cost, miss_slot);
         }
-        cb.cmpMem8Imm8(R_R10, sx.OFF_OBJ_KIND, @intFromEnum(gc_mod.ObjectKind.class_instance));
-        try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, miss_slot);
-        cb.testMem8Imm8(R_R10, sx.OFF_OBJ_DETACHED, gc_mod.DETACHED_SCALARS);
+        comptime {
+            if (sx.OFF_OBJ_DETACHED <= sx.OFF_OBJ_KIND or sx.OFF_OBJ_DETACHED - sx.OFF_OBJ_KIND > 7) @compileError("detached_mask must share qword with kind");
+        }
+        const hdr_mask: u64 = 0xFF | (@as(u64, gc_mod.DETACHED_SCALARS) << @intCast((sx.OFF_OBJ_DETACHED - sx.OFF_OBJ_KIND) * 8));
+        cb.loadR64(R_RAX, R_R10, sx.OFF_OBJ_KIND); cb.movImm64(R_R11, hdr_mask); cb.andR64R64(R_RAX, R_R11);
+        cb.aluR64Imm(7, R_RAX, @intFromEnum(gc_mod.ObjectKind.class_instance));
         try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, miss_slot);
         cmpMem64Imm(cb, R_R10, sx.OFF_OBJ_SCALARS_LEN, need_sl);
         try cb.emitColdJcc(alloc, CC_B, pc, bs, bc_cost, miss_slot);
@@ -664,20 +667,8 @@ inline fn cmpMem64Imm(cb: *StencilCodeBuf, base: u8, disp: i32, imm: u32) void {
     }
 }
 
-pub fn emitGcObjFieldGetScalar(
-    cb: *StencilCodeBuf,
-    alloc: std.mem.Allocator,
-    obj_reg: u8,
-    fidx: usize,
-    want_tag: ValTag,
-    pc: usize,
-    bs: u16,
-    bc_cost: u16,
-    bcache: ?*BlockCache,
-    already_non_compact: bool,
-) !void {
-    const need_sl: u32 = @intCast(2 * fidx + 3);
-    _ = try emitGcObjHdrGuard(cb, alloc, obj_reg, need_sl, pc, bs, bc_cost, .dispatch_bridge, bcache, already_non_compact);
+pub fn emitGcObjFieldGetScalar(cb: *StencilCodeBuf, alloc: std.mem.Allocator, obj_reg: u8, fidx: usize, want_tag: ValTag, pc: usize, bs: u16, bc_cost: u16, bcache: ?*BlockCache, already_non_compact: bool) !void {
+    _ = try emitGcObjHdrGuard(cb, alloc, obj_reg, @intCast(2 * fidx + 3), pc, bs, bc_cost, .dispatch_bridge, bcache, already_non_compact);
     cb.cmpMem8Imm8(R_R10, @intCast(120 + fidx * 16), @intFromEnum(want_tag));
     try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .dispatch_bridge);
     const val_disp: i32 = @intCast(128 + fidx * 16);
@@ -685,30 +676,14 @@ pub fn emitGcObjFieldGetScalar(
 }
 
 /// Single-pass in-place GcObject i32 field read-modify-write (`obj.fidx op= rhs`) — zero leaf thunk calls!
-pub fn emitGcObjFieldIncI32(
-    cb: *StencilCodeBuf,
-    alloc: std.mem.Allocator,
-    obj_reg: u8,
-    fidx: usize,
-    ak: super_mod.ArithKind,
-    has_imm: bool,
-    rhs_b: u16,
-    pc: usize,
-    bs: u16,
-    bc_cost: u16,
-    bcache: ?*BlockCache,
-    already_non_compact: bool,
-) !void {
-    const need_sl: u32 = @intCast(2 * fidx + 3);
-    _ = try emitGcObjHdrGuard(cb, alloc, obj_reg, need_sl, pc, bs, bc_cost, .dispatch_bridge, bcache, already_non_compact);
+pub fn emitGcObjFieldIncI32(cb: *StencilCodeBuf, alloc: std.mem.Allocator, obj_reg: u8, fidx: usize, ak: super_mod.ArithKind, has_imm: bool, rhs_b: u16, pc: usize, bs: u16, bc_cost: u16, bcache: ?*BlockCache, already_non_compact: bool) !void {
+    _ = try emitGcObjHdrGuard(cb, alloc, obj_reg, @intCast(2 * fidx + 3), pc, bs, bc_cost, .dispatch_bridge, bcache, already_non_compact);
     cb.cmpMem8Imm8(R_R10, @intCast(120 + fidx * 16), @intFromEnum(ValTag.i32));
     try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .dispatch_bridge);
-    cb.cmpMem64Imm32(R_R10, sx.OFF_OBJ_EDGES_LEN, @intCast(fidx + 1));
-    const no_edge = cb.jccRel32(CC_B);
-    cb.loadR64(R_R11, R_R10, sx.OFF_OBJ_EDGES_PTR);
-    cb.cmpMem64Imm32(R_R11, @intCast(fidx * 8), 0);
+    cmpMem64Imm(cb, R_R10, sx.OFF_OBJ_EDGES_LEN, @intCast(fidx + 1)); const no_edge = jccRel8(cb, CC_B);
+    cb.loadR64(R_R11, R_R10, sx.OFF_OBJ_EDGES_PTR); cb.cmpMem64Imm32(R_R11, @intCast(fidx * 8), 0);
     try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .dispatch_bridge);
-    cb.patchRel32Here(no_edge);
+    patchRel8Here(cb, no_edge);
     const val_disp: i32 = @intCast(128 + fidx * 16);
     cb.loadR32(R_RAX, R_R10, val_disp);
     if (has_imm) {
@@ -741,82 +716,104 @@ pub fn emitGcObjFieldGet(
     const edge_disp: i32 = @intCast(fidx * 8);
     _ = try emitGcObjHdrGuard(cb, alloc, obj_reg, need_sl, pc, bs, bc_cost, .field_get_miss, bcache, already_non_compact);
     cb.loadU8z(R_RAX, R_R10, tag_disp);
-    // Fast path: tag in 1..4 (null, bool, i32, f64) handles ~70% of GcObject field gets in 1 compare!
-    cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.f64));
-    const maybe_ref_or_hi = jccRel8(cb, CC_A);
-    cb.loadR64(R_R11, R_R10, val_disp); cb.storeR64(R_VALS, ddst, R_R11); cb.storeU8(R_TAGS, @intCast(dst_reg), R_RAX);
-    const done_fast_sc = cb.jmpRel32();
-    patchRel8Here(cb, maybe_ref_or_hi);
-    cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.ref));
     if (!can_ref) {
-        const not_ref_exact = jccRel8(cb, CC_NE);
-        try cb.emitColdJmp(alloc, pc, bs, bc_cost, .field_get_miss);
-        patchRel8Here(cb, not_ref_exact);
-    } else {
-        const ref_fast = jccRel8(cb, CC_E);
-        cb.aluR32Imm(7, R_RAX, 23); const bad_tag = cb.jccRel32(CC_A);
-        cb.aluR32Imm(7, R_RAX, 15); const not_ref_hi = jccRel8(cb, CC_A);
-        cb.movImm32z(R_R11, 0xC3E0); cb.btR32R32(R_R11, R_RAX); const not_ref_lo = jccRel8(cb, CC_AE);
-        patchRel8Here(cb, ref_fast);
-        cmpMem64Imm(cb, R_R10, sx.OFF_OBJ_EDGES_LEN, @intCast(fidx + 1)); const no_edge = jccRel8(cb, CC_B);
-        cb.loadR64(R_R11, R_R10, sx.OFF_OBJ_EDGES_PTR); cb.loadR64(R_R11, R_R11, edge_disp); cb.testR64R64(R_R11, R_R11);
-        const null_edge = jccRel8(cb, CC_E);
-        cb.storeR64(R_VALS, ddst, R_R11); cb.storeU8(R_TAGS, @intCast(dst_reg), R_RAX);
-        const done_ref = jmpRel8(cb);
-        patchRel8Here(cb, no_edge); patchRel8Here(cb, null_edge);
-        cb.storeImm32_64(R_VALS, ddst, 0); cb.storeImm8(R_TAGS, @intCast(dst_reg), @intFromEnum(ValTag.@"null"));
-        const done_null = jmpRel8(cb);
-        patchRel8Here(cb, not_ref_hi); patchRel8Here(cb, not_ref_lo);
+        cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.f64)); const nr_hi = jccRel8(cb, CC_A);
+        cb.loadR64(R_R11, R_R10, val_disp); cb.storeR64(R_VALS, ddst, R_R11); cb.storeU8(R_TAGS, @intCast(dst_reg), R_RAX);
+        const done_fsc = jmpRel8(cb);
+        patchRel8Here(cb, nr_hi);
+        cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.ref)); try cb.emitColdJcc(alloc, CC_E, pc, bs, bc_cost, .field_get_miss);
+        cb.aluR32Imm(7, R_RAX, 23); const bad_tag2 = jccRel8(cb, CC_A);
+        cb.aluR32Imm(7, R_RAX, 15); const not_ref1 = jccRel8(cb, CC_A);
+        cb.movImm32z(R_R11, 0xC3E0); cb.btR32R32(R_R11, R_RAX); try cb.emitColdJcc(alloc, CC_B, pc, bs, bc_cost, .field_get_miss);
+        patchRel8Here(cb, not_ref1);
         cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.vec3f)); try cb.emitColdJcc(alloc, CC_AE, pc, bs, bc_cost, .field_get_miss);
         cb.loadR64(R_R11, R_R10, val_disp); cb.storeR64(R_VALS, ddst, R_R11); cb.storeU8(R_TAGS, @intCast(dst_reg), R_RAX);
-        const done_sc = jmpRel8(cb);
-        cb.patchRel32Here(bad_tag);
+        const done_sc2 = jmpRel8(cb);
+        patchRel8Here(cb, bad_tag2);
         cb.storeImm32_64(R_VALS, ddst, 0); cb.storeImm8(R_TAGS, @intCast(dst_reg), @intFromEnum(ValTag.@"undefined"));
-        cb.patchRel32Here(done_fast_sc); patchRel8Here(cb, done_ref); patchRel8Here(cb, done_null); patchRel8Here(cb, done_sc);
+        patchRel8Here(cb, done_fsc); patchRel8Here(cb, done_sc2);
         return;
     }
-    cb.aluR32Imm(7, R_RAX, 23); const bad_tag2 = jccRel8(cb, CC_A);
-    cb.aluR32Imm(7, R_RAX, 15); const not_ref1 = jccRel8(cb, CC_A);
-    cb.movImm32z(R_R11, 0xC3E0); cb.btR32R32(R_R11, R_RAX); try cb.emitColdJcc(alloc, CC_B, pc, bs, bc_cost, .field_get_miss);
-    patchRel8Here(cb, not_ref1);
+    // Check `.ref` first with zero taken branches on object link/field chains!
+    cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.ref)); const not_ref_fast = jccRel8(cb, CC_NE);
+    const ref_load_off: u32 = @intCast(cb.pos);
+    cmpMem64Imm(cb, R_R10, sx.OFF_OBJ_EDGES_LEN, @intCast(fidx + 1)); const no_edge = jccRel8(cb, CC_B);
+    cb.loadR64(R_R11, R_R10, sx.OFF_OBJ_EDGES_PTR); cb.loadR64(R_R11, R_R11, edge_disp); cb.testR64R64(R_R11, R_R11);
+    const null_edge = jccRel8(cb, CC_E);
+    cb.storeR64(R_VALS, ddst, R_R11); cb.storeU8(R_TAGS, @intCast(dst_reg), R_RAX);
+    const done_ref = cb.jmpRel32();
+    patchRel8Here(cb, no_edge); patchRel8Here(cb, null_edge);
+    cb.storeImm32_64(R_VALS, ddst, 0); cb.storeImm8(R_TAGS, @intCast(dst_reg), @intFromEnum(ValTag.@"null"));
+    const done_null = jmpRel8(cb);
+    patchRel8Here(cb, not_ref_fast);
+    cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.f64)); const hi_tag = jccRel8(cb, CC_A);
+    cb.loadR64(R_R11, R_R10, val_disp); cb.storeR64(R_VALS, ddst, R_R11); cb.storeU8(R_TAGS, @intCast(dst_reg), R_RAX);
+    const done_fast_sc = jmpRel8(cb);
+    patchRel8Here(cb, hi_tag);
+    cb.aluR32Imm(7, R_RAX, 23); const bad_tag = jccRel8(cb, CC_A);
+    cb.aluR32Imm(7, R_RAX, 15); const not_ref_hi = jccRel8(cb, CC_A);
+    cb.movImm32z(R_R11, 0xC3E0); cb.btR32R32(R_R11, R_RAX); const ref_slow_hit = jccRel8(cb, CC_B);
+    patchRel8Here(cb, not_ref_hi);
     cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.vec3f)); try cb.emitColdJcc(alloc, CC_AE, pc, bs, bc_cost, .field_get_miss);
     cb.loadR64(R_R11, R_R10, val_disp); cb.storeR64(R_VALS, ddst, R_R11); cb.storeU8(R_TAGS, @intCast(dst_reg), R_RAX);
-    const done_sc2 = jmpRel8(cb);
-    patchRel8Here(cb, bad_tag2);
+    const done_sc = jmpRel8(cb);
+    if (!cb.overflow and ref_slow_hit < cb.buf.len) {
+        const rel: isize = @as(isize, @intCast(ref_load_off)) - @as(isize, @intCast(ref_slow_hit + 1));
+        std.debug.assert(rel >= -128 and rel <= 127);
+        cb.buf[ref_slow_hit] = @bitCast(@as(i8, @intCast(rel)));
+    }
+    patchRel8Here(cb, bad_tag);
     cb.storeImm32_64(R_VALS, ddst, 0); cb.storeImm8(R_TAGS, @intCast(dst_reg), @intFromEnum(ValTag.@"undefined"));
-    cb.patchRel32Here(done_fast_sc); patchRel8Here(cb, done_sc2);
+    cb.patchRel32Here(done_ref); patchRel8Here(cb, done_null); patchRel8Here(cb, done_fast_sc); patchRel8Here(cb, done_sc);
 }
 
 pub fn emitGcObjFieldSet(
-    cb: *StencilCodeBuf,
-    alloc: std.mem.Allocator,
-    obj_reg: u8,
-    dst_reg: u8,
-    fidx: usize,
-    pc: usize,
-    bs: u16,
-    bc_cost: u16,
-    bcache: ?*BlockCache,
-    already_non_compact: bool,
+    cb: *StencilCodeBuf, alloc: std.mem.Allocator, func: *const bc.VerifiedFunction,
+    obj_reg: u8, dst_reg: u8, fidx: usize, pc: usize, bs: u16, bc_cost: u16,
+    bcache: ?*BlockCache, already_non_compact: bool,
 ) !void {
     const ddst: i32 = @as(i32, dst_reg) * 8;
     const need_sl: u32 = @intCast(2 * fidx + 3);
     const tag_disp: i32 = @intCast(120 + fidx * 16);
     const val_disp: i32 = @intCast(128 + fidx * 16);
     const edge_disp: i32 = @intCast(fidx * 8);
+    const static_sc_tag: ?ValTag = if (dst_reg >= func.param_count and dst_reg < func.predecoded.entry_tags.len and func.predecoded.is_static_scalar.isSet(dst_reg))
+        switch (func.predecoded.entry_tags[dst_reg]) { .bool, .i32, .u32, .f32, .f64 => func.predecoded.entry_tags[dst_reg], else => null }
+    else null;
+    const can_ref = !func.predecoded.is_pure_scalar_frame and func.predecoded.may_hold_ref.isSet(dst_reg);
     _ = try emitGcObjHdrGuard(cb, alloc, obj_reg, need_sl, pc, bs, bc_cost, .field_set_miss, bcache, already_non_compact);
+    if (static_sc_tag) |st| {
+        cmpMem64Imm(cb, R_R10, sx.OFF_OBJ_EDGES_LEN, @intCast(fidx + 1)); const no_e = jccRel8(cb, CC_B);
+        cb.loadR64(R_R11, R_R10, sx.OFF_OBJ_EDGES_PTR); cb.cmpMem64Imm32(R_R11, edge_disp, 0); try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .field_set_miss);
+        patchRel8Here(cb, no_e);
+        cb.storeImm32_64(R_R10, tag_disp, @intFromEnum(st)); cb.loadR64(R_R11, R_VALS, ddst); cb.storeR64(R_R10, val_disp, R_R11);
+        return;
+    }
     cb.loadU8z(R_RAX, R_TAGS, @intCast(dst_reg));
-    cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.@"null")); const not_null = jccRel8(cb, CC_NE);
-    cb.cmpMem8Imm8(R_FS, sx.OFF_FS_MAJOR_MARKING, 0); try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .field_set_miss);
-    cmpMem64Imm(cb, R_R10, sx.OFF_OBJ_EDGES_LEN, @intCast(fidx + 1)); const null_no_edge = jccRel8(cb, CC_B);
-    cb.loadR64(R_R11, R_R10, sx.OFF_OBJ_EDGES_PTR); cb.storeImm32_64(R_R11, edge_disp, 0);
-    patchRel8Here(cb, null_no_edge);
-    cb.storeImm32_64(R_R10, tag_disp, @intFromEnum(ValTag.@"null")); cb.storeImm32_64(R_R10, val_disp, 0);
-    const done_null = cb.jmpRel32();
-    patchRel8Here(cb, not_null);
-    cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.f64)); const sc_fast = cb.jccRel32(CC_BE);
-    cb.aluR32Imm(7, R_RAX, 15); const sc1 = cb.jccRel32(CC_A);
-    cb.movImm32z(R_R11, 0xC3E0); cb.btR32R32(R_R11, R_RAX); const sc2 = cb.jccRel32(CC_AE);
+    if (!can_ref) {
+        cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.@"null")); const not_null = jccRel8(cb, CC_NE);
+        cb.cmpMem8Imm8(R_FS, sx.OFF_FS_MAJOR_MARKING, 0); try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .field_set_miss);
+        cmpMem64Imm(cb, R_R10, sx.OFF_OBJ_EDGES_LEN, @intCast(fidx + 1)); const null_no_edge = jccRel8(cb, CC_B);
+        cb.loadR64(R_R11, R_R10, sx.OFF_OBJ_EDGES_PTR); cb.storeImm32_64(R_R11, edge_disp, 0);
+        patchRel8Here(cb, null_no_edge);
+        cb.storeImm32_64(R_R10, tag_disp, @intFromEnum(ValTag.@"null")); cb.storeImm32_64(R_R10, val_disp, 0);
+        const done_null = jmpRel8(cb);
+        patchRel8Here(cb, not_null);
+        cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.f64)); const sc_f = jccRel8(cb, CC_BE);
+        cb.aluR32Imm(7, R_RAX, 15); const sc_h = jccRel8(cb, CC_A);
+        cb.movImm32z(R_R11, 0xC3E0); cb.btR32R32(R_R11, R_RAX); try cb.emitColdJcc(alloc, CC_B, pc, bs, bc_cost, .field_set_miss);
+        patchRel8Here(cb, sc_h);
+        cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.vec3f)); try cb.emitColdJcc(alloc, CC_AE, pc, bs, bc_cost, .field_set_miss);
+        patchRel8Here(cb, sc_f);
+        cmpMem64Imm(cb, R_R10, sx.OFF_OBJ_EDGES_LEN, @intCast(fidx + 1)); const sc_ne = jccRel8(cb, CC_B);
+        cb.loadR64(R_R11, R_R10, sx.OFF_OBJ_EDGES_PTR); cb.cmpMem64Imm32(R_R11, edge_disp, 0); try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .field_set_miss);
+        patchRel8Here(cb, sc_ne);
+        cb.storeR64(R_R10, tag_disp, R_RAX); cb.loadR64(R_R11, R_VALS, ddst); cb.storeR64(R_R10, val_disp, R_R11);
+        patchRel8Here(cb, done_null);
+        return;
+    }
+    cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.ref)); const not_ref = cb.jccRel32(CC_NE);
+    const ref_load_off: usize = cb.pos;
     cb.loadR64(R_R11, R_VALS, ddst);
     cb.cmpMem8Imm8(R_FS, sx.OFF_FS_MAJOR_MARKING, 0); const call_th1 = jccRel8(cb, CC_NE);
     cb.cmpMem8Imm8(R_R10, sx.OFF_OBJ_GEN, @intFromEnum(gc_mod.Generation.young)); const parent_ok = jccRel8(cb, CC_E);
@@ -837,15 +834,29 @@ pub fn emitGcObjFieldSet(
     cb.loadR64(R_RAX, R_VALS, ddst); cb.callRel32Off(cb.thunk_gcobj_field_set); cb.testR32R32(R_R11, R_R11);
     try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .field_set_miss);
     patchRel8Here(cb, ref_inl_done); patchRel8Here(cb, ref_null_done);
-    const done_ref = jmpRel8(cb);
-    cb.patchRel32Here(sc1); cb.patchRel32Here(sc2);
+    const done_ref = cb.jmpRel32();
+    cb.patchRel32Here(not_ref);
+    cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.@"null")); const not_null = jccRel8(cb, CC_NE);
+    cb.cmpMem8Imm8(R_FS, sx.OFF_FS_MAJOR_MARKING, 0); try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .field_set_miss);
+    cmpMem64Imm(cb, R_R10, sx.OFF_OBJ_EDGES_LEN, @intCast(fidx + 1)); const null_no_edge = jccRel8(cb, CC_B);
+    cb.loadR64(R_R11, R_R10, sx.OFF_OBJ_EDGES_PTR); cb.storeImm32_64(R_R11, edge_disp, 0);
+    patchRel8Here(cb, null_no_edge);
+    cb.storeImm32_64(R_R10, tag_disp, @intFromEnum(ValTag.@"null")); cb.storeImm32_64(R_R10, val_disp, 0);
+    const done_null = jmpRel8(cb);
+    patchRel8Here(cb, not_null);
+    cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.f64)); const sc_fast = jccRel8(cb, CC_BE);
+    cb.aluR32Imm(7, R_RAX, 15); const sc1 = jccRel8(cb, CC_A);
+    cb.movImm32z(R_R11, 0xC3E0); cb.btR32R32(R_R11, R_RAX);
+    const ref_slow_hit = cb.jccRel32(CC_B);
+    if (!cb.overflow and ref_slow_hit + 4 <= cb.buf.len) std.mem.writeInt(i32, cb.buf[ref_slow_hit..][0..4], @intCast(@as(isize, @intCast(ref_load_off)) - @as(isize, @intCast(ref_slow_hit + 4))), .little);
+    patchRel8Here(cb, sc1);
     cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.vec3f)); try cb.emitColdJcc(alloc, CC_AE, pc, bs, bc_cost, .field_set_miss);
-    cb.patchRel32Here(sc_fast);
+    patchRel8Here(cb, sc_fast);
     cmpMem64Imm(cb, R_R10, sx.OFF_OBJ_EDGES_LEN, @intCast(fidx + 1)); const sc_no_edge = jccRel8(cb, CC_B);
     cb.loadR64(R_R11, R_R10, sx.OFF_OBJ_EDGES_PTR); cb.cmpMem64Imm32(R_R11, edge_disp, 0); try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .field_set_miss);
     patchRel8Here(cb, sc_no_edge);
     cb.storeR64(R_R10, tag_disp, R_RAX); cb.loadR64(R_R11, R_VALS, ddst); cb.storeR64(R_R10, val_disp, R_R11);
-    cb.patchRel32Here(done_null); patchRel8Here(cb, done_ref);
+    cb.patchRel32Here(done_ref); patchRel8Here(cb, done_null);
 }
 
 pub fn emitArrayPushInline(
