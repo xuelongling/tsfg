@@ -4,6 +4,15 @@ const std = @import("std");
 const ju = @import("../json-util.zig");
 
 pub const MAX_DAP_FRAME_BYTES: usize = 32 * 1024 * 1024;
+pub const DEFAULT_CAPABILITIES_JSON =
+    "{\"supportsConfigurationDoneRequest\":true,\"supportsEvaluateForHovers\":true,\"supportsStepBack\":true,\"supportsTerminateRequest\":true,\"supportsDisassembleRequest\":true}";
+
+pub fn buildStoppedEventBodyAlloc(allocator: std.mem.Allocator, reason: []const u8) ![]u8 {
+    return allocator.print(
+        "{{\"reason\":\"{s}\",\"threadId\":1,\"allThreadsStopped\":true}}",
+        .{reason},
+    );
+}
 
 pub fn encodeDapFrameAlloc(allocator: std.mem.Allocator, body_json: []const u8) ![]u8 {
     return allocator.print("Content-Length: {d}\r\n\r\n{s}", .{ body_json.len, body_json });
