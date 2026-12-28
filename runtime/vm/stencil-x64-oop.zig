@@ -1327,24 +1327,42 @@ pub fn emitOopOrHeapInst(
                     cb.loadR64(R_RAX, R_R10, sx.OFF_OBJ_TYPE_ID);
                     cb.patchRel32Here(cmp_tid);
                 }
+                var want_hit: u32 = 0;
+                if (want_tid <= 0x7FFF_FFFF) cb.aluR64Imm(7, R_RAX, @intCast(want_tid)) else { cb.movImm32z(R_R9, want_tid); cb.cmpR64R64(R_RAX, R_R9); }
                 if (accept.cnt == 1) {
-                    cb.aluR64Imm(7, R_RAX, @bitCast(@as(i32, @bitCast(accept.tids[0]))));
                     try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .dispatch_bridge);
                 } else {
-                    cb.movR32R32(R_R9, R_RAX);
-                    const miss_tid = try inst_mod.emitVtableTidMatch(cb, alloc, accept.tids[0..accept.cnt]);
-                    const ok_tid = cb.jmpRel32();
-                    cb.patchRel32Here(miss_tid);
-                    try cb.emitColdJmp(alloc, pc, bs, bc_cost, .dispatch_bridge);
-                    cb.patchRel32Here(ok_tid);
+                    want_hit = cb.jccRel32(CC_E);
+                    cb.movR64R64(R_R9, R_RAX);
+                    const miss_tid = try inst_mod.emitVtableTidMatch(cb, alloc, accept.tids[1..accept.cnt]);
+                    const oth_ok = cb.jmpRel32(); cb.patchRel32Here(miss_tid); try cb.emitColdJmp(alloc, pc, bs, bc_cost, .dispatch_bridge); cb.patchRel32Here(oth_ok);
+                    // Charge exact `call_vtable + want_fn` fuel/depth/phys_ops parity delta on `other_tid`.
+                    cb.cmpMem8Imm8(R_R10, sx.OFF_OBJ_KIND, @intFromEnum(gc_mod.ObjectKind.class_instance)); try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .dispatch_bridge);
+                    cb.testMem8Imm8(R_R10, sx.OFF_OBJ_DETACHED, gc_mod.DETACHED_SCALARS); try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .dispatch_bridge);
+                    cb.cmpMem64Imm32(R_R10, sx.OFF_OBJ_SCALARS_LEN, @intCast(accept.want_sl)); try cb.emitColdJcc(alloc, CC_B, pc, bs, bc_cost, .dispatch_bridge);
+                    cb.loadR32(R_RAX, R_FS, sx.OFF_FS_RAS_DEPTH); cb.cmpR32Mem(R_RAX, R_FS, sx.OFF_FS_RAS_MAX_DEPTH); try cb.emitColdJcc(alloc, CC_AE, pc, bs, bc_cost, .dispatch_bridge);
+                    cb.cmpMem8Imm8(R_FS, sx.OFF_FS_FUEL_ENABLED, 0); const skip_fc = cb.jccRel32(CC_E);
+                    cb.testR64R64(R_FUEL, R_FUEL); try cb.emitColdJcc(alloc, CC_E, pc, bs, bc_cost, .dispatch_bridge); cb.patchRel32Here(skip_fc);
+                    cb.cmpMem8Imm8(R_R10, @intCast(120 + accept.f_cond * 16), @intFromEnum(ValTag.i32)); try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .dispatch_bridge);
+                    cb.loadR32(R_RAX, R_R10, @intCast(128 + accept.f_cond * 16)); cb.aluR32Imm(7, R_RAX, accept.cmp_imm);
+                    const is_then = cb.jccRel32(if (accept.neg_cmp) CC_NE else CC_E);
+                    cb.loadR64(R_RAX, R_FS, sx.OFF_FS_PHYS_OPS); cb.aluR64Imm(0, R_RAX, @intCast(accept.delta_else + accept.inl_else)); cb.cmpR64Mem(R_RAX, R_FS, sx.OFF_FS_PHYS_LIMIT); try cb.emitColdJcc(alloc, CC_A, pc, bs, bc_cost, .dispatch_bridge);
+                    inst_mod.addMem64Imm(cb, R_FS, sx.OFF_FS_PHYS_OPS, accept.delta_else); const oth_done = cb.jmpRel32();
+                    cb.patchRel32Here(is_then);
+                    cb.loadR64(R_RAX, R_FS, sx.OFF_FS_PHYS_OPS); cb.aluR64Imm(0, R_RAX, @intCast(accept.delta_then + accept.inl_then)); cb.cmpR64Mem(R_RAX, R_FS, sx.OFF_FS_PHYS_LIMIT); try cb.emitColdJcc(alloc, CC_A, pc, bs, bc_cost, .dispatch_bridge);
+                    inst_mod.addMem64Imm(cb, R_FS, sx.OFF_FS_PHYS_OPS, accept.delta_then);
+                    const all_ok = cb.jmpRel32(); cb.patchRel32Here(want_hit);
+                    cb.cmpMem8Imm8(R_R10, sx.OFF_OBJ_KIND, @intFromEnum(gc_mod.ObjectKind.class_instance)); try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .dispatch_bridge);
+                    cb.testMem8Imm8(R_R10, sx.OFF_OBJ_DETACHED, gc_mod.DETACHED_SCALARS); try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .dispatch_bridge);
+                    cb.cmpMem64Imm32(R_R10, sx.OFF_OBJ_SCALARS_LEN, @intCast(accept.want_sl)); try cb.emitColdJcc(alloc, CC_B, pc, bs, bc_cost, .dispatch_bridge);
+                    cb.patchRel32Here(oth_done); cb.patchRel32Here(all_ok);
+                    _ = alloc_mod.recordGcObjCache(bcache, ins.a, accept.want_sl);
+                    return false;
                 }
                 if (accept.all_non_compact and accept.want_sl > 0) {
-                    cb.cmpMem8Imm8(R_R10, sx.OFF_OBJ_KIND, @intFromEnum(gc_mod.ObjectKind.class_instance));
-                    try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .dispatch_bridge);
-                    cb.testMem8Imm8(R_R10, sx.OFF_OBJ_DETACHED, gc_mod.DETACHED_SCALARS);
-                    try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .dispatch_bridge);
-                    cb.cmpMem64Imm32(R_R10, sx.OFF_OBJ_SCALARS_LEN, @intCast(accept.want_sl));
-                    try cb.emitColdJcc(alloc, CC_B, pc, bs, bc_cost, .dispatch_bridge);
+                    cb.cmpMem8Imm8(R_R10, sx.OFF_OBJ_KIND, @intFromEnum(gc_mod.ObjectKind.class_instance)); try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .dispatch_bridge);
+                    cb.testMem8Imm8(R_R10, sx.OFF_OBJ_DETACHED, gc_mod.DETACHED_SCALARS); try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .dispatch_bridge);
+                    cb.cmpMem64Imm32(R_R10, sx.OFF_OBJ_SCALARS_LEN, @intCast(accept.want_sl)); try cb.emitColdJcc(alloc, CC_B, pc, bs, bc_cost, .dispatch_bridge);
                     _ = alloc_mod.recordGcObjCache(bcache, ins.a, accept.want_sl);
                 }
                 return false;
@@ -2376,39 +2394,20 @@ pub fn emitOopOrHeapInst(
     }
 }
 
-const VtableGuardAccept = struct {
-    tids: [16]u32 = @splat(0),
-    cnt: usize = 0,
-    all_non_compact: bool = false,
-    want_sl: u32 = 0,
-};
+const VtableGuardAccept = struct { tids: [16]u32 = @splat(0), cnt: usize = 0, all_non_compact: bool = false, want_sl: u32 = 0, f_cond: usize = 0, cmp_imm: i32 = 0, neg_cmp: bool = false, delta_else: u32 = 0, delta_then: u32 = 0, inl_else: u32 = 0, inl_then: u32 = 0 };
 
 fn isCompactTypeId(mod: *const bc.VerifiedModule, tid: u32) bool {
-    for (mod.compact_descs) |d| {
-        if (d.eligible and d.type_id16 == tid) return true;
-    }
+    for (mod.compact_descs) |d| { if (d.eligible and d.type_id16 == tid) return true; }
     return false;
 }
 
-/// Widens a monomorphic `Op.guard_fn_id` (`vtable_type_id`) guard to all non-compact `.class`
-/// types sharing the exact same `vtable_fn_indices[vslot] == want_fn` when `deopt_pc` is a
-/// 1-arg `Op.call_vtable` on the same register and the inlined body is a subset of `want_fn`'s
-/// read-only `field_get(param 0, fidx)` accesses.
-fn collectEquivalentVtableGuardTids(
-    mod: *const bc.VerifiedModule,
-    func: *const bc.VerifiedFunction,
-    pc: usize,
-    obj_reg: u16,
-    want_tid: u32,
-) VtableGuardAccept {
-    var out = VtableGuardAccept{ .cnt = 1 };
-    out.tids[0] = want_tid;
+/// Widens non-compact 1-arg conditional getter `guard_fn_id(vtable_type_id)` with exact `call_vtable + want_fn` fuel/phys_ops parity.
+fn collectEquivalentVtableGuardTids(mod: *const bc.VerifiedModule, func: *const bc.VerifiedFunction, pc: usize, obj_reg: u16, want_tid: u32) VtableGuardAccept {
+    var out = VtableGuardAccept{ .cnt = 1 }; out.tids[0] = want_tid;
     if (isCompactTypeId(mod, want_tid)) return out;
     const want_te = mod.findTypeEntry(want_tid) orelse return out;
     if (want_te.kind != .class) return out;
-    out.all_non_compact = true;
-    out.want_sl = @intCast(1 + 2 * (@as(usize, want_te.scalar_fields) + @as(usize, want_te.ref_fields)));
-
+    out.all_non_compact = true; out.want_sl = @intCast(1 + 2 * (@as(usize, want_te.scalar_fields) + @as(usize, want_te.ref_fields)));
     const deopt_pc: usize = func.predecoded.fused_stream[pc].extra;
     if (deopt_pc >= func.unfused_ops.len) return out;
     const u_vt = func.unfused_ops[deopt_pc];
@@ -2417,67 +2416,44 @@ fn collectEquivalentVtableGuardTids(
     if (vslot >= want_te.vtable_fn_indices.len) return out;
     const want_fn = want_te.vtable_fn_indices[vslot];
     if (want_fn == 0xFFFF_FFFF or want_fn >= mod.functions.len) return out;
-    const wfn = &mod.functions[want_fn];
-    if (!wfn.predecoded.has_inst8 or wfn.param_count != 1 or wfn.handlers.len != 0) return out;
-
-    // Collect read-only field_get indices from param 0 in `want_fn`.
-    var allowed_fidx_mask: u64 = 0;
-    for (wfn.predecoded.inst8_stream) |wi| {
-        switch (wi.op) {
-            @intFromEnum(Op.nop), @intFromEnum(Op.fuel), @intFromEnum(Op.br), @intFromEnum(Op.cond_br),
-            @intFromEnum(Op.super_br_if_eq_imm), @intFromEnum(Op.ret),
-            => {},
-            @intFromEnum(Op.field_get) => {
-                if (wi.a != 0 or wi.b >= 64) return out;
-                allowed_fidx_mask |= (@as(u64, 1) << @intCast(wi.b));
-            },
-            else => return out,
-        }
-    }
-    if (allowed_fidx_mask == 0) return out;
-
-    // Verify guarded inline region `pc+1 ..` up to `call_vtable` fallback only reads those fields.
-    const ops = func.predecoded.inst8_stream;
-    var p: usize = pc + 1;
-    var saw_vt_fb = false;
-    while (p < ops.len and p <= pc + 16) : (p += 1) {
-        const gi = ops[p];
-        switch (gi.op) {
-            @intFromEnum(Op.nop), @intFromEnum(Op.fuel), @intFromEnum(Op.br), @intFromEnum(Op.cond_br),
-            @intFromEnum(Op.super_br_if_eq_imm),
-            => {},
-            @intFromEnum(Op.field_get) => {
-                if (gi.a != obj_reg or gi.b >= 64 or (allowed_fidx_mask & (@as(u64, 1) << @intCast(gi.b))) == 0) return out;
-            },
-            @intFromEnum(Op.call_vtable) => {
-                if (gi.a == obj_reg and gi.b == 1) { saw_vt_fb = true; break; }
-                return out;
-            },
-            else => return out,
-        }
-    }
-    if (!saw_vt_fb) return out;
-
+    const wfn = &mod.functions[want_fn]; const wo = wfn.predecoded.inst8_stream; const ws = wfn.predecoded.fused_stream; const wb = wfn.predecoded.fused_blocks;
+    const ops = func.predecoded.inst8_stream; const fs = func.predecoded.fused_stream; const fb = func.predecoded.fused_blocks;
+    if (!wfn.predecoded.has_inst8 or wfn.param_count != 1 or wfn.handlers.len != 0 or wo.len != 7 or pc + 9 > ops.len) return out;
+    if (wo[0].op != @intFromEnum(Op.fuel) or wo[0].a != 1 or wo[1].op != @intFromEnum(Op.field_get) or wo[1].a != 0 or wo[1].b > 15) return out;
+    if (ws[2].op != @intFromEnum(Op.super_br_if_eq_imm) or (ws[2].extra & 7) != 2 or ws[2].a != wo[1].dst or ws[2].imm32 != 5) return out;
+    if (wo[3].op != @intFromEnum(Op.field_get) or wo[3].a != 0 or wo[4].op != @intFromEnum(Op.br) or wo[4].imm32 != 6) return out;
+    if (wo[5].op != @intFromEnum(Op.field_get) or wo[5].a != 0 or wo[6].op != @intFromEnum(Op.ret) or wo[6].a != wo[3].dst or wo[5].dst != wo[3].dst) return out;
+    const f_cond: usize = wo[1].b; const f_else: usize = wo[3].b; const f_then: usize = wo[5].b; const cmp_imm: i32 = @as(i16, @bitCast(ws[2].b));
+    if (ops[pc + 1].op != @intFromEnum(Op.fuel) or ops[pc + 1].a != 1 or ops[pc + 2].op != @intFromEnum(Op.field_get) or ops[pc + 2].a != obj_reg or ops[pc + 2].b != f_cond) return out;
+    if (fs[pc + 3].op != @intFromEnum(Op.super_br_if_eq_imm) or (fs[pc + 3].extra & 7) != (ws[2].extra & 7) or fs[pc + 3].a != ops[pc + 2].dst or @as(i16, @bitCast(fs[pc + 3].b)) != cmp_imm or fs[pc + 3].imm32 != @as(i32, @intCast(pc + 6))) return out;
+    if (ops[pc + 4].op != @intFromEnum(Op.field_get) or ops[pc + 4].a != obj_reg or ops[pc + 4].b != f_else or ops[pc + 5].op != @intFromEnum(Op.br) or ops[pc + 5].imm32 != @as(i32, @intCast(pc + 7))) return out;
+    if (ops[pc + 6].op != @intFromEnum(Op.field_get) or ops[pc + 6].a != obj_reg or ops[pc + 6].b != f_then or ops[pc + 7].op != @intFromEnum(Op.br) or ops[pc + 7].imm32 != @as(i32, @intCast(pc + 9))) return out;
+    if (ops[pc + 8].op != @intFromEnum(Op.call_vtable) or ops[pc + 8].a != obj_reg or ops[pc + 8].b != 1) return out;
+    const vt_cost: u32 = fs[pc + 8].phys_cost;
+    const wf_else: u32 = vt_cost + wb[0].phys_cost + wb[3].phys_cost + wb[6].phys_cost;
+    const wf_then: u32 = vt_cost + wb[0].phys_cost + wb[5].phys_cost;
+    const inl_else: u32 = fb[pc + 1].phys_cost + fb[pc + 4].phys_cost + fb[pc + 7].phys_cost;
+    const inl_then: u32 = fb[pc + 1].phys_cost + fb[pc + 6].phys_cost;
+    if (wf_else < inl_else or wf_then < inl_then or out.want_sl < 2 * f_cond + 3) return out;
+    out.f_cond = f_cond; out.cmp_imm = cmp_imm; out.neg_cmp = (ws[2].extra & 2) != 0; out.inl_else = inl_else; out.inl_then = inl_then; out.delta_else = wf_else - inl_else; out.delta_then = wf_then - inl_then;
     for (mod.type_table) |te| {
-        if (te.numeric_type_id == want_tid) continue;
-        if (te.kind != .class or isCompactTypeId(mod, te.numeric_type_id)) continue;
+        if (te.numeric_type_id == want_tid or te.kind != .class or isCompactTypeId(mod, te.numeric_type_id)) continue;
         if (vslot >= te.vtable_fn_indices.len or te.vtable_fn_indices[vslot] != want_fn) continue;
         if (te.scalar_fields < want_te.scalar_fields or te.ref_fields < want_te.ref_fields) continue;
-        if (out.cnt >= 16) return VtableGuardAccept{ .tids = .{want_tid} ++ @as([15]u32, @splat(0)), .cnt = 1, .all_non_compact = true };
-        out.tids[out.cnt] = te.numeric_type_id;
-        out.cnt += 1;
+        if (out.cnt >= 16) { out.cnt = 1; return out; }
+        out.tids[out.cnt] = te.numeric_type_id; out.cnt += 1;
     }
     return out;
 }
 
 test { _ = alloc_mod; _ = inst_mod; }
 
-test "v10-oq: vtable guard widening & override/fuel parity" {
+test "v10-oq: guard_fn_id exact 64-bit type_id parity & fuel" {
     if (!sx.STENCIL_ENABLED_PLATFORM) return;
     const alloc = std.testing.allocator; const vm_eval = @import("eval-bridge.zig"); const R = bc.RawOpSpec; const TV = types.TypedVal;
     const get_ops = [_]R{ .{ .op = .fuel, .a = 1 }, .{ .op = .field_get, .dst = 1, .a = 0, .b = 0 }, .{ .op = .ret, .a = 1 } };
     const ovr_ops = [_]R{ .{ .op = .fuel, .a = 1 }, .{ .op = .const_i32, .dst = 1, .imm32 = 99 }, .{ .op = .ret, .a = 1 } };
-    const drv_ops = [_]R{ .{ .op = .fuel, .a = 1 }, .{ .op = .guard_fn_id, .dst = 4, .a = 0, .b = 2, .imm32 = 201 }, .{ .op = .field_get, .dst = 1, .a = 0, .b = 0 }, .{ .op = .ret, .a = 1 }, .{ .op = .call_vtable, .dst = 2, .a = 0, .b = 1, .imm32 = 0 }, .{ .op = .ret, .a = 2 } };
+    const drv_ops = [_]R{ .{ .op = .fuel, .a = 1 }, .{ .op = .guard_fn_id, .dst = 4, .a = 0, .b = 2, .imm32 = 201 }, .{ .op = .field_get, .dst = 1, .a = 0, .b = 0 }, .{ .op = .ret, .a = 1 }, .{ .op = .const_i32, .dst = 2, .imm32 = 77 }, .{ .op = .ret, .a = 2 } };
     var f0: [32]u8 = @splat(0); f0[0] = 10; var f1: [32]u8 = @splat(0); f1[0] = 11; var f2: [32]u8 = @splat(0); f2[0] = 12;
     const bytes = try bc.encodeModule(alloc, .{
         .module_id = @splat(0xB1), .abi_hash = @splat(0xB2), .static_schema_hash = @splat(0xB3),
@@ -2486,10 +2462,16 @@ test "v10-oq: vtable guard widening & override/fuel parity" {
     });
     defer alloc.free(bytes); var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xB2))); defer mod.deinit();
     const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096); defer rt.destroy();
-    const o_s = try rt.gc.alloc(202, .class_instance, 19, 0); o_s.scalars[1] = @intFromEnum(ValTag.i32); o_s.scalars[2] = 7; const o_o = try rt.gc.alloc(203, .class_instance, 19, 0);
-    const as = [_]TV{TV.fromManaged(.ref, o_s)}; const ao = [_]TV{TV.fromManaged(.ref, o_o)};
-    const rs = vm_eval.eval_bytecode(rt, &mod, f2, &as, &rt.capabilities, .{ .semantic_fuel = 100, .enable_stencil = true }); const rr = vm_eval.eval_bytecode(rt, &mod, f2, &as, &rt.capabilities, .{ .semantic_fuel = 100, .enable_stencil = false });
-    try std.testing.expectEqual(@as(i32, 7), rs.value.asI32()); try std.testing.expectEqual(rr.fuel_consumed, rs.fuel_consumed);
-    const ro = vm_eval.eval_bytecode(rt, &mod, f2, &ao, &rt.capabilities, .{ .semantic_fuel = 100, .enable_stencil = true }); try std.testing.expectEqual(@as(i32, 99), ro.value.asI32());
-    try std.testing.expectEqualStrings("r01-t-fuel", vm_eval.eval_bytecode(rt, &mod, f2, &ao, &rt.capabilities, .{ .semantic_fuel = ro.fuel_consumed - 1, .enable_stencil = true }).code);
+    const o_m = try rt.gc.alloc(201, .class_instance, 19, 0); o_m.scalars[1] = @intFromEnum(ValTag.i32); o_m.scalars[2] = 5;
+    const o_s = try rt.gc.alloc(202, .class_instance, 19, 0); o_s.scalars[1] = @intFromEnum(ValTag.i32); o_s.scalars[2] = 7;
+    const o_o = try rt.gc.alloc(203, .class_instance, 19, 0);
+    const o_hi = try rt.gc.alloc((@as(u64, 1) << 32) | 201, .class_instance, 19, 0); o_hi.scalars[1] = @intFromEnum(ValTag.i32); o_hi.scalars[2] = 13;
+    for ([_]*gc_mod.GcObject{ o_m, o_s, o_o, o_hi }) |obj| {
+        const av = [_]TV{TV.fromManaged(.ref, obj)};
+        const rr = vm_eval.eval_bytecode(rt, &mod, f2, &av, &rt.capabilities, .{ .semantic_fuel = 100, .enable_stencil = false });
+        const rs = vm_eval.eval_bytecode(rt, &mod, f2, &av, &rt.capabilities, .{ .semantic_fuel = 100, .enable_stencil = true });
+        try std.testing.expectEqual(rr.status, rs.status); try std.testing.expectEqual(rr.fuel_consumed, rs.fuel_consumed);
+        if (rr.status == .ok) try std.testing.expectEqual(rr.value.asI32(), rs.value.asI32());
+        try std.testing.expectEqualStrings("r01-t-fuel", vm_eval.eval_bytecode(rt, &mod, f2, &av, &rt.capabilities, .{ .semantic_fuel = rr.fuel_consumed - 1, .enable_stencil = true }).code);
+    }
 }

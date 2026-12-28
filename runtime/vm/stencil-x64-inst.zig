@@ -2005,9 +2005,10 @@ pub fn tryEmitInlineRecursiveScratchBacktrack(
     if (ops[45].op != regtypes.OP_CONST_BOOL_SS or ops[45].imm32 != 0 or ops[46].op != @intFromEnum(Op.ret) or ops[46].a != ops[45].dst) return false;
 
     const fuel0: i32 = 1; const fuel2: i32 = 1; const back_has_fuel = ((s16[44].extra >> 15) & 1) != 0;
-    const cost_entry: i32 = @intCast(@as(u32, blocks[0].phys_cost) + blocks[2].phys_cost); const cost_iter_base: i32 = @intCast(blocks[5].phys_cost);
-    const cost_14: i32 = @intCast(blocks[14].phys_cost); const cost_19: i32 = @intCast(blocks[19].phys_cost); const cost_24: i32 = @intCast(blocks[24].phys_cost);
-    const cost_29: i32 = @intCast(blocks[29].phys_cost); const cost_31: i32 = @intCast(blocks[31].phys_cost); const cost_39: i32 = @intCast(blocks[39].phys_cost);
+    const cost_entry: i32 = @intCast(blocks[0].phys_cost); const cost_iter_base: i32 = @intCast(blocks[5].phys_cost);
+    const cost_14: i32 = @intCast(blocks[14].phys_cost); const cost_17: i32 = @intCast(blocks[17].phys_cost); const cost_19: i32 = @intCast(blocks[19].phys_cost);
+    const cost_22: i32 = @intCast(blocks[22].phys_cost); const cost_24: i32 = @intCast(blocks[24].phys_cost); const cost_29: i32 = @intCast(blocks[29].phys_cost);
+    const cost_31: i32 = @intCast(blocks[31].phys_cost); const cost_37: i32 = @intCast(blocks[37].phys_cost); const cost_39: i32 = @intCast(blocks[39].phys_cost);
     const cost_41: i32 = @intCast(blocks[41].phys_cost); const cost_44: i32 = @intCast(blocks[44].phys_cost); const cost_45: i32 = @intCast(blocks[45].phys_cost);
     const miss_fix = sx.RasMissFixup{ .patch_off = 0, .fn_idx = caller_fn_idx, .bc_pc = @intCast(caller_pc), .blk_start = caller_bs, .blk_cost = caller_bc_cost, .target_idx = target_idx, .arg_base = arg_base, .argc = argc, .dst = dst };
     cb.cmpMem8Imm8(R_TAGS, @intCast(arg_base), @intFromEnum(ValTag.i32)); try cb.emitRasMissJcc(alloc, CC_NE, miss_fix);
@@ -2060,7 +2061,7 @@ pub fn tryEmitInlineRecursiveScratchBacktrack(
     cb.patchRel32Here(not_last); cb.aluR64Imm(0, sx.R_RDX, cost_31); cb.cmpR64Mem(sx.R_RDX, R_FS, OFF_FS_PHYS_LIMIT); const r_bail_po = cb.jccRel32(CC_A);
     cb.b(0x41); cb.b(0x51); cb.b(0x41); cb.b(0x53); cb.aluR32Imm(0, R_R9, 1); cb.b(0xE8); const rec_rel = @as(u32, @intCast(cb.pos)); cb.i32le(0);
     if (!cb.overflow and rec_rel + 4 <= cb.buf.len) std.mem.writeInt(i32, cb.buf[rec_rel..][0..4], @intCast(@as(i64, inner_off) - (@as(i64, rec_rel) + 4)), .little);
-    cb.b(0x41); cb.b(0x5B); cb.b(0x41); cb.b(0x59); cb.testR32R32(R_RAX, R_RAX); const rec_zero = cb.jccRel32(CC_E);
+    cb.b(0x41); cb.b(0x5B); cb.b(0x41); cb.b(0x59); cb.aluR64Imm(0, sx.R_RDX, cost_37); cb.testR32R32(R_RAX, R_RAX); const rec_zero = cb.jccRel32(CC_E);
     cb.aluR32Imm(7, R_RAX, 1); const rec_bail = cb.jccRel32(CC_NE); cb.aluR64Imm(0, sx.R_RDX, cost_39); cb.movImm32z(R_RAX, 1); cb.retInsn();
     cb.patchRel32Here(rec_bail); cb.patchRel32Here(r_bail_po);
     cb.loadR64(R_RAX, R_R10, 0); cb.b(0x42); cb.b(0xC6); cb.b(0x04); cb.b(0x18); cb.b(0x01);
@@ -2071,7 +2072,8 @@ pub fn tryEmitInlineRecursiveScratchBacktrack(
     cb.loadR64(R_RAX, R_R10, 0); cb.b(0x42); cb.b(0xC6); cb.b(0x04); cb.b(0x18); cb.b(0x01);
     cb.leaR64Idx(sx.R_RCX_TMP, R_R9, R_R11, 0, 0); cb.loadR64(R_RAX, R_R10, 8); cb.b(0xC6); cb.b(0x04); cb.b(0x08); cb.b(0x01);
     cb.movR32R32(sx.R_RCX_TMP, R_R9); cb.subR32R32(sx.R_RCX_TMP, R_R11); cb.aluR32Imm(0, sx.R_RCX_TMP, @intCast(diag_bias)); cb.loadR64(R_RAX, R_R10, 16); cb.b(0xC6); cb.b(0x04); cb.b(0x08); cb.b(0x01);
-    cb.patchRel32Here(s1); cb.patchRel32Here(s2); cb.patchRel32Here(s3); cb.aluR64Imm(0, sx.R_RDX, cost_44); cb.aluR32Imm(0, R_R11, 1);
+    const after_44 = cb.jmpRel32();
+    cb.patchRel32Here(s1); cb.aluR64Imm(0, sx.R_RDX, cost_17); cb.patchRel32Here(s2); cb.aluR64Imm(0, sx.R_RDX, cost_22); cb.patchRel32Here(s3); cb.aluR64Imm(0, sx.R_RDX, cost_44); cb.patchRel32Here(after_44); cb.aluR32Imm(0, R_R11, 1);
     var bf_bail: ?u32 = null;
     if (back_has_fuel) {
         cb.b(0x45); cb.b(0x84); cb.b(0xC0); const skip_bf = cb.jccRel32(CC_E); cb.testR64R64(sx.R_FUEL, sx.R_FUEL); bf_bail = cb.jccRel32(CC_E); cb.aluR64Imm(5, sx.R_FUEL, 1); cb.patchRel32Here(skip_bf);
@@ -2100,7 +2102,7 @@ pub fn addMem64Imm(cb: *StencilCodeBuf, base: u8, disp: i32, imm: u32) void {
 /// Emits a jump-to-skip-arm check matching `R_R9d` against `tids[0..tid_cnt]` (uses 64-bit bitmask for dense groups >= 3).
 pub fn emitVtableTidMatch(cb: *StencilCodeBuf, alloc: std.mem.Allocator, tids: []const u32) !u32 {
     if (tids.len == 1) {
-        cb.aluR32Imm(7, R_R9, @bitCast(tids[0]));
+        if (tids[0] <= 0x7FFF_FFFF) cb.aluR64Imm(7, R_R9, @intCast(tids[0])) else { cb.movImm32z(R_RAX, tids[0]); cb.cmpR64R64(R_R9, R_RAX); }
         return cb.jccRel32(CC_NE);
     }
     if (tids.len >= 3) {
@@ -2109,24 +2111,17 @@ pub fn emitVtableTidMatch(cb: *StencilCodeBuf, alloc: std.mem.Allocator, tids: [
         if (mx - mn < 64 and mn <= 0x7FFF_FFFF) {
             var mask: u64 = 0;
             for (tids) |t| mask |= (@as(u64, 1) << @intCast(t - mn));
-            cb.leaR64(R_RAX, R_R9, -@as(i32, @intCast(mn)));
-            cb.aluR32Imm(7, R_RAX, @intCast(mx - mn));
+            cb.leaR64(R_RAX, R_R9, -@as(i32, @intCast(mn))); cb.aluR64Imm(7, R_RAX, @intCast(mx - mn));
             const skip_hi = cb.jccRel32(CC_A);
             cb.movImm64(sx.R_RCX_TMP, mask); cb.btR64R64(sx.R_RCX_TMP, R_RAX);
-            const skip_bt = cb.jccRel32(CC_AE);
-            const hit = cb.jmpRel32();
+            const skip_bt = cb.jccRel32(CC_AE); const hit = cb.jmpRel32();
             cb.patchRel32Here(skip_hi); cb.patchRel32Here(skip_bt);
-            const skip = cb.jmpRel32();
-            cb.patchRel32Here(hit);
-            return skip;
+            const skip = cb.jmpRel32(); cb.patchRel32Here(hit); return skip;
         }
     }
     var hits: [16]u32 = undefined;
-    for (tids, 0..) |t, ti| { cb.aluR32Imm(7, R_R9, @bitCast(t)); hits[ti] = cb.jccRel32(CC_E); }
-    const skip_arm = cb.jmpRel32();
-    for (tids, 0..) |_, ti| cb.patchRel32Here(hits[ti]);
-    _ = alloc;
-    return skip_arm;
+    for (tids, 0..) |t, ti| { if (t <= 0x7FFF_FFFF) cb.aluR64Imm(7, R_R9, @intCast(t)) else { cb.movImm32z(R_RAX, t); cb.cmpR64R64(R_R9, R_RAX); } hits[ti] = cb.jccRel32(CC_E); }
+    const skip_arm = cb.jmpRel32(); for (tids, 0..) |_, ti| cb.patchRel32Here(hits[ti]); _ = alloc; return skip_arm;
 }
 
 fn emitGcObjClassGuardInto(cb: *StencilCodeBuf, reg_ptr: u8, need_sl: u32, bails: *[24]u32, bc_cnt: *usize) void {
@@ -2164,10 +2159,9 @@ pub fn tryEmitInlineGcObjLinkedAppend(
     if (ops[12].op != @intFromEnum(Op.ret) or ops[12].a != 1) return false;
     const need_sl: u32 = @intCast(2 * fidx + 3); const tag_disp: i32 = @intCast(120 + fidx * 16);
     const val_disp: i32 = @intCast(128 + fidx * 16); const edge_disp: i32 = @intCast(fidx * 8);
-    const c_entry: i32 = @intCast(blks[0].phys_cost); const c_ret0: i32 = 0;
-    const c_head: i32 = @intCast(@as(i32, blks[5].phys_cost) - @as(i32, blks[6].phys_cost) - @as(i32, blks[4].phys_cost));
-    const c_loop: i32 = @intCast(blks[6].phys_cost - blks[9].phys_cost);
-    const c_hop: i32 = @intCast(blks[9].phys_cost); const c_tail: i32 = @intCast(blks[11].phys_cost);
+    const c_entry: i32 = @intCast(blks[0].phys_cost); const c_ret0: i32 = @intCast(blks[4].phys_cost);
+    const c_head: i32 = @intCast(@as(i32, blks[5].phys_cost) - @as(i32, blks[6].phys_cost));
+    const c_loop: i32 = @intCast(blks[6].phys_cost); const c_hop: i32 = @intCast(blks[9].phys_cost); const c_tail: i32 = @intCast(blks[11].phys_cost);
     var bails: [48]u32 = undefined; var bc_cnt: usize = 0; var hb: [24]u32 = undefined; var hb_cnt: usize = 0;
     const addB = struct { fn a(c: *StencilCodeBuf, arr: *[48]u32, cnt: *usize, cc: u8) void { std.debug.assert(cnt.* < arr.len); arr[cnt.*] = c.jccRel32(cc); cnt.* += 1; } }.a;
     cb.loadR32(R_RAX, R_FS, sx.OFF_FS_RAS_DEPTH); cb.cmpR32Mem(R_RAX, R_FS, sx.OFF_FS_RAS_MAX_DEPTH); addB(cb, &bails, &bc_cnt, CC_AE);
@@ -2181,6 +2175,7 @@ pub fn tryEmitInlineGcObjLinkedAppend(
     cb.loadR64(R_R10, R_VALS, @as(i32, arg_base + 1) * 8); emitGcObjClassGuardInto(cb, R_R10, need_sl, &hb, &hb_cnt);
     for (hb[0..hb_cnt]) |h| { bails[bc_cnt] = h; bc_cnt += 1; }
     cb.cmpMem64Imm32(R_R10, sx.OFF_OBJ_EDGES_LEN, @intCast(fidx + 1)); addB(cb, &bails, &bc_cnt, CC_B);
+    cb.cmpR64R64(R_R10, R_R9); addB(cb, &bails, &bc_cnt, CC_E);
     cb.movR64R64(sx.R_R8, sx.R_FUEL); cb.loadR64(sx.R_RDX, R_FS, OFF_FS_PHYS_OPS); cb.aluR64Imm(0, sx.R_RDX, @as(i32, caller_bc_cost) + c_entry + c_head);
     cb.cmpMem8Imm8(R_FS, sx.OFF_FS_FUEL_ENABLED, 0); const sf0 = cb.jccRel32(CC_E); cb.testR64R64(sx.R_FUEL, sx.R_FUEL); addB(cb, &bails, &bc_cnt, CC_E); cb.aluR64Imm(5, sx.R_FUEL, 1); cb.patchRel32Here(sf0);
     const lp_top: u32 = @intCast(cb.pos);
@@ -2189,6 +2184,7 @@ pub fn tryEmitInlineGcObjLinkedAppend(
     cb.loadU8z(R_RAX, R_R10, tag_disp); cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.@"null")); const at_tail1 = cb.jccRel32(CC_E);
     cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.ref)); const b_rf3 = cb.jccRel32(CC_NE);
     cb.loadR64(R_R11, R_R10, sx.OFF_OBJ_EDGES_PTR); cb.loadR64(R_R11, R_R11, edge_disp); cb.testR64R64(R_R11, R_R11); const at_tail2 = cb.jccRel32(CC_E);
+    cb.cmpR64R64(R_R11, R_R9); const b_rf_al = cb.jccRel32(CC_E);
     cb.cmpMem32Imm32(R_R11, sx.OFF_OBJ_ID + 4, 0x8000_0000); const b_rf4 = cb.jccRel32(CC_AE);
     cb.cmpMem8Imm8(R_R11, sx.OFF_OBJ_KIND, @intFromEnum(gc_mod.ObjectKind.class_instance)); const b_rf5 = cb.jccRel32(CC_NE);
     cb.testMem8Imm8(R_R11, sx.OFF_OBJ_DETACHED, gc_mod.DETACHED_SCALARS); const b_rf6 = cb.jccRel32(CC_NE);
@@ -2216,7 +2212,7 @@ pub fn tryEmitInlineGcObjLinkedAppend(
     cb.storeR64(R_FS, OFF_FS_PHYS_OPS, sx.R_RDX); cb.storeR64(R_VALS, @as(i32, dst) * 8, R_R9); cb.storeImm8(R_TAGS, @intCast(dst), @intFromEnum(ValTag.ref));
     const ok_done2 = cb.jmpRel32();
     cb.patchRel32Here(b_rf1); cb.patchRel32Here(b_rf2); cb.patchRel32Here(b_rf3); cb.patchRel32Here(b_rf4); cb.patchRel32Here(b_rf5);
-    cb.patchRel32Here(b_rf6); cb.patchRel32Here(b_rf7); cb.patchRel32Here(b_rf8); cb.patchRel32Here(b_rf9); cb.patchRel32Here(b_rf10);
+    cb.patchRel32Here(b_rf6); cb.patchRel32Here(b_rf7); cb.patchRel32Here(b_rf8); cb.patchRel32Here(b_rf9); cb.patchRel32Here(b_rf10); cb.patchRel32Here(b_rf_al);
     cb.movR64R64(sx.R_FUEL, sx.R_R8);
     for (bails[0..bc_cnt]) |bj| cb.patchRel32Here(bj);
     try bail_jmps.append(alloc, cb.jmpRel32());
@@ -2248,14 +2244,14 @@ pub fn tryEmitInlineGcObjTagSwitchGetter(
     if (ops[ret_pc].op != @intFromEnum(Op.ret)) return false;
     const ret_reg = ops[ret_pc].a;
     var fidx_pack: u64 = 0; var max_sl: u32 = 0;
-    const arm_step: u32 = blks[9].phys_cost - blks[10].phys_cost;
-    const arm_base: u32 = blks[0].phys_cost + blks[3].phys_cost + blks[9].phys_cost + blks[ret_pc].phys_cost;
+    const arm_step: u32 = blks[9].phys_cost;
+    const arm_base: u32 = blks[0].phys_cost + blks[3].phys_cost + blks[9].phys_cost + blks[10].phys_cost + blks[ret_pc].phys_cost;
     for (0..n_arms) |k| {
         const bpc = 9 + k * 3;
         if (s16[bpc].op != @intFromEnum(Op.super_br_if_eq_imm) or (s16[bpc].extra & 7) != 2 or s16[bpc].a != 1 or @as(i32, @as(i16, @bitCast(s16[bpc].b))) != lo_val + @as(i32, @intCast(k)) or s16[bpc].imm32 != @as(i32, @intCast(bpc + 3))) return false;
         if (ops[bpc + 1].op != @intFromEnum(Op.field_get) or ops[bpc + 1].a != 0 or ops[bpc + 1].dst != ret_reg or ops[bpc + 1].b > 15) return false;
         if (ops[bpc + 2].op != @intFromEnum(Op.br) or ops[bpc + 2].imm32 != @as(i32, @intCast(ret_pc))) return false;
-        if (blks[bpc].phys_cost - blks[bpc + 1].phys_cost != arm_step or blks[bpc].phys_cost != blks[9].phys_cost) return false;
+        if (blks[bpc].phys_cost != blks[9].phys_cost or blks[bpc + 1].phys_cost != blks[10].phys_cost) return false;
         const fi: u16 = ops[bpc + 1].b; fidx_pack |= (@as(u64, fi) << @intCast(k * 8));
         const sl: u32 = @intCast(2 * @as(usize, fi) + 3); if (sl > max_sl) max_sl = sl;
     }
@@ -2333,9 +2329,10 @@ pub fn tryEmitInlineGcObjCurMut(
         f_ret = ops[7 + o].b;
     } else if (ops[7].op != @intFromEnum(Op.ret) or ops[7].a != cur_r) return false;
     const inc_f: usize = if (has_inc) @intCast(s16[1].imm32) else 0; const inc_imm: i32 = if (has_inc) @as(i16, @bitCast(s16[1].b)) else 0;
-    if (has_inc and inc_f == f_cur) return false;
+    if (has_inc and (inc_f == f_cur or inc_f == f_bool)) return false;
+    if (f_ret) |fr| { if (fr == f_bool or (has_inc and fr == inc_f)) return false; }
     const need_this_sl: u32 = @intCast(2 * @max(f_cur, if (has_inc) inc_f else 0) + 3); const need_cur_sl: u32 = @intCast(2 * @max(f_bool, f_ret orelse 0) + 3);
-    const c_null: u32 = blks[0].phys_cost; const c_hit: u32 = (blks[0].phys_cost - blks[3 + o].phys_cost) + blks[5 + o].phys_cost;
+    const c_null: u32 = blks[0].phys_cost + blks[3 + o].phys_cost; const c_hit: u32 = blks[0].phys_cost + blks[5 + o].phys_cost;
     var bails: [48]u32 = undefined; var bc_cnt: usize = 0; var hb: [24]u32 = undefined; var hb_cnt: usize = 0;
     const addB = struct { fn a(c: *StencilCodeBuf, arr: *[48]u32, cnt: *usize, cc: u8) void { std.debug.assert(cnt.* < arr.len); arr[cnt.*] = c.jccRel32(cc); cnt.* += 1; } }.a;
     cb.loadR32(R_RAX, R_FS, sx.OFF_FS_RAS_DEPTH); cb.cmpR32Mem(R_RAX, R_FS, sx.OFF_FS_RAS_MAX_DEPTH); addB(cb, &bails, &bc_cnt, CC_AE);
@@ -2405,7 +2402,7 @@ pub fn tryEmitInlineGcObjAddEmpty(
     if (s16[8].op != @intFromEnum(Op.super_br_if_cmp_i32) or (s16[8].extra & 0x1FF) != @intFromEnum(super_mod.CmpKind.le_i32) or s16[8].a != ops[6].dst or s16[8].b != ops[7].dst or s16[8].imm32 != 10) return false;
     if (ops[9].op != @intFromEnum(Op.ret) or ops[9].a != 0 or ops[10].op != @intFromEnum(Op.br) or ops[10].imm32 != 15 or ops[15].op != @intFromEnum(Op.ret) or ops[15].a != 2) return false;
     const need_sl: u32 = @intCast(2 * @max(f_in, @max(f_b, f_p)) + 3); const need_old_sl: u32 = @intCast(2 * f_p + 3);
-    const c_gt: u32 = blks[0].phys_cost + blks[3].phys_cost;
+    const c_gt: u32 = blks[0].phys_cost + blks[3].phys_cost + blks[9].phys_cost;
     const c_le: u32 = blks[0].phys_cost + blks[3].phys_cost + blks[10].phys_cost + blks[15].phys_cost;
     var bails: [48]u32 = undefined; var bc_cnt: usize = 0; var hb: [24]u32 = undefined; var hb_cnt: usize = 0;
     const addB = struct { fn a(c: *StencilCodeBuf, arr: *[48]u32, cnt: *usize, cc: u8) void { std.debug.assert(cnt.* < arr.len); arr[cnt.*] = c.jccRel32(cc); cnt.* += 1; } }.a;
@@ -2455,7 +2452,7 @@ test "v10-oq: GcObject inliners, bails & static-scalar field_set" {
         .{ .op = .cond_br, .a = 6, .imm32 = 13 }, .{ .op = .field_get, .dst = 4, .a = 4, .b = 0 }, .{ .op = .br, .imm32 = 7 }, .{ .op = .field_set, .dst = 0, .a = 4, .b = 0 }, .{ .op = .ret, .a = 1 },
     };
     const sw_ops = [_]R{
-        .{ .op = .fuel, .a = 1 }, .{ .op = .const_i32, .dst = 2, .imm32 = 0 }, .{ .op = .lt_i32, .dst = 3, .a = 1, .b = 2 }, .{ .op = .cond_br, .a = 3, .imm32 = 8 }, .{ .op = .const_i32, .dst = 4, .imm32 = 2 }, .{ .op = .ge_i32, .dst = 3, .a = 1, .b = 4 },
+        .{ .op = .fuel, .a = 1 }, .{ .op = .const_i32, .dst = 2, .imm32 = 0 }, .{ .op = .lt_i32, .dst = 3, .a = 1, .b = 2 }, .{ .op = .cond_br, .a = 3, .imm32 = 6 }, .{ .op = .const_i32, .dst = 4, .imm32 = 2 }, .{ .op = .ge_i32, .dst = 3, .a = 1, .b = 4 },
         .{ .op = .bool_not, .dst = 5, .a = 3 }, .{ .op = .cond_br, .a = 5, .imm32 = 10 }, .{ .op = .const_null, .dst = 6 }, .{ .op = .ret, .a = 6 }, .{ .op = .const_i32, .dst = 7, .imm32 = 0 }, .{ .op = .strict_eq, .dst = 8, .a = 1, .b = 7, .imm32 = 1 },
         .{ .op = .cond_br, .a = 8, .imm32 = 15 }, .{ .op = .field_get, .dst = 9, .a = 0, .b = 1 }, .{ .op = .br, .imm32 = 21 }, .{ .op = .const_i32, .dst = 7, .imm32 = 1 }, .{ .op = .strict_eq, .dst = 8, .a = 1, .b = 7, .imm32 = 1 },
         .{ .op = .cond_br, .a = 8, .imm32 = 20 }, .{ .op = .field_get, .dst = 9, .a = 0, .b = 2 }, .{ .op = .br, .imm32 = 21 }, .{ .op = .const_null, .dst = 9 }, .{ .op = .ret, .a = 9 },
