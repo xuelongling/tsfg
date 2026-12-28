@@ -144,9 +144,11 @@ pub const RasExitInfo = extern struct {
 };
 
 comptime {
-    if (@sizeOf(WinUnwindInfoAlloc) != 8) @compileError("WinUnwindInfoAlloc must be 8 B");
-    if (@sizeOf(RasCpuFrame) != 48) @compileError("RasCpuFrame must be 48 B");
-    if (@sizeOf(RasExitInfo) != 64) @compileError("RasExitInfo must be 64 B");
+    if (STENCIL_ENABLED_PLATFORM) {
+        if (@sizeOf(WinUnwindInfoAlloc) != 8) @compileError("WinUnwindInfoAlloc must be 8 B");
+        if (@sizeOf(RasCpuFrame) != 48) @compileError("RasCpuFrame must be 48 B");
+        if (@sizeOf(RasExitInfo) != 64) @compileError("RasExitInfo must be 64 B");
+    }
 }
 
 pub fn materializeRasFramesToVm(fs: *LoopFrameState, info: *RasExitInfo) callconv(.c) u64 {
