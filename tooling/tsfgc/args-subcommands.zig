@@ -588,6 +588,7 @@ pub fn parseBindgen(arena: std.mem.Allocator, raw_args: []const []const u8) !Com
     var exports = false;
     var exports_class: ?[]const u8 = null;
     var exports_prefix: ?[]const u8 = null;
+    var compartment = false;
 
     var i: usize = 1;
     while (i < raw_args.len) : (i += 1) {
@@ -595,8 +596,10 @@ pub fn parseBindgen(arena: std.mem.Allocator, raw_args: []const []const u8) !Com
         if (std.mem.eql(u8, a, "--lang")) {
             switch (try args.requireVal(arena, "bindgen", raw_args, i)) {
                 .val => |v| {
-                    if (!std.mem.eql(u8, v, "c") and !std.mem.eql(u8, v, "cpp")) {
-                        return .{ .usage_error = try arena.print("tsfgc bindgen usage: invalid --lang '{s}' (expected 'c' or 'cpp')", .{v}) };
+                    if (!std.mem.eql(u8, v, "c") and !std.mem.eql(u8, v, "cpp") and
+                        !std.mem.eql(u8, v, "zig") and !std.mem.eql(u8, v, "rust"))
+                    {
+                        return .{ .usage_error = try arena.print("tsfgc bindgen usage: invalid --lang '{s}' (expected 'c', 'cpp', 'zig', or 'rust')", .{v}) };
                     }
                     lang = v;
                     i += 1;
@@ -649,6 +652,8 @@ pub fn parseBindgen(arena: std.mem.Allocator, raw_args: []const []const u8) !Com
             }
         } else if (std.mem.eql(u8, a, "--exports")) {
             exports = true;
+        } else if (std.mem.eql(u8, a, "--compartment")) {
+            compartment = true;
         } else if (std.mem.eql(u8, a, "--exports-class")) {
             switch (try args.requireVal(arena, "bindgen", raw_args, i)) {
                 .val => |v| {
@@ -674,9 +679,9 @@ pub fn parseBindgen(arena: std.mem.Allocator, raw_args: []const []const u8) !Com
         }
     }
 
-    const final_lang = lang orelse return .{ .usage_error = "tsfgc bindgen usage: --lang <c|cpp> is required" };
-    const final_input = input_path orelse return .{ .usage_error = "tsfgc bindgen usage: --input <host.d.ts|host.ts> is required" };
-    const final_output = output_path orelse return .{ .usage_error = "tsfgc bindgen usage: --output <out.h|out.hpp> is required" };
+    const final_lang = lang orelse return .{ .usage_error = "tsfgc bindgen usage: --lang <c|cpp|zig|rust> is required" };
+    const final_input = input_path orelse return .{ .usage_error = "tsfgc bindgen usage: --input <host.d.ts|host.ts|spec.tmeta|spec.tsfgabi> is required" };
+    const final_output = output_path orelse return .{ .usage_error = "tsfgc bindgen usage: --output <out> is required" };
     return .{ .bindgen = .{
         .lang = final_lang,
         .input_path = final_input,
@@ -688,6 +693,7 @@ pub fn parseBindgen(arena: std.mem.Allocator, raw_args: []const []const u8) !Com
         .exports = exports,
         .exports_class = exports_class,
         .exports_prefix = exports_prefix,
+        .compartment = compartment,
     } };
 }
 

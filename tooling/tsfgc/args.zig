@@ -27,7 +27,7 @@ pub const HELP_TEXT =
     "  dap              Start native Debug Adapter Protocol server over stdio\n" ++
     "  watch <file.ts> [--tier bytecode|native|three_phase] [--fast-link] [--timings] [--tweak-file <params.json>] [--tmeta <file.tmeta>]\n" ++
     "  service [--watch <file.ts>] [--tier bytecode|native|three_phase] [--fast-link] [--timings] [--tweak-file <params.json>] [--tmeta <file.tmeta>]\n" ++
-    "  bindgen --lang <c|cpp> --input <host.d.ts|host.ts> [--input <more.ts> ...] --output <out.h|out.hpp> [--namespace <ns>] [--prefix <pfx>] [--class <HostClass>] [--exports] [--exports-class <ExportsClass>] [--exports-prefix <pfx>]\n" ++
+    "  bindgen --lang <c|cpp|zig|rust> --input <host.d.ts|host.ts|spec.tmeta|spec.tsfgabi> [--input <more> ...] --output <out> [--namespace <ns>] [--prefix <pfx>] [--class <HostClass>] [--exports] [--exports-class <ExportsClass>] [--exports-prefix <pfx>] [--compartment]\n" ++
     "  test [path] [--dual-tier] [--seed <u64>] [--runs <u32>|--fuzz-runs <u32>] [--filter <substr>] [--json]\n" ++
     "  audit [--sdk <dir>] [--aot-toolchain <dir>] [--repo <dir>] [--binaries a,b] [--out-sbom <path>] [--max-glibc 2.36] [--require-16kb-align] [--expect-macho-platform macos|ios|ios-sim] [--skip-isa]\n" ++
     "  version          Print toolchain version and contractSetId\n" ++
@@ -201,6 +201,7 @@ pub const BindgenOpts = struct {
     exports: bool = false,
     exports_class: ?[]const u8 = null,
     exports_prefix: ?[]const u8 = null,
+    compartment: bool = false,
 };
 
 pub const TestOpts = struct {
@@ -294,7 +295,7 @@ pub fn subcommandHelp(cmd: []const u8) []const u8 {
     if (std.mem.eql(u8, cmd, "lsp")) return "Usage: tsfgc lsp  (JSON-RPC 2.0 Language Server over stdio)\n";
     if (std.mem.eql(u8, cmd, "dap")) return "Usage: tsfgc dap  (Debug Adapter Protocol server over stdio)\n";
     if (std.mem.eql(u8, cmd, "watch") or std.mem.eql(u8, cmd, "service")) return "Usage: tsfgc watch <file.ts> [--tier bytecode|native|three_phase] [--fast-link] [--timings] [--tweak-file <params.json>] [--tmeta <file.tmeta>]\n";
-    if (std.mem.eql(u8, cmd, "bindgen")) return "Usage: tsfgc bindgen --lang <c|cpp> --input <host.d.ts|host.ts> [--input <more.ts> ...] --output <out.h|out.hpp> [--namespace <ns>] [--prefix <pfx>] [--class <HostClass>] [--exports] [--exports-class <ExportsClass>] [--exports-prefix <pfx>]\n";
+    if (std.mem.eql(u8, cmd, "bindgen")) return "Usage: tsfgc bindgen --lang <c|cpp|zig|rust> --input <host.d.ts|host.ts|spec.tmeta|spec.tsfgabi> [--input <more> ...] --output <out> [--namespace <ns>] [--prefix <pfx>] [--class <HostClass>] [--exports] [--exports-class <ExportsClass>] [--exports-prefix <pfx>] [--compartment]\n";
     if (std.mem.eql(u8, cmd, "test")) return "Usage: tsfgc test [path] [--dual-tier] [--seed <u64>] [--runs <u32>|--fuzz-runs <u32>] [--filter <substr>] [--json]\n";
     if (std.mem.eql(u8, cmd, "audit")) return "Usage: tsfgc audit [--sdk <dir>] [--aot-toolchain <dir>] [--repo <dir>] [--binaries a,b] [--out-sbom <path>] [--max-glibc 2.36] [--require-16kb-align] [--expect-macho-platform macos|ios|ios-sim] [--skip-isa]\n";
     return HELP_TEXT;

@@ -305,7 +305,7 @@ test('Bindgen CLI help, usage rejection, SDK packaging check, and deterministic 
   // 1. CLI help documents bindgen
   const mainHelp = runTsfgc(tsfgcExe, ['help'], env);
   assert.equal(mainHelp.status, 0, mainHelp.stderr);
-  assert.match(mainHelp.stdout, /bindgen --lang <c\|cpp>/);
+  assert.match(mainHelp.stdout, /bindgen --lang <c\|cpp\|zig\|rust>/);
 
   const bgHelp = runTsfgc(tsfgcExe, ['bindgen', '--help'], env);
   assert.equal(bgHelp.status, 0, bgHelp.stderr);
@@ -314,7 +314,7 @@ test('Bindgen CLI help, usage rejection, SDK packaging check, and deterministic 
   assert.match(bgHelp.stdout, /--class/);
 
   // Invalid lang rejected with exit code 2
-  const badLang = runTsfgc(tsfgcExe, ['bindgen', '--lang', 'zig', '--input', 'a.ts', '--output', 'a.h'], env);
+  const badLang = runTsfgc(tsfgcExe, ['bindgen', '--lang', 'python', '--input', 'a.ts', '--output', 'a.h'], env);
   assert.equal(badLang.status, 2);
   assert.match(badLang.stderr, /invalid --lang/);
 

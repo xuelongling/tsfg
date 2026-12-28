@@ -746,7 +746,7 @@ test "bindgen CLI parsing, TS/DTS parser (constants, enums, decorators, 20 host 
     try std.testing.expect(bg_help == .help and bg_help.help.exit_code == 0);
     try std.testing.expect(std.mem.indexOf(u8, args_mod.HELP_TEXT, "bindgen") != null);
 
-    const bg_bad = try args_mod.parseArgs(a, &.{ "bindgen", "--lang", "rust", "--input", "a.ts", "--output", "a.h" });
+    const bg_bad = try args_mod.parseArgs(a, &.{ "bindgen", "--lang", "python", "--input", "a.ts", "--output", "a.h" });
     try std.testing.expect(bg_bad == .usage_error);
 
     const bg_ok = try args_mod.parseArgs(a, &.{
@@ -1926,6 +1926,8 @@ test {
     _ = @import("bindgen-parser.zig");
     _ = @import("bindgen-cpp.zig");
     _ = @import("bindgen-c.zig");
+    _ = @import("bindgen-zig.zig");
+    _ = @import("bindgen-rust.zig");
     _ = @import("cmd-test.zig");
     _ = @import("cmd-test-fuzz.zig");
     _ = @import("cmd-optimize-tbc.zig");
