@@ -12,6 +12,9 @@ const types = @import("types.zig");
 const pipeline_mod = @import("pipeline.zig");
 const dispatch = @import("compute-dispatch.zig");
 const shared_atomics = @import("shared-atomics.zig");
+const host_types = @import("../core/host-types.zig");
+const vtable_mod = @import("vulkan-backend-vtable.zig");
+const mirror_mod = @import("mirror-columns.zig");
 
 const GpuError = types.GpuError;
 const GpuBuffer = types.GpuBuffer;
@@ -82,6 +85,322 @@ pub const EcsGpuBridgeStats = struct {
     barriers_emitted: u32 = 0,
     change_tick_updated: bool = false,
 };
+
+pub const BackendEcsGpuPass = struct {
+    pipeline: u64,
+    bindings: []const EcsPassBinding,
+    workgroup_size: [3]u32 = .{ 64, 1, 1 },
+    /// When null, dispatches 1D `ceil_div(total_entities, workgroup_size[0])`.
+    groups: ?[3]u32 = null,
+    push_constants: []const u8 = &.{},
+    /// Optional `TsfgComputeBackendDesc` buffer handles for `.aux_buffer` / `.external_buffer`.
+    aux_handles: []const u64 = &.{},
+};
+
+/// Execute a multi-pass ECS compute pipeline through the pure-C 7-function `TsfgComputeBackendDesc`
+/// delegate (automatically pairing with `GpuMirrorTable` when provided so GPU-authoritative columns
+/// skip redundant host uploads and lazy readbacks remain explicit).
+pub fn executeEcsMultiPassWithBackend(
+    allocator: std.mem.Allocator,
+    backend: host_types.TsfgComputeBackendDesc,
+    world: *DynamicEcsWorld,
+    required_mask: u64,
+    excluded_mask: u64,
+    column_slots: []const EcsColumnSlot,
+    passes: []const BackendEcsGpuPass,
+    mirror_opt: ?*mirror_mod.GpuMirrorTable,
+    opts: EcsGpuBridgeOptions,
+) BridgeError!EcsGpuBridgeStats {
+    if (backend.struct_size < @sizeOf(host_types.TsfgComputeBackendDesc) or
+        backend.ensure_buffer == null or backend.upload_slice == null or
+        backend.dispatch_3d == null or backend.memory_barrier == null or
+        backend.readback_slice == null)
+    {
+        return error.InvalidLayout;
+    }
+    if (required_mask == 0 or column_slots.len == 0 or passes.len == 0 or passes.len > MAX_MULTI_PASS_COUNT) {
+        return error.InvalidLayout;
+    }
+
+    const slot_elem_sizes = allocator.alloc(usize, column_slots.len) catch return error.OutOfMemory;
+    defer allocator.free(slot_elem_sizes);
+    for (column_slots, 0..) |slot, si| {
+        const schema = world.getSchema(slot.comp_id) orelse return error.UnknownComponent;
+        if (slot.field_idx >= schema.fields.len) return error.FieldOutOfBounds;
+        if ((required_mask & DynamicEcsWorld.maskFor(slot.comp_id)) == 0) return error.ComponentMissing;
+        for (column_slots[0..si]) |prev| {
+            if (prev.comp_id == slot.comp_id and prev.field_idx == slot.field_idx and
+                (prev.access.isWritable() or slot.access.isWritable()))
+            {
+                return error.BorrowConflict;
+            }
+        }
+        slot_elem_sizes[si] = schema.fields[slot.field_idx].kind.byteSize();
+    }
+
+    var matched_chunks: std.ArrayList(ChunkRef) = .empty;
+    defer matched_chunks.deinit(allocator);
+    var total_entities: usize = 0;
+    for (world.archetypes.items, 0..) |arch, ai| {
+        if ((arch.mask & required_mask) != required_mask) continue;
+        if ((arch.mask & excluded_mask) != 0) continue;
+        for (arch.chunks.items, 0..) |chunk, ci| {
+            if (chunk.len == 0) continue;
+            matched_chunks.append(allocator, .{ .arch_idx = ai, .chunk_idx = ci, .chunk = chunk }) catch return error.OutOfMemory;
+            total_entities += chunk.len;
+        }
+    }
+    if (total_entities == 0) return .{};
+
+    var locks: std.ArrayList(ColumnLock) = .empty;
+    defer locks.deinit(allocator);
+    for (matched_chunks.items) |cref| {
+        for (column_slots) |slot| {
+            const col = cref.chunk.findColumn(slot.comp_id) orelse return error.ComponentMissing;
+            if (slot.field_idx >= col.field_buffers.len) return error.FieldOutOfBounds;
+            locks.append(allocator, .{
+                .comp_id = slot.comp_id,
+                .arch_idx = cref.arch_idx,
+                .chunk_idx = cref.chunk_idx,
+                .col = col,
+                .write = slot.access.isWritable(),
+            }) catch return error.OutOfMemory;
+        }
+    }
+    std.mem.sort(ColumnLock, locks.items, {}, ColumnLock.lessThan);
+    var unique_lock_count: usize = 0;
+    for (locks.items) |lk| {
+        if (unique_lock_count == 0 or !ColumnLock.sameColumn(locks.items[unique_lock_count - 1], lk)) {
+            locks.items[unique_lock_count] = lk;
+            unique_lock_count += 1;
+        } else if (lk.write) {
+            locks.items[unique_lock_count - 1].write = true;
+        }
+    }
+    const active_locks = locks.items[0..unique_lock_count];
+    var acquired: usize = 0;
+    defer {
+        for (active_locks[0..acquired]) |lk| {
+            if (lk.write) lk.col.releaseWrite() else lk.col.releaseRead();
+        }
+    }
+    for (active_locks) |lk| {
+        if (lk.write) try lk.col.acquireWrite() else try lk.col.acquireRead();
+        acquired += 1;
+    }
+
+    const slot_handles = allocator.alloc(u64, column_slots.len) catch return error.OutOfMemory;
+    defer allocator.free(slot_handles);
+    const mirror_indices = allocator.alloc(?usize, column_slots.len) catch return error.OutOfMemory;
+    defer allocator.free(mirror_indices);
+    @memset(mirror_indices, null);
+
+    var columns_uploaded: usize = 0;
+    var uploaded_any = false;
+    for (column_slots, 0..) |slot, si| {
+        const esz = slot_elem_sizes[si];
+        const total_bytes = total_entities * esz;
+        const buf_bytes = @max(total_bytes, 4);
+        const key = mirror_mod.MirrorColumnKey{
+            .comp_id = slot.comp_id,
+            .field_idx = @intCast(slot.field_idx),
+            .chunk_idx = 0xFFFF,
+        };
+        var skip_upload = false;
+        if (mirror_opt) |mt| {
+            const mi = mt.registerColumn(key, buf_bytes, 0) catch return error.VulkanCallFailed;
+            mirror_indices[si] = mi;
+            slot_handles[si] = mt.columns.items[mi].gpu_buffer;
+            if (!mt.columns.items[mi].cpu_dirty and mt.columns.items[mi].authority == .gpu_authoritative) {
+                skip_upload = true;
+            }
+        } else {
+            var h: u64 = 0;
+            const rc = backend.ensure_buffer.?(
+                backend.user_ctx,
+                key.toBufferKey(),
+                buf_bytes,
+                host_types.TSFG_GPU_BUF_STORAGE | host_types.TSFG_GPU_BUF_UPLOAD | host_types.TSFG_GPU_BUF_READBACK,
+                &h,
+            );
+            if (rc != 0 or h == 0) return error.VulkanCallFailed;
+            slot_handles[si] = h;
+        }
+        if (slot.access != .write_only and !skip_upload) {
+            const stage = allocator.alloc(u8, buf_bytes) catch return error.OutOfMemory;
+            defer allocator.free(stage);
+            @memset(stage, 0);
+            var cursor: usize = 0;
+            for (matched_chunks.items) |cref| {
+                const col = cref.chunk.findColumn(slot.comp_id).?;
+                const chunk_bytes = cref.chunk.len * esz;
+                @memcpy(stage[cursor .. cursor + chunk_bytes], col.field_buffers[slot.field_idx][0..chunk_bytes]);
+                cursor += chunk_bytes;
+            }
+            if (backend.upload_slice.?(backend.user_ctx, null, slot_handles[si], 0, stage.ptr, stage.len) != 0) {
+                return error.VulkanCallFailed;
+            }
+            if (mirror_indices[si]) |mi| {
+                mirror_opt.?.columns.items[mi].cpu_dirty = false;
+                if (!mirror_opt.?.columns.items[mi].gpu_dirty) mirror_opt.?.columns.items[mi].authority = .synced;
+                mirror_opt.?.telemetry.cpu_to_gpu_bytes += stage.len;
+                mirror_opt.?.telemetry.upload_calls += 1;
+            }
+            columns_uploaded += 1;
+            uploaded_any = true;
+        }
+    }
+
+    var barriers_emitted: u32 = 0;
+    if (uploaded_any) {
+        if (backend.memory_barrier.?(backend.user_ctx, null, host_types.TSFG_GPU_BARRIER_TRANSFER_TO_COMPUTE) != 0) {
+            return error.VulkanCallFailed;
+        }
+        barriers_emitted += 1;
+    }
+
+    for (passes, 0..) |p, pi| {
+        if (p.bindings.len == 0) return error.InvalidLayout;
+        const entries = allocator.alloc(host_types.TsfgGpuBindingEntry, p.bindings.len) catch return error.OutOfMemory;
+        defer allocator.free(entries);
+        for (p.bindings, 0..) |pb, bi| {
+            const buf_h: u64 = switch (pb.source) {
+                .ecs_column => |ci| blk: {
+                    if (ci >= slot_handles.len) return error.InvalidLayout;
+                    break :blk slot_handles[ci];
+                },
+                .aux_buffer => |ab| if (bi < p.aux_handles.len) p.aux_handles[bi] else @intCast(ab.buffer),
+                .external_buffer => |eh| eh,
+            };
+            entries[bi] = .{
+                .binding = pb.binding,
+                .kind = 0,
+                .access = 2,
+                .is_bindless = 0,
+                .buffer_handle = buf_h,
+                .offset = 0,
+                .size = 0,
+            };
+        }
+        const bg = host_types.TsfgGpuBindGroupDesc{
+            .struct_size = @sizeOf(host_types.TsfgGpuBindGroupDesc),
+            .binding_count = @intCast(entries.len),
+            .push_constants_len = @intCast(p.push_constants.len),
+            .entries = entries.ptr,
+            .push_constants_ptr = if (p.push_constants.len > 0) p.push_constants.ptr else null,
+        };
+        const groups = if (p.groups) |g| g else try shared_atomics.computeDispatchGroups3D(
+            .{ @intCast(total_entities), 1, 1 },
+            p.workgroup_size,
+        );
+        if (backend.dispatch_3d.?(backend.user_ctx, null, p.pipeline, &bg, groups[0], groups[1], groups[2]) != 0) {
+            return error.VulkanCallFailed;
+        }
+        if (pi + 1 < passes.len) {
+            if (backend.memory_barrier.?(backend.user_ctx, null, host_types.TSFG_GPU_BARRIER_COMPUTE_TO_COMPUTE) != 0) {
+                return error.VulkanCallFailed;
+            }
+            barriers_emitted += 1;
+        }
+    }
+
+    if (mirror_opt) |mt| {
+        mt.telemetry.frame_count += 1;
+        mt.telemetry.dispatch_3d_calls += passes.len;
+        mt.telemetry.barrier_calls += barriers_emitted;
+        for (column_slots, 0..) |slot, si| {
+            if (!slot.access.isWritable()) continue;
+            if (mirror_indices[si]) |mi| {
+                mt.columns.items[mi].authority = .gpu_authoritative;
+                mt.columns.items[mi].gpu_dirty = true;
+                mt.columns.items[mi].cpu_dirty = false;
+                mt.columns.items[mi].last_touch_frame = mt.telemetry.frame_count;
+            }
+        }
+        if (opts.inject_device_loss_before_commit) return error.DeviceLost;
+        return .{
+            .entities_processed = total_entities,
+            .chunks_processed = matched_chunks.items.len,
+            .columns_uploaded = columns_uploaded,
+            .columns_written_back = 0,
+            .passes_executed = @intCast(passes.len),
+            .barriers_emitted = barriers_emitted,
+            .change_tick_updated = false,
+        };
+    }
+
+    const staged_downloads = allocator.alloc(?[]u8, column_slots.len) catch return error.OutOfMemory;
+    @memset(staged_downloads, null);
+    defer {
+        for (staged_downloads) |ms| if (ms) |buf| allocator.free(buf);
+        allocator.free(staged_downloads);
+    }
+    var writable_count: usize = 0;
+    for (column_slots, 0..) |slot, si| {
+        if (!slot.access.isWritable()) continue;
+        const total_bytes = total_entities * slot_elem_sizes[si];
+        const tmp = allocator.alloc(u8, total_bytes) catch return error.OutOfMemory;
+        staged_downloads[si] = tmp;
+        if (backend.readback_slice.?(backend.user_ctx, null, slot_handles[si], 0, tmp.ptr, total_bytes) != 0) {
+            return error.VulkanCallFailed;
+        }
+        writable_count += 1;
+    }
+    if (opts.inject_device_loss_before_commit) return error.DeviceLost;
+
+    const commit_tick: ?u64 = if (writable_count > 0) advanceWorldTickIfPresent(world) else null;
+    var tick_updated = false;
+    for (column_slots, 0..) |slot, si| {
+        if (!slot.access.isWritable()) continue;
+        const src = staged_downloads[si].?;
+        const esz = slot_elem_sizes[si];
+        var cursor: usize = 0;
+        for (matched_chunks.items) |cref| {
+            const col = cref.chunk.findColumn(slot.comp_id).?;
+            const chunk_bytes = cref.chunk.len * esz;
+            @memcpy(col.field_buffers[slot.field_idx][0..chunk_bytes], src[cursor .. cursor + chunk_bytes]);
+            cursor += chunk_bytes;
+        }
+    }
+    for (active_locks) |lk| {
+        if (!lk.write) continue;
+        const chunk = world.archetypes.items[lk.arch_idx].chunks.items[lk.chunk_idx];
+        lk.col.syncAllToPacked(chunk.len);
+        if (markColumnChangedTickIfPresent(lk.col, commit_tick)) tick_updated = true;
+    }
+    return .{
+        .entities_processed = total_entities,
+        .chunks_processed = matched_chunks.items.len,
+        .columns_uploaded = columns_uploaded,
+        .columns_written_back = writable_count,
+        .passes_executed = @intCast(passes.len),
+        .barriers_emitted = barriers_emitted,
+        .change_tick_updated = tick_updated,
+    };
+}
+
+/// Engine-friendly helper selecting `external_backend` when set, otherwise automatically wrapping
+/// `fallback_vk_dev` inside a `VulkanBackendVtableCtx` `TsfgComputeBackendDesc`.
+pub fn executeEcsMultiPassAutoBackend(
+    allocator: std.mem.Allocator,
+    external_backend: ?host_types.TsfgComputeBackendDesc,
+    fallback_vk_dev: ?*VulkanGpuDevice,
+    world: *DynamicEcsWorld,
+    required_mask: u64,
+    excluded_mask: u64,
+    column_slots: []const EcsColumnSlot,
+    passes: []const BackendEcsGpuPass,
+    mirror_opt: ?*mirror_mod.GpuMirrorTable,
+    opts: EcsGpuBridgeOptions,
+) BridgeError!EcsGpuBridgeStats {
+    if (external_backend) |eb| {
+        return executeEcsMultiPassWithBackend(allocator, eb, world, required_mask, excluded_mask, column_slots, passes, mirror_opt, opts);
+    }
+    const vk_dev = fallback_vk_dev orelse return error.NoGpuDevice;
+    var vctx = vtable_mod.VulkanBackendVtableCtx.init(allocator, vk_dev);
+    defer vctx.deinit();
+    return executeEcsMultiPassWithBackend(allocator, vctx.fillDesc(), world, required_mask, excluded_mask, column_slots, passes, mirror_opt, opts);
+}
 
 const ChunkRef = struct {
     arch_idx: usize,

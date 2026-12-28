@@ -229,6 +229,7 @@ const RingSlot = struct {
     hash: u64 = 0,
     globals_blob: ?*SharedGlobals = null,
     ecs_blob: ?*SharedBytes = null,
+    ecs_cow_tick: ?u64 = null,
 };
 
 pub const BaseReplaySnapshot = struct {
@@ -373,6 +374,10 @@ pub const TimeTravelRecorder = struct {
     vec_free: std.ArrayList(u32) = .empty,
     input_events: std.ArrayList(InputEvent) = .empty,
     ecs_hook: ?EcsSnapshotHook = null,
+    ecs_world: ?*rt.ecs.DynamicEcsWorld = null,
+    ecs_cow_ring: ?rt.ecs.SnapshotRing = null,
+    ecs_cow_next_tick: u64 = 1,
+    ecs_serialize_count: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, capacity: usize, world_seed: u64) !TimeTravelRecorder {
         const eff_cap = std.math.clamp(capacity, 1, MAX_RING_CAPACITY);
@@ -382,6 +387,7 @@ pub const TimeTravelRecorder = struct {
     }
 
     pub fn deinit(self: *TimeTravelRecorder) void {
+        self.detachEcsWorld();
         for (self.slots) |*sl| self.releaseSlot(sl);
         self.allocator.free(self.slots);
         if (self.last_globals) |g| g.release(self.allocator);
@@ -393,8 +399,20 @@ pub const TimeTravelRecorder = struct {
         self.* = undefined;
     }
 
-    pub fn setEcsHook(self: *TimeTravelRecorder, hook: ?EcsSnapshotHook) void {
-        self.ecs_hook = hook;
+    pub fn setEcsHook(self: *TimeTravelRecorder, hook: ?EcsSnapshotHook) void { self.ecs_hook = hook; }
+    pub fn attachEcsWorld(self: *TimeTravelRecorder, world: *rt.ecs.DynamicEcsWorld) !void {
+        self.detachEcsWorld();
+        var ring = try rt.ecs.SnapshotRing.init(self.allocator, self.capacity);
+        errdefer ring.deinit();
+        ring.attach(world);
+        self.ecs_world = world; self.ecs_cow_ring = ring; self.ecs_cow_next_tick = 1; self.ecs_serialize_count = 0;
+    }
+    pub fn detachEcsWorld(self: *TimeTravelRecorder) void {
+        if (self.ecs_cow_ring) |*ring| {
+            if (self.ecs_world) |world| ring.deinitWithWorld(world) else ring.deinit();
+            self.ecs_cow_ring = null;
+        }
+        self.ecs_world = null;
     }
 
     fn releaseVec(self: *TimeTravelRecorder, idx: u32) void {
@@ -441,6 +459,7 @@ pub const TimeTravelRecorder = struct {
             eb.release(self.allocator);
             sl.ecs_blob = null;
         }
+        sl.ecs_cow_tick = null;
         sl.valid = false;
     }
 
@@ -477,8 +496,16 @@ pub const TimeTravelRecorder = struct {
         var hook_ecs: ?[]u8 = null;
         defer if (hook_ecs) |b| self.allocator.free(b);
         var eff_input = input;
+        var ecs_cow_tick: ?u64 = null;
         if (eff_input.ecs_bytes == null) {
-            if (self.ecs_hook) |hook| {
+            if (self.ecs_cow_ring) |*ring| {
+                if (self.ecs_world) |world| {
+                    const tick = self.ecs_cow_next_tick;
+                    self.ecs_cow_next_tick = std.math.add(u64, tick, 1) catch return error.SnapshotOverflow;
+                    try ring.snapshot(world, tick);
+                    ecs_cow_tick = tick;
+                }
+            } else if (self.ecs_hook) |hook| {
                 hook_ecs = try hook.capture_fn(hook.ctx, self.allocator);
                 eff_input.ecs_bytes = hook_ecs;
             }
@@ -488,7 +515,12 @@ pub const TimeTravelRecorder = struct {
         else
             null;
         const frame_id: u32 = @truncate(self.total_recorded);
-        const hash = computeFrameHash(eff_input);
+        var hash = computeFrameHash(eff_input);
+        if (ecs_cow_tick != null) {
+            if (self.ecs_world) |world| {
+                hash ^= world.stateHash() *% 0x9E37_79B9_7F4A_7C15;
+            }
+        }
 
         // CoW globals blob: retain previous slot pointer when unchanged (0 bytes copied).
         var globals_blob: ?*SharedGlobals = null;
@@ -585,6 +617,7 @@ pub const TimeTravelRecorder = struct {
             .hash = hash,
             .globals_blob = globals_blob,
             .ecs_blob = ecs_blob,
+            .ecs_cow_tick = ecs_cow_tick,
         };
         self.write_idx = (self.write_idx + 1) % self.capacity;
         if (self.count < self.capacity) self.count += 1;
@@ -649,7 +682,16 @@ pub const TimeTravelRecorder = struct {
     pub fn restoreFrame(self: *TimeTravelRecorder, target_frame: u32) !RestoredFrame {
         const sl = self.findSlotConst(target_frame) orelse return error.FrameNotInRing;
         const rf = self.materializeSlot(sl);
-        if (self.ecs_hook) |hook| {
+        if (sl.ecs_cow_tick) |tick| {
+            if (self.ecs_cow_ring) |*ring| if (self.ecs_world) |world| {
+                try ring.restore(world, tick);
+                var f = target_frame;
+                const end = self.endFrame();
+                while (f < end) : (f += 1) {
+                    if (self.findSlotConst(f + 1)) |c_sl| @constCast(c_sl).ecs_cow_tick = null;
+                }
+            };
+        } else if (self.ecs_hook) |hook| {
             if (rf.ecs_bytes) |eb| try hook.restore_fn(hook.ctx, eb);
         }
         self.current_frame = target_frame;
@@ -682,9 +724,19 @@ pub const TimeTravelRecorder = struct {
     }
 
     pub fn encodeTReplayAlloc(self: *const TimeTravelRecorder, allocator: std.mem.Allocator, meta: ReplayMetadata) ![]u8 {
+        var base_opt = self.peekFrame(self.startFrame());
+        var exported_ecs: ?[]u8 = null;
+        defer if (exported_ecs) |b| allocator.free(b);
+    if (self.ecs_world) |world| {
+        if (base_opt == null or base_opt.?.ecs_bytes == null) {
+            exported_ecs = try world.serialize(allocator);
+            @constCast(self).ecs_serialize_count += 1;
+            if (base_opt) |*bf| bf.ecs_bytes = exported_ecs;
+        }
+    }
         var base_buf: std.ArrayList(u8) = .empty;
         defer base_buf.deinit(allocator);
-        try encodeBaseSection(&base_buf, allocator, meta, self.peekFrame(self.startFrame()), self.world_seed);
+        try encodeBaseSection(&base_buf, allocator, meta, base_opt, self.world_seed);
 
         var ev_buf: std.ArrayList(u8) = .empty;
         defer ev_buf.deinit(allocator);
@@ -1117,4 +1169,31 @@ test "TimeTravelRecorder ECS hook capture/restore invoked cleanly" {
     try std.testing.expectEqual(@as(u32, 30), state.value);
     _ = try rec.restoreFrame(1);
     try std.testing.expectEqual(@as(u32, 15), state.value);
+}
+
+test "TimeTravelRecorder SnapshotRing CoW world attachment skips per-frame serialization until export" {
+    const alloc = std.testing.allocator;
+    var world = rt.ecs.DynamicEcsWorld.init(alloc);
+    defer world.deinit();
+    const pos_cid = try world.registerComponentSchema("Pos", &.{.{ .name = "x", .kind = .f32 }});
+    const e0 = try world.spawn(rt.ecs.DynamicEcsWorld.maskFor(pos_cid));
+    var rec = try TimeTravelRecorder.init(alloc, 64, 42);
+    defer rec.deinit();
+    try rec.attachEcsWorld(&world);
+    for (0..10) |fi| {
+        const f: u32 = @intCast(fi);
+        try world.setFieldF32(e0, pos_cid, 0, @floatFromInt(f + 1));
+        _ = try rec.recordFrame(.{ .event_cursor = f, .fn_idx = 0, .pc = f, .source_start = 0, .source_end = 1, .line = 1 + f, .col = 1, .call_depth = 1, .call_stack_len = 1, .call_stack = @splat(0), .local_count = 0, .locals = @splat(EMPTY_LOCAL), .fuel_consumed = f, .world_seed = 42 });
+    }
+    try std.testing.expectEqual(@as(u64, 0), rec.ecs_serialize_count);
+    try std.testing.expectEqual(@as(f32, 10.0), try world.getFieldF32(e0, pos_cid, 0));
+    _ = try rec.restoreFrame(4);
+    try std.testing.expectEqual(@as(f32, 5.0), try world.getFieldF32(e0, pos_cid, 0));
+    try std.testing.expectEqual(@as(u64, 0), rec.ecs_serialize_count);
+    const encoded = try rec.encodeTReplayAlloc(alloc, .{ .source_path = "/src/ecs.ts", .source_text = "export function main(): i32 { return 0; }\n", .entry_name = "main", .tbc_bytes = "DUMMYTBC", .init_fn_indices = &.{}, .raw_args = &.{}, .fuel_limit = 5000 });
+    defer alloc.free(encoded);
+    try std.testing.expectEqual(@as(u64, 1), rec.ecs_serialize_count);
+    var decoded = try decodeTReplayAlloc(alloc, encoded);
+    defer decoded.deinit();
+    try std.testing.expect(decoded.base.ecs_snapshot_bytes.len > 0);
 }

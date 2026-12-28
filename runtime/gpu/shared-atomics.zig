@@ -288,6 +288,7 @@ pub fn dispatchMultiPass(
                 }
             }
             if (bcount > 0) {
+                const bt0 = if (dev.trace_recorder) |tr| tr.beginZone("gpu", "gpu.memory_barrier", bcount) else 0;
                 dev.vk.CmdPipelineBarrier(
                     cmd,
                     vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -300,6 +301,7 @@ pub fn dispatchMultiPass(
                     0,
                     null,
                 );
+                if (dev.trace_recorder) |tr| tr.endZone(bt0, "gpu", "gpu.memory_barrier", bcount);
                 barriers_emitted += bcount;
             }
         }
@@ -324,6 +326,8 @@ pub fn dispatchMultiPass(
         }
     };
 
+    const mp_t0 = if (dev.trace_recorder) |tr| tr.beginZone("gpu", "gpu.dispatch_multi_pass", @intCast(passes.len)) else 0;
+    defer if (dev.trace_recorder) |tr| tr.endZone(mp_t0, "gpu", "gpu.dispatch_multi_pass", @intCast(passes.len));
     const sub = vk.VkSubmitInfo{ .pCommandBuffers = &cmd };
     const qres = dev.submitToQueue(&sub, fence);
     if (qres == vk.VK_ERROR_DEVICE_LOST) {

@@ -116,7 +116,7 @@ pub fn compileKernelVersion(
     }
 
     if (layout_spec) |spec| {
-        if (spec.bindings.len == 0 or spec.bindings.len > MAX_KERNEL_BINDINGS) return error.InvalidLayout;
+        if (spec.bindings.len == 0 or spec.bindings.len > 4096) return error.InvalidLayout;
         if (spec.push_constant_bytes > MAX_PUSH_CONSTANT_BYTES or (spec.push_constant_bytes % 4) != 0) return error.InvalidLayout;
         // Reject duplicate binding indices
         for (spec.bindings, 0..) |b0, i| {
@@ -124,7 +124,13 @@ pub fn compileKernelVersion(
                 if (b0.binding == b1.binding) return error.InvalidLayout;
             }
         }
-        var vk_bindings: [MAX_KERNEL_BINDINGS]vk.VkDescriptorSetLayoutBinding = undefined;
+        var stack_vk_bindings: [MAX_KERNEL_BINDINGS]vk.VkDescriptorSetLayoutBinding = undefined;
+        const heap_vk_bindings: ?[]vk.VkDescriptorSetLayoutBinding = if (spec.bindings.len > MAX_KERNEL_BINDINGS)
+            (dev.allocator.alloc(vk.VkDescriptorSetLayoutBinding, spec.bindings.len) catch return error.OutOfMemory)
+        else
+            null;
+        defer if (heap_vk_bindings) |hb| dev.allocator.free(hb);
+        const vk_bindings: []vk.VkDescriptorSetLayoutBinding = heap_vk_bindings orelse stack_vk_bindings[0..spec.bindings.len];
         for (spec.bindings, 0..) |b, i| {
             vk_bindings[i] = .{
                 .binding = b.binding,
@@ -135,7 +141,7 @@ pub fn compileKernelVersion(
         }
         const dsl_ci = vk.VkDescriptorSetLayoutCreateInfo{
             .bindingCount = @intCast(spec.bindings.len),
-            .pBindings = &vk_bindings,
+            .pBindings = vk_bindings.ptr,
         };
         if (dev.vk.CreateDescriptorSetLayout(dev.device, &dsl_ci, null, &owned_dsl) != vk.VK_SUCCESS) {
             return error.VulkanCallFailed;

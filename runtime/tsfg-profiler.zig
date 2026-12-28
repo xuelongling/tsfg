@@ -155,6 +155,7 @@ fn writeJsonEscaped(writer: anytype, s: []const u8) !void {
 }
 
 /// Emit valid Chrome/Perfetto Trace Event Format JSON (`{"displayTimeUnit":"ns","traceEvents":[...]}`).
+/// Aligns `ts`/`dur` units with `buildPerfettoTraceJsonAlloc` (`ns` = `*_us *| 1000`).
 pub fn writePerfettoJson(writer: anytype, events: []const TraceEvent) !void {
     try writer.writeAll("{\"displayTimeUnit\":\"ns\",\"traceEvents\":[");
     for (events, 0..) |ev, i| {
@@ -163,18 +164,20 @@ pub fn writePerfettoJson(writer: anytype, events: []const TraceEvent) !void {
         try writeJsonEscaped(writer, ev.category);
         try writer.writeAll(",\"name\":");
         try writeJsonEscaped(writer, ev.name);
+        const ts_ns = ev.ts_us *| 1000;
+        const dur_ns = ev.dur_us *| 1000;
         switch (ev.ph) {
             'C' => try writer.print(
                 ",\"ph\":\"C\",\"ts\":{d},\"pid\":{d},\"tid\":{d},\"args\":{{\"value\":{d}}}}}",
-                .{ ev.ts_us, ev.pid, ev.tid, ev.detail_i64 },
+                .{ ts_ns, ev.pid, ev.tid, ev.detail_i64 },
             ),
             'i' => try writer.print(
                 ",\"ph\":\"i\",\"s\":\"g\",\"ts\":{d},\"pid\":{d},\"tid\":{d},\"args\":{{\"frame\":{d}}}}}",
-                .{ ev.ts_us, ev.pid, ev.tid, ev.detail_i64 },
+                .{ ts_ns, ev.pid, ev.tid, ev.detail_i64 },
             ),
             else => try writer.print(
                 ",\"ph\":\"X\",\"ts\":{d},\"dur\":{d},\"pid\":{d},\"tid\":{d},\"args\":{{\"detail\":{d}}}}}",
-                .{ ev.ts_us, ev.dur_us, ev.pid, ev.tid, ev.detail_i64 },
+                .{ ts_ns, dur_ns, ev.pid, ev.tid, ev.detail_i64 },
             ),
         }
     }
@@ -246,27 +249,31 @@ pub const TraceRecorder = struct {
         self.enabled = enabled;
     }
 
-    pub fn beginScope(self: *const TraceRecorder) i64 {
-        if (!self.enabled and self.hooks_ptr.load(.monotonic) == null) return 0;
-        return nowTicks();
+    pub fn beginScope(self: *const TraceRecorder, category: []const u8, name: []const u8) i64 {
+        const hp = self.hooks_ptr.load(.acquire);
+        if (!self.enabled and hp == null) return 0;
+        if (hp) |hooks| {
+            if (hooks.on_zone_begin) |cb| {
+                var cat_buf: [64]u8 = undefined;
+                cb(hooks.user_ctx, name.ptr, @intCast(name.len), categoryToCStr(category, &cat_buf), platform.currentThreadId(), 0);
+            }
+        }
+        const t = nowTicks();
+        return if (t == 0) 1 else t;
     }
 
     pub fn endScope(self: *TraceRecorder, start_ticks: i64, category: []const u8, name: []const u8, detail_i64: i64) void {
+        if (start_ticks == 0) return;
         const hp = self.hooks_ptr.load(.acquire);
         if (!self.enabled and hp == null) return;
+        const end_ticks = nowTicks();
         if (hp) |hooks| {
-            const tid = platform.currentThreadId();
-            const extra: u64 = if (detail_i64 > 0) @intCast(detail_i64) else 0;
-            if (hooks.on_zone_begin) |cb| {
-                var cat_buf: [64]u8 = undefined;
-                cb(hooks.user_ctx, name.ptr, @intCast(name.len), categoryToCStr(category, &cat_buf), tid, extra);
-            }
             if (hooks.on_zone_end) |cb| {
-                cb(hooks.user_ctx, name.ptr, @intCast(name.len), tid, extra);
+                const extra: u64 = if (detail_i64 > 0) @intCast(detail_i64) else 0;
+                cb(hooks.user_ctx, name.ptr, @intCast(name.len), platform.currentThreadId(), extra);
             }
         }
-        if (!self.enabled or start_ticks == 0) return;
-        const end_ticks = nowTicks();
+        if (!self.enabled) return;
         self.recordTicks(start_ticks, end_ticks, category, name, detail_i64);
     }
 
@@ -443,4 +450,69 @@ test "TraceRecorder emits valid Chrome Trace Event JSON across compile/exec/gc/e
     try std.testing.expectEqualStrings("gc", events[2].object.get("cat").?.string);
     try std.testing.expectEqualStrings("ecs.wave_0\\worker", events[3].object.get("name").?.string);
     try std.testing.expectEqualStrings("gpu", events[4].object.get("cat").?.string);
+}
+
+test "TraceRecorder beginScope/endScope fires hooks at real entry/exit with non-zero span and writePerfettoJson uses ns" {
+    const alloc = std.testing.allocator;
+    const HookCapture = struct {
+        begin_tick: i64 = 0,
+        end_tick: i64 = 0,
+        begin_count: u32 = 0,
+        end_count: u32 = 0,
+        saw_cat: bool = false,
+
+        fn onBegin(ctx: ?*anyopaque, name: [*]const u8, name_len: u32, cat: [*:0]const u8, _: u32, _: u64) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.begin_tick = nowTicks();
+            self.begin_count += 1;
+            if (std.mem.eql(u8, name[0..name_len], "real_span") and std.mem.eql(u8, std.mem.span(cat), "gc")) {
+                self.saw_cat = true;
+            }
+        }
+        fn onEnd(ctx: ?*anyopaque, _: [*]const u8, _: u32, _: u32, _: u64) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.end_tick = nowTicks();
+            self.end_count += 1;
+        }
+    };
+
+    var cap = HookCapture{};
+    var rec = TraceRecorder.init(alloc, true);
+    defer rec.deinit();
+    const hooks = TsfgProfilerHooks{
+        .struct_size = @sizeOf(TsfgProfilerHooks),
+        .user_ctx = &cap,
+        .on_zone_begin = &HookCapture.onBegin,
+        .on_zone_end = &HookCapture.onEnd,
+    };
+    rec.setHooks(&hooks);
+
+    const t0 = rec.beginScope("gc", "real_span");
+    try std.testing.expectEqual(@as(u32, 1), cap.begin_count);
+    try std.testing.expectEqual(@as(u32, 0), cap.end_count);
+    const spin_start = nowTicks();
+    while (nowTicks() == spin_start) {
+        std.atomic.spinLoopHint();
+    }
+    rec.endScope(t0, "gc", "real_span", 42);
+    try std.testing.expectEqual(@as(u32, 1), cap.end_count);
+    try std.testing.expect(cap.saw_cat);
+    try std.testing.expect(cap.end_tick > cap.begin_tick);
+
+    var jbuf: std.Io.Writer.Allocating = .init(alloc);
+    defer jbuf.deinit();
+    const evs = [_]TraceEvent{
+        .{ .category = CAT_GPU, .name = "gpu.pass", .ts_us = 12, .dur_us = 34, .pid = 1, .tid = 2, .detail_i64 = 8 },
+        .{ .category = "counter", .name = "fuel", .ts_us = 50, .dur_us = 0, .pid = 1, .tid = 2, .detail_i64 = 99, .ph = 'C' },
+        .{ .category = "frame", .name = "frame_mark", .ts_us = 100, .dur_us = 0, .pid = 1, .tid = 2, .detail_i64 = 3, .ph = 'i' },
+    };
+    try writePerfettoJson(&jbuf.writer, &evs);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, jbuf.written(), .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("ns", parsed.value.object.get("displayTimeUnit").?.string);
+    const items = parsed.value.object.get("traceEvents").?.array.items;
+    try std.testing.expectEqual(@as(i64, 12_000), items[0].object.get("ts").?.integer);
+    try std.testing.expectEqual(@as(i64, 34_000), items[0].object.get("dur").?.integer);
+    try std.testing.expectEqual(@as(i64, 50_000), items[1].object.get("ts").?.integer);
+    try std.testing.expectEqual(@as(i64, 100_000), items[2].object.get("ts").?.integer);
 }

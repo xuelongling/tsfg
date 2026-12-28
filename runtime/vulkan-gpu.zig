@@ -64,4 +64,5 @@ test {
     _ = @import("gpu/shared-atomics.zig");
     _ = @import("gpu/ecs-gpu-bridge.zig");
     _ = @import("gpu/mirror-columns.zig");
+    _ = @import("gpu/vulkan-backend-vtable.zig");
 }

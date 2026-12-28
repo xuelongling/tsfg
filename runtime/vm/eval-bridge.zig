@@ -53,7 +53,7 @@ pub fn eval_bytecode_with_inits(
         }
     }
 
-    const t0 = rt.trace.beginScope();
+    const t0 = rt.trace.beginScope("vm", "eval_bytecode");
     defer rt.trace.endScope(t0, "vm", "eval_bytecode", @intCast(fn_idx));
 
     const rv = inst.execFunction(fn_idx, arguments);

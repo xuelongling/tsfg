@@ -160,7 +160,7 @@ pub fn callFunction(
         }
     }
     self.resetRequestBudget(limits);
-    const t0 = self.rt.trace.beginScope();
+    const t0 = self.rt.trace.beginScope("vm", "vm_call");
     defer self.rt.trace.endScope(t0, "vm", "vm_call", @intCast(fn_idx));
 
     const gc_before = self.rt.gc.next_id;
@@ -205,7 +205,7 @@ pub fn callFunctionReentrant(
         self.exc_val = saved_exc_val;
     }
 
-    const t0 = self.rt.trace.beginScope();
+    const t0 = self.rt.trace.beginScope("vm", "vm_call_reentrant");
     defer self.rt.trace.endScope(t0, "vm", "vm_call_reentrant", @intCast(fn_idx));
 
     const rv = self.execFunction(fn_idx, arguments);
@@ -261,7 +261,7 @@ pub fn callFunctionInModuleReentrant(
         self.exc_val = saved_exc_val;
     };
 
-    const t0 = self.rt.trace.beginScope();
+    const t0 = self.rt.trace.beginScope("vm", "vm_call_mod_reentrant");
     defer self.rt.trace.endScope(t0, "vm", "vm_call_mod_reentrant", @intCast(target_fn_idx));
 
     const rv = self.execFunctionInModule(target_mod, target_fn_idx, arguments);
