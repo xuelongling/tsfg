@@ -526,6 +526,7 @@ pub const GcStats = struct {
 };
 
 pub const DEFAULT_YOUNG_GC_THRESHOLD_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_ADAPTIVE_YOUNG_GC_THRESHOLD_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_YOUNG_GC_OBJECT_THRESHOLD: usize = 16384;
 
 pub const GenGc = struct {
