@@ -2017,3 +2017,8 @@ test "Phase 2 DAP vm-inspector reads Vec3f/Quatf/Mat4f directly from vregs[] wit
     defer alloc.free(live_str);
     try std.testing.expectEqualStrings("Vec3f(4, 5, 6)", live_str);
 }
+
+test {
+    _ = @import("cmd-replay-diff.zig");
+    _ = @import("cmd-init-bench-trace.zig");
+}
