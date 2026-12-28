@@ -455,6 +455,30 @@ test('P4-2 combat HUD with using scopeMark, SmallVec, FixedMap, FixedSet, BitSet
         return toI32(bs.count());
       }
     `, 'r01-t-bounds');
+
+    // Wave P4-5: ByteWriter + ProfilerZoneGuard `using` guards (zero GC allocs, VM === Stencil === AOT).
+    const usingGuardsOut = compileAndRunAllTiers(dir, 'using_byte_writer_and_zone', `
+      export function main(): i32 {
+        return withScratch<i32>((arena: ScratchArena): i32 => {
+          using _z: ProfilerZoneGuard = profilerZone("p4_5_using_zone");
+          const buf: ScratchSpan<u8> = arena.allocSpan<u8>(16 as u32);
+          let sum: i32 = 0;
+          {
+            using bw: ByteWriter = byteWriter(buf);
+            bw.writeU32LE(42 as u32);
+            bw.writeI32LE(58);
+            sum = toI32(bw.offset);
+          }
+          const br: ByteReader = byteReader(buf);
+          const a: i32 = toI32(br.readU32LE());
+          const b: i32 = br.readI32LE();
+          return a + b + sum;
+        });
+      }
+    `);
+    assert.equal(usingGuardsOut.vmOut.i32, 108, `ByteWriter + ProfilerZoneGuard checksum mismatch: ${usingGuardsOut.vmOut.i32}`);
+    assert.equal(Number(usingGuardsOut.vmOut.arenaUsedBytes ?? 0), 0);
+    assert.equal(Number(usingGuardsOut.aotOut.arenaUsedBytes ?? 0), 0);
   });
 });
 

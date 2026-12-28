@@ -10,13 +10,13 @@
 //      `@stage` partial-order waves, cycle safety, strict CSP nonce, XSS escaping).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { resolveFrontendExe, resolveTempDir } from '../../compiler/tsfg-paths.mjs';
+import { resolveCoreIrExe, resolveFrontendExe, resolveTempDir } from '../../compiler/tsfg-paths.mjs';
 
 const require = createRequire(import.meta.url);
 const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..');
@@ -482,5 +482,73 @@ test('P4-4.1C VS Code package.json and extension wiring expose tsfg.showStageTop
     assert.match(panels[0].webview.html, /Content-Security-Policy/);
   } finally {
     await ext.deactivate();
+  }
+});
+
+test('P4-5A: .tmeta 1.6.0 emits sorted schema-valid dodLayouts across component, value, abi_struct, coroutine', async () => {
+  const coreIrExe = process.env.TSFG_CORE_IR_EXE || resolveCoreIrExe();
+  assert.ok(existsSync(FRONTEND_EXE), `missing tsfg-frontend at ${FRONTEND_EXE}`);
+  assert.ok(existsSync(coreIrExe), `missing tsfg-core-ir at ${coreIrExe}`);
+  const src = `
+    @component
+    export class Transform {
+      x: f32 = 0.0;
+      y: f32 = 0.0;
+      tag: u8 = 0 as u8;
+    }
+    @value
+    export class Pair {
+      a: i32 = 0;
+      b: f64 = 0.0;
+    }
+    @value @abi
+    export class PacketHdr {
+      magic: u32 = 0 as u32;
+      len: u16 = 0 as u16;
+    }
+    @coroutine @component
+    export function* ticker(): Coroutine<YieldWait, u32, u32> {
+      yield waitNextTick();
+      return toU32(1);
+    }
+    export function main(): i32 {
+      const p: Pair = { a: 1, b: 2.0 };
+      return p.a;
+    }
+  `;
+  const req = JSON.stringify({ rootFile: '/src/dod.ts', files: [{ path: '/src/dod.ts', content: src }] });
+  const fe = spawnSync(FRONTEND_EXE, ['--tsfg-hir-v1'], { input: req, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+  assert.equal(fe.status, 0, fe.stderr);
+  const workDir = path.join(WORK_DIR, 'dod-layouts');
+  await mkdir(workDir, { recursive: true });
+  try {
+    const tbcPath = path.join(workDir, 'dod.tbc');
+    const tmetaPath = path.join(workDir, 'dod.tmeta.json');
+    const r = spawnSync(
+      coreIrExe,
+      ['--tsfg-unified-v1', '--emit=bytecode', `--out=${tbcPath}`, `--out-meta=${tmetaPath}`],
+      { input: fe.stdout, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 },
+    );
+    assert.equal(r.status, 0, r.stderr);
+    const tmeta = JSON.parse(await readFile(tmetaPath, 'utf8'));
+    const schema = JSON.parse(await readFile(path.join(REPO_ROOT, 'contracts', 'tmeta.schema.json'), 'utf8'));
+    assert.ok(Array.isArray(tmeta.dodLayouts) && tmeta.dodLayouts.length >= 4, `expected >=4 dodLayouts, got ${JSON.stringify(tmeta.dodLayouts)}`);
+    const expectedProps = [...schema.dodLayout.entryProperties].sort();
+    const kinds = new Set();
+    for (let i = 0; i < tmeta.dodLayouts.length; i++) {
+      const entry = tmeta.dodLayouts[i];
+      assert.deepEqual(Object.keys(entry).sort(), expectedProps);
+      assert.ok(schema.dodLayout.kinds.includes(entry.kind), `invalid kind: ${entry.kind}`);
+      kinds.add(entry.kind);
+      if (i > 0) {
+        assert.ok(tmeta.dodLayouts[i - 1].typeName <= entry.typeName, 'dodLayouts must be sorted by typeName');
+      }
+    }
+    assert.ok(kinds.has('component'), `missing component in ${[...kinds]}`);
+    assert.ok(kinds.has('value'), `missing value in ${[...kinds]}`);
+    assert.ok(kinds.has('abi_struct'), `missing abi_struct in ${[...kinds]}`);
+    assert.ok(kinds.has('coroutine'), `missing coroutine in ${[...kinds]}`);
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
   }
 });

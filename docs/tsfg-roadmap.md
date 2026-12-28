@@ -346,6 +346,17 @@ R 编号继续表示责任领域；W 编号表示推进和集成顺序。各 W �
 
 早期高风险验证可与功能切片并行，但单独记录探索结果，不声称尚未实现的能力已完成。R06 AOT 根与 R07 GC lowering 联合验收，R08 随首个 AOT 切片接入。串行 ECS 可以早于热更完成；基础 CLI 不等待 GPU。
 
+### 5.1 P4 生产力、跨端 GPU Compute v3、ECS v4 与 IDE 生态（`ECP 2026-0020` / `ADR-0031`）
+
+在 W0–W6 核心语义与 `TSFGR05B 3.1.0` 字节码冻结（零新操作码 `0..195`）前提下，P4（归档于 [`plans/archive/2026-12-p4-productivity-gpu-ecosystem/`](plans/archive/2026-12-p4-productivity-gpu-ecosystem/progress.md)）交付了 `D1`–`D6` 六项能力：
+
+- **D1 调试与取证**：`tsfgc dap` 时间旅行（复用分页 CoW `SnapshotRing`、`stepBack`/`reverseContinue`/`hotReloadAndReplay`/`.treplay`）、`tsfgc replay-diff` 二分失同步定位、`TsfgProfilerHooks`（真实 `on_zone_begin`→`on_zone_end` 跨度与 `ns` 对齐 Perfetto JSON）。
+- **D2 语言人因与零 GC 容器**：向量/定点链式方法与 swizzle、上下文 `f32`/`fx32` 字面量、零闭包 `using`（含 `ScratchMarkGuard`/`ProfilerZoneGuard`/`ByteWriter`）、`SmallVec`/`FixedMap`/`FixedSet`/`BitSet` 与 `arena.format`。
+- **D3 跨版本存档与多语言宿主**：`VersionedCodec<T>`（`TSFGVC01`）、全值域 `tsfgc bindgen`（C/C++/Zig/Rust）、Godot 4 `MultiMesh` 与 UE5 `Mass` 批量列桥接（`include/extras/`）。
+- **D4 GPU Compute v3**：单一 `@gpu_kernel` 离线转译 SPIR-V 1.5 / MSL 3.0 / WGSL 1.0 / HLSL SM 6.6（Bindless + 自动 `NonUniform`/`NonUniformResourceIndex` + 只读 HLSL `StructuredBuffer` + WGSL Mega-Buffer 别名解析 + `IndirectDispatchArgs`）、7 函数 `TsfgComputeBackendDesc` 与 `GpuMirrorTable`、4 份单头适配器。验证口径：SPIR-V 1.5 经 `spirv-val --target-env vulkan1.2`，HLSL SM 6.6 经 `dxc -T cs_6_6`，`VulkanBackendVtable` 与 `GpuMirrorTable` 经 Mesa Lavapipe 实时运行；MSL 3.0/WGSL 1.0 为离线源码发射，4 份适配器仅做 `clang-cl /W4 /WX /Zs` 语法检查，无原生 D3D12/Metal/WebGPU/Godot 硬件执行记录。
+- **D5 并行 ECS v4 与值协程组合子**：`Accumulate<C>`（10 种数值标量 + `Vec2f/3f/4f` 展开、单调 `local_seq` 与 `DynamicEcsWorld` 归并）、SIMD CoW `SpatialGrid2D/3D` 与 `StaticBVH`、Form B `yield* race`/`all`。
+- **D6 团队级 IDE**：`tsfg-frontend --lsp` 跨文件引用/安全重命名/调用层级/语义 Token/DOD 布局提示与重排 QuickFix；`.tmeta 1.6.0` 规范排序 `dodLayouts`；`vscode-tsfg` 只读 Wave 拓扑 Webview。
+
 ## 6. 系统级验证门
 
 原 G 编号保留，含义调整为下表。G1 对每个真实格式增量执行，不要求先实现所有未来格式；G2/G3 随能力重复，最终覆盖完整支持矩阵。

@@ -22,6 +22,7 @@ import {
   resolveRuntimeLib,
   resolveTempDir,
   resolveVmExe,
+  resolveZigExe,
 } from '../../compiler/tsfg-paths.mjs';
 
 const FRONTEND = process.env.TSFG_FRONTEND_EXE || resolveFrontendExe();
@@ -448,4 +449,78 @@ test('P4-4B tri-tier parity (VM === Stencil === AOT): Accumulate<C>, SpatialGrid
       }
     }
   });
+});
+
+test('P4-5: Accumulate<C> monotonic local_seq + Vec2f decomposition + DynamicEcsWorld merge', async () => {
+  await withTempDir('tsfg-p4-5-acc-', async (dir) => {
+    const src = `
+      @component
+      export class Motion {
+        pos: Vec2f = vec2f(0.0, 0.0);
+        hp: u8 = 10 as u8;
+        mana: i16 = 20;
+        bonus: f64 = 1.0;
+      }
+
+      @system
+      export function applyMotion(acc: Accumulate<Motion>, e: Handle<Motion>, d: Motion): void {
+        acc.add(e, d);
+        acc.add(e, d);
+      }
+    `;
+    const { raw, parsed } = compileFrontendHir(dir, 'p4_5_acc', src);
+    assert.equal(parsed.status, 'ok', JSON.stringify(parsed.diagnostics));
+    const { tbcBytes, tmeta } = compileCoreIrBytecode(dir, 'p4_5_acc', raw);
+    assert.ok(Array.isArray(tmeta.accumulateQueries), 'missing accumulateQueries');
+    const fields = tmeta.accumulateQueries.map((q) => q.fieldName);
+    assert.ok(fields.includes('pos.x') && fields.includes('pos.y'), `expected Vec2f decomposition, got ${fields}`);
+    assert.ok(fields.includes('hp') && fields.includes('mana') && fields.includes('bonus'), `expected scalar fields, got ${fields}`);
+    assert.equal(tmeta.accumulateQueries.length, 5, `expected 5 deduplicated flattened fields, got ${tmeta.accumulateQueries.length}`);
+    // Verify both acc.add calls emitted distinct tsfg_rt_call_host_fn invocations (2 calls x 5 fields = 10 emits).
+    const irRes = spawnSync(
+      CORE_IR,
+      ['--tsfg-unified-v1', '--emit=llvm-ir'],
+      { input: raw, encoding: 'utf8', windowsHide: true, maxBuffer: 32 * 1024 * 1024 },
+    );
+    assert.equal(irRes.status, 0, irRes.stderr);
+    const symMap = new Map();
+    for (const m of irRes.stdout.matchAll(/^(@\.tsfg_u8_\d+) = private constant \[\d+ x i8\] c"(__tsfg_p4_acc_emit_\w+)\\00"/gm)) {
+      symMap.set(m[1], m[2]);
+    }
+    const counts = {};
+    let totalEmits = 0;
+    for (const m of irRes.stdout.matchAll(/call i32 @tsfg_rt_call_host_fn\([^)]*?(@\.tsfg_u8_\d+)/g)) {
+      const sym = symMap.get(m[1]);
+      if (sym) {
+        counts[sym] = (counts[sym] || 0) + 1;
+        totalEmits++;
+      }
+    }
+    assert.equal(totalEmits, 10, `expected 10 __tsfg_p4_acc_emit_* calls (2 x 5 fields), got ${totalEmits} (${JSON.stringify(counts)})`);
+    assert.equal(counts.__tsfg_p4_acc_emit_f32, 4, JSON.stringify(counts));
+    assert.equal(counts.__tsfg_p4_acc_emit_u8, 2, JSON.stringify(counts));
+    assert.equal(counts.__tsfg_p4_acc_emit_i16, 2, JSON.stringify(counts));
+    assert.equal(counts.__tsfg_p4_acc_emit_f64, 2, JSON.stringify(counts));
+    assert.ok(tbcBytes.length > 0);
+  });
+
+  const zigExe = resolveZigExe();
+  const repoRoot = path.resolve(import.meta.dirname, '..', '..');
+  const r = spawnSync(
+    zigExe,
+    [
+      'test',
+      path.join(repoRoot, 'runtime', 'tsfg-core-runtime.zig'),
+      '--test-filter',
+      'all 10 Accumulate',
+      '--cache-dir',
+      process.env.ZIG_LOCAL_CACHE_DIR || path.join(resolveTempDir(), 'tsfg-zig-local'),
+    ],
+    {
+      cwd: path.join(repoRoot, 'runtime'),
+      encoding: 'utf8',
+      windowsHide: true,
+    },
+  );
+  assert.equal(r.status, 0, `DynamicEcsWorld Accumulate merge test failed:\n${r.stderr}\n${r.stdout}`);
 });

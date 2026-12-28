@@ -5,7 +5,7 @@
 - **Parent Plan**: [../plan.md](../plan.md)
 - **Tracker**: [../progress.md](../progress.md)
 - **Contract Gate**: Single Two-Stage ECP window (`ECP 2026-0020` committed alone first, then contract bump + `ADR-0031`)
-- **Status**: Merged & verified (awaiting final audit)
+- **Status**: Complete (archived)
 - **ROI Tier**: S / A+
 
 ## 1. Objectives & Parallel Subtracks
@@ -74,3 +74,9 @@
   - **MSL 3.0 & WGSL 1.0**: offline source emission verified (Mega-Buffer page-table fallback + WebGPU multi-texture Bindless static reject); no Apple/WebGPU compiler or hardware runs on this host.
   - **Mirror columns & `DispatchIndirect` 2-pass**: mock 7-function delegate unit tests PASS (`0 B` intermediate PCIe copy across 60 frames; `0 B` CPU pre-pack copy / inter-frame readback wait across 256+ chunks).
   - **4 SDK adapters (`d3d12`, `metal`, `webgpu`, `godot_rd`)**: syntax-only `clang-cl /W4 /WX /Zs` PASS (C and C++20); no native D3D12/Metal/WebGPU/Godot hardware runs claimed.
+- **Wave P4-5 Remediation Summary (`7ccf4a4a` / `716c8aa6`)**:
+  - Live Lavapipe `VulkanBackendVtable` + `GpuMirrorTable` (`60` frames, `256`-chunk `vkCmdDispatchIndirect` 2-pass, `>16` binding dynamic descriptor pool, `CAT_GPU` spans) verified via `p4-4a` (`5/5`) and `runtime` `zig build test`.
+  - Read-only HLSL `StructuredBuffer<float4>` + WGSL aliased bindless Mega-Buffer (`tsfg_page_table`/`tsfg_mega_Vec4f`) verified via `dxc -T cs_6_6` and `spirv-val --target-env vulkan1.2`.
+  - `Accumulate<C>` 10-scalar + `Vec2f/3f/4f` decomposition, monotonic `local_seq` (`10` `tsfg_rt_call_host_fn` emits), and `DynamicEcsWorld` merge verified via `p4-4b` (`3/3`).
+  - `.tmeta 1.6.0` canonical sorted `dodLayouts` (`component`, `value`, `abi_struct`, `coroutine`) verified via `p4-4c` (`5/5`).
+  - Fixed `runtime/c-abi/engine.zig:1317` 32-bit `wasm32` clamp (`@as(u64, std.math.maxInt(i64))`).

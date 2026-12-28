@@ -1314,7 +1314,7 @@ pub export fn tsfg_profiler_emit_compartment_counters(handle: ?*anyopaque) callc
         total_fuel_rem +|= @intCast(@min(comp.fuel_remaining, @as(u64, std.math.maxInt(i64))));
         total_fuel_used +|= @intCast(@min(comp.total_fuel_used, @as(u64, std.math.maxInt(i64))));
         if (comp.rt) |crt| {
-            total_heap_bytes +|= @intCast(@min(crt.gc.stats.live_bytes, @as(usize, std.math.maxInt(i64))));
+            total_heap_bytes +|= @intCast(@min(@as(u64, crt.gc.stats.live_bytes), @as(u64, std.math.maxInt(i64))));
         }
     }
     eng.rt.trace.recordCounter("compartment.count", @intCast(eng.compartments.items.len));

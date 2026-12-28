@@ -4,16 +4,16 @@
 
 - **Master Plan**: [plan.md](plan.md)
 - **Active Branch**: `dev` (daily integration; `dev -> main` remains human-controlled)
-- **Last Updated**: `2026-12-28` (`Wave P4-4` merged, rebuilt, SDK-synced, and verified on `dev`)
+- **Last Updated**: `2026-12-28` (`Wave P4-5` complete; effort archived to `docs/plans/archive/2026-12-p4-productivity-gpu-ecosystem/`)
 
-## 1. Repository Baseline OIDs (`origin/dev`, `--ff-only` verified)
+## 1. Repository Final OIDs (`dev`)
 
-| Repository | Branch | HEAD OID | Working Tree Status |
+| Repository | Branch | HEAD OID (pre-archive) | Working Tree Status |
 | :--- | :--- | :--- | :--- |
-| `tcfg` | `dev` | `1ac80e3543bc6847ec86b5de7eac5477544c538a` (+ closeout commit) | Clean post P4-4 integration (`ECP 2026-0020`: `3cfbabfd` -> `3a1d092b`) |
-| `typescript` | `dev` | `97e1acbd65c9910692a83f0887c4edb8a4f87a8c` | Clean (`feat/p4-4{a,b,c}` merged from `dd584e12`) |
-| `.agents` | `dev` | `4606f02f801a267ad9051ac1959ba8fe70250aa1` | Clean (`Already up to date.`) |
-| `dong` (downstream validation) | `dev` | `562e731713f9c14fc9d20989361c73d763189111` | Clean except pre-existing untracked `dong/third_party/harfbuzz` untouched (`Already up to date.`) |
+| `tcfg` | `dev` | `7ccf4a4a58cb16aea9bf8725c8123b23f8f5eec4` (+ Wave P4-5.2 closeout/archive commit) | Clean post P4-5 integration (`ECP 2026-0020`: `3cfbabfd` -> `3a1d092b`, `0` `contracts/**` diff since `3a1d092b`) |
+| `typescript` | `dev` | `716c8aa6ba353f871004007276ec0560d567994c` (+ README refresh commit if updated) | Clean (`feat/p4-5a` `d1cdf636` merged onto `97e1acbd`) |
+| `.agents` | `dev` | `4606f02f801a267ad9051ac1959ba8fe70250aa1` | Clean |
+| `dong` (downstream validation) | `dev` | `562e731713f9c14fc9d20989361c73d763189111` | Clean except pre-existing untracked `dong/third_party/harfbuzz` untouched |
 
 ## 2. Wave Status Table (`P4-0`..`P4-5`)
 
@@ -23,8 +23,8 @@
 | **Wave P4-1** | Time-travel DAP, `tsfgc replay-diff`, Perfetto/Tracy hooks | `ECP: none` | Complete (signed off) | `6934f788` (`04e7b1ce`), `5a985df1` (`591e42be`), `0ac2ff4b` (`100ee1f0`), `1e51a7c2` | `runtime` `2,345/2,345` (`0.067–0.077 us/f` pure CoW, `25.828–26.714 us/f` 1 chunk CoW + event/f Debug `< 50 us/f`); `tsfgc` `73/73`; P4-1 E2E `3/3` (`1.64s`); ISA `fma=0/avx=0/vex=0/evex=0`; `HASH_MISMATCH=0`; `ecp-gate` `passed` |
 | **Wave P4-2** | Vector/fixed methods & swizzles, contextual literals, `using`, zero-GC containers, `arena.format` | `ECP: none` | Merged & verified (signed off) | `ts` `6a6a27e7` (`9cfdce61`), `tcfg` `6422f77b` (`c8f91fc4`), `a52e237a` (`08ea12e6`) + closeout `7a56a3bd` | `eng/build-inputs.json` `474` entries; P4-2 E2E `3/3` (`VM === Stencil === AOT`, `gcAllocCount=0`, `arenaUsedBytes=0`, `r01-t-bounds` traps, 3 negative checks); prelude parity `3/3`; `runtime` `2,345/2,345`; `tsfgc` `73/73`; `run-aot-diff` `200/200 MATCH`; ISA `fma=0/avx=0`; `HASH_MISMATCH=0` (`20/20`); `ecp-gate` `passed` |
 | **Wave P4-3** | `VersionedCodec<T>`, full value-domain `bindgen` (`zig`/`rust`), Godot 4 Stage B & UE5 batch bridge | `ECP: none` | Complete (signed off) | `ts` `dd584e12` (`76c65e7b`), `tcfg` `1eb16985` (`a67aa5f2`), `d81c3bc0` (`231d624a`), `5b3f15b8` (`06f7cd56`) + `31df4a4c` | `eng/build-inputs.json` `482` entries; P4-3 E2E `3/3` (`TSFGVC01` `V1->V2->V3` + traps `VM === Stencil === AOT`; C11/C++20/Zig/Rust `500r` `gc_stress` + borrow-escape reject; `100k` Godot4/UE5 `1` submit each); prelude parity `3/3`; bindgen `3/3`; `runtime` `2,104/2,104` + 2 cached (`17/17` steps); `tsfgc` `75/75`; `run-aot-diff` `200/200 MATCH`; ISA `fma=0/avx=0`; `HASH_MISMATCH=0` (`25/25`); `ecp-gate` `passed` |
-| **Wave P4-4** | GPU Compute v3, ECS v4 (`Accumulate`, `SpatialGrid`/`StaticBVH`, `race`/`all`), LSP DOD & Wave topology | Two-Stage `ECP 2026-0020` + `ADR-0031` | Merged & verified (awaiting final audit) | `ts` `1818e363` (`21c51b13`), `c020933a` (`07085114`), `97e1acbd` (`d0317fd8`); `tcfg` `3cfbabfd` -> `3a1d092b`, `71d90de1` (`c7b02a6d`), `f98438a2` (`b4bbeb3a`), `1ac80e35` (`86fbef0f`) + closeout | `eng/build-inputs.json` `502` entries (`111,243 B`); `ts` Go `11/11` tested pkgs; `p4-4a` `3/3` + Lavapipe Zig `2/2`; `p4-4b` `2/2` (`VM === Stencil === AOT`); `p4-4c` `4/4` + `native-lsp-launch` `3/3` + `vscode-extension-and-cli-dx` `5/5`; prelude parity `3/3`; `runtime` `2,418/2,418` (`17/17` steps); `tsfgc` `76/76` (`4/4` steps); `run-aot-diff` `200/200 MATCH` (`87.2s`); ISA `fma=0/avx=0`, max `DISPATCH_TABLE*.run` `1,530 B` (`0` `callq`), `tsfg_runtime.dll` imports `KERNEL32.dll`+`ntdll.dll` only; `LLVMipo=0`; `HASH_MISMATCH=0` (`24/24`); `ecp-gate` `passed` |
-| **Wave P4-5** | Full cross-repo acceptance, SDK audit, docs refresh & archival | `ECP: none` | Pending | — | Moves effort dir to `docs/plans/archive/` |
+| **Wave P4-4** | GPU Compute v3, ECS v4 (`Accumulate`, `SpatialGrid`/`StaticBVH`, `race`/`all`), LSP DOD & Wave topology | Two-Stage `ECP 2026-0020` + `ADR-0031` | Complete | `ts` `1818e363` (`21c51b13`), `c020933a` (`07085114`), `97e1acbd` (`d0317fd8`); `tcfg` `3cfbabfd` -> `3a1d092b`, `71d90de1` (`c7b02a6d`), `f98438a2` (`b4bbeb3a`), `1ac80e35` (`86fbef0f`), `b36a5dd8` | `eng/build-inputs.json` `502` entries (`111,243 B`); `ts` Go `11/11` tested pkgs; `p4-4a` `3/3` + Lavapipe Zig `2/2`; `p4-4b` `2/2` (`VM === Stencil === AOT`); `p4-4c` `4/4` + `native-lsp-launch` `3/3` + `vscode-extension-and-cli-dx` `5/5`; prelude parity `3/3`; `runtime` `2,418/2,418`; `tsfgc` `76/76`; `run-aot-diff` `200/200 MATCH`; `HASH_MISMATCH=0`; `ecp-gate` `passed` |
+| **Wave P4-5** | Two-axis review remediation, `wasm32` fix, split SDK audit, full regression sweep, docs refresh & archival | `ECP: none` (post-`3a1d092b`) | Complete (archived) | `ts` `716c8aa6` (`d1cdf636`); `tcfg` `7ccf4a4a` (`2c43dcd9`, `7af30eba`) + closeout/archive commit | Fixed `engine.zig:1317` `wasm32` `u64` clamp; `ts` Go `11/11`; `runtime` `2,439/2,439` (`17/17`, `ReplayRing` `25.603–26.613 us/f`); `tsfgc` `77/77` (`4/4`); `run-aot-diff` `200/200 MATCH`; `p4-1` `4/4`, `p4-2` `3/3`, `p4-3` `3/3`, `p4-4a` `5/5`, `p4-4b` `3/3`, `p4-4c` `5/5`; `bindgen` `3/3`, `module-graph-and-prelude-parity` `3/3`, `contract-kit` `2/2`, `protocols-and-rf01` `6/6`, `contract-compatibility-cli` `14/14`, `workspace-policy-cli` pass, `native-lsp-launch` `3/3`, `vscode-extension-and-cli-dx` `5/5`, `hardening` `6/6`, `linux-cross-build` `3/3`, `tests/web` `24/24`; split SDK `82`/`84` files, `17.92 MB`, `tsfg_runtime.lib` `5,896,472 B`, `tsfgc audit` `0` violations, `fma=0/avx=0`, `DISPATCH_TABLE` `182 / 27,280 B / max 1,536 B / 0 callq`; `benchmarks.md` Round 11 byte-exact (`9,798 B`) |
 
 ## 3. Wave P4-0 Toolchain Qualification Evidence
 
@@ -42,11 +42,13 @@
   - `tsfg_core_ir.dll`: `58,653,696 B` (`tsfg-core-ir.exe`: `58,716,160 B`)
   - `tsfg_runtime.dll`: `4,226,048 B` (Fast) / Safe in SDK (`KERNEL32.dll` + `ntdll.dll` only)
 
-## 4. Next-Session / Wave Handoff Entrypoint
+## 4. Archival Summary & Follow-Up Items
 
-1. Wave P4-4 is integrated on `typescript` `dev` (`97e1acbd65c9910692a83f0887c4edb8a4f87a8c`) and `tcfg` `dev` (`3cfbabfd` -> `3a1d092b` -> `71d90de1`, `f98438a2`, `1ac80e35` + closeout commit registering 20 new files in `eng/build-inputs.json`, staging 4 GPU host adapter headers in `eng/build-{windows,linux}-sdk.mjs`, and updating plan docs).
-2. Worktrees `wt-p4-4*` remain intact for final Wave P4-4 audit; Wave P4-5 starts after audit sign-off and worktree reclamation. Read [phase-4-wave-p4-4-gpu-v3-ecs-v4-ide.md](phases/phase-4-wave-p4-4-gpu-v3-ecs-v4-ide.md) for real vs offline/mock GPU backend status.
-3. Tracked follow-up items discovered during Wave P4-3 verification (outside P4-3 scope, logged for Wave P4-4/P4-5 triage):
+1. Effort `2026-12-p4-productivity-gpu-ecosystem` is closed and archived to `docs/plans/archive/2026-12-p4-productivity-gpu-ecosystem/`.
+2. Two-axis review remediation (Wave P4-5.1A/B) landed cleanly via `typescript` `d1cdf636` (`716c8aa6`) and `tcfg` `2c43dcd9` / `7af30eba` (`7ccf4a4a`): real `on_zone_begin`->`on_zone_end` spans + `ns`-aligned Perfetto JSON + `CAT_GPU` spans, `ByteWriter` + `ProfilerZoneGuard` `using` guards with zero-GC `ScratchSpan<u8>`, read-only HLSL `StructuredBuffer` + WGSL aliased bindless Mega-Buffer + `kSpvDecorationNonUniform = 5300u`, `VulkanBackendVtable` `>16` binding dynamic descriptor pool + `GpuMirrorTable` + live Lavapipe tests, `Accumulate<C>` 10-scalar + `Vec2f/3f/4f` + monotonic `local_seq` + `DynamicEcsWorld` merge, `.tmeta 1.6.0` canonical sorted `dodLayouts`, `time-travel.zig` CoW `SnapshotRing`, and Go LSP `withTypedFile` dedup.
+3. Closeout regression sweep caught and fixed a 32-bit `wasm32` compile bug in `runtime/c-abi/engine.zig:1317` (`@as(usize, std.math.maxInt(i64))` -> `@as(u64, std.math.maxInt(i64))`).
+4. GPU verification scope recorded honestly: SPIR-V 1.5 (`spirv-val --target-env vulkan1.2`), HLSL SM 6.6 (`dxc -T cs_6_6`), and Vulkan 1.3 / Lavapipe (`VulkanBackendVtable` + `GpuMirrorTable`) executed live; MSL 3.0 & WGSL 1.0 verified by offline source emission; 4 single-header adapters verified by `clang-cl /W4 /WX /Zs` (C/C++20) with no native D3D12/Metal/WebGPU/Godot hardware runs claimed.
+5. Tracked follow-up items outside P4 scope (unchanged from Wave P4-3):
    - **Runtime**: calling an AOT `hot-dll` on the same `TsfgEngineHandle` after running a VM tier + `tsfg_compartment_destroy` faults (`0xC0000005`, even with `gc_stress=0`); using a separate `TsfgEngineHandle` per tier avoids the issue cleanly.
-   - **Core IR AOT**: un-narrowed union field access (`v2.evt.dmg` without binding `const e2 = v2.evt` on `HealV2(amt: u32) | HitV2(dmg: i32)`) yields `TSFG_TAG_U32` (`11`) in AOT vs `TSFG_TAG_I32` (`3`) in VM, causing strict `!== 321` mismatch (reproduces on plain object literals independent of `VersionedCodec`).
-4. Exact host-local absolute paths for closures are recorded outside Git docs (in session logs / local env config) to preserve zero local-path hygiene under `docs/**`.
+   - **Core IR AOT**: un-narrowed union field access (`v2.evt.dmg` without binding `const e2 = v2.evt` on `HealV2(amt: u32) | HitV2(dmg: i32)`) yields `TSFG_TAG_U32` (`11`) in AOT vs `TSFG_TAG_I32` (`3`) in VM.
+6. Exact host-local absolute paths for closures are recorded outside Git docs to preserve zero local-path hygiene under `docs/**`.

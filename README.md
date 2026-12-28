@@ -15,7 +15,7 @@
 - **Bit-Exact `VM === AOT` Determinism**: One C++20/MLIR/LLVM Core IR lowers `.ts` modules to both predecoded bytecode (`.tbc`) and zero-FMA native/Wasm AOT (`x86-64-v2`/`AVX2`, `ARMv8.0-A`+`NEON`, `Wasm32 SIMD128`) with canonical `+qNaN` normalization and 0-ULP deterministic math.
 - **Desktop, Mobile (App Store Safe), and Web/Minigames**: Ships standalone Binary SDKs for Desktop (`Windows x64`, `Linux x64/ARM64`), a 9-target cross-platform runtime matrix, Apple `TsfgRuntime.xcframework` (zero JIT, zero `dlopen` on iOS), Android 16 KB page-aligned artifacts, and `wasm32-web` packages for browsers and WeChat/Douyin Minigames.
 - **Live Hot-Reload & Signed `.tpak` Live-Patching**: Develop with three-phase `FunctionCell` live hot-reload (`old native -> VM -> new native`) and `.tweak.json` ECS parameter tuning; ship multi-module static AOT `.o`, `@interpreted` mixed-tier fallback, `--hybrid-aot` `fnSemanticHash` unboxed bridge (`25.1 ns`), and Ed25519-signed `.tpak` quiescent frame-end live patching with atomic rollback.
-- **Zero-GC Value Plane, Native ECS & GPU Compute**: Fixed-layout `@value` structs, borrow-checked `Span<T>`, epoch-guarded `withScratch` frame arenas, compile-time `@no_alloc`/`@no_gc`/`@no_host_io` effect gates, built-in SoA/AoS `@component`/`@system` ECS, and `@gpu_kernel` SPIR-V compute.
+- **Zero-GC Value Plane, Native ECS & GPU Compute**: Fixed-layout `@value` structs, borrow-checked `Span<T>`, epoch-guarded `withScratch` frame arenas, `using` cleanup guards (`ScratchMarkGuard`, `ProfilerZoneGuard`, `ByteWriter`), value-plane containers (`SmallVec`/`FixedMap`/`FixedSet`/`BitSet`), `arena.format`, `VersionedCodec<T>`, compile-time `@no_alloc`/`@no_gc`/`@no_host_io` effect gates, built-in SoA/AoS `@component`/`@system` ECS (`Accumulate<C>`, SIMD CoW `SpatialGrid2D/3D`, `StaticBVH`), Form B coroutine `race`/`all`, and GPU Compute v3 (`@gpu_kernel` -> SPIR-V 1.5 / MSL 3.0 / WGSL 1.0 / HLSL SM 6.6 with Bindless + auto-`NonUniform` + `DispatchIndirect`).
 - **Embeddable Pure-Zig 3-Plane VM & C-ABI Runtime**: Three-plane `vals[] + tags[] + 16B vregs[]` interpreter with zero-JIT `64-Row Tile-SIMD 2.0`, `SimNode`-style macro-fusion (AOT-class HPC compute with `0` `PROT_EXEC`), opt-in two-phase `W^X` `--stencil` Tier-0.5 emitter, and C-ABI v1 ([`include/tsfg_runtime.h`](include/tsfg_runtime.h), 209 exported `tsfg_*` symbols) with custom host allocator delegation and fuel/memory quotas.
 
 > `tsfg` is a statically compiled language and runtime, not a JavaScript engine. It rejects `.js`, `any`, `eval`, dynamic prototype mutation, and implicit boxing at compile time.
@@ -128,17 +128,17 @@ TSFGHIR2 Binary HIR
   ▼  libtsfg_core_ir (C++20 / MLIR / LLVM 22 unified backend)
   ├──► Verified .tbc + .tmeta / .tpak ──► 3-Plane Zig VM (Tile-SIMD 2.0 + Macro-Fusion + opt-in W^X --stencil)
   ├──► MLIR -> LLVM (-O2, zero-FMA)   ──► x86-64 / ARM64 / Wasm32 (exe, dll/so/dylib, static-obj, wasm)
-  └──► SPIR-V Compute v2              ──► Vulkan 1.3 / Lavapipe GPU Backend
+  └──► GPU Compute v3 transpiler       ──► SPIR-V 1.5 / MSL 3.0 / WGSL 1.0 / HLSL SM 6.6
                                                 │
                                                 ▼
                        Unified Pure-Zig Runtime (tsfg_runtime, include/tsfg_runtime.h)
-              [Shared Core Ops | GenGC | FunctionCell Hot-Reload & .tpak | ECS & Job Pool]
+              [Shared Core Ops | GenGC | FunctionCell Hot-Reload & .tpak | ECS v4 & 7-fn GPU HAL]
 ```
 
 ### Embedding Integrations
 
 Every SDK ships ready-to-use native integration descriptors:
-- **C / C++**: [`include/tsfg_runtime.h`](include/tsfg_runtime.h), [`include/tsfg_val_helpers.h`](include/tsfg_val_helpers.h), `tsfgConfig.cmake` (`find_package(tsfg)` with `TSFG_RUNTIME_TARGETS_DIR`), and `tsfg.pc` (`pkg-config`).
+- **C / C++ / Zig / Rust**: [`include/tsfg_runtime.h`](include/tsfg_runtime.h), [`include/tsfg_val_helpers.h`](include/tsfg_val_helpers.h), `include/extras/` (Godot 4 `MultiMesh` / UE5 `Mass` bulk bridges + 4 header-only GPU adapters for D3D12, Metal, WebGPU, Godot `RenderingDevice`), `tsfgc bindgen --lang c|cpp|zig|rust`, `tsfgConfig.cmake` (`find_package(tsfg)` with `TSFG_RUNTIME_TARGETS_DIR`), and `tsfg.pc` (`pkg-config`).
 - **Zig**: `zig/tsfg_sdk.zig` (target-aware linking across the 9-target runtime matrix).
 - **Apple (iOS / macOS)**: `TsfgRuntime.xcframework` with `Headers/module.modulemap` (`@import TsfgRuntime;` / Swift Clang importer).
 - **VS Code IDE**: [`tooling/vscode-tsfg/`](tooling/vscode-tsfg/) (zero-dependency extension with LSP, inferred-effect CodeLens, DAP debugging, `.tbc`/`.tmeta` disassembly, and live tweak panel).
@@ -157,7 +157,7 @@ Every SDK ships ready-to-use native integration descriptors:
 | `tsfgc pkg verify <file.tpkg>` | Verify `.tpkg` integrity, contract schemas, and exported effect summaries |
 | `tsfgc service --watch <entry.ts> [--tier three_phase]` | Live file-watching hot-reload and `.tweak.json` ECS tuning server |
 | `tsfgc bench` / `tsfgc trace` / `tsfgc inspect` | Assert `VM === AOT` equivalence, export Chrome/Perfetto traces, inspect artifacts |
-| `tsfgc lsp` / `tsfgc dap` | Launch stdio Language Server or VM Debug Adapter Protocol server |
+| `tsfgc lsp` / `tsfgc dap` / `tsfgc replay-diff` | Launch stdio Language Server (references, rename, call hierarchy, DOD hints), time-travel DAP (`stepBack`, `.treplay`), or binary replay bisector |
 | `tsfgc audit --sdk <dir> [--aot-toolchain <dir>]` | Audit SDKs and binaries (manifests, zero-Node, zero-symlink, GLIBC/ISA, Mach-O, 16 KB ELF) |
 
 For production hosting without compiler binaries, use `tsfg-runtime` (`--info`, `--verify`, `--run`, `--serve`) or link `libtsfg_runtime.a` directly. See [CLI & Project Workflow](docs/sdk/cli-and-project.md) for all flags.

@@ -9,6 +9,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolveTempDir, resolveZigExe } from '../../compiler/tsfg-paths.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -482,7 +483,36 @@ test('P4-1 E2E: tsfgc trace --trace-perfetto exports valid ns-unit Perfetto JSON
     assert.equal(trace.displayTimeUnit, 'ns');
     assert.ok(Array.isArray(trace.traceEvents));
     assert.ok(trace.traceEvents.length > 0, 'expected non-empty traceEvents');
+    let sawCompleteSpan = false;
+    for (const ev of trace.traceEvents) {
+      assert.equal(typeof ev.name, 'string');
+      assert.equal(typeof ev.ts, 'number');
+      assert.ok(ev.ts >= 0, `negative Perfetto ts: ${JSON.stringify(ev)}`);
+      if (ev.ph === 'X') {
+        assert.equal(typeof ev.dur, 'number');
+        assert.ok(ev.dur >= 0, `negative Perfetto dur: ${JSON.stringify(ev)}`);
+        sawCompleteSpan = true;
+      }
+    }
+    assert.ok(sawCompleteSpan, `expected at least one ph:'X' complete span in Perfetto JSON: ${JSON.stringify(trace.traceEvents)}`);
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }
+});
+
+test('P4-1 E2E: runtime profiler fires non-zero on_zone_begin->on_zone_end span and ns-aligned Perfetto JSON', () => {
+  const zigExe = resolveZigExe();
+  const r = spawnSync(
+    zigExe,
+    [
+      'test',
+      path.join(REPO_ROOT, 'runtime', 'tsfg-profiler.zig'),
+      '--test-filter',
+      'beginScope/endScope',
+      '--cache-dir',
+      process.env.ZIG_LOCAL_CACHE_DIR || path.join(resolveTempDir(), 'tsfg-zig-local'),
+    ],
+    { cwd: path.join(REPO_ROOT, 'runtime'), encoding: 'utf8', windowsHide: true },
+  );
+  assert.equal(r.status, 0, `tsfg-profiler zone test failed:\n${r.stderr}\n${r.stdout}`);
 });

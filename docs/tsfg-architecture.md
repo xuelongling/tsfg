@@ -201,7 +201,7 @@ FunctionCell = {
 
 ## 高性能游戏计算框架与宿主资源委托
 
-计算框架直接使用 TypeScript 语法、类型系统和编译器效果分析：
+计算框架直接使用 TypeScript 语法、类型系统和编译器效果分析。P4（`ECP 2026-0020` / `ADR-0031`，详见 [`plans/archive/2026-12-p4-productivity-gpu-ecosystem/`](plans/archive/2026-12-p4-productivity-gpu-ecosystem/progress.md)）在保持 `TSFGR05B 3.1.0` 零新操作码（`0..195`）前提下引入 `Accumulate<C>` 确定性 4 元组归并（10 标量 + `Vec2f/3f/4f` 展开）、SIMD CoW `SpatialGrid2D/3D` + `StaticBVH`、Form B `yield* race`/`all`、`.tmeta 1.6.0` `dodLayouts`/`gpuKernels`/`accumulateQueries`、以及 GPU Compute v3（SPIR-V 1.5 / MSL 3.0 / WGSL 1.0 Mega-Buffer / HLSL SM 6.6 离线转译，7 函数 `TsfgComputeBackendDesc` 与 `GpuMirrorTable`，零内置 RHI 与图形 DLL 导入；验证边界：Vulkan/Lavapipe 实时执行、`spirv-val`/`dxc` 校验、MSL/WGSL 离线源码发射、4 份单头适配器 `clang-cl /W4 /WX /Zs` 语法核验，无原生 D3D12/Metal/WebGPU/Godot 硬件运行记录）。
 
 ```ts
 @component
@@ -264,12 +264,12 @@ R02a 已确认：fork 新建 tsfg 特性分支后直接修改必要源码，不�
 
 | 模块 | 职责 |
 |---|---|
-| `tsfgc` (`tooling/tsfgc/`) | 原生 Zig 0.17.1 统一主控 CLI：通过 `TSFGIPC1` 驱动 `tsfg-frontend`，同进程经 `include/tsfg_core_ir.h` 调用 `libtsfg_core_ir`，内嵌 `runtime/` 字节码校验与三平面 VM 执行、三档 AOT 直驱 `lld-link`/`ld.lld`、混合层级 `.tpkg` 构建、目录树防抖 `BatchReloadTx` 监听、离线字节码 PGO `optimize-tbc`、Ed25519 `.tpak` 签发 `keygen`/`pack-patch`/`verify-patch`、原生 `dap`/`lsp`/`bindgen`/`bench`/`trace`/`audit` |
-| `tsfg-frontend` (`typescript/tsc/`) | 官方 Go TypeScript 7.0.2 增量前端（`ParseCache`、`OverlayFS`、多核确定性 `checkerPool`、`@interpreted` 与热循环跨层诊断、`--serve-native` 发射 `TSFGHIR2`、`--lsp` 标准 JSON-RPC 2.0 语言服务） |
-| `libtsfg_core_ir` (`compiler/core-ir/`) | C++20/MLIR/LLVM 统一中后端 C-ABI 库（`include/tsfg_core_ir.h`）：解码 `TSFGHIR2` / `tsfg.hir.v1`，复用 `TsfgCoreIrContext`，内存直出 `.tbc` v3（分池寄存器 + `vcol_*`）、完整 `@component` 字段反射 `.tmeta` 1.1.0、三档 AOT `.obj`（含 `PatchRedirectTable` 与伴生 `.tbc` 桩）与 SPIR-V |
+| `tsfgc` (`tooling/tsfgc/`) | 原生 Zig 0.17.1 统一主控 CLI：通过 `TSFGIPC1` 驱动 `tsfg-frontend`，同进程经 `include/tsfg_core_ir.h` 调用 `libtsfg_core_ir`，内嵌 `runtime/` 字节码校验与三平面 VM 执行、三档 AOT 直驱 `lld-link`/`ld.lld`、混合层级 `.tpkg` 构建、目录树防抖 `BatchReloadTx` 监听、离线字节码 PGO `optimize-tbc`、Ed25519 `.tpak` 签发 `keygen`/`pack-patch`/`verify-patch`、原生时间旅行 `dap` / `replay-diff` / `lsp` / `bindgen`（C/C++/Zig/Rust）/`bench`/`trace`/`audit` |
+| `tsfg-frontend` (`typescript/tsc/`) | 官方 Go TypeScript 7.0.2 增量前端（`ParseCache`、`OverlayFS`、多核确定性 `checkerPool`、`@interpreted` 与热循环跨层诊断、`--serve-native` 发射 `TSFGHIR2`、`--lsp` 标准 JSON-RPC 2.0 含引用/重命名/调用层级/语义 Token/DOD 提示与 QuickFix） |
+| `libtsfg_core_ir` (`compiler/core-ir/`) | C++20/MLIR/LLVM 统一中后端 C-ABI 库（`include/tsfg_core_ir.h`）：解码 `TSFGHIR2` / `tsfg.hir.v1`，复用 `TsfgCoreIrContext`，内存直出 `.tbc` v3（分池寄存器 + `vcol_*`，`0..195` 冻结）、`.tmeta` 1.6.0（含 `@component`、`dodLayouts`、`gpuKernels`、`accumulateQueries`）、三档 AOT `.obj`（含 `PatchRedirectTable` 与伴生 `.tbc` 桩）与 SPIR-V 1.5 / MSL 3.0 / WGSL 1.0 / HLSL SM 6.6 |
 | `tsfg-vm` (`runtime/`) | 纯 Zig 独立三平面字节码解释器（含 `.tprof` 采样、64 宏与 `vcol_*` SIMD）与加载前验证器（零编译器依赖、零运行期 JIT） |
-| `tsfg-runtime` (`runtime/`) | 纯 Zig 游戏宿主运行时：分代移动 GC、引擎级 `runtime/cross-tier/` 零拷贝底座、`BatchReloadTx` 与 Ed25519 `.tpak` 冷态加载器、ECS 双层 `SoA+AoS` 原地迁移与宿主作业委托、独立/外部借用 Vulkan 1.3 计算与 `include/tsfg_runtime.h` C-ABI（零编译器/静态 Vulkan/外部密码库依赖） |
-| `tsfg-abi` | `.tsfgabi` 1.1.0、Zig/TypeScript/C 绑定和布局断言 |
+| `tsfg-runtime` (`runtime/`) | 纯 Zig 游戏宿主运行时：分代移动 GC、引擎级 `runtime/cross-tier/` 零拷贝底座、`BatchReloadTx` 与 Ed25519 `.tpak` 冷态加载器、ECS v4（`Accumulate<C>`、SIMD CoW 空间索引、双层 `SoA+AoS` 原地迁移与宿主作业委托）、7 函数 GPU HAL 委托与内置 Vulkan 1.3/Lavapipe 自检后端、`TsfgProfilerHooks` 与 `include/tsfg_runtime.h` C-ABI（零编译器/静态 Vulkan/内置 RHI/外部密码库依赖） |
+| `tsfg-abi` | `.tsfgabi` 1.4.0、Zig/TypeScript/C/C++/Rust 绑定和布局断言 |
 
 ## 必须保持的工程不变量
 

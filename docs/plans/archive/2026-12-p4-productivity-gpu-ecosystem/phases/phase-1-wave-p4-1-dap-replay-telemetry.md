@@ -5,7 +5,7 @@
 - **Parent Plan**: [../plan.md](../plan.md)
 - **Tracker**: [../progress.md](../progress.md)
 - **Contract Gate**: `ECP: none` (`0` diff under `contracts/**`, `TSFGR05B 3.1.0` opcodes `0..195` frozen)
-- **Status**: Merged & verified (awaiting final Wave P4-1 audit)
+- **Status**: Complete (archived)
 - **ROI Tier**: S++
 
 ## 1. Objectives & Deliverables

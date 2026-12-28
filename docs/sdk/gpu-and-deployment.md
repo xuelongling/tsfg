@@ -17,6 +17,12 @@ tsfg 的 GPU Compute v2 覆盖从 TypeScript `@gpu_kernel` 到 MLIR SPIR-V 再�
 2. **多 Pass 有序调度与内存栅栏**：单个事务支持最多 `32` 个有序计算 Pass（`MAX_MULTI_PASS_COUNT = 32`），相邻 Pass 之间自动插入显式 `VkBufferMemoryBarrier`（`SHADER_WRITE_BIT -> SHADER_READ_BIT | SHADER_WRITE_BIT`），并允许绑定 ECS SoA 列缓冲或辅助 `GpuBuffer`（如空间哈希直方图桶）。
 3. **原子双层回写与故障零损毁回滚**：全部 GPU 回读先暂存至临时宿主缓冲，全部校验通过后再一次性提交至双层列存储（SoA `field_buffers` + 紧凑 AoS 列）并递增 `last_changed_tick` 以通知下游 `Changed<T>` 系统；若发生 `BorrowConflict`、`GpuOutOfMemory` 或 `DeviceLost`，宿主 ECS 原数据保持 100% 零部分写入回滚。
 
+### 1.3 GPU Compute v3（跨平台离线转译、7 函数委托表、Bindless 与 GPU 驻留镜像列）
+- **跨目标离线转译**：`tsfg-core-ir --emit=spirv --gpu-targets=spirv,msl,wgsl,hlsl` 从单一 `@gpu_kernel` 产出 SPIR-V 1.5、MSL 3.0、WGSL 1.0（Mega-Buffer 页表回退）与 HLSL SM 6.6，并在 `.tmeta 1.6.0` 中输出 `gpuKernels` 绑定布局。
+- **类型化 Bindless 与自动 `NonUniform`**：支持 `u32` 索引的 `BindlessBuffers<T>`、`BindlessTextures2D<F>`、`PushConstants<P>` 与 `IndirectDispatchArgs`（禁止 64 位 BDA 指针 `r11-gpu-forbid-bda`）；线程发散索引自动发射 SPIR-V `OpDecorate NonUniform` 与 HLSL `NonUniformResourceIndex`。只读 `BindlessBuffers<T>`（含局部别名 `const b = chunks[slot]`）输出 HLSL `StructuredBuffer<T>` 与 WGSL `tsfg_page_table`/`tsfg_mega_<T>`；WebGPU 1.0 多纹理 Bindless 在前端/转译期静态拒绝（`r11-gpu-webgpu-no-bindless-textures`）。
+- **无内置 RHI 与 4 份单头适配器**：`libtsfg_runtime` 通过 7 函数 `TsfgComputeBackendDesc`（含 `dispatch_indirect`）委托宿主命令缓冲区，零图形 DLL 依赖；`include/extras/` 提供 `tsfg_gpu_{d3d12,metal,webgpu,godot_rd}_adapter.h` 参考适配器（与 `tsfg_godot4_multimesh_bridge.hpp`、`tsfg_ue5_mass_bridge.hpp` 一并随 SDK 发行，仅头文件，不编入 `tsfg_runtime.lib`）。
+- **验证口径**：SPIR-V 1.5 与 HLSL SM 6.6 已分别通过 `spirv-val --target-env vulkan1.2` 与 `dxc -T cs_6_6`；内置 `VulkanBackendVtable`、`GpuMirrorTable`（60 帧零中间 PCIe 拷贝）、256 分块 2-Pass `vkCmdDispatchIndirect` 与 `>16` 绑定已在 Mesa Lavapipe 实时运行通过；MSL 3.0 与 WGSL 1.0 为离线源码发射验证，4 份 GPU 单头适配器通过 `clang-cl /W4 /WX /Zs`（C 与 C++20）语法核验，未在本机执行原生 D3D12/Metal/WebGPU/Godot 硬件测试。
+
 ## 2. Vulkan 1.3 硬件加速与 Lavapipe 软件回退
 
 tsfg 运行时默认优先加载系统 Vulkan Loader（Windows 下系统目录 `vulkan-1.dll`，Linux 下 `libvulkan.so.1`）并使用本机硬件 GPU 驱动执行 `@gpu_kernel` 计算任务。

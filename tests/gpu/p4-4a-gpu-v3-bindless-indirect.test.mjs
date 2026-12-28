@@ -10,12 +10,13 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { resolveCoreIrExe, resolveFrontendExe, resolveRuntimeDll, resolveTempDir, resolveZigExe } from '../../compiler/tsfg-paths.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../..');
-const frontendExe = process.env.TSFG_FRONTEND_EXE || 'E:/tsfg-build/wt-p4-4a-out/tsfg-frontend.exe';
-const coreIrExe = process.env.TSFG_CORE_IR_EXE || 'E:/tsfg-build/core-ir-p4-4a/bin/tsfg-core-ir.exe';
-const runtimeDll = process.env.TSFG_RUNTIME_DLL || 'E:/tsfg-build/wt-p4-4a-out/rt/tsfg_runtime.dll';
+const frontendExe = process.env.TSFG_FRONTEND_EXE || resolveFrontendExe();
+const coreIrExe = process.env.TSFG_CORE_IR_EXE || resolveCoreIrExe();
+const runtimeDll = process.env.TSFG_RUNTIME_DLL || resolveRuntimeDll();
 const vulkanSdkBin = process.env.VULKAN_SDK ? path.join(process.env.VULKAN_SDK, 'Bin') : 'E:/VulkanSDK/1.4.350.0/Bin';
 const spirvValExe = path.join(vulkanSdkBin, 'spirv-val.exe');
 const dxcExe = path.join(vulkanSdkBin, 'dxc.exe');
@@ -313,4 +314,80 @@ test('P4-4A: single-header host adapters pass /W4 /WX and tsfg_runtime.dll has z
       );
     }
   }
+});
+
+test('P4-5A: read-only HLSL StructuredBuffer + WGSL aliased bindless validate via dxc and spirv-val', () => {
+  const src = `
+@gpu_kernel({ workgroupSize: 64, nonDeterministic: true })
+export function readAliasedBindless(
+  chunks: BindlessBuffers<Vec4f>,
+  outBuf: StorageBuffer<Vec4f>,
+): void {
+  const gid: u32 = gpuGlobalInvocationIdX();
+  const b = chunks[gid % (4 as u32)];
+  const v: Vec4f = b[gid];
+  outBuf[gid] = v;
+}
+`;
+  const fe = runFrontend(src);
+  assert.equal(fe.status, 0, `frontend failed: ${fe.stderr}\n${fe.stdout}`);
+  const spvRes = runCoreIr(fe.stdout, [
+    '--emit=spirv',
+    '--gpu-targets=spirv,wgsl,hlsl',
+    '--kernel=readAliasedBindless',
+    '--spirv-json',
+  ]);
+  assert.equal(spvRes.status, 0, `core-ir failed: ${spvRes.stderr}`);
+  const bundle = JSON.parse(spvRes.stdout);
+  assert.match(bundle.hlsl, /\bStructuredBuffer<float4>/);
+  assert.doesNotMatch(bundle.hlsl, /\bRWStructuredBuffer<float4>[^\n]*chunks/);
+  assert.match(bundle.wgsl, /tsfg_page_table/);
+  assert.match(bundle.wgsl, /tsfg_mega_Vec4f/);
+  assert.doesNotMatch(bundle.wgsl, /\bchunks\[/);
+  assert.doesNotMatch(bundle.wgsl, /\bb\[/);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tsfg-p45a-alias-'));
+  try {
+    if (fs.existsSync(spirvValExe)) {
+      const spvFile = path.join(tmpDir, 'alias.spv');
+      const buf = Buffer.alloc(bundle.words.length * 4);
+      for (let i = 0; i < bundle.words.length; i++) buf.writeUInt32LE(bundle.words[i] >>> 0, i * 4);
+      fs.writeFileSync(spvFile, buf);
+      const val = spawnSync(spirvValExe, ['--target-env', 'vulkan1.2', spvFile], { encoding: 'utf8' });
+      assert.equal(val.status, 0, `spirv-val failed:\n${val.stderr}\n${val.stdout}`);
+    }
+    if (fs.existsSync(dxcExe)) {
+      const hlslFile = path.join(tmpDir, 'alias.hlsl');
+      fs.writeFileSync(hlslFile, bundle.hlsl, 'utf8');
+      const dxc = spawnSync(dxcExe, ['-T', 'cs_6_6', '-E', 'readAliasedBindless', hlslFile], { encoding: 'utf8' });
+      assert.equal(dxc.status, 0, `dxc failed:\n${dxc.stderr}\n${bundle.hlsl}`);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('P4-5B: live Lavapipe VulkanBackendVtable + GpuMirrorTable 60f & >16 bindings', () => {
+  const icd = process.env.VK_ICD_FILENAMES || 'E:/tsfg-cache/lavapipe/lvp_icd.x64.json';
+  const icdAlt = 'E:/tsfg-cache/lavapipe/lvp_icd.x86_64.json';
+  const resolvedIcd = fs.existsSync(icd) ? icd : (fs.existsSync(icdAlt) ? icdAlt : '');
+  if (!resolvedIcd) return;
+  const zigExe = resolveZigExe();
+  const r = spawnSync(
+    zigExe,
+    [
+      'test',
+      path.join(repoRoot, 'runtime', 'vulkan-gpu.zig'),
+      '--test-filter',
+      'P4-5B live Lavapipe',
+      '--cache-dir',
+      process.env.ZIG_LOCAL_CACHE_DIR || path.join(resolveTempDir(), 'tsfg-zig-local'),
+    ],
+    {
+      cwd: path.join(repoRoot, 'runtime'),
+      env: { ...process.env, VK_ICD_FILENAMES: resolvedIcd },
+      encoding: 'utf8',
+      windowsHide: true,
+    },
+  );
+  assert.equal(r.status, 0, `live Lavapipe vtable test failed:\n${r.stderr}\n${r.stdout}`);
 });
