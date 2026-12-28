@@ -34,6 +34,17 @@ fn appendZigIdent(out: *std.ArrayList(u8), allocator: std.mem.Allocator, name: [
     for (name) |c| try out.append(allocator, if (c == '$') '_' else c);
 }
 
+fn appendZigOffsetName(out: *std.ArrayList(u8), allocator: std.mem.Allocator, name: []const u8) !void {
+    var ident: std.ArrayList(u8) = .empty;
+    defer ident.deinit(allocator);
+    try appendZigIdent(&ident, allocator, name);
+    if (std.mem.startsWith(u8, ident.items, "@\"") and std.mem.endsWith(u8, ident.items, "\"")) {
+        try out.appendSlice(allocator, ident.items[2 .. ident.items.len - 1]);
+    } else {
+        try out.appendSlice(allocator, ident.items);
+    }
+}
+
 fn zigScalarTypeName(ty: HostType) []const u8 {
     return switch (ty) {
         .void => "void", .bool => "bool", .u8 => "u8", .i8 => "i8", .u16 => "u16", .i16 => "i16",
@@ -119,7 +130,10 @@ fn emitZigStruct(out: *std.ArrayList(u8), allocator: std.mem.Allocator, st: *con
         try out.print(allocator, "comptime {{\n    std.debug.assert(@sizeOf({s}) == {d});\n    std.debug.assert(@alignOf({s}) == {d});\n", .{ st.name, st.byte_size, st.name, st.alignment });
         for (st.fields) |fld| {
             if (fld.is_discriminant_literal) continue;
-            try out.print(allocator, "    std.debug.assert(@offsetOf({s}, \"{s}\") == {d});\n", .{ st.name, fld.name, fld.byte_offset });
+            var off_name: std.ArrayList(u8) = .empty;
+            defer off_name.deinit(allocator);
+            try appendZigOffsetName(&off_name, allocator, fld.name);
+            try out.print(allocator, "    std.debug.assert(@offsetOf({s}, \"{s}\") == {d});\n", .{ st.name, off_name.items, fld.byte_offset });
         }
         try out.appendSlice(allocator, "}\n");
     }
@@ -936,4 +950,23 @@ test "bindgen-zig emits extern struct, comptime asserts, TSFG_TAG_REF/SPAN/ARRAY
     try std.testing.expect(std.mem.indexOf(u8, zig_src, "fn tsfgDec_PhysicsItem(") != null);
     try std.testing.expect(std.mem.indexOf(u8, zig_src, "fn tsfgEnc_Evt(") != null);
     try std.testing.expect(std.mem.indexOf(u8, zig_src, "pub const CompartmentExports = struct") != null);
+}
+
+test "bindgen-zig @offsetOf matches sanitized struct field declarations for keywords and dollar signs" {
+    const alloc = std.testing.allocator;
+    const src =
+        \\@value export class KwFields { type: i32; error: u32; align: f32; foo$bar: i32; }
+    ;
+    var spec = (try bg.parseHostSourceAlloc(alloc, src)).ok;
+    defer spec.deinit();
+    const zig_src = try generateZigWithOptionsAlloc(alloc, &spec, "kw.ts", .{});
+    defer alloc.free(zig_src);
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "@\"type\": i32,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "@\"error\": u32,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "@\"align\": f32,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "foo_bar: i32,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "@offsetOf(KwFields, \"type\") == 0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "@offsetOf(KwFields, \"error\") == 4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "@offsetOf(KwFields, \"align\") == 8") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "@offsetOf(KwFields, \"foo_bar\") == 12") != null);
 }

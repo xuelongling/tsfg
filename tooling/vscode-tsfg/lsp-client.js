@@ -262,6 +262,7 @@ class TsfgLspClient extends EventEmitter {
     this._pending = new Map();
     this._openDocuments = new Map();
     this._lastDiagnostics = new Map();
+    this._callHierarchyRawItems = new WeakMap();
     this._disposables = [];
     this._reconnectTimer = null;
     this._reconnectAttempts = 0;
@@ -700,6 +701,51 @@ class TsfgLspClient extends EventEmitter {
     };
   }
 
+  _toWorkspaceEdit(rawEdit) {
+    if (!rawEdit) return undefined;
+    if (typeof this.vscode.WorkspaceEdit !== 'function') return rawEdit;
+    const edit = new this.vscode.WorkspaceEdit();
+    if (rawEdit.changes && typeof rawEdit.changes === 'object') {
+      for (const [uriStr, edits] of Object.entries(rawEdit.changes)) {
+        const targetUri = this.vscode.Uri.parse(uriStr);
+        for (const e of edits || []) {
+          edit.replace(targetUri, toVsCodeRange(this.vscode, e.range), String(e.newText ?? ''));
+        }
+      }
+    }
+    if (Array.isArray(rawEdit.documentChanges)) {
+      for (const dc of rawEdit.documentChanges) {
+        if (!dc || !dc.textDocument || !dc.textDocument.uri || !Array.isArray(dc.edits)) continue;
+        const targetUri = this.vscode.Uri.parse(dc.textDocument.uri);
+        for (const e of dc.edits) {
+          edit.replace(targetUri, toVsCodeRange(this.vscode, e.range), String(e.newText ?? ''));
+        }
+      }
+    }
+    return edit;
+  }
+
+  _toLspCallHierarchyItem(item) {
+    if (item && typeof item === 'object' && this._callHierarchyRawItems.has(item)) {
+      return this._callHierarchyRawItems.get(item);
+    }
+    if (!item || typeof item !== 'object') return item;
+    const isVsUri = item.uri && typeof item.uri !== 'string' && typeof item.uri.toString === 'function';
+    if (!isVsUri) return item;
+    const toLspRange = (r) => ({
+      start: { line: r?.start?.line ?? 0, character: r?.start?.character ?? 0 },
+      end: { line: r?.end?.line ?? 0, character: r?.end?.character ?? 0 },
+    });
+    return {
+      name: String(item.name ?? ''),
+      kind: Number(item.kind ?? 11) + 1,
+      detail: item.detail ? String(item.detail) : undefined,
+      uri: item.uri.toString(),
+      range: toLspRange(item.range),
+      selectionRange: toLspRange(item.selectionRange || item.range),
+    };
+  }
+
   async provideRenameEdits(doc, position, newName) {
     if (!this._isSupportedDoc(doc)) return null;
     await this.ensureStarted();
@@ -708,16 +754,8 @@ class TsfgLspClient extends EventEmitter {
       position: { line: position.line, character: position.character },
       newName: String(newName),
     });
-    if (!res || !res.changes) return null;
-    if (typeof this.vscode.WorkspaceEdit !== 'function') return res;
-    const edit = new this.vscode.WorkspaceEdit();
-    for (const [uriStr, edits] of Object.entries(res.changes)) {
-      const targetUri = this.vscode.Uri.parse(uriStr);
-      for (const e of edits || []) {
-        edit.replace(targetUri, toVsCodeRange(this.vscode, e.range), String(e.newText ?? ''));
-      }
-    }
-    return edit;
+    if (!res || (!res.changes && !Array.isArray(res.documentChanges))) return null;
+    return this._toWorkspaceEdit(res);
   }
 
   async provideInlayHints(doc, range) {
@@ -757,15 +795,59 @@ class TsfgLspClient extends EventEmitter {
       context: context.only ? { only: context.only } : {},
     });
     if (!Array.isArray(res)) return [];
-    return res;
+    return res.map((a) => {
+      const title = String(a?.title ?? '');
+      const rawKind = typeof a?.kind === 'string' && a.kind.length > 0 ? a.kind : undefined;
+      let kind = rawKind;
+      if (rawKind && this.vscode.CodeActionKind) {
+        if (rawKind === 'quickfix' && this.vscode.CodeActionKind.QuickFix) {
+          kind = this.vscode.CodeActionKind.QuickFix;
+        } else if (typeof this.vscode.CodeActionKind === 'function') {
+          kind = new this.vscode.CodeActionKind(rawKind);
+        }
+      }
+      const action = typeof this.vscode.CodeAction === 'function'
+        ? new this.vscode.CodeAction(title, kind)
+        : { title, kind };
+      if (a?.edit) action.edit = this._toWorkspaceEdit(a.edit);
+      if (a?.isPreferred !== undefined) action.isPreferred = Boolean(a.isPreferred);
+      if (a?.command) {
+        action.command = {
+          title: String(a.command.title ?? ''),
+          command: String(a.command.command ?? ''),
+          arguments: Array.isArray(a.command.arguments) ? a.command.arguments : [],
+        };
+      }
+      if (Array.isArray(a?.diagnostics) && typeof this.vscode.Diagnostic === 'function') {
+        action.diagnostics = a.diagnostics.map((d) => {
+          const diag = new this.vscode.Diagnostic(
+            toVsCodeRange(this.vscode, d.range),
+            String(d.message ?? ''),
+            toVsCodeSeverity(this.vscode, d.severity),
+          );
+          if (d.code !== undefined) diag.code = d.code;
+          if (d.source) diag.source = d.source;
+          return diag;
+        });
+      }
+      return action;
+    });
   }
 
   async provideDocumentSemanticTokens(doc) {
     if (!this._isSupportedDoc(doc)) return null;
     await this.ensureStarted();
-    return this.sendRequest('textDocument/semanticTokens/full', {
+    const res = await this.sendRequest('textDocument/semanticTokens/full', {
       textDocument: { uri: doc.uri.toString() },
     });
+    if (!res || !Array.isArray(res.data)) return null;
+    const data = Uint32Array.from(res.data);
+    if (typeof this.vscode.SemanticTokens === 'function') {
+      return res.resultId !== undefined
+        ? new this.vscode.SemanticTokens(data, String(res.resultId))
+        : new this.vscode.SemanticTokens(data);
+    }
+    return { data, resultId: res.resultId };
   }
 
   async prepareCallHierarchy(doc, position) {
@@ -775,18 +857,31 @@ class TsfgLspClient extends EventEmitter {
       textDocument: { uri: doc.uri.toString() },
       position: { line: position.line, character: position.character },
     });
-    return Array.isArray(res) ? res : [];
+    if (!Array.isArray(res)) return [];
+    return res.map((raw) => {
+      const uri = this.vscode.Uri.parse(raw.uri);
+      const range = toVsCodeRange(this.vscode, raw.range);
+      const selRange = toVsCodeRange(this.vscode, raw.selectionRange || raw.range);
+      const kind = Math.max(0, Number(raw.kind ?? 12) - 1);
+      const name = String(raw.name ?? '');
+      const detail = raw.detail ? String(raw.detail) : '';
+      const item = typeof this.vscode.CallHierarchyItem === 'function'
+        ? new this.vscode.CallHierarchyItem(kind, name, detail, uri, range, selRange)
+        : { kind, name, detail, uri, range, selectionRange: selRange };
+      this._callHierarchyRawItems.set(item, raw);
+      return item;
+    });
   }
 
   async provideCallHierarchyIncomingCalls(item) {
     await this.ensureStarted();
-    const res = await this.sendRequest('callHierarchy/incomingCalls', { item });
+    const res = await this.sendRequest('callHierarchy/incomingCalls', { item: this._toLspCallHierarchyItem(item) });
     return Array.isArray(res) ? res : [];
   }
 
   async provideCallHierarchyOutgoingCalls(item) {
     await this.ensureStarted();
-    const res = await this.sendRequest('callHierarchy/outgoingCalls', { item });
+    const res = await this.sendRequest('callHierarchy/outgoingCalls', { item: this._toLspCallHierarchyItem(item) });
     return Array.isArray(res) ? res : [];
   }
 
@@ -795,7 +890,7 @@ class TsfgLspClient extends EventEmitter {
    * @param {any} context
    */
   registerWithVsCode(context) {
-    const selector = { language: 'typescript' };
+    const selector = [{ language: 'typescript' }, { language: 'typescriptreact' }];
     const regs = [
       this.diagnostics,
       this._codeLensEmitter,

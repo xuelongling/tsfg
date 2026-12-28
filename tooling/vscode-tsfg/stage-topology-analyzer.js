@@ -65,12 +65,13 @@ function parseAccessToken(raw, target) {
       else target.lookupReads.push(m[2]);
       return;
     }
-    const acc = /^Accumulate<\s*([A-Za-z_][\w]*)(?:\.([A-Za-z_][\w]*))?(?:\s*,\s*([a-z]+))?\s*>$/.exec(raw.trim());
+    const acc = /^Accumulate<\s*([A-Za-z_][\w]*)(?:\.([A-Za-z_][\w]*))?(?:\s*,\s*([^\s>,]+))?\s*>$/.exec(raw.trim());
     if (acc) {
+      const rawOp = acc[3] ? acc[3].trim().toLowerCase() : 'add';
       target.accumulates.push({
         compName: acc[1],
         fieldName: acc[2] || '*',
-        opKind: ACCUMULATE_OPS.has(acc[3]) ? acc[3] : 'add',
+        opKind: rawOp,
       });
       return;
     }
@@ -93,11 +94,13 @@ function parseAccessToken(raw, target) {
   else if (mode === 'lookup_read' || mode === 'lookupread' || mode === 'lookup<read>') target.lookupReads.push(comp);
   else if (mode === 'accumulate') {
     const fieldName = typeof raw.fieldName === 'string' && raw.fieldName.trim() ? raw.fieldName.trim() : '*';
-    const rawOp = String(raw.opKind || 'add').trim().toLowerCase();
+    const rawOp = (typeof raw.opKind === 'string' && raw.opKind.trim())
+      ? raw.opKind.trim().toLowerCase()
+      : ((typeof raw.op === 'string' && raw.op.trim()) ? raw.op.trim().toLowerCase() : 'add');
     target.accumulates.push({
       compName: comp,
       fieldName,
-      opKind: ACCUMULATE_OPS.has(rawOp) ? rawOp : 'add',
+      opKind: rawOp,
     });
   } else if (mode === 'with') target.withComponents.push(comp);
   else if (mode === 'without') target.withoutComponents.push(comp);
@@ -141,12 +144,15 @@ function normalizeSystemEntry(raw, accBySystem) {
     } else if (rawAcc && typeof rawAcc === 'object') {
       const compName = String(rawAcc.compName || rawAcc.component || '').trim();
       const fieldName = String(rawAcc.fieldName || rawAcc.field || '*').trim();
-      const opKind = String(rawAcc.opKind || rawAcc.op || 'add').trim().toLowerCase();
+      const rawOpStr = (typeof rawAcc.opKind === 'string' && rawAcc.opKind.trim())
+        ? rawAcc.opKind
+        : (typeof rawAcc.op === 'string' && rawAcc.op.trim() ? rawAcc.op : 'add');
+      const opKind = rawOpStr.trim().toLowerCase();
       if (compName) {
         buckets.accumulates.push({
           compName,
           fieldName: fieldName || '*',
-          opKind: ACCUMULATE_OPS.has(opKind) ? opKind : 'add',
+          opKind,
         });
       }
     }
@@ -341,6 +347,53 @@ function computeConflictsAndAccumulates(systems) {
         ensureBlocking(a.name, b.name);
       }
 
+      const aAccComps = uniqueSorted(a.accumulates.map((x) => x.compName));
+      const bAccComps = uniqueSorted(b.accumulates.map((x) => x.compName));
+      const accWrite = uniqueSorted([
+        ...intersectSorted(aAccComps, b.writes),
+        ...intersectSorted(aAccComps, b.lookupWrites),
+        ...intersectSorted(bAccComps, a.writes),
+        ...intersectSorted(bAccComps, a.lookupWrites),
+      ]);
+      if (accWrite.length > 0) {
+        conflictEdges.push({ from: a.name, to: b.name, kind: 'accumulate-write', components: accWrite, blocking: true });
+        ensureBlocking(a.name, b.name);
+      }
+
+      const accRead = uniqueSorted([
+        ...intersectSorted(aAccComps, b.reads),
+        ...intersectSorted(aAccComps, b.lookupReads),
+        ...intersectSorted(aAccComps, b.changedComponents),
+        ...intersectSorted(bAccComps, a.reads),
+        ...intersectSorted(bAccComps, a.lookupReads),
+        ...intersectSorted(bAccComps, a.changedComponents),
+      ]);
+      if (accRead.length > 0) {
+        conflictEdges.push({ from: a.name, to: b.name, kind: 'accumulate-read', components: accRead, blocking: true });
+        ensureBlocking(a.name, b.name);
+      }
+
+      const accMismatchSet = new Set();
+      const accUnknownSet = new Set();
+      for (const accA of a.accumulates) {
+        for (const accB of b.accumulates) {
+          if (accA.compName !== accB.compName) continue;
+          if (accA.fieldName !== accB.fieldName || accA.opKind !== accB.opKind) {
+            accMismatchSet.add(accA.compName);
+          } else if (!ACCUMULATE_OPS.has(accA.opKind)) {
+            accUnknownSet.add(accA.compName);
+          }
+        }
+      }
+      if (accMismatchSet.size > 0) {
+        conflictEdges.push({ from: a.name, to: b.name, kind: 'accumulate-mismatch', components: uniqueSorted([...accMismatchSet]), blocking: true });
+        ensureBlocking(a.name, b.name);
+      }
+      if (accUnknownSet.size > 0) {
+        conflictEdges.push({ from: a.name, to: b.name, kind: 'accumulate-unknown-op', components: uniqueSorted([...accUnknownSet]), blocking: true });
+        ensureBlocking(a.name, b.name);
+      }
+
       const declared = a.declaredConflicts.includes(b.name) || b.declaredConflicts.includes(a.name);
       if (declared && !(blockingPairs.get(a.name)?.has(b.name))) {
         conflictEdges.push({ from: a.name, to: b.name, kind: 'declared', components: [], blocking: true });
@@ -353,18 +406,20 @@ function computeConflictsAndAccumulates(systems) {
     a.from.localeCompare(b.from) || a.to.localeCompare(b.to) || a.kind.localeCompare(b.kind),
   );
 
-  // Build conflict-free Accumulate<C> parallel channels grouped by (compName, fieldName, opKind)
+  // Build Accumulate<C> channels grouped by (compName, fieldName, opKind)
   const channelMap = new Map();
   for (const sys of systems) {
     for (const acc of sys.accumulates) {
       const key = `${acc.compName}\0${acc.fieldName}\0${acc.opKind}`;
       if (!channelMap.has(key)) {
+        const opKnown = ACCUMULATE_OPS.has(acc.opKind);
         channelMap.set(key, {
           component: acc.compName,
           fieldName: acc.fieldName,
           opKind: acc.opKind,
+          opKnown,
           systems: [],
-          conflictFree: true,
+          conflictFree: opKnown,
         });
       }
       channelMap.get(key).systems.push(sys.name);
@@ -380,6 +435,7 @@ function computeConflictsAndAccumulates(systems) {
 
   const accumulateEdges = [];
   for (const ch of accumulateChannels) {
+    if (!ch.conflictFree) continue;
     for (let i = 0; i < ch.systems.length; i++) {
       for (let j = i + 1; j < ch.systems.length; j++) {
         accumulateEdges.push({
@@ -431,8 +487,46 @@ function scheduleWaves(systems, stageEdges, blockingPairs) {
 
   const cycles = [];
   if (topo.length < names.length) {
-    const remaining = names.filter((n) => !topo.includes(n)).sort();
-    cycles.push(remaining);
+    const topoSet = new Set(topo);
+    const remaining = names.filter((n) => !topoSet.has(n)).sort();
+    // Tarjan SCC decomposition so disjoint @stage cycles remain separate entries.
+    const indexMap = new Map();
+    const lowLink = new Map();
+    const onStack = new Set();
+    const stack = [];
+    let nextIdx = 0;
+    const strongConnect = (v) => {
+      indexMap.set(v, nextIdx);
+      lowLink.set(v, nextIdx);
+      nextIdx += 1;
+      stack.push(v);
+      onStack.add(v);
+      const nexts = (adj.get(v) || []).filter((w) => !topoSet.has(w)).sort();
+      for (const w of nexts) {
+        if (!indexMap.has(w)) {
+          strongConnect(w);
+          lowLink.set(v, Math.min(lowLink.get(v), lowLink.get(w)));
+        } else if (onStack.has(w)) {
+          lowLink.set(v, Math.min(lowLink.get(v), indexMap.get(w)));
+        }
+      }
+      if (lowLink.get(v) === indexMap.get(v)) {
+        const scc = [];
+        while (true) {
+          const w = stack.pop();
+          onStack.delete(w);
+          scc.push(w);
+          if (w === v) break;
+        }
+        scc.sort();
+        const selfLoop = scc.length === 1 && (adj.get(scc[0]) || []).includes(scc[0]);
+        if (scc.length > 1 || selfLoop) cycles.push(scc);
+      }
+    };
+    for (const r of remaining) {
+      if (!indexMap.has(r)) strongConnect(r);
+    }
+    cycles.sort((a, b) => a[0].localeCompare(b[0]));
     for (const r of remaining) topo.push(r);
   }
 
@@ -491,13 +585,15 @@ function analyzeStageTopology(input) {
       const sysName = typeof q.systemName === 'string' ? q.systemName.trim() : '';
       const compName = typeof q.compName === 'string' ? q.compName.trim() : '';
       const fieldName = typeof q.fieldName === 'string' ? q.fieldName.trim() : '*';
-      const rawOp = String(q.opKind || 'add').trim().toLowerCase();
+      const rawOp = (typeof q.opKind === 'string' && q.opKind.trim().length > 0)
+        ? q.opKind.trim().toLowerCase()
+        : 'add';
       if (!sysName || !compName) continue;
       if (!accBySystem.has(sysName)) accBySystem.set(sysName, []);
       accBySystem.get(sysName).push({
         compName,
         fieldName: fieldName || '*',
-        opKind: ACCUMULATE_OPS.has(rawOp) ? rawOp : 'add',
+        opKind: rawOp,
       });
     }
   }

@@ -2,7 +2,7 @@
 
 # 命令行与项目构建指南
 
-SDK 提供纯原生 Zig 0.16 开发者主控 CLI `bin\tsfgc.exe`（Linux x64 SDK 为 `bin/tsfgc`）以及零编译器依赖的独立生产运行时 CLI `bin\tsfg-runtime.exe`（Linux x64 SDK 为 `bin/tsfg-runtime`）。`tsfgc` 在同一进程内调用 `libtsfg_core_ir` C-ABI 与 Zig 字节码校验器/解释器，并通过 `TSFGIPC1` 二进制帧守护与 `tsfg-frontend --serve-native` 通信，全程不依赖 Node.js。
+SDK 提供纯原生 Zig 0.17.1 开发者主控 CLI `bin\tsfgc.exe`（Linux x64 SDK 为 `bin/tsfgc`）以及零编译器依赖的独立生产运行时 CLI `bin\tsfg-runtime.exe`（Linux x64 SDK 为 `bin/tsfg-runtime`）。`tsfgc` 在同一进程内调用 `libtsfg_core_ir` C-ABI 与 Zig 字节码校验器/解释器，并通过 `TSFGIPC1` 二进制帧守护与 `tsfg-frontend --serve-native` 通信，全程不依赖 Node.js。
 
 ## 1. `tsfgc` 命令行参考
 

@@ -64,7 +64,7 @@ fn appendRustTypeRef(out: *std.ArrayList(u8), allocator: std.mem.Allocator, tr: 
 
 fn fnNeedsLifetime(f: bg.FnDecl) bool {
     for (f.params) |p| if (p.ty.isSpan() or p.ty == .arr_u8) return true;
-    return false;
+    return f.ret.isSpan() or f.ret == .arr_u8;
 }
 
 fn emitRustDerivedContainer(out: *std.ArrayList(u8), allocator: std.mem.Allocator, dc: *const DerivedContainer) !void {
@@ -681,7 +681,7 @@ pub fn generateRustWithOptionsAlloc(allocator: std.mem.Allocator, spec: *const P
         var fid: std.ArrayList(u8) = .empty;
         defer fid.deinit(allocator);
         try appendRustIdent(&fid, allocator, f.name);
-        try out.print(allocator, "    fn {s}{s}(&mut self", .{ fid.items, if (fnNeedsLifetime(f)) "<'a>" else "" });
+        try out.print(allocator, "    fn {s}{s}({s}self", .{ fid.items, if (fnNeedsLifetime(f)) "<'a>" else "", if (f.ret.isSpan() or f.ret == .arr_u8) "&'a mut " else "&mut " });
         for (f.params) |p| {
             try out.appendSlice(allocator, ", ");
             try appendRustIdent(&out, allocator, p.name);
@@ -714,7 +714,7 @@ fn emitRustTrampoline(out: *std.ArrayList(u8), allocator: std.mem.Allocator, spe
     var fid: std.ArrayList(u8) = .empty;
     defer fid.deinit(allocator);
     try appendRustIdent(&fid, allocator, f.name);
-    try out.print(allocator, "unsafe extern \"C\" fn trampoline_{s}<H: HostApi>(eng: TsfgEngineHandle, _env: *mut core::ffi::c_void, args_ptr: *const TsfgVal, argc: u32, out_val: *mut TsfgVal) -> i32 {{\n    let raw = tsfg_engine_get_user_data(eng);\n    if raw.is_null() {{ if !out_val.is_null() {{ *out_val = TsfgVal::undef(); }} tsfg_rt_set_trap(eng, TSFG_TRAP_INVALID_HANDLE); return TSFG_TRAP_INVALID_HANDLE; }}\n    let host = &mut *(raw as *mut H);\n    let args: &[TsfgVal] = if !args_ptr.is_null() && argc > 0 {{ core::slice::from_raw_parts(args_ptr, argc as usize) }} else {{ &[] }};\n", .{fid.items});
+    try out.print(allocator, "unsafe extern \"C\" fn trampoline_{s}<H: HostApi>(eng: TsfgEngineHandle, _env: *mut core::ffi::c_void, args_ptr: *const TsfgVal, argc: u32, out_val: *mut TsfgVal) -> i32 {{\n    let raw = tsfg_engine_get_user_data(eng);\n    if raw.is_null() {{ if !out_val.is_null() {{ *out_val = TsfgVal::undef(); }} tsfg_rt_set_trap(eng, TSFG_TRAP_INVALID_HANDLE); return TSFG_TRAP_INVALID_HANDLE; }}\n    let host = &mut *(raw as *mut H);\n    let {s}: &[TsfgVal] = if !args_ptr.is_null() && argc > 0 {{ core::slice::from_raw_parts(args_ptr, argc as usize) }} else {{ &[] }};\n", .{ fid.items, if (f.params.len > 0) "args" else "_args" });
 
     for (f.params, 0..) |p, idx| {
         const tr = p.type_ref orelse TypeRef{ .ty = p.ty, .type_name = p.struct_name };
@@ -794,6 +794,68 @@ fn emitRustTrampoline(out: *std.ArrayList(u8), allocator: std.mem.Allocator, spe
             try out.appendSlice(allocator, "    if !out_val.is_null() { let mut rslot = [TsfgVal::undef(); 1]; let _rsf = ScopedShadowFrame::push(eng, &mut rslot); ");
             try appendRustEncElemStmt(out, allocator, f.ret_type_ref orelse .{ .ty = f.ret, .type_name = f.ret_struct_name }, "eng", "ret", "&mut rslot[0]");
             try out.appendSlice(allocator, " *out_val = rslot[0]; }\n");
+        },
+        .arr_u8 => try out.appendSlice(allocator,
+            \\    if !out_val.is_null() {
+            \\        let bytes = ret.as_slice();
+            \\        let mut rslot = [TsfgVal::undef(); 1];
+            \\        let _rsf = ScopedShadowFrame::push(eng, &mut rslot);
+            \\        let arr = tsfg_rt_alloc_array(eng, 0);
+            \\        if arr.is_null() {
+            \\            tsfg_rt_set_trap(eng, TSFG_TRAP_OOM);
+            \\            *out_val = TsfgVal::undef();
+            \\        } else {
+            \\            rslot[0] = TsfgVal { tag: TSFG_TAG_ARRAY, flags: 0, aux: 0, payload: arr as usize as u64 };
+            \\            for &b in bytes {
+            \\                if rslot[0].payload != 0 {
+            \\                    tsfg_rt_array_push(eng, rslot[0].payload as usize as *mut core::ffi::c_void, val_u32(b as u32));
+            \\                }
+            \\            }
+            \\            *out_val = rslot[0];
+            \\        }
+            \\    }
+            \\
+        ),
+        .scratch_span_u8, .read_scratch_span_u8, .read_span, .mut_span, .read_scratch_span, .scratch_span => {
+            const is_mut: u32 = if (f.ret == .mut_span or f.ret == .scratch_span or f.ret == .scratch_span_u8) 1 else 0;
+            const elem_expr = if (f.ret == .scratch_span_u8 or f.ret == .read_scratch_span_u8) "u8" else blk: {
+                var et_buf: std.ArrayList(u8) = .empty;
+                errdefer et_buf.deinit(allocator);
+                const ret_tr = f.ret_type_ref orelse TypeRef{ .ty = f.ret };
+                if (ret_tr.elem) |e| try appendRustTypeRef(&et_buf, allocator, e.*, false) else try et_buf.appendSlice(allocator, "u8");
+                break :blk try et_buf.toOwnedSlice(allocator);
+            };
+            defer if (f.ret != .scratch_span_u8 and f.ret != .read_scratch_span_u8) allocator.free(elem_expr);
+            try out.print(allocator,
+                \\    if !out_val.is_null() {{
+                \\        let slice = ret.as_slice();
+                \\        match slice.len().checked_mul(core::mem::size_of::<{s}>()) {{
+                \\            Some(byte_len) if byte_len <= u32::MAX as usize => {{
+                \\                let h = tsfg_rt_scratch_alloc_span_h(eng, 0u32, byte_len as u32, {d}u32);
+                \\                if h == 0 && byte_len > 0 {{
+                \\                    tsfg_rt_set_trap(eng, TSFG_TRAP_OOM);
+                \\                    *out_val = TsfgVal::undef();
+                \\                }} else {{
+                \\                    if byte_len > 0 {{
+                \\                        let mut bl = 0u32;
+                \\                        let dst = tsfg_rt_scratch_span_bytes(eng, h, &mut bl) as *mut u8;
+                \\                        if !dst.is_null() && (bl as usize) >= byte_len {{
+                \\                            core::ptr::copy_nonoverlapping(slice.as_ptr() as *const u8, dst, byte_len);
+                \\                        }} else {{
+                \\                            tsfg_rt_set_trap(eng, TSFG_TRAP_OOM);
+                \\                        }}
+                \\                    }}
+                \\                    *out_val = TsfgVal {{ tag: TSFG_TAG_SCRATCH_SPAN, flags: 0, aux: 0, payload: h }};
+                \\                }}
+                \\            }}
+                \\            _ => {{
+                \\                tsfg_rt_set_trap(eng, TSFG_TRAP_OOM);
+                \\                *out_val = TsfgVal::undef();
+                \\            }}
+                \\        }}
+                \\    }}
+                \\
+            , .{ elem_expr, is_mut });
         },
         else => try out.appendSlice(allocator, "    if !out_val.is_null() { *out_val = TsfgVal::undef(); }\n"),
     }
@@ -925,4 +987,24 @@ test "bindgen-rust emits repr(C), offset_of!, TSFG_TAG_REF/SPAN/ARRAY marshaling
     try std.testing.expect(std.mem.indexOf(u8, rs, "unsafe fn tsfg_dec_PhysicsItem(") != null);
     try std.testing.expect(std.mem.indexOf(u8, rs, "unsafe fn tsfg_enc_Evt(") != null);
     try std.testing.expect(std.mem.indexOf(u8, rs, "pub struct CompartmentExports") != null);
+}
+
+test "bindgen-rust wires ReadSpan/MutSpan/u8[] return values in HostApi and emitRustTrampoline" {
+    const alloc = std.testing.allocator;
+    const src =
+        \\declare function get_ro(): ReadSpan<f32>;
+        \\declare function get_rw(s: ReadSpan<i32>): Span<i32>;
+        \\declare function get_bytes(): u8[];
+    ;
+    var spec = (try bg.parseHostSourceAlloc(alloc, src)).ok;
+    defer spec.deinit();
+    const rs = try generateRustWithOptionsAlloc(alloc, &spec, "ret_span.ts", .{});
+    defer alloc.free(rs);
+    try std.testing.expect(std.mem.indexOf(u8, rs, "fn get_ro<'a>(&'a mut self) -> ReadSpan<'a, f32>;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rs, "fn get_rw<'a>(&'a mut self, s: ReadSpan<'a, i32>) -> MutSpan<'a, i32>;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rs, "fn get_bytes<'a>(&'a mut self) -> ReadSpan<'a, u8>;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rs, "tsfg_rt_scratch_alloc_span_h(eng, 0u32, byte_len as u32, 0u32)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rs, "tsfg_rt_scratch_alloc_span_h(eng, 0u32, byte_len as u32, 1u32)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rs, "tsfg_rt_alloc_array(eng, 0)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rs, "*out_val = TsfgVal::undef(); }\n    tsfg_rt_get_trap") == null);
 }

@@ -60,7 +60,7 @@ flowchart TD
 | `.tpkg` / `.tprof` | 内容寻址预编译包（支持 `"executionTier": "aot" \| "vm"` 与 Caller-Tier 泛型单态化）及 `TSFGTPRF` v1 情景采样档案 | `tsfgc` 混合构建与 `optimize-tbc` |
 | `.tpak` | `Ed25519.verifyStrict` 离线签名的 `W^X` 生产热更归档（Manifest + `TSFGR05B` 字节码 + `.tmeta` + 开放平台可选原生段） | `runtime/hot-reload/tpak-loader.zig` |
 
-发布运行时只包含纯 Zig Runtime、三平面分栈解释器、统一零拷贝跨层底座、字节码验证器、GC、批次热重载与 `.tpak` 挂载器、函数注册表、ECS/宿主委托调度器、外部 Vulkan 1.3 桥接与 ABI 桥（`tsfg_runtime`、`tsfg-runtime`、`tsfg-vm`，零 `tsfg_core_ir`/LLVM/MLIR/Go/静态 Vulkan/外部密码库依赖）。开发者工具链收敛为原生 Zig 0.16 主控 CLI（`bin/tsfgc(.exe)`）、常驻增量 Go TypeScript 7.0.2 前端（`bin/tsfg-frontend(.exe)`，`--serve-native` / `--lsp`）、进程内 C-ABI 编译中后端动态库 `libtsfg_core_ir`（`include/tsfg_core_ir.h`，消费 `TSFGHIR2` 二进制 HIR 并内存直出 `.tbc`/`.tmeta`/三档 AOT `.obj` 与原生入口桩/SPIR-V）与 `lld-link`/`ld.lld` 链接器，发行版 Binary SDK 零 Node.js、零产品 `.mjs`；取舍与边界见 [ADR-0023](adr/0023-zig-master-cli-and-native-compiler-convergence.md)、[ADR-0024](adr/0024-host-delegation-batch-reload-and-tpak-live-patching.md) 与 [ADR-0025](adr/0025-split-plane-vm-bytecode-pgo-and-mixed-tier-execution.md)。
+发布运行时只包含纯 Zig Runtime、三平面分栈解释器、统一零拷贝跨层底座、字节码验证器、GC、批次热重载与 `.tpak` 挂载器、函数注册表、ECS/宿主委托调度器、外部 Vulkan 1.3 桥接与 ABI 桥（`tsfg_runtime`、`tsfg-runtime`、`tsfg-vm`，零 `tsfg_core_ir`/LLVM/MLIR/Go/静态 Vulkan/外部密码库依赖）。开发者工具链收敛为原生 Zig 0.17.1 主控 CLI（`bin/tsfgc(.exe)`）、常驻增量 Go TypeScript 7.0.2 前端（`bin/tsfg-frontend(.exe)`，`--serve-native` / `--lsp`）、进程内 C-ABI 编译中后端动态库 `libtsfg_core_ir`（`include/tsfg_core_ir.h`，消费 `TSFGHIR2` 二进制 HIR 并内存直出 `.tbc`/`.tmeta`/三档 AOT `.obj` 与原生入口桩/SPIR-V）与 `lld-link`/`ld.lld` 链接器，发行版 Binary SDK 零 Node.js、零产品 `.mjs`；取舍与边界见 [ADR-0023](adr/0023-zig-master-cli-and-native-compiler-convergence.md)、[ADR-0024](adr/0024-host-delegation-batch-reload-and-tpak-live-patching.md) 与 [ADR-0025](adr/0025-split-plane-vm-bytecode-pgo-and-mixed-tier-execution.md)。
 
 ## 语言模型
 
@@ -193,7 +193,7 @@ FunctionCell = {
 开发期与生产期采用分层切换协议（[ADR-0024](adr/0024-host-delegation-batch-reload-and-tpak-live-patching.md)）：
 
 1. **开发期目录树防抖与 `BatchReloadTx` 帧末静止点提交**：`tooling/tsfgc/watch/workspace-watcher.zig` 递归监听工作区目录树并以默认 `80 ms` 滑动静默窗口聚合批量写盘，沿 `reverse-import-graph.zig` 扩展受波及调用方，通过单次 `patch_batch_stage` / `patch_batch_native` RPC 仅校验一次 `.tbc`（共享引用计数 `OwnedBcModule`）或仅打开一次补丁库（共享 `NativePatchHandle`）。全量契约与 `.tmeta` 组件迁移预检通过后暂存 `pending_batch`（任一冲突 All-or-Nothing 丢弃，线上零改动），由宿主在帧末静止点调用 `tsfg_engine_commit_pending_hot_reload` 原子翻页，并由 epoch 回收器在旧租约归零后释放退役补丁库。
-2. **`.tmeta` 1.1.0 驱动的 `DynamicEcsWorld` 双层 `SoA+AoS` 原地扩列**：`bc-encode-tbc.cpp` 与 `pkg-tmeta-policy.zig` 输出完整 `@component` 字段反射；`runtime/ecs/schema-migrate.zig` 在静止点以 OOM 安全两阶段交换同步迁移 16 B 对齐 SoA `field_buffers` 与 64 行紧凑 AoS `data`（存在活跃借用即返回 `ActiveChunkBorrow`），保持 `EntityHandle` 100% 存活且 `countSoaPackedMismatches == 0`。
+2. **`.tmeta` 1.6.0 驱动的 `DynamicEcsWorld` 双层 `SoA+AoS` 原地扩列**：`bc-encode-tbc.cpp` 与 `pkg-tmeta-policy.zig` 输出完整 `@component` 字段反射；`runtime/ecs/schema-migrate.zig` 在静止点以 OOM 安全两阶段交换同步迁移 16 B 对齐 SoA `field_buffers` 与 64 行紧凑 AoS `data`（存在活跃借用即返回 `ActiveChunkBorrow`），保持 `EntityHandle` 100% 存活且 `countSoaPackedMismatches == 0`。
 3. **三档 AOT 配置与零锁 `PatchRedirectTable`**：`dev-hotreload` 保留全函数 `tsfg_rt_call_hot`；商业默认档 `release-patchable` 消除纯标量阴影帧、启用 post-`SROA` LLVM 模块内联器内联内部辅助函数，仅在 `@system` 与模块导出边界生成 64 B 对齐扁平 `PatchRedirectTable`（单次指针加载，稳态相对 `release-lto` 损耗 `<= 1.5%`）；`release-lto` 执行全量 `InternalLinkage` 内联与 DCE，零重定向表。
 4. **签名 `.tpak` 冷态挂载、双槽熔断回滚与纯软件确定性数学**：`tsfgc keygen/pack-patch/verify-patch` 离线生成并签发 `"TPAK"` 归档（`tsfg.patch-package` `1.0.0`，`--platform ios|console` 硬禁原生段）；`runtime/hot-reload/tpak-loader.zig` 仅在引擎静止且 ECS 实体为 0 的冷态按“头与 `W^X` → `Ed25519.verifyStrict` → `base_build_hash`/单调 `patch_epoch` → SHA-256 → `verifyAndPredecode` → 槽位绑定”顺序 fail-closed 挂载，经编译期静态 `W^X` 跳板接入 `aotToVmThunk` 并维护 `active_tpak` / `last_known_good_tpak` 双槽回滚；`runtime/core/numeric-ops.zig` 的 13 个纯软件确定性超越函数保障跨端 10,000+ 帧 `0 ULP` 锁步一致。
 
@@ -276,7 +276,7 @@ R02a 已确认：fork 新建 tsfg 特性分支后直接修改必要源码，不�
 - 同一 Core IR 函数在解释器（未融合/融合/PGO/`vcol_*`）、三档 AOT（`x86-64-v2`/`avx2`）及 `.tpak` 字节码热修下通过差分测试得到逐位一致结果（零隐式 FMA、Canonical Quiet NaN、纯软件确定性超越数学）。
 - ABI 布局由目标 DataLayout 计算，不由手写常量推断。
 - 热更函数只通过 `FunctionCell` 或 64 B 对齐 `PatchRedirectTable` 发布入口；代码地址不进入持久数据。
-- 计算内核的读写集合与 `@component` 字段布局完整进入 `.tmeta` 1.1.0，调度器与 ECS 迁移器不猜测访问与布局关系。
+- 计算内核的读写集合与 `@component` 字段布局完整进入 `.tmeta` 1.6.0，调度器与 ECS 迁移器不猜测访问与布局关系。
 - 所有字节码与 `.tpak` 归档在执行前完成 `Ed25519.verifyStrict`/SHA-256/`verifyAndPredecode` 静态验证；默认解释档位（`enable_stencil = false`）严禁申请任何 `PROT_EXEC` 动态机器码页，桌面端显式 `--stencil` / `TSFG_VM_STENCIL=1` 档位严格执行两阶段 `W^X`（`RW -> RX`，全程零 `RWX`）。
 - 任何 JS 语义回退均为编译错误，不加载备用 JS 引擎。
 - 发布运行时不依赖 TypeScript、Mojo、MLIR、LLVM、scriptc、静态 Vulkan Loader、外部密码库或 JS VM。
