@@ -782,12 +782,247 @@ pub fn runBenchCommand(
     return if (all_eq) 0 else 2;
 }
 
-pub fn runTraceCommand(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    sdk: *const paths.SdkPaths,
-    opts: args_mod.TraceOpts,
-) !u8 {
+pub const PerfettoSpan = struct {
+    category: []const u8, name: []const u8, pid: []const u8, tid: u32 = 1,
+    ts_ns: u64 = 0, dur_ns: u64 = 0, rows: ?i64 = null, detail_i64: ?i64 = null,
+};
+
+pub const PerfettoCounter = struct {
+    name: []const u8, ts_ns: u64 = 0, tid: u32 = 1,
+    fuel_consumed: ?u64 = null, fuel_limit: ?u64 = null,
+    live_bytes: ?u64 = null, arena_bytes: ?u64 = null, value_i64: ?i64 = null,
+};
+
+pub const PerfettoTraceInput = struct {
+    producer: []const u8 = "tsfgc trace", tier: []const u8 = "vm", entry: []const u8 = "main",
+    artifact_sha256: []const u8 = "",
+    profiler_events: []const rt.profiler.TraceEvent = &.{},
+    extra_spans: []const PerfettoSpan = &.{},
+    counters: []const PerfettoCounter = &.{},
+};
+
+fn perfettoPidForCategory(cat: []const u8) []const u8 {
+    if (std.mem.eql(u8, cat, rt.profiler.CAT_ECS) or std.mem.eql(u8, cat, "ECS")) return "ECS";
+    if (std.mem.eql(u8, cat, rt.profiler.CAT_GC) or std.mem.eql(u8, cat, "GC")) return "GC";
+    if (std.mem.eql(u8, cat, rt.profiler.CAT_GPU) or std.mem.eql(u8, cat, "GPU")) return "GPU";
+    if (std.mem.eql(u8, cat, "compartment") or std.mem.eql(u8, cat, "compartments")) return "Compartments";
+    return if (std.mem.eql(u8, cat, rt.profiler.CAT_COMPILE)) "Compile" else "Exec";
+}
+
+fn appendOptU64Arg(out: *std.ArrayList(u8), a: std.mem.Allocator, wrote: *bool, key: []const u8, val: ?u64) !void {
+    if (val) |v| {
+        if (wrote.*) try out.append(a, ',');
+        try out.print(a, "\"{s}\":{d}", .{ key, v });
+        wrote.* = true;
+    }
+}
+
+/// Build valid Perfetto / Chrome Trace Event JSON (`displayTimeUnit: "ns"`) from real captured
+/// `tsfg_profiler` events, compile/exec spans, and compartment fuel/memory counters.
+pub fn buildPerfettoTraceJsonAlloc(a: std.mem.Allocator, input: PerfettoTraceInput) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var count: usize = 0;
+    try out.appendSlice(a, "{\"displayTimeUnit\":\"ns\",\"traceEvents\":[");
+
+    for (input.extra_spans) |sp| {
+        if (count > 0) try out.append(a, ',');
+        try out.appendSlice(a, "{\"cat\":"); try ju.appendJsonString(&out, a, sp.category);
+        try out.appendSlice(a, ",\"name\":"); try ju.appendJsonString(&out, a, sp.name);
+        try out.print(a, ",\"ph\":\"X\",\"ts\":{d},\"dur\":{d},\"pid\":", .{ sp.ts_ns, sp.dur_ns });
+        try ju.appendJsonString(&out, a, sp.pid);
+        try out.print(a, ",\"tid\":{d},\"args\":{{", .{sp.tid});
+        var wrote = false;
+        if (sp.rows) |r| { try out.print(a, "\"rows\":{d}", .{r}); wrote = true; }
+        if (sp.detail_i64) |d| { if (wrote) try out.append(a, ','); try out.print(a, "\"detail\":{d}", .{d}); }
+        try out.appendSlice(a, "}}");
+        count += 1;
+    }
+
+    for (input.profiler_events) |ev| {
+        if (count > 0) try out.append(a, ',');
+        const pid = perfettoPidForCategory(ev.category);
+        const ts_ns = ev.ts_us *| 1000;
+        const dur_ns = ev.dur_us *| 1000;
+        try out.appendSlice(a, "{\"cat\":"); try ju.appendJsonString(&out, a, ev.category);
+        try out.appendSlice(a, ",\"name\":"); try ju.appendJsonString(&out, a, ev.name);
+        if (std.mem.eql(u8, pid, "Compartments")) {
+            try out.print(a, ",\"ph\":\"C\",\"ts\":{d},\"pid\":\"Compartments\",\"tid\":{d},\"args\":{{\"value\":{d}}}}}", .{ ts_ns, ev.tid, ev.detail_i64 });
+        } else {
+            try out.print(a, ",\"ph\":\"X\",\"ts\":{d},\"dur\":{d},\"pid\":", .{ ts_ns, dur_ns });
+            try ju.appendJsonString(&out, a, pid);
+            const arg_k: []const u8 = if (std.mem.eql(u8, pid, "ECS")) "rows" else "detail";
+            try out.print(a, ",\"tid\":{d},\"args\":{{\"{s}\":{d}}}}}", .{ ev.tid, arg_k, ev.detail_i64 });
+        }
+        count += 1;
+    }
+
+    for (input.counters) |ctr| {
+        if (count > 0) try out.append(a, ',');
+        try out.appendSlice(a, "{\"cat\":\"compartment\",\"name\":"); try ju.appendJsonString(&out, a, ctr.name);
+        try out.print(a, ",\"ph\":\"C\",\"ts\":{d},\"pid\":\"Compartments\",\"tid\":{d},\"args\":{{", .{ ctr.ts_ns, ctr.tid });
+        var wrote = false;
+        try appendOptU64Arg(&out, a, &wrote, "fuelConsumed", ctr.fuel_consumed);
+        try appendOptU64Arg(&out, a, &wrote, "fuelLimit", ctr.fuel_limit);
+        try appendOptU64Arg(&out, a, &wrote, "gcLiveBytes", ctr.live_bytes);
+        try appendOptU64Arg(&out, a, &wrote, "arenaUsedBytes", ctr.arena_bytes);
+        if (ctr.value_i64) |vi| { if (wrote) try out.append(a, ','); try out.print(a, "\"value\":{d}", .{vi}); }
+        try out.appendSlice(a, "}}");
+        count += 1;
+    }
+
+    try out.appendSlice(a, "],\"metadata\":{\"producer\":"); try ju.appendJsonString(&out, a, input.producer);
+    try out.appendSlice(a, ",\"tier\":"); try ju.appendJsonString(&out, a, input.tier);
+    try out.appendSlice(a, ",\"entry\":"); try ju.appendJsonString(&out, a, input.entry);
+    try out.appendSlice(a, ",\"artifactSha256\":"); try ju.appendJsonString(&out, a, input.artifact_sha256);
+    try out.print(a, ",\"eventCount\":{d}}}}}\n", .{count});
+    return out.toOwnedSlice(a);
+}
+
+const CapturedExec = struct {
+    exit_code: u8, status: rt.vm.OutcomeStatus, fuel_consumed: u64, instructions: u64,
+    exec_ns: u64, gc_live_bytes: u64, arena_used_bytes: u64,
+    events: []rt.profiler.TraceEvent, result_json: []u8,
+    fn deinit(self: *CapturedExec, a: std.mem.Allocator) void {
+        a.free(self.events);
+        a.free(self.result_json);
+    }
+};
+
+fn executeBytecodeWithProfiler(
+    a: std.mem.Allocator, tbc_bytes: []const u8, entry: []const u8,
+    init_fn_indices_hint: []const usize, entry_fn_idx_hint: ?usize,
+    raw_args: []const []const u8, param_types_opt: ?[]const []const u8,
+    fuel: u64, unfused: bool, io: std.Io,
+) !CapturedExec {
+    var mod = try rt.bytecode.verifyAndPredecode(a, tbc_bytes, null);
+    defer mod.deinit();
+    const fn_idx = entry_fn_idx_hint orelse compile_run.resolveEntryFnIndex(&mod, entry) orelse return error.EntryNotFound;
+    var norm_args: [][]u8 = &.{};
+    defer { for (norm_args) |s| a.free(s); if (norm_args.len > 0) a.free(norm_args); }
+    switch (try compile_run.validateAndNormalizeCliArgs(a, raw_args, param_types_opt, entry)) {
+        .ok => |list| norm_args = list,
+        .reject => |msg| { defer a.free(msg); return error.InvalidArg; },
+    }
+    var init_fids: std.ArrayList([32]u8) = .empty;
+    defer init_fids.deinit(a);
+    for (init_fn_indices_hint) |ii| {
+        if (ii < mod.functions.len and ii != fn_idx) try init_fids.append(a, mod.functions[ii].function_id);
+    }
+    const runtime = try rt.core_rt.R06Runtime.create(a, 32 * 1024 * 1024, 65536);
+    defer runtime.destroy();
+    runtime.trace.setEnabled(true);
+    var call_args: std.ArrayList(rt.vm.TypedVal) = .empty;
+    defer call_args.deinit(a);
+    for (norm_args) |tok| try call_args.append(a, try inspector.parseVmArgToken(runtime, tok));
+    var str_buf: std.ArrayList(u8) = .empty;
+    defer str_buf.deinit(a);
+    const t0 = std.Io.Timestamp.now(io, .awake);
+    const res = rt.vm.eval_bytecode_with_inits(runtime, &mod, init_fids.items, mod.functions[fn_idx].function_id, call_args.items, &runtime.capabilities, .{ .semantic_fuel = fuel, .physical_instructions = @max(@as(u64, 10_000_000), fuel *| 64), .use_superinstructions = !unfused }, &str_buf);
+    const exec_ns = @max(@as(u64, 1), ju.elapsedNs(t0, io));
+    const events_copy = try a.dupe(rt.profiler.TraceEvent, runtime.trace.events.items);
+    errdefer a.free(events_copy);
+    var rj: std.ArrayList(u8) = .empty;
+    errdefer rj.deinit(a);
+    try rj.print(a, "{{\"status\":\"{s}\",\"i32\":{d},\"fuelConsumed\":{d},\"instructions\":{d}}}\n", .{ @tagName(res.status), res.value.asI32(), res.fuel_consumed, res.instructions_executed });
+    return .{
+        .exit_code = if (res.status == .ok) 0 else 2, .status = res.status,
+        .fuel_consumed = res.fuel_consumed, .instructions = res.instructions_executed,
+        .exec_ns = exec_ns, .gc_live_bytes = runtime.gc.stats.live_bytes,
+        .arena_used_bytes = runtime.activeArena().usedBytes(),
+        .events = events_copy, .result_json = try rj.toOwnedSlice(a),
+    };
+}
+
+fn writePerfettoArtifact(
+    a: std.mem.Allocator, io: std.Io, pf_path: []const u8, producer: []const u8, tier: []const u8,
+    entry: []const u8, artifact_sha: []const u8, snap_ns: u64, hir_ns: u64, bc_ns: u64,
+    spirv_bytes: usize, fuel_limit: u64, cap: *const CapturedExec,
+) ![]u8 {
+    var spans: std.ArrayList(PerfettoSpan) = .empty;
+    defer spans.deinit(a);
+    var cur_ns: u64 = 0;
+    if (snap_ns > 0 or hir_ns > 0 or bc_ns > 0) {
+        try spans.append(a, .{ .category = "compile", .name = "compile.frontend_snapshot", .pid = "Compile", .ts_ns = cur_ns, .dur_ns = snap_ns });
+        cur_ns += snap_ns;
+        try spans.append(a, .{ .category = "compile", .name = "compile.hir_core_ir", .pid = "Compile", .ts_ns = cur_ns, .dur_ns = hir_ns });
+        cur_ns += hir_ns;
+        try spans.append(a, .{ .category = "compile", .name = "compile.bytecode_emit", .pid = "Compile", .ts_ns = cur_ns, .dur_ns = bc_ns });
+        cur_ns += bc_ns;
+    }
+    if (spirv_bytes > 0) try spans.append(a, .{ .category = "gpu", .name = "gpu.kernel.spirv", .pid = "GPU", .ts_ns = cur_ns, .dur_ns = 0, .detail_i64 = @intCast(spirv_bytes) });
+    try spans.append(a, .{ .category = "exec", .name = "exec.entry", .pid = "Exec", .ts_ns = cur_ns, .dur_ns = cap.exec_ns, .detail_i64 = @intCast(cap.instructions) });
+    const counters = [_]PerfettoCounter{
+        .{ .name = "fuel", .ts_ns = cur_ns + cap.exec_ns, .fuel_consumed = cap.fuel_consumed, .fuel_limit = fuel_limit },
+        .{ .name = "memory", .ts_ns = cur_ns + cap.exec_ns, .live_bytes = cap.gc_live_bytes, .arena_bytes = cap.arena_used_bytes },
+    };
+    const pf_json = try buildPerfettoTraceJsonAlloc(a, .{ .producer = producer, .tier = tier, .entry = entry, .artifact_sha256 = artifact_sha, .profiler_events = cap.events, .extra_spans = spans.items, .counters = &counters });
+    defer a.free(pf_json);
+    const abs_pf = try ju.resolvePathAlloc(a, io, pf_path);
+    errdefer a.free(abs_pf);
+    try ju.writeFileBytes(io, abs_pf, pf_json);
+    return abs_pf;
+}
+
+pub fn runRunCommandWithPerfetto(allocator: std.mem.Allocator, io: std.Io, sdk: *const paths.SdkPaths, opts: args_mod.RunOpts) !u8 {
+    const pf_path = opts.trace_perfetto orelse return compile_run.runRunCommandCli(allocator, io, sdk, opts);
+    const abs_input = try ju.resolvePathAlloc(allocator, io, opts.input_file);
+    defer allocator.free(abs_input);
+    if (!ju.fileExists(io, abs_input)) {
+        const em = try allocator.print("r01-d-input: file not found '{s}'\n", .{opts.input_file});
+        defer allocator.free(em);
+        try ju.writeStderr(io, em);
+        return 2;
+    }
+    const fuel = opts.fuel orelse 100_000;
+    var bc_owned: ?[]u8 = null;
+    defer if (bc_owned) |b| allocator.free(b);
+    var core_owned: ?core_mod.CompileOutput = null;
+    defer if (core_owned) |*c| c.deinit();
+    var meta_owned: ?compile_run.ParsedTmetaExports = null;
+    defer if (meta_owned) |*m| m.deinit();
+    var snap_ns: u64 = 0;
+    var hir_ns: u64 = 0;
+    var bc_ns: u64 = 0;
+    var bc_bytes: []const u8 = &.{};
+    var init_idx: []const usize = &.{};
+    var entry_idx: ?usize = null;
+    var ptypes: ?[]const []const u8 = null;
+
+    if (std.mem.endsWith(u8, abs_input, ".tbc")) {
+        bc_owned = try ju.readFileAlloc(allocator, io, abs_input, 8 * 1024 * 1024);
+        bc_bytes = bc_owned.?;
+    } else {
+        var fe = fe_mod.FrontendClient.init(allocator, io, sdk);
+        defer fe.deinit();
+        var bridge = core_mod.CoreIrBridge.init(allocator, io, sdk);
+        defer bridge.deinit();
+        var fe_res = try fe.compile(.{ .project_root = std.fs.path.dirname(abs_input), .root_file = abs_input, .prefer_binary_hir = true, .emit_timings = true });
+        defer fe_res.deinit();
+        if (!fe_res.ok) { try ju.writeStderr(io, fe_res.error_message); try ju.writeStderr(io, "\n"); return 2; }
+        snap_ns = fe_res.frontend_snapshot_ns;
+        hir_ns = fe_res.hir_compile_ns;
+        const t_bc = std.Io.Timestamp.now(io, .awake);
+        core_owned = try bridge.compileHir(fe_res.hir_payload, fe_res.is_binary_hir, .{ .emit_flags = core_mod.EmitFlags.BYTECODE | core_mod.EmitFlags.TMETA | core_mod.EmitFlags.RELEASE_O2, .bytecode_version = 3 });
+        bc_ns = ju.elapsedNs(t_bc, io);
+        if (core_owned.?.status != 0 or core_owned.?.bytecode.len == 0) { try ju.writeStderr(io, "tsfgc run: bytecode compilation failed\n"); return 2; }
+        bc_bytes = core_owned.?.bytecode;
+        meta_owned = try compile_run.parseTmetaExports(allocator, core_owned.?.tmeta, opts.entry);
+        init_idx = meta_owned.?.init_fn_indices;
+        entry_idx = meta_owned.?.entry_fn_idx;
+        if (meta_owned.?.param_types.len > 0) ptypes = meta_owned.?.param_types;
+    }
+    var cap = try executeBytecodeWithProfiler(allocator, bc_bytes, opts.entry, init_idx, entry_idx, opts.args, ptypes, fuel, opts.unfused, io);
+    defer cap.deinit(allocator);
+    const artifact_sha = try ju.sha256PrefixedAlloc(allocator, bc_bytes);
+    defer allocator.free(artifact_sha);
+    const abs_pf = try writePerfettoArtifact(allocator, io, pf_path, "tsfgc run --trace-perfetto", "vm", opts.entry, artifact_sha, snap_ns, hir_ns, bc_ns, 0, fuel, &cap);
+    allocator.free(abs_pf);
+    try ju.writeStdout(io, cap.result_json);
+    return cap.exit_code;
+}
+
+pub fn runTraceCommand(allocator: std.mem.Allocator, io: std.Io, sdk: *const paths.SdkPaths, opts: args_mod.TraceOpts) !u8 {
     const abs_input = try ju.resolvePathAlloc(allocator, io, opts.ts_file);
     defer allocator.free(abs_input);
     if (!ju.fileExists(io, abs_input)) {
@@ -796,116 +1031,120 @@ pub fn runTraceCommand(
         try ju.writeStderr(io, em);
         return 2;
     }
-
     const t_total = std.Io.Timestamp.now(io, .awake);
     var fe = fe_mod.FrontendClient.init(allocator, io, sdk);
     defer fe.deinit();
     var bridge = core_mod.CoreIrBridge.init(allocator, io, sdk);
     defer bridge.deinit();
-
-    var fe_res = try fe.compile(.{
-        .project_root = std.fs.path.dirname(abs_input),
-        .root_file = abs_input,
-        .prefer_binary_hir = true,
-        .emit_timings = true,
-    });
+    var fe_res = try fe.compile(.{ .project_root = std.fs.path.dirname(abs_input), .root_file = abs_input, .prefer_binary_hir = true, .emit_timings = true });
     defer fe_res.deinit();
-    if (!fe_res.ok) {
-        try ju.writeStderr(io, fe_res.error_message);
-        try ju.writeStderr(io, "\n");
-        return 2;
-    }
-
+    if (!fe_res.ok) { try ju.writeStderr(io, fe_res.error_message); try ju.writeStderr(io, "\n"); return 2; }
     const t_bc = std.Io.Timestamp.now(io, .awake);
-    var core_out = try bridge.compileHir(fe_res.hir_payload, fe_res.is_binary_hir, .{
-        .emit_flags = core_mod.EmitFlags.BYTECODE | core_mod.EmitFlags.TMETA | core_mod.EmitFlags.RELEASE_O2 | (if (opts.include_gpu) core_mod.EmitFlags.SPIRV else 0),
-        .bytecode_version = 3,
-    });
+    var core_out = try bridge.compileHir(fe_res.hir_payload, fe_res.is_binary_hir, .{ .emit_flags = core_mod.EmitFlags.BYTECODE | core_mod.EmitFlags.TMETA | core_mod.EmitFlags.RELEASE_O2 | (if (opts.include_gpu) core_mod.EmitFlags.SPIRV else 0), .bytecode_version = 3 });
     defer core_out.deinit();
     const bc_ns = ju.elapsedNs(t_bc, io);
-
-    if (core_out.status != 0 or core_out.bytecode.len == 0) {
-        try ju.writeStderr(io, "tsfgc trace: bytecode compilation failed\n");
-        return 2;
-    }
+    if (core_out.status != 0 or core_out.bytecode.len == 0) { try ju.writeStderr(io, "tsfgc trace: bytecode compilation failed\n"); return 2; }
 
     var meta = try compile_run.parseTmetaExports(allocator, core_out.tmeta, opts.entry);
     defer meta.deinit();
     const fuel = opts.fuel orelse 100_000;
-    const t_exec = std.Io.Timestamp.now(io, .awake);
     const ptypes: ?[]const []const u8 = if (meta.param_types.len > 0) meta.param_types else null;
-    const exec = try compile_run.executeBytecodeInProcess(
-        allocator,
-        io,
-        core_out.bytecode,
-        opts.entry,
-        meta.init_fn_indices,
-        meta.entry_fn_idx,
-        opts.args,
-        ptypes,
-        fuel,
-        false,
-        null,
-        null,
-        null,
-    );
-    defer allocator.free(exec.result_json);
-    const exec_us = @max(@as(u64, 1), ju.elapsedNs(t_exec, io) / 1000);
-
     const artifact_sha = try ju.sha256PrefixedAlloc(allocator, core_out.bytecode);
     defer allocator.free(artifact_sha);
 
-    const snap_us = fe_res.frontend_snapshot_ns / 1000;
-    const hir_us = fe_res.hir_compile_ns / 1000;
-    const bc_us = bc_ns / 1000;
+    var out_path_abs: ?[]u8 = null;
+    defer if (out_path_abs) |p| allocator.free(p);
+    var pf_path_abs: ?[]u8 = null;
+    defer if (pf_path_abs) |p| allocator.free(p);
+    var exit_code: u8 = 0;
+    var exec_ns: u64 = 0;
+    var exec_status: rt.vm.OutcomeStatus = .ok;
+    var exec_fuel_consumed: u64 = 0;
+    var exec_instructions: u64 = 0;
+    var cap_opt: ?CapturedExec = null;
+    defer if (cap_opt) |*c| c.deinit(allocator);
 
-    var cur_us: u64 = 0;
-    var trace_doc: std.ArrayList(u8) = .empty;
-    defer trace_doc.deinit(allocator);
-    try trace_doc.print(
-        allocator,
-        "{{\"displayTimeUnit\":\"ms\",\"metadata\":{{\"producer\":\"tsfgc trace\",\"tier\":\"{s}\",\"entry\":\"{s}\",\"artifactSha256\":\"{s}\"}},\"traceEvents\":[",
-        .{ opts.tier, opts.entry, artifact_sha },
-    );
-    try trace_doc.print(allocator, "{{\"name\":\"compile.frontend_snapshot\",\"cat\":\"compile\",\"ph\":\"X\",\"ts\":{d},\"dur\":{d},\"pid\":1,\"tid\":1}},", .{ cur_us, snap_us });
-    cur_us += @max(snap_us, 1);
-    try trace_doc.print(allocator, "{{\"name\":\"compile.hir_core_ir\",\"cat\":\"compile\",\"ph\":\"X\",\"ts\":{d},\"dur\":{d},\"pid\":1,\"tid\":1}},", .{ cur_us, hir_us });
-    cur_us += @max(hir_us, 1);
-    try trace_doc.print(allocator, "{{\"name\":\"compile.bytecode_emit\",\"cat\":\"compile\",\"ph\":\"X\",\"ts\":{d},\"dur\":{d},\"pid\":1,\"tid\":1}},", .{ cur_us, bc_us });
-    cur_us += @max(bc_us, 1);
-    if (opts.include_gpu) {
-        try trace_doc.print(allocator, "{{\"name\":\"gpu.kernel.spirv\",\"cat\":\"gpu\",\"ph\":\"X\",\"ts\":{d},\"dur\":1,\"pid\":3,\"tid\":1,\"args\":{{\"spirvBytes\":{d}}}}},", .{ cur_us, core_out.spirv.len });
-        cur_us += 1;
+    if (opts.trace_perfetto != null) {
+        cap_opt = try executeBytecodeWithProfiler(allocator, core_out.bytecode, opts.entry, meta.init_fn_indices, meta.entry_fn_idx, opts.args, ptypes, fuel, false, io);
+        const cap = &cap_opt.?;
+        exit_code = cap.exit_code; exec_ns = cap.exec_ns; exec_status = cap.status;
+        exec_fuel_consumed = cap.fuel_consumed; exec_instructions = cap.instructions;
+    } else {
+        const t_exec = std.Io.Timestamp.now(io, .awake);
+        const exec = try compile_run.executeBytecodeInProcess(allocator, io, core_out.bytecode, opts.entry, meta.init_fn_indices, meta.entry_fn_idx, opts.args, ptypes, fuel, false, null, null, null);
+        defer allocator.free(exec.result_json);
+        exec_ns = ju.elapsedNs(t_exec, io); exit_code = exec.exit_code; exec_status = exec.status;
+        exec_fuel_consumed = exec.fuel_consumed; exec_instructions = exec.instructions;
     }
-    try trace_doc.print(
-        allocator,
-        "{{\"name\":\"exec.{s}.{s}\",\"cat\":\"exec\",\"ph\":\"X\",\"ts\":{d},\"dur\":{d},\"pid\":2,\"tid\":1,\"args\":{{\"tier\":\"{s}\",\"entry\":\"{s}\",\"status\":\"{s}\",\"fuelConsumed\":{d},\"instructions\":{d}}}}},",
-        .{ opts.tier, opts.entry, cur_us, exec_us, opts.tier, opts.entry, @tagName(exec.status), exec.fuel_consumed, exec.instructions },
-    );
-    cur_us += exec_us;
-    try trace_doc.print(allocator, "{{\"name\":\"gc.cycle_summary\",\"cat\":\"gc\",\"ph\":\"X\",\"ts\":{d},\"dur\":1,\"pid\":2,\"tid\":2}}]}}\n", .{cur_us});
 
-    const abs_out = try ju.resolvePathAlloc(allocator, io, opts.out_path);
-    defer allocator.free(abs_out);
-    try ju.writeFileBytes(io, abs_out, trace_doc.items);
-
-    const timings = ju.StageTimingsNs{
-        .frontend_snapshot_ns = fe_res.frontend_snapshot_ns,
-        .hir_core_ir_ns = fe_res.hir_compile_ns,
-        .bytecode_emit_ns = bc_ns,
-        .total_ns = ju.elapsedNs(t_total, io),
-    };
+    if (opts.out_path) |op| {
+        const snap_us = fe_res.frontend_snapshot_ns / 1000;
+        const hir_us = fe_res.hir_compile_ns / 1000;
+        const bc_us = bc_ns / 1000;
+        const exec_us = @max(@as(u64, 1), exec_ns / 1000);
+        var cur_us: u64 = 0;
+        var doc: std.ArrayList(u8) = .empty;
+        defer doc.deinit(allocator);
+        try doc.print(allocator, "{{\"displayTimeUnit\":\"ms\",\"metadata\":{{\"producer\":\"tsfgc trace\",\"tier\":\"{s}\",\"entry\":\"{s}\",\"artifactSha256\":\"{s}\"}},\"traceEvents\":[", .{ opts.tier, opts.entry, artifact_sha });
+        try doc.print(allocator, "{{\"name\":\"compile.frontend_snapshot\",\"cat\":\"compile\",\"ph\":\"X\",\"ts\":{d},\"dur\":{d},\"pid\":1,\"tid\":1}},", .{ cur_us, snap_us }); cur_us += @max(snap_us, 1);
+        try doc.print(allocator, "{{\"name\":\"compile.hir_core_ir\",\"cat\":\"compile\",\"ph\":\"X\",\"ts\":{d},\"dur\":{d},\"pid\":1,\"tid\":1}},", .{ cur_us, hir_us }); cur_us += @max(hir_us, 1);
+        try doc.print(allocator, "{{\"name\":\"compile.bytecode_emit\",\"cat\":\"compile\",\"ph\":\"X\",\"ts\":{d},\"dur\":{d},\"pid\":1,\"tid\":1}},", .{ cur_us, bc_us }); cur_us += @max(bc_us, 1);
+        if (opts.include_gpu) { try doc.print(allocator, "{{\"name\":\"gpu.kernel.spirv\",\"cat\":\"gpu\",\"ph\":\"X\",\"ts\":{d},\"dur\":1,\"pid\":3,\"tid\":1,\"args\":{{\"spirvBytes\":{d}}}}},", .{ cur_us, core_out.spirv.len }); cur_us += 1; }
+        try doc.print(allocator, "{{\"name\":\"exec.{s}.{s}\",\"cat\":\"exec\",\"ph\":\"X\",\"ts\":{d},\"dur\":{d},\"pid\":2,\"tid\":1,\"args\":{{\"tier\":\"{s}\",\"entry\":\"{s}\",\"status\":\"{s}\",\"fuelConsumed\":{d},\"instructions\":{d}}}}},", .{ opts.tier, opts.entry, cur_us, exec_us, opts.tier, opts.entry, @tagName(exec_status), exec_fuel_consumed, exec_instructions }); cur_us += exec_us;
+        try doc.print(allocator, "{{\"name\":\"gc.cycle_summary\",\"cat\":\"gc\",\"ph\":\"X\",\"ts\":{d},\"dur\":1,\"pid\":2,\"tid\":2}}]}}\n", .{cur_us});
+        out_path_abs = try ju.resolvePathAlloc(allocator, io, op);
+        try ju.writeFileBytes(io, out_path_abs.?, doc.items);
+    }
+    if (opts.trace_perfetto) |pf_path| {
+        pf_path_abs = try writePerfettoArtifact(allocator, io, pf_path, "tsfgc trace --trace-perfetto", opts.tier, opts.entry, artifact_sha, fe_res.frontend_snapshot_ns, fe_res.hir_compile_ns, bc_ns, if (opts.include_gpu) core_out.spirv.len else 0, fuel, &cap_opt.?);
+    }
+    const timings = ju.StageTimingsNs{ .frontend_snapshot_ns = fe_res.frontend_snapshot_ns, .hir_core_ir_ns = fe_res.hir_compile_ns, .bytecode_emit_ns = bc_ns, .total_ns = ju.elapsedNs(t_total, io) };
     var summary: std.ArrayList(u8) = .empty;
     defer summary.deinit(allocator);
-    try summary.print(allocator, "{{\"status\":\"{s}\",\"tier\":\"{s}\",\"entry\":\"{s}\",\"outPath\":", .{
-        if (exec.exit_code == 0) "ok" else "error",
-        opts.tier,
-        opts.entry,
-    });
-    try ju.appendJsonString(&summary, allocator, abs_out);
+    try summary.print(allocator, "{{\"status\":\"{s}\",\"tier\":\"{s}\",\"entry\":\"{s}\"", .{ if (exit_code == 0) "ok" else "error", opts.tier, opts.entry });
+    if (out_path_abs) |op| { try summary.appendSlice(allocator, ",\"outPath\":"); try ju.appendJsonString(&summary, allocator, op); }
+    if (pf_path_abs) |pp| { try summary.appendSlice(allocator, ",\"perfettoPath\":"); try ju.appendJsonString(&summary, allocator, pp); }
     try summary.print(allocator, ",\"artifactSha256\":\"{s}\",\"timingsMs\":", .{artifact_sha});
     try timings.appendJson(&summary, allocator);
     try summary.appendSlice(allocator, "}\n");
     try ju.writeStdout(io, summary.items);
-    return exec.exit_code;
+    return exit_code;
+}
+
+test "buildPerfettoTraceJsonAlloc emits valid Perfetto JSON across all 5 event track categories" {
+    const alloc = std.testing.allocator;
+    var rec = rt.profiler.TraceRecorder.init(alloc, true);
+    defer rec.deinit();
+    rec.recordDurationUs(rt.profiler.CAT_ECS, "ecs.wave_0", 10, 40, 1024);
+    rec.recordDurationUs(rt.profiler.CAT_ECS, "@physics.integrate", 15, 25, 512);
+    rec.recordDurationUs(rt.profiler.CAT_GC, "gc_minor_evacuate", 60, 18, 4096);
+    rec.recordDurationUs(rt.profiler.CAT_GPU, "gpu.compute.boids", 90, 55, 2048);
+    rec.recordDurationUs("compartment", "fuel_used", 145, 0, 1234);
+    const counters = [_]PerfettoCounter{
+        .{ .name = "fuel", .ts_ns = 150_000, .fuel_consumed = 1234, .fuel_limit = 10_000 },
+        .{ .name = "memory", .ts_ns = 150_000, .live_bytes = 8192, .arena_bytes = 2048 },
+    };
+    const json_bytes = try buildPerfettoTraceJsonAlloc(alloc, .{
+        .producer = "tsfgc trace --trace-perfetto", .tier = "vm", .entry = "tick",
+        .artifact_sha256 = "sha256:test", .profiler_events = rec.events.items, .counters = &counters,
+    });
+    defer alloc.free(json_bytes);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, json_bytes, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expectEqualStrings("ns", root.get("displayTimeUnit").?.string);
+    try std.testing.expect(root.get("metadata").? == .object);
+    var flags: u8 = 0;
+    for (root.get("traceEvents").?.array.items) |ev| {
+        const o = ev.object;
+        const pid = o.get("pid").?.string;
+        const ph = o.get("ph").?.string;
+        const name = o.get("name").?.string;
+        if (std.mem.eql(u8, pid, "ECS") and std.mem.eql(u8, ph, "X") and std.mem.eql(u8, name, "ecs.wave_0")) flags |= 1;
+        if (std.mem.eql(u8, pid, "ECS") and std.mem.eql(u8, ph, "X") and std.mem.eql(u8, name, "@physics.integrate") and o.get("args").?.object.get("rows").?.integer == 512) flags |= 2;
+        if (std.mem.eql(u8, pid, "GC") and std.mem.eql(u8, ph, "X")) flags |= 4;
+        if (std.mem.eql(u8, pid, "Compartments") and std.mem.eql(u8, ph, "C")) flags |= 8;
+        if (std.mem.eql(u8, pid, "GPU") and std.mem.eql(u8, ph, "X")) flags |= 16;
+    }
+    try std.testing.expectEqual(@as(u8, 31), flags);
 }

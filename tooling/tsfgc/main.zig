@@ -12,6 +12,7 @@ const aot_mod = @import("aot-linker.zig");
 const pkg_mod = @import("pkg-manager.zig");
 const lsp_mod = @import("cmd-lsp.zig");
 const init_bench_trace = @import("cmd-init-bench-trace.zig");
+const replay_diff = @import("cmd-replay-diff.zig");
 const bindgen_mod = @import("bindgen.zig");
 const cmd_test = @import("cmd-test.zig");
 const audit_mod = @import("cmd-release-audit.zig");
@@ -133,13 +134,17 @@ pub fn main(init: std.process.Init) !void {
         .init => |o| try init_bench_trace.runInitCommand(allocator, io, &sdk, o),
         .check => |o| try compile_run.runCheckCommand(allocator, io, &sdk, o),
         .build => |o| try pkg_mod.runBuildCommand(allocator, io, &sdk, o),
-        .run => |o| try compile_run.runRunCommandCli(allocator, io, &sdk, o),
+        .run => |o| if (o.trace_perfetto != null)
+            try init_bench_trace.runRunCommandWithPerfetto(allocator, io, &sdk, o)
+        else
+            try compile_run.runRunCommandCli(allocator, io, &sdk, o),
         .optimize_tbc => |o| try optimize_tbc.runOptimizeTbcCommand(allocator, io, o),
         .tpak_cli => |o| try cmd_tpak.runTpakCommand(allocator, io, o.subcmd, o.raw_args),
         .aot => |o| try aot_mod.runAotCommand(allocator, io, &sdk, o),
         .pkg => |o| try pkg_mod.runPkgCommand(allocator, io, &sdk, o),
         .bench => |o| try init_bench_trace.runBenchCommand(allocator, io, &sdk, o),
         .trace => |o| try init_bench_trace.runTraceCommand(allocator, io, &sdk, o),
+        .replay_diff => |o| try replay_diff.runReplayDiffCommand(allocator, io, o),
         .inspect => |f| try compile_run.runInspectCommand(allocator, io, f),
         .lsp => try lsp_mod.runLsp(allocator, io, &sdk),
         .dap => try dap_server.runDapStdioServer(allocator, io, &sdk),
