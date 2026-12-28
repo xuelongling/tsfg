@@ -210,16 +210,16 @@ fn appendRustEncElemStmt(out: *std.ArrayList(u8), allocator: std.mem.Allocator, 
 
 fn appendRustTuUnpack(out: *std.ArrayList(u8), allocator: std.mem.Allocator, ty: HostType, raw: []const u8) !void {
     switch (ty) {
-        .bool => try out.print(allocator, "({s} != 0)", .{raw}),
-        .u8 => try out.print(allocator, "({s} as u8)", .{raw}),
-        .i8 => try out.print(allocator, "({s} as u8 as i8)", .{raw}),
-        .u16 => try out.print(allocator, "({s} as u16)", .{raw}),
-        .i16 => try out.print(allocator, "({s} as u16 as i16)", .{raw}),
-        .i32 => try out.print(allocator, "({s} as u32 as i32)", .{raw}),
-        .u32 => try out.print(allocator, "({s} as u32)", .{raw}),
+        .bool => try out.print(allocator, "{s} != 0", .{raw}),
+        .u8 => try out.print(allocator, "{s} as u8", .{raw}),
+        .i8 => try out.print(allocator, "{s} as u8 as i8", .{raw}),
+        .u16 => try out.print(allocator, "{s} as u16", .{raw}),
+        .i16 => try out.print(allocator, "{s} as u16 as i16", .{raw}),
+        .i32 => try out.print(allocator, "{s} as u32 as i32", .{raw}),
+        .u32 => try out.print(allocator, "{s} as u32", .{raw}),
         .f32 => try out.print(allocator, "f32::from_bits({s} as u32)", .{raw}),
         .fx32 => try out.print(allocator, "TsfgFx32 {{ raw: {s} as u32 as i32 }}", .{raw}),
-        .i64 => try out.print(allocator, "({s} as i64)", .{raw}),
+        .i64 => try out.print(allocator, "{s} as i64", .{raw}),
         .u64 => try out.print(allocator, "{s}", .{raw}),
         .f64 => try out.print(allocator, "f64::from_bits({s})", .{raw}),
         .fx64 => try out.print(allocator, "TsfgFx64 {{ raw: {s} as i64 }}", .{raw}),
@@ -357,7 +357,7 @@ fn emitRustMarshalHelpers(out: *std.ArrayList(u8), allocator: std.mem.Allocator,
 
     for (spec.structs) |st| {
         const ms = st.maxSlotCount();
-        try out.print(allocator, "unsafe fn tsfg_dec_{s}(eng: TsfgEngineHandle, v: TsfgVal, out: &mut {s}) {{\n    if v.tag == TSFG_TAG_REF && v.payload != 0 {{\n        let o = v.payload as usize as *mut core::ffi::c_void;\n", .{ st.name, st.name });
+        try out.print(allocator, "unsafe fn tsfg_dec_{s}(eng: TsfgEngineHandle, v: TsfgVal, out: &mut {s}) {{\n    let _ = (eng, v, &out);\n    if v.tag == TSFG_TAG_REF && v.payload != 0 {{\n        let o = v.payload as usize as *mut core::ffi::c_void; let _ = o;\n", .{ st.name, st.name });
         for (st.fields) |fld| {
             if (fld.is_discriminant_literal or fld.ty == .string) continue;
             var fnb: std.ArrayList(u8) = .empty;
@@ -377,7 +377,7 @@ fn emitRustMarshalHelpers(out: *std.ArrayList(u8), allocator: std.mem.Allocator,
             }
         }
         if (!st.has_string_field) try out.print(allocator, "    }} else if v.tag == TSFG_TAG_SCRATCH_SPAN {{ let mut bl = 0u32; let bp = tsfg_rt_scratch_span_bytes(eng, v.payload, &mut bl); if !bp.is_null() && (bl as usize) >= core::mem::size_of::<{s}>() {{ core::ptr::copy_nonoverlapping(bp, out as *mut _ as *mut u8, core::mem::size_of::<{s}>()); }} }}\n", .{ st.name, st.name }) else try out.appendSlice(allocator, "    }\n");
-        try out.print(allocator, "}}\nunsafe fn tsfg_enc_{s}(eng: TsfgEngineHandle, src: &{s}, out_slot: *mut TsfgVal) {{\n    let mut tmp = [TsfgVal::undef(); 2]; let _sf = ScopedShadowFrame::push(eng, &mut tmp);\n    let o = tsfg_rt_alloc_obj(eng, 1, {d}, {d}); if o.is_null() {{ *out_slot = TsfgVal::undef(); return; }}\n    tmp[0] = TsfgVal {{ tag: TSFG_TAG_REF, flags: 0, aux: 0, payload: o as usize as u64 }};\n", .{ st.name, st.name, 1 + 2 * ms, ms });
+        try out.print(allocator, "}}\nunsafe fn tsfg_enc_{s}(eng: TsfgEngineHandle, src: &{s}, out_slot: *mut TsfgVal) {{\n    let _ = (eng, src);\n    let mut tmp = [TsfgVal::undef(); 2]; let _sf = ScopedShadowFrame::push(eng, &mut tmp);\n    let o = tsfg_rt_alloc_obj(eng, 1, {d}, {d}); if o.is_null() {{ *out_slot = TsfgVal::undef(); return; }}\n    tmp[0] = TsfgVal {{ tag: TSFG_TAG_REF, flags: 0, aux: 0, payload: o as usize as u64 }};\n", .{ st.name, st.name, 1 + 2 * ms, ms });
         for (st.fields) |fld| {
             if (fld.is_discriminant_literal) continue;
             var fnb: std.ArrayList(u8) = .empty;
@@ -406,7 +406,7 @@ fn emitRustMarshalHelpers(out: *std.ArrayList(u8), allocator: std.mem.Allocator,
             var mnb: std.ArrayList(u8) = .empty;
             defer mnb.deinit(allocator);
             try appendRustIdent(&mnb, allocator, vp.variant.member_name);
-            try out.print(allocator, "            {d} => {{ let mut pl = {s}::default();\n", .{ vp.variant.tag_value, vp.struct_name });
+            try out.print(allocator, "            {d} => {{ let {s}pl = {s}::default();\n", .{ vp.variant.tag_value, if (vp.leaves.len > 0) "mut " else "", vp.struct_name });
             for (vp.leaves) |lf| {
                 var fnb: std.ArrayList(u8) = .empty;
                 defer fnb.deinit(allocator);

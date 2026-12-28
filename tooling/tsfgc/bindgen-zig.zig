@@ -371,7 +371,22 @@ fn emitZigMarshalHelpers(out: *std.ArrayList(u8), allocator: std.mem.Allocator, 
 
     for (spec.structs) |st| {
         const ms = st.maxSlotCount();
-        try out.print(allocator, "fn tsfgDec_{s}(eng: TsfgEngineHandle, v: TsfgVal, out: *{s}) void {{\n    if (v.tag == TSFG_TAG_REF and v.payload != 0) {{\n        const o: ?*anyopaque = @ptrFromInt(v.payload);\n", .{ st.name, st.name });
+        var has_dec_field = false;
+        var dec_uses_eng = !st.has_string_field;
+        var has_enc_field = false;
+        for (st.fields) |fld| {
+            if (fld.is_discriminant_literal) continue;
+            has_enc_field = true;
+            if (fld.ty == .string) continue;
+            has_dec_field = true;
+            const tr = fld.type_ref orelse TypeRef{ .ty = fld.ty };
+            if (tr.ty.isWideVec() or tr.ty == .vec2fx or tr.ty == .vec3fx or tr.ty.isInlineContainer() or tr.ty == .value_struct or tr.ty == .tagged_union) dec_uses_eng = true;
+        }
+        try out.print(allocator, "fn tsfgDec_{s}(eng: TsfgEngineHandle, v: TsfgVal, out: *{s}) void {{\n", .{ st.name, st.name });
+        if (!dec_uses_eng) try out.appendSlice(allocator, "    _ = eng;\n");
+        if (!has_dec_field and st.has_string_field) try out.appendSlice(allocator, "    _ = out;\n");
+        try out.appendSlice(allocator, "    if (v.tag == TSFG_TAG_REF and v.payload != 0) {\n");
+        if (has_dec_field) try out.appendSlice(allocator, "        const o: ?*anyopaque = @ptrFromInt(v.payload);\n");
         for (st.fields) |fld| {
             if (fld.is_discriminant_literal or fld.ty == .string) continue;
             var fnb: std.ArrayList(u8) = .empty;
@@ -393,7 +408,9 @@ fn emitZigMarshalHelpers(out: *std.ArrayList(u8), allocator: std.mem.Allocator, 
         if (!st.has_string_field) {
             try out.print(allocator, "    }} else if (v.tag == TSFG_TAG_SCRATCH_SPAN) {{\n        var bl: u32 = 0; if (tsfg_rt_scratch_span_bytes(eng, v.payload, &bl)) |bp| if (bl >= @sizeOf({s})) @memcpy(std.mem.asBytes(out), bp[0..@sizeOf({s})]);\n", .{ st.name, st.name });
         }
-        try out.print(allocator, "    }}\n}}\nfn tsfgEnc_{s}(eng: TsfgEngineHandle, src: *const {s}, out_slot: *TsfgVal) void {{\n    var tsfg_tmp: [2]TsfgVal = @splat(TsfgVal.undef()); var tsfg_sf: TsfgAotShadowFrame = undefined;\n    tsfgPushSf(eng, &tsfg_sf, &tsfg_tmp); defer if (eng != null) tsfg_rt_pop_shadow_frame(eng, &tsfg_sf);\n    const o = tsfg_rt_alloc_obj(eng, 1, {d}, {d}) orelse {{ out_slot.* = TsfgVal.undef(); return; }};\n    tsfg_tmp[0] = .{{ .tag = TSFG_TAG_REF, .payload = @intFromPtr(o) }};\n", .{ st.name, st.name, 1 + 2 * ms, ms });
+        try out.print(allocator, "    }}\n}}\nfn tsfgEnc_{s}(eng: TsfgEngineHandle, src: *const {s}, out_slot: *TsfgVal) void {{\n", .{ st.name, st.name });
+        if (!has_enc_field) try out.appendSlice(allocator, "    _ = src;\n");
+        try out.print(allocator, "    var tsfg_tmp: [2]TsfgVal = @splat(TsfgVal.undef()); var tsfg_sf: TsfgAotShadowFrame = undefined;\n    tsfgPushSf(eng, &tsfg_sf, &tsfg_tmp); defer if (eng != null) tsfg_rt_pop_shadow_frame(eng, &tsfg_sf);\n    const o = tsfg_rt_alloc_obj(eng, 1, {d}, {d}) orelse {{ out_slot.* = TsfgVal.undef(); return; }};\n    tsfg_tmp[0] = .{{ .tag = TSFG_TAG_REF, .payload = @intFromPtr(o) }};\n", .{ 1 + 2 * ms, ms });
         for (st.fields) |fld| {
             if (fld.is_discriminant_literal) continue;
             var fnb: std.ArrayList(u8) = .empty;
@@ -419,7 +436,7 @@ fn emitZigMarshalHelpers(out: *std.ArrayList(u8), allocator: std.mem.Allocator, 
         try out.print(allocator, "fn tsfgDec_{s}(eng: TsfgEngineHandle, v: TsfgVal, out: *{s}) void {{\n    if (v.tag == TSFG_TAG_REF and v.payload != 0) {{\n        const o: ?*anyopaque = @ptrFromInt(v.payload);\n        const tv: {s} = @truncate(tsfg_rt_obj_get_scalar(o, 2));\n        switch (tv) {{\n", .{ u.name, u.name, if (plan.tag_is_u16) "u16" else "u8" });
         for (plan.variants) |vp| {
             const vtd = spec.findStruct(vp.struct_name) orelse continue;
-            try out.print(allocator, "            {d} => {{\n                var pl: {s} = std.mem.zeroes({s});\n", .{ vp.variant.tag_value, vp.struct_name, vp.struct_name });
+            try out.print(allocator, "            {d} => {{\n                {s} pl: {s} = std.mem.zeroes({s});\n", .{ vp.variant.tag_value, if (vp.leaves.len > 0) "var" else "const", vp.struct_name, vp.struct_name });
             for (vp.leaves) |lf| {
                 var fnb: std.ArrayList(u8) = .empty;
                 defer fnb.deinit(allocator);

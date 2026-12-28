@@ -268,7 +268,7 @@ fn emitCppMarshalHelpers(out: *std.ArrayList(u8), allocator: std.mem.Allocator, 
     };
     for (spec.structs) |st| {
         const ms = st.maxSlotCount();
-        try out.print(allocator, "inline void tsfgDec_{s}(TsfgEngineHandle eng, TsfgVal v, {s}& out) {{\n    if (v.tag == TSFG_TAG_REF && v.payload != 0) {{ void* o = tsfg_val_as_ptr(v);\n", .{ st.name, st.name });
+        try out.print(allocator, "inline void tsfgDec_{s}(TsfgEngineHandle eng, TsfgVal v, {s}& out) {{\n    (void)eng; (void)v; (void)out;\n    if (v.tag == TSFG_TAG_REF && v.payload != 0) {{ void* o = tsfg_val_as_ptr(v); (void)o;\n", .{ st.name, st.name });
         for (st.fields) |fld| {
             if (fld.is_discriminant_literal or fld.ty == .string) continue;
             var fnb: std.ArrayList(u8) = .empty;
@@ -284,7 +284,7 @@ fn emitCppMarshalHelpers(out: *std.ArrayList(u8), allocator: std.mem.Allocator, 
             try out.appendSlice(allocator, " }\n");
         }
         if (!st.has_string_field) try out.appendSlice(allocator, "    } else if (v.tag == TSFG_TAG_SCRATCH_SPAN) { uint32_t bl = 0u; const uint8_t* bp = tsfg_rt_scratch_span_bytes(eng, v.payload, &bl); if (bp && bl >= sizeof(out)) std::memcpy(&out, bp, sizeof(out)); }\n}\n") else try out.appendSlice(allocator, "    }\n}\n");
-        try out.print(allocator, "inline void tsfgEnc_{s}(TsfgEngineHandle eng, const {s}& src, TsfgVal& out_slot) {{\n    alignas(8) TsfgVal tmp[2] = {{}}; ::tsfg::ScopedShadowFrame sf(eng, tmp, 2u);\n    void* o = tsfg_rt_alloc_obj(eng, 1ULL, {d}u, {d}u); if (!o) {{ out_slot = tsfg_val_undef(); return; }} tmp[0] = tsfg_val_ref(o);\n", .{ st.name, st.name, 1 + 2 * ms, ms });
+        try out.print(allocator, "inline void tsfgEnc_{s}(TsfgEngineHandle eng, const {s}& src, TsfgVal& out_slot) {{\n    (void)eng; (void)src;\n    alignas(8) TsfgVal tmp[2] = {{}}; ::tsfg::ScopedShadowFrame sf(eng, tmp, 2u);\n    void* o = tsfg_rt_alloc_obj(eng, 1ULL, {d}u, {d}u); if (!o) {{ out_slot = tsfg_val_undef(); return; }} tmp[0] = tsfg_val_ref(o);\n", .{ st.name, st.name, 1 + 2 * ms, ms });
         for (st.fields) |fld| {
             if (fld.is_discriminant_literal) continue;
             var fnb: std.ArrayList(u8) = .empty;

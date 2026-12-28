@@ -167,7 +167,7 @@ fn emitCMarshalHelpers(out: *std.ArrayList(u8), allocator: std.mem.Allocator, sp
     };
     for (spec.structs) |st| {
         const ms = st.maxSlotCount();
-        try out.print(allocator, "static inline void {s}_dec_{s}(TsfgEngineHandle eng, TsfgVal v, {s}* out) {{\n    if (v.tag == TSFG_TAG_REF && v.payload != 0) {{ void* o = tsfg_val_as_ptr(v);\n", .{ snake, st.name, st.name });
+        try out.print(allocator, "static inline void {s}_dec_{s}(TsfgEngineHandle eng, TsfgVal v, {s}* out) {{\n    (void)eng; (void)v; (void)out;\n    if (v.tag == TSFG_TAG_REF && v.payload != 0) {{ void* o = tsfg_val_as_ptr(v); (void)o;\n", .{ snake, st.name, st.name });
         for (st.fields) |fld| {
             if (fld.is_discriminant_literal or fld.ty == .string) continue;
             var fnb: std.ArrayList(u8) = .empty;
@@ -183,7 +183,7 @@ fn emitCMarshalHelpers(out: *std.ArrayList(u8), allocator: std.mem.Allocator, sp
             try out.appendSlice(allocator, " }\n");
         }
         if (!st.has_string_field) try out.appendSlice(allocator, "    } else if (v.tag == TSFG_TAG_SCRATCH_SPAN) { uint32_t bl = 0u; const uint8_t* bp = tsfg_rt_scratch_span_bytes(eng, v.payload, &bl); if (bp && bl >= sizeof(*out)) memcpy(out, bp, sizeof(*out)); }\n}\n") else try out.appendSlice(allocator, "    }\n}\n");
-        try out.print(allocator, "static inline void {s}_enc_{s}(TsfgEngineHandle eng, const {s}* src, TsfgVal* out_slot) {{\n    TsfgVal tmp[2] = {{ tsfg_val_undef(), tsfg_val_undef() }}; TsfgAotShadowFrame sf = {{ 0u, 0u, 0u, (uint8_t*)tmp, sizeof(tmp), NULL }}; tsfg_rt_push_shadow_frame(eng, &sf);\n    void* o = tsfg_rt_alloc_obj(eng, 1ULL, {d}u, {d}u); if (!o) {{ tsfg_rt_pop_shadow_frame(eng, &sf); *out_slot = tsfg_val_undef(); return; }} tmp[0] = tsfg_val_ref(o);\n", .{ snake, st.name, st.name, 1 + 2 * ms, ms });
+        try out.print(allocator, "static inline void {s}_enc_{s}(TsfgEngineHandle eng, const {s}* src, TsfgVal* out_slot) {{\n    (void)eng; (void)src;\n    TsfgVal tmp[2] = {{ tsfg_val_undef(), tsfg_val_undef() }}; TsfgAotShadowFrame sf = {{ 0u, 0u, 0u, (uint8_t*)tmp, sizeof(tmp), NULL }}; tsfg_rt_push_shadow_frame(eng, &sf);\n    void* o = tsfg_rt_alloc_obj(eng, 1ULL, {d}u, {d}u); if (!o) {{ tsfg_rt_pop_shadow_frame(eng, &sf); *out_slot = tsfg_val_undef(); return; }} tmp[0] = tsfg_val_ref(o);\n", .{ snake, st.name, st.name, 1 + 2 * ms, ms });
         for (st.fields) |fld| {
             if (fld.is_discriminant_literal) continue;
             var fnb: std.ArrayList(u8) = .empty;
