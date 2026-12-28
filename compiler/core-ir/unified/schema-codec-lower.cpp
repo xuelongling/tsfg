@@ -61,7 +61,10 @@ bool isSchemaCodecCall(const HirExpr *e) {
   if (!e || e->kind != "call") return false;
   return e->target == "builtin:JsonCodec.decode" ||
          e->target == "builtin:BinaryCodec.encode" ||
-         e->target == "builtin:BinaryCodec.decode";
+         e->target == "builtin:BinaryCodec.decode" ||
+         e->target == "builtin:VersionedCodec.encode" ||
+         e->target == "builtin:VersionedCodec.decode" ||
+         e->target == "builtin:VersionedCodec.schemaHash";
 }
 
 bool exprHasCodecOrView(const HirExpr *e) {
@@ -221,6 +224,7 @@ std::unique_ptr<HirExpr> cloneSimpleExpr(const HirExpr *e) {
 struct SchemaCodecLowerer {
   HirProgram &prog;
   const ValueTypesModuleInfo &vtInfo;
+  const VersionedCodecSnapshot *vcSnap;
   std::vector<HirDiagnostic> &diags;
   std::vector<HirTypeDecl> synthTypes;
   std::vector<HirFunction> synthFns;
@@ -791,6 +795,19 @@ struct SchemaCodecLowerer {
       e = mkCall(fnId, "__bin_decode", td->id, std::move(args), sp);
       return;
     }
+    if (e->kind == "call" &&
+        (e->target == "builtin:VersionedCodec.encode" ||
+         e->target == "builtin:VersionedCodec.decode" ||
+         e->target == "builtin:VersionedCodec.schemaHash")) {
+      for (auto &a : e->args) rewriteExpr(a);
+      std::string utf8FnId;
+      if (e->target == "builtin:VersionedCodec.decode") {
+        utf8FnId = ensureBinReadUtf8Helper(sp);
+      }
+      (void)lowerVersionedCodecCall(e, prog, vtInfo, vcSnap, createdFns, synthFns,
+                                    tmpSeq, diags, utf8FnId, nextTypeId);
+      return;
+    }
     rewriteExpr(e->left); rewriteExpr(e->right); rewriteExpr(e->cond);
     rewriteExpr(e->thenExpr); rewriteExpr(e->elseExpr); rewriteExpr(e->receiver);
     for (auto &a : e->args) rewriteExpr(a);
@@ -835,12 +852,13 @@ bool programHasSchemaCodecOrViews(const HirProgram &prog) {
 
 bool verifyAndLowerSchemaCodecAndViews(HirProgram &prog,
                                        const ValueTypesModuleInfo &vtInfo,
-                                       std::vector<HirDiagnostic> &diags) {
+                                       std::vector<HirDiagnostic> &diags,
+                                       const VersionedCodecSnapshot *vcSnap) {
   const size_t initialDiags = diags.size();
   int32_t maxTid = 2999;
   for (const auto &td : prog.types) if (td.numericTypeId > maxTid) maxTid = td.numericTypeId;
 
-  SchemaCodecLowerer lr{prog, vtInfo, diags, {}, {}, {}, {}, maxTid + 1, 0};
+  SchemaCodecLowerer lr{prog, vtInfo, vcSnap, diags, {}, {}, {}, {}, maxTid + 1, 0};
   for (auto &fn : prog.functions) {
     lr.rewriteStmts(fn.body);
     fn.returnType = lr.rewriteDecodeResultTypeStr(fn.returnType);

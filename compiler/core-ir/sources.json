@@ -48,6 +48,8 @@
       "unified/rollback-verify.cpp",
       "unified/schema-codec-json.cpp",
       "unified/schema-codec-lower.cpp",
+      "unified/schema-codec-versioned-decode.cpp",
+      "unified/schema-codec-versioned.cpp",
       "unified/spirv/spirv-shared-atomics.cpp",
       "unified/value-types-layout.cpp",
       "unified/value-types-lower.cpp",
@@ -86,6 +88,8 @@
       "unified/p4-value-containers.h",
       "unified/rollback-verify.h",
       "unified/schema-codec-lower.h",
+      "unified/schema-codec-versioned-internal.h",
+      "unified/schema-codec-versioned.h",
       "unified/spirv/spirv-shared-atomics.h",
       "unified/value-types-lower.h",
       "unified/verify-scratch-vec.h"

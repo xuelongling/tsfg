@@ -188,6 +188,11 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
       return TSFG_CORE_IR_ERR_VERIFY;
     }
   }
+  VersionedCodecSnapshot vcSnap;
+  if ((wantBytecode || wantTmeta || wantAotObj || wantAotEntry) &&
+      programHasVersionedCodec(optProg)) {
+    captureVersionedCodecSnapshot(optProg, vcSnap);
+  }
   bool usedDetMathFixedPrng = false;
   if ((wantBytecode || wantTmeta || wantAotObj || wantAotEntry) &&
       programHasDetMathFixedPrng(optProg)) {
@@ -230,7 +235,8 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
     if (programHasSchemaCodecOrViews(optProg)) {
       usedSchemaCodec = true;
       std::vector<HirDiagnostic> scDiags;
-      if (!verifyAndLowerSchemaCodecAndViews(optProg, valueTypesInfo, scDiags)) {
+      if (!verifyAndLowerSchemaCodecAndViews(optProg, valueTypesInfo, scDiags,
+                                             vcSnap.captured ? &vcSnap : nullptr)) {
         outRes.errorUtf8 = joinDiags(scDiags, "[tsfg-schema-codec] schema codec lowering failed");
         return TSFG_CORE_IR_ERR_VERIFY;
       }
