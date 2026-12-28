@@ -1268,6 +1268,132 @@ bool lowerCoroutinesInProgram(HirProgram &prog, VerifiedEffects &effects,
     else formA.push_back(i);
   }
 
+  // Desugar nested Form B combinators (e.g. `yield* race(all(a(x), b(y)), c(z))`)
+  // into private inlineable `@coroutine @component` wrapper functions bottom-up.
+  {
+    std::vector<HirFunction> nestedWrappers;
+    uint32_t wrapSeq = 0;
+    auto isCombCall = [](const HirExpr *e) {
+      return e && e->kind == "call" &&
+             (e->target == "builtin:coro_all" || e->target == "builtin:coro_race");
+    };
+    std::function<void(std::unique_ptr<HirExpr> &, const std::string &, const std::string &)> desugarCombArg =
+        [&](std::unique_ptr<HirExpr> &arg, const std::string &yT, const std::string &nT) {
+          if (!isCombCall(arg.get())) return;
+          for (auto &subArg : arg->args) desugarCombArg(subArg, yT, nT);
+
+          const bool isRace = (arg->target == "builtin:coro_race");
+          const HirSpan sp = arg->span;
+          std::string wfRet = "void";
+          if (isRace && !arg->args.empty() && arg->args[0] && arg->args[0]->kind == "call") {
+            std::string sy, sr, sn;
+            auto oit = st.origReturnTypeByFnId.find(arg->args[0]->target);
+            if (oit != st.origReturnTypeByFnId.end()) {
+              parseCoroTypeArgs(stripNullish(oit->second), sy, sr, sn);
+              if (!sr.empty()) wfRet = sr;
+            }
+          }
+
+          HirFunction wf;
+          const uint32_t wid = wrapSeq++;
+          wf.id = "coro_comb_wrap:" + std::to_string(wid);
+          wf.name = "__coro_comb_wrap_" + std::to_string(wid);
+          wf.kind = "function";
+          wf.isGenerator = true;
+          wf.markers = {"coroutine", "component"};
+          wf.returnType = "Coro<" + (yT.empty() ? "YieldWait" : yT) + "," + wfRet + "," +
+                          (nT.empty() ? "void" : nT) + ">";
+          wf.span = sp;
+
+          std::vector<std::unique_ptr<HirExpr>> outerArgs;
+          for (auto &subArg : arg->args) {
+            if (!subArg || subArg->kind != "call") continue;
+            const HirFunction *callee = prog.findFunction(subArg->target);
+            if (!callee) {
+              for (const auto &nw : nestedWrappers) {
+                if (nw.id == subArg->target) { callee = &nw; break; }
+              }
+            }
+            for (size_t ai = 0; ai < subArg->args.size(); ++ai) {
+              auto &ea = subArg->args[ai];
+              if (!ea) continue;
+              std::string pty = ea->type;
+              if (callee && ai < callee->params.size() && !callee->params[ai].type.empty()) {
+                pty = callee->params[ai].type;
+              }
+              if (pty.empty()) pty = "i32";
+              std::string pname = "__np_" + std::to_string(wf.params.size());
+              wf.params.push_back({pname, pty, false, false, -1, nullptr});
+              outerArgs.push_back(std::move(ea));
+              ea = mkLocal(pname, pty, sp);
+            }
+          }
+
+          auto yExpr = std::make_unique<HirExpr>();
+          yExpr->kind = "yield";
+          yExpr->delegate = true;
+          yExpr->type = wfRet;
+          yExpr->left = std::move(arg);
+          yExpr->span = sp;
+          if (wfRet != "void") {
+            wf.body.push_back(mkReturn(std::move(yExpr), sp));
+          } else {
+            HirStmt ys;
+            ys.kind = "expr";
+            ys.expr = std::move(yExpr);
+            ys.span = sp;
+            wf.body.push_back(std::move(ys));
+            wf.body.push_back(mkReturn(nullptr, sp));
+          }
+
+          std::string wfId = wf.id;
+          std::string wfName = wf.name;
+          std::string wfFullRet = wf.returnType;
+          st.origReturnTypeByFnId[wfId] = wfFullRet;
+          outInfo.stepFnIdByCoroFnId[wfId] = "coro_step:" + wfId;
+          outInfo.frameTypeIdByCoroFnId[wfId] = "coro_frame:" + wfId;
+          outInfo.coroFnIds.insert(wfId);
+          formBSet.insert(wfId);
+          effects.transitiveEffectsByFn[wfId] = {};
+          nestedWrappers.push_back(std::move(wf));
+
+          arg = mkCall(wfId, wfName, wfFullRet, std::move(outerArgs), sp);
+        };
+    const size_t origCount = prog.functions.size();
+    for (size_t i = 0; i < origCount; ++i) {
+      auto &fn = prog.functions[i];
+      if (!isCoroutineFn(fn) || !isValueCoroutineFn(fn)) continue;
+      std::string yT, rT, nT;
+      parseCoroTypeArgs(stripNullish(fn.returnType), yT, rT, nT);
+      std::function<void(HirExpr *)> walkE = [&](HirExpr *e) {
+        if (!e) return;
+        if (e->kind == "yield" && e->delegate && isCombCall(e->left.get())) {
+          for (auto &br : e->left->args) desugarCombArg(br, yT, nT);
+          return;
+        }
+        walkE(e->left.get()); walkE(e->right.get()); walkE(e->cond.get());
+        walkE(e->thenExpr.get()); walkE(e->elseExpr.get()); walkE(e->receiver.get());
+        for (auto &a : e->args) walkE(a.get());
+        for (auto &p : e->props) walkE(p.value.get());
+      };
+      std::function<void(HirStmt &)> walkS = [&](HirStmt &s) {
+        walkE(s.expr.get()); walkE(s.cond.get()); walkE(s.update.get());
+        if (s.init) walkS(*s.init);
+        for (auto &x : s.thenStmts) walkS(x);
+        for (auto &x : s.elseStmts) walkS(x);
+        for (auto &x : s.body) walkS(x);
+        for (auto &c : s.cases) { walkE(c.test.get()); for (auto &x : c.body) walkS(x); }
+        for (auto &x : s.catchBody) walkS(x);
+        for (auto &x : s.finallyBody) walkS(x);
+      };
+      for (auto &s : fn.body) walkS(s);
+    }
+    if (!nestedWrappers.empty()) {
+      for (auto &wf : nestedWrappers) prog.functions.push_back(std::move(wf));
+      prog.buildIndexes();
+    }
+  }
+
   // Topologically order Form B coroutines (callee before caller) so inline delegate subframes know child layout.
   std::set<std::string> visitedB;
   std::function<void(size_t)> topoB = [&](size_t idx) {

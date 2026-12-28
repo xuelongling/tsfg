@@ -67,12 +67,28 @@ struct DivergenceAnalyzer {
   std::vector<HirDiagnostic> &diags;
 
   std::map<std::string, const GpuBindingLayoutV3 *> bindingsByName;
-  std::map<std::string, const GpuBindingLayoutV3 *> bindlessAliasByVar;
+  std::vector<std::map<std::string, std::set<const GpuBindingLayoutV3 *>>> aliasScopes{1};
   std::set<std::string> writtenBindlessBindings;
   std::map<std::string, bool> varDivergent;
   int controlDivergentDepth = 0;
+  int controlBranchDepth = 0;
   bool recordResults = false;
   bool changed = false;
+
+  const std::set<const GpuBindingLayoutV3 *> *lookupAliasSet(const std::string &nm) const {
+    for (size_t i = aliasScopes.size(); i-- > 0;) {
+      auto it = aliasScopes[i].find(nm);
+      if (it != aliasScopes[i].end()) return &it->second;
+    }
+    return nullptr;
+  }
+
+  std::map<std::string, std::set<const GpuBindingLayoutV3 *>> *findAliasScopeMut(const std::string &nm) {
+    for (size_t i = aliasScopes.size(); i-- > 0;) {
+      if (aliasScopes[i].count(nm)) return &aliasScopes[i];
+    }
+    return nullptr;
+  }
 
   void setVarDiv(const std::string &name, bool div) {
     if (name.empty()) return;
@@ -86,14 +102,12 @@ struct DivergenceAnalyzer {
     }
   }
 
-  bool isBindlessReceiver(const HirExpr *recv, const GpuBindingLayoutV3 **outBinding = nullptr) const {
+  bool isBindlessArrayReceiver(const HirExpr *recv, const GpuBindingLayoutV3 **outBinding = nullptr) const {
     if (!recv) return false;
     std::string nm = unwrapBindingName(recv);
     if (!nm.empty()) {
-      auto ait = bindlessAliasByVar.find(nm);
-      if (ait != bindlessAliasByVar.end()) {
-        if (outBinding) *outBinding = ait->second;
-        return true;
+      if (lookupAliasSet(nm) != nullptr) {
+        return false; // local alias holds a single resolved buffer handle, not the descriptor array
       }
       auto it = bindingsByName.find(nm);
       if (it != bindingsByName.end() && it->second->isBindless) {
@@ -108,20 +122,25 @@ struct DivergenceAnalyzer {
     return false;
   }
 
-  const GpuBindingLayoutV3 *resolveBindlessHandleBinding(const HirExpr *e) const {
+  std::set<const GpuBindingLayoutV3 *> resolveBindlessHandleBindings(const HirExpr *e) const {
+    std::set<const GpuBindingLayoutV3 *> out;
     const GpuBindingLayoutV3 *bl = nullptr;
-    if (isBindlessHandleExpr(e, &bl) && bl) return bl;
+    if (isBindlessHandleExpr(e, &bl)) {
+      if (bl) out.insert(bl);
+      return out;
+    }
     std::string nm = unwrapBindingName(e);
     if (!nm.empty()) {
-      auto ait = bindlessAliasByVar.find(nm);
-      if (ait != bindlessAliasByVar.end()) return ait->second;
+      if (const auto *aset = lookupAliasSet(nm)) {
+        out.insert(aset->begin(), aset->end());
+      }
     }
-    return nullptr;
+    return out;
   }
 
   bool isBindlessHandleExpr(const HirExpr *e, const GpuBindingLayoutV3 **outBinding = nullptr) const {
     if (!e || e->kind != "elem_get") return false;
-    return isBindlessReceiver(e->receiver.get(), outBinding);
+    return isBindlessArrayReceiver(e->receiver.get(), outBinding);
   }
 
   bool evalExpr(const HirExpr *e) {
@@ -201,7 +220,7 @@ struct DivergenceAnalyzer {
       }
 
       const GpuBindingLayoutV3 *bindlessBind = nullptr;
-      if (isBindlessReceiver(e->receiver.get(), &bindlessBind)) {
+      if (isBindlessArrayReceiver(e->receiver.get(), &bindlessBind)) {
         if (recordResults && idxExpr &&
             (idxExpr->type == "u64" || idxExpr->type == "i64" ||
              idxExpr->type == "usize" || idxExpr->type == "isize" ||
@@ -227,12 +246,15 @@ struct DivergenceAnalyzer {
       }
 
       // Nested `chunks[chunkId][elemIdx]` or aliased `b[elemIdx]` (where `b = chunks[chunkId]`).
-      if (const GpuBindingLayoutV3 *aliasBl = resolveBindlessHandleBinding(e->receiver.get())) {
+      auto aliasBinds = resolveBindlessHandleBindings(e->receiver.get());
+      if (!aliasBinds.empty()) {
         if (e->receiver && e->receiver->kind == "elem_get") {
           evalExpr(e->receiver.get());
         }
         if (e->kind == "elem_set") {
-          writtenBindlessBindings.insert(aliasBl->name);
+          for (const GpuBindingLayoutV3 *ab : aliasBinds) {
+            if (writtenBindlessBindings.insert(ab->name).second) changed = true;
+          }
           if (isIndirectDispatchArgsType(e->type)) {
             analysis.indirectDispatch = true;
           }
@@ -260,17 +282,33 @@ struct DivergenceAnalyzer {
       return recvDiv || idxDiv || rhsDiv || (controlDivergentDepth > 0);
     }
     if (e->kind == "assign") {
+      auto rhsBinds = resolveBindlessHandleBindings(e->right.get());
       bool rDiv = evalExpr(e->right.get());
       bool total = rDiv || (controlDivergentDepth > 0);
       if (e->left && e->left->kind == "local") {
         setVarDiv(e->left->name, total);
+        if (!rhsBinds.empty()) {
+          if (auto *sc = findAliasScopeMut(e->left->name)) {
+            auto &dst = (*sc)[e->left->name];
+            if (controlBranchDepth == 0) {
+              if (dst != rhsBinds) { dst = std::move(rhsBinds); changed = true; }
+            } else {
+              size_t before = dst.size();
+              dst.insert(rhsBinds.begin(), rhsBinds.end());
+              if (dst.size() != before) changed = true;
+            }
+          } else {
+            aliasScopes.back()[e->left->name] = std::move(rhsBinds);
+            changed = true;
+          }
+        }
       }
       return total;
     }
     if (e->kind == "gpu_atomic" || e->kind == "gpu_subgroup") {
       if (e->kind == "gpu_atomic") {
-        if (const GpuBindingLayoutV3 *ab = resolveBindlessHandleBinding(e->receiver.get())) {
-          writtenBindlessBindings.insert(ab->name);
+        for (const GpuBindingLayoutV3 *ab : resolveBindlessHandleBindings(e->receiver.get())) {
+          if (writtenBindlessBindings.insert(ab->name).second) changed = true;
         }
       }
       evalExpr(e->receiver.get());
@@ -318,9 +356,10 @@ struct DivergenceAnalyzer {
       }
       if (s.type == "f16") analysis.usesFloat16 = true;
       if (s.expr) {
-        if (const GpuBindingLayoutV3 *bl = resolveBindlessHandleBinding(s.expr.get())) {
-          bindlessAliasByVar[s.name] = bl;
-        }
+        auto bls = resolveBindlessHandleBindings(s.expr.get());
+        aliasScopes.back()[s.name] = std::move(bls);
+      } else {
+        aliasScopes.back()[s.name] = {};
       }
       bool rhsDiv = s.expr ? evalExpr(s.expr.get()) : false;
       setVarDiv(s.name, rhsDiv || (controlDivergentDepth > 0));
@@ -331,24 +370,36 @@ struct DivergenceAnalyzer {
       return;
     }
     if (s.kind == "block" || s.kind == "labeled") {
+      aliasScopes.emplace_back();
       for (const auto &st : s.body) evalStmt(st);
+      aliasScopes.pop_back();
       return;
     }
     if (s.kind == "if") {
       bool condDiv = evalExpr(s.cond.get());
       if (condDiv) controlDivergentDepth++;
+      controlBranchDepth++;
+      aliasScopes.emplace_back();
       for (const auto &st : s.thenStmts) evalStmt(st);
+      aliasScopes.pop_back();
+      aliasScopes.emplace_back();
       for (const auto &st : s.elseStmts) evalStmt(st);
+      aliasScopes.pop_back();
+      controlBranchDepth--;
       if (condDiv) controlDivergentDepth--;
       return;
     }
     if (s.kind == "while" || s.kind == "for" || s.kind == "do_while") {
+      aliasScopes.emplace_back();
       if (s.init) evalStmt(*s.init);
       bool condDiv = evalExpr(s.cond.get());
       if (condDiv) controlDivergentDepth++;
+      controlBranchDepth++;
       for (const auto &st : s.body) evalStmt(st);
       evalExpr(s.update.get());
+      controlBranchDepth--;
       if (condDiv) controlDivergentDepth--;
+      aliasScopes.pop_back();
       return;
     }
     if (s.kind == "return") {
@@ -606,11 +657,15 @@ bool analyzeGpuKernelV3(const HirProgram &prog, const HirFunction &fn,
   for (int iter = 0; iter < 8; ++iter) {
     analyzer.changed = false;
     analyzer.controlDivergentDepth = 0;
+    analyzer.controlBranchDepth = 0;
+    analyzer.aliasScopes.assign(1, {});
     for (const auto &st : fn.body) analyzer.evalStmt(st);
     if (!analyzer.changed) break;
   }
   analyzer.recordResults = true;
   analyzer.controlDivergentDepth = 0;
+  analyzer.controlBranchDepth = 0;
+  analyzer.aliasScopes.assign(1, {});
   for (const auto &st : fn.body) analyzer.evalStmt(st);
 
   for (auto &lay : out.descriptorBindings) {
@@ -783,31 +838,50 @@ bool patchSpirvBinaryNonUniform(std::vector<uint32_t> &words,
       if (id != 0 && divergentIds.insert(id).second) ch = true;
     };
 
-    // Track basic-block conditional divergence via SelectionMerge / LoopMerge.
+    // Track basic-block conditional divergence via a stack of SelectionMerge / LoopMerge frames.
+    struct CtrlFrame {
+      uint32_t mergeBlock = 0;
+      bool divergent = false;
+    };
     std::unordered_map<uint32_t, bool> blockDiv;
+    std::vector<CtrlFrame> ctrlStack;
     uint32_t curBlock = 0;
-    uint32_t pendingMerge = 0;
-    bool pendingCondDiv = false;
 
     for (const auto &ir : insts) {
       if (ir.op == 248 && ir.count >= 2) { // OpLabel
         curBlock = words[ir.offset + 1];
-        if (pendingMerge != 0 && curBlock == pendingMerge) {
-          pendingMerge = 0;
-          pendingCondDiv = false;
+        while (!ctrlStack.empty() && ctrlStack.back().mergeBlock == curBlock) {
+          ctrlStack.pop_back();
         }
       } else if ((ir.op == 246 || ir.op == 247) && ir.count >= 2) { // LoopMerge / SelectionMerge
-        pendingMerge = words[ir.offset + 1];
+        ctrlStack.push_back({words[ir.offset + 1], false});
       } else if (ir.op == 250 && ir.count >= 4) { // OpBranchConditional
         uint32_t condId = words[ir.offset + 1];
         if (divergentIds.count(condId) > 0) {
-          pendingCondDiv = true;
+          if (!ctrlStack.empty()) ctrlStack.back().divergent = true;
           blockDiv[words[ir.offset + 2]] = true;
           blockDiv[words[ir.offset + 3]] = true;
         }
+      } else if (ir.op == 251 && ir.count >= 3) { // OpSwitch
+        uint32_t selId = words[ir.offset + 1];
+        if (divergentIds.count(selId) > 0) {
+          if (!ctrlStack.empty()) ctrlStack.back().divergent = true;
+          blockDiv[words[ir.offset + 2]] = true;
+          for (uint16_t k = 4; k < ir.count; k += 2) {
+            blockDiv[words[ir.offset + k]] = true;
+          }
+        }
       }
 
-      const bool inDivCtrl = pendingCondDiv || (blockDiv.count(curBlock) > 0);
+      bool inDivCtrl = (blockDiv.count(curBlock) > 0);
+      if (!inDivCtrl) {
+        for (const auto &cf : ctrlStack) {
+          if (cf.divergent) {
+            inDivCtrl = true;
+            break;
+          }
+        }
+      }
 
       if (ir.op == 62 && ir.count >= 3) { // OpStore %ptr %obj
         uint32_t ptr = words[ir.offset + 1];

@@ -48,7 +48,10 @@ void emitCancelUnfinishedSiblingsReverse(
     const auto &subTpl = tit->second;
     auto [sg, ss] = makeBranchAccessors(frameParam, frameTypeName, layout.branchFieldMaps[j]);
     auto subState = mkConv("u32", "wrap", sg(kCoroFieldState, "u16", sp), sp);
-    auto needCancel = mkBin("<", "bool", std::move(subState), mkU32(kCoroStateCancelled, sp), sp);
+    auto started = mkBin(">", "bool", mkConv("u32", "wrap", sg(kCoroFieldState, "u16", sp), sp),
+                         mkU32(kCoroStateCreated, sp), sp);
+    auto unfinished = mkBin("<", "bool", std::move(subState), mkU32(kCoroStateCancelled, sp), sp);
+    auto needCancel = mkBin("&&", "bool", std::move(started), std::move(unfinished), sp);
     std::unique_ptr<HirExpr> cond = std::move(needCancel);
     if (!skipWinnerVar.empty()) {
       auto notWin = mkBin("!==", "bool", mkLocal(skipWinnerVar, "i32", sp),
@@ -197,8 +200,8 @@ void emitCombinatorInitialEntry(
 
       HirStmt finChk;
       finChk.kind = "if";
-      finChk.cond = mkBin(">=", "bool", mkConv("u32", "wrap", sg(kCoroFieldState, "u16", sp), sp),
-                          mkU32(kCoroStateCancelled, sp), sp);
+      finChk.cond = mkBin("===", "bool", mkConv("u32", "wrap", sg(kCoroFieldState, "u16", sp), sp),
+                          mkU32(kCoroStateCompleted, sp), sp);
       finChk.thenStmts.push_back(mkAssign(wonVar, "bool", mkBool(true, sp), sp));
       finChk.thenStmts.push_back(mkAssign(winIdxVar, "i32", mkI32(static_cast<int32_t>(bi), sp), sp));
       emitStoreWinnerResult(blk, lv, frameParam, frameTypeName, resVar, subTpl.retType, finChk.thenStmts);
@@ -295,8 +298,8 @@ void emitCombinatorResume(
 
       HirStmt finChk;
       finChk.kind = "if";
-      finChk.cond = mkBin(">=", "bool", mkConv("u32", "wrap", sg(kCoroFieldState, "u16", sp), sp),
-                          mkU32(kCoroStateCancelled, sp), sp);
+      finChk.cond = mkBin("===", "bool", mkConv("u32", "wrap", sg(kCoroFieldState, "u16", sp), sp),
+                          mkU32(kCoroStateCompleted, sp), sp);
       finChk.thenStmts.push_back(mkAssign(wonVar, "bool", mkBool(true, sp), sp));
       finChk.thenStmts.push_back(mkAssign(winIdxVar, "i32", mkI32(static_cast<int32_t>(bi), sp), sp));
       emitStoreWinnerResult(blk, lv, frameParam, frameTypeName, resVar, subTpl.retType, finChk.thenStmts);

@@ -375,23 +375,31 @@ struct CoroBodyChecker {
       }
       if (ex->kind == "yield" && ex->delegate && ex->left && ex->left->kind == "call") {
         if (ex->left->target == "builtin:coro_all" || ex->left->target == "builtin:coro_race") {
-          if (ex->left->args.empty()) {
-            addCoroDiag(diags, "r03-coro-combinator-empty", "r03-coro-value", "semantic",
-                        ex->left->target + " requires at least one @coroutine @component branch", ex->span);
-          }
-          for (const auto &br : ex->left->args) {
-            if (!br || br->kind != "call") {
-              addCoroDiag(diags, "r03-coro-combinator-branch", "r03-coro-value", "semantic",
-                          "all/race branches inside @coroutine @component must be direct Form B coroutine calls", ex->span);
-              continue;
+          auto checkComb = [&](const HirExpr *callExpr, auto &&selfComb) -> void {
+            if (callExpr->args.empty()) {
+              addCoroDiag(diags, "r03-coro-combinator-empty", "r03-coro-value", "semantic",
+                          callExpr->target + " requires at least one @coroutine @component branch", callExpr->span);
+              return;
             }
-            const auto *callee = prog.findFunction(br->target);
-            if (!callee || !isCoroutineFn(*callee) || !isValueCoroutineFn(*callee)) {
-              addCoroDiag(diags, "r03-coro-value-ref-slot", "r03-coro-value", "semantic",
-                          "@coroutine @component '" + fn.name + "' all/race branch must target a @coroutine @component function",
-                          ex->span);
+            for (const auto &br : callExpr->args) {
+              if (!br || br->kind != "call") {
+                addCoroDiag(diags, "r03-coro-combinator-branch", "r03-coro-value", "semantic",
+                            "all/race branches inside @coroutine @component must be direct Form B coroutine calls", ex->span);
+                continue;
+              }
+              if (br->target == "builtin:coro_all" || br->target == "builtin:coro_race") {
+                selfComb(br.get(), selfComb);
+                continue;
+              }
+              const auto *callee = prog.findFunction(br->target);
+              if (!callee || !isCoroutineFn(*callee) || !isValueCoroutineFn(*callee)) {
+                addCoroDiag(diags, "r03-coro-value-ref-slot", "r03-coro-value", "semantic",
+                            "@coroutine @component '" + fn.name + "' all/race branch must target a @coroutine @component function",
+                            ex->span);
+              }
             }
-          }
+          };
+          checkComb(ex->left.get(), checkComb);
         } else if (const auto *callee = prog.findFunction(ex->left->target)) {
           if (isCoroutineFn(*callee) && !isValueCoroutineFn(*callee)) {
             addCoroDiag(diags, "r03-coro-value-ref-slot", "r03-coro-value", "semantic",

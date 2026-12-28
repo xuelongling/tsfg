@@ -552,23 +552,35 @@ struct FieldLayoutMetrics {
 
 FieldLayoutMetrics computeTypeSizeAlign(llvm::StringRef rawType, const HirProgram &prog,
                                         std::set<std::string> &visiting) {
-  llvm::StringRef t = rawType.trim();
-  t.consume_front("ro:");
+  std::string stripped = stripNullish(rawType);
+  llvm::StringRef t = llvm::StringRef(stripped).trim();
+  if (!t.consume_front("ro:deep:")) t.consume_front("ro:");
+  t = t.trim();
   if (t == "bool" || t == "boolean" || t == "i8" || t == "u8") return {1, 1};
   if (t == "i16" || t == "u16" || t == "f16") return {2, 2};
   if (t == "i32" || t == "u32" || t == "f32" || t == "fx32") return {4, 4};
   if (t == "i64" || t == "u64" || t == "f64" || t == "number" || t == "isize" || t == "usize" || t == "fx64") return {8, 8};
   if (t == "Vec2f" || t == "Vec2fx") return {8, 4};
   if (t == "Vec3f" || t == "Vec3fx") return {12, 4};
-  if (t == "Vec4f") return {16, 4};
+  if (t == "Vec4f" || t == "Quatf") return {16, 4};
   if (t == "Pcg32" || t == "Xoroshiro128Plus") return {16, 8};
   if (t == "Mat4f") return {64, 4};
   if (isHandleType(t)) return {8, 4};
   if (isSpanType(t) || isStringViewType(t)) return {16, 8};
+  {
+    std::string faElem;
+    int64_t faLen = 0;
+    bool faValid = false;
+    if (parseFixedArrayRaw(t, faElem, faLen, faValid) && faValid && faLen >= 1 && faLen <= 65536) {
+      auto em = computeTypeSizeAlign(faElem, prog, visiting);
+      return {alignUpU64(em.size, em.align) * static_cast<uint64_t>(faLen), em.align};
+    }
+  }
 
   if (const HirTypeDecl *nested = prog.findType(t)) {
     const bool isStructLike = (nested->kind == "component" || nested->kind == "value" ||
-                               nested->kind == "struct" || nested->kind == "struct_lit" || nested->isAbi);
+                               nested->kind == "struct" || nested->kind == "struct_lit" ||
+                               nested->kind == "interface" || nested->isAbi);
     if (isStructLike) {
       std::string key = !nested->id.empty() ? nested->id : nested->name;
       if (!key.empty() && !visiting.count(key)) {

@@ -225,10 +225,8 @@ struct AccRewriteCtx {
   std::string systemName;
   uint32_t systemIdx = 0;
   uint32_t seq = 0;
-  uint32_t emitSeq = 0;
-  uint64_t standaloneBatchOrder = 0;
-  uint32_t loopOrderSeq = 0;
-  std::string activeChunkOrderVar;
+  std::string chunkOrderCtrVar;
+  std::string localSeqCtrVar;
   std::vector<AccumulateQueryMeta> &queries;
   std::vector<HirDiagnostic> &diags;
 
@@ -236,11 +234,38 @@ struct AccRewriteCtx {
     queries.push_back({systemName, compName, fieldName, opKind});
   }
 
-  std::unique_ptr<HirExpr> mkChunkOrderExpr(const HirSpan &sp) {
-    if (!activeChunkOrderVar.empty()) {
-      return mkLocalVar(activeChunkOrderVar, "u64", sp);
-    }
-    return mkU64Lit(standaloneBatchOrder++, sp);
+  void emitIncCounterStmt(std::vector<HirStmt> &out, const std::string &ctrVar,
+                          const std::string &ty, const HirSpan &sp) {
+    auto inc = std::make_unique<HirExpr>();
+    inc->kind = "binary";
+    inc->op = "+";
+    inc->type = ty;
+    inc->left = mkLocalVar(ctrVar, ty, sp);
+    inc->right = (ty == "u64") ? mkU64Lit(1, sp) : mkU32Lit(1, sp);
+    inc->span = sp;
+    out.push_back(mkAccAssign(ctrVar, ty, std::move(inc), sp));
+  }
+
+  void emitAccCall(std::vector<HirStmt> &out, const std::string &sym,
+                   const std::string &chunkOrdTmp, const std::string &entTmp,
+                   uint32_t packedFieldId, uint32_t opCode,
+                   std::unique_ptr<HirExpr> valExpr, const std::string &bufTmp,
+                   const HirSpan &sp) {
+    std::vector<std::unique_ptr<HirExpr>> cArgs;
+    cArgs.push_back(mkU32Lit(systemIdx, sp));
+    cArgs.push_back(mkLocalVar(chunkOrdTmp, "u64", sp));
+    cArgs.push_back(mkLocalVar(localSeqCtrVar, "u32", sp));
+    cArgs.push_back(mkLocalVar(entTmp, "u64", sp));
+    cArgs.push_back(mkU32Lit(packedFieldId, sp));
+    cArgs.push_back(mkU32Lit(opCode, sp));
+    cArgs.push_back(std::move(valExpr));
+    cArgs.push_back(mkLocalVar(bufTmp, "ScratchSpan<u8>", sp));
+    HirStmt callSt;
+    callSt.kind = "expr";
+    callSt.expr = mkExternCall(sym, "void", std::move(cArgs), sp);
+    callSt.span = sp;
+    out.push_back(std::move(callSt));
+    emitIncCounterStmt(out, localSeqCtrVar, "u32", sp);
   }
 
   void rewriteStmts(std::vector<HirStmt> &stmts) {
@@ -276,18 +301,19 @@ struct AccRewriteCtx {
           if (valArg) {
             out.push_back(mkAccVar(valTmp, td->id, false, std::move(valArg), sp));
           }
-          auto chunkOrdExpr = mkChunkOrderExpr(sp);
           std::string chunkOrdTmp = "__acc_co_" + std::to_string(bindId);
           const bool hasEmitCall = (valArg != nullptr || s.expr->args.size() >= 2);
           if (hasEmitCall) {
-            out.push_back(mkAccVar(chunkOrdTmp, "u64", false, std::move(chunkOrdExpr), sp));
+            out.push_back(mkAccVar(chunkOrdTmp, "u64", false, mkLocalVar(chunkOrderCtrVar, "u64", sp), sp));
             emitCompNameScratchStmts(out, mkTmp, bufTmp, posTmp, compName, sp);
           }
 
           bool anyNumeric = false;
-          uint32_t scalarFieldId = 0;
+          uint32_t declFieldIdx = 0;
           for (const auto &f : td->fields) {
             if (f.isStatic) continue;
+            const uint32_t baseFieldIdx = (f.index >= 0) ? static_cast<uint32_t>(f.index) : declFieldIdx;
+            ++declFieldIdx;
             const int vecLen = accVecComponentCount(f.type);
             if (vecLen > 0) {
               anyNumeric = true;
@@ -305,30 +331,16 @@ struct AccRewriteCtx {
                   compGet->name = kVecComps[vi]; compGet->fieldIndex = vi;
                   compGet->type = "f32"; compGet->span = sp;
 
-                  std::vector<std::unique_ptr<HirExpr>> cArgs;
-                  cArgs.push_back(mkU32Lit(systemIdx, sp));
-                  cArgs.push_back(mkLocalVar(chunkOrdTmp, "u64", sp));
-                  cArgs.push_back(mkU32Lit(emitSeq++, sp));
-                  cArgs.push_back(mkLocalVar(entTmp, "u64", sp));
-                  cArgs.push_back(mkU32Lit(scalarFieldId, sp));
-                  cArgs.push_back(mkU32Lit(opCode, sp));
-                  cArgs.push_back(std::move(compGet));
-                  cArgs.push_back(mkLocalVar(bufTmp, "ScratchSpan<u8>", sp));
-                  HirStmt callSt;
-                  callSt.kind = "expr";
-                  callSt.expr = mkExternCall("__tsfg_p4_acc_emit_f32", "void", std::move(cArgs), sp);
-                  callSt.span = sp;
-                  out.push_back(std::move(callSt));
+                  const uint32_t packedFieldId =
+                      (baseFieldIdx & 0xFFFFu) | ((static_cast<uint32_t>(vi) & 0xFu) << 16);
+                  emitAccCall(out, "__tsfg_p4_acc_emit_f32", chunkOrdTmp, entTmp,
+                              packedFieldId, opCode, std::move(compGet), bufTmp, sp);
                 }
-                ++scalarFieldId;
               }
               continue;
             }
             const char *suffix = accScalarSuffix(f.type);
-            if (!suffix) {
-              ++scalarFieldId;
-              continue;
-            }
+            if (!suffix) continue;
             anyNumeric = true;
             recordMeta(compName, f.name, opKind);
             if (hasEmitCall) {
@@ -337,22 +349,10 @@ struct AccRewriteCtx {
               fldGet->kind = "prop_get"; fldGet->receiver = mkLocalVar(valTmp, td->id, sp);
               fldGet->ownerType = td->id; fldGet->name = f.name; fldGet->fieldIndex = f.index;
               fldGet->type = f.type; fldGet->span = sp;
-              std::vector<std::unique_ptr<HirExpr>> cArgs;
-              cArgs.push_back(mkU32Lit(systemIdx, sp));
-              cArgs.push_back(mkLocalVar(chunkOrdTmp, "u64", sp));
-              cArgs.push_back(mkU32Lit(emitSeq++, sp));
-              cArgs.push_back(mkLocalVar(entTmp, "u64", sp));
-              cArgs.push_back(mkU32Lit(scalarFieldId, sp));
-              cArgs.push_back(mkU32Lit(opCode, sp));
-              cArgs.push_back(std::move(fldGet));
-              cArgs.push_back(mkLocalVar(bufTmp, "ScratchSpan<u8>", sp));
-              HirStmt callSt;
-              callSt.kind = "expr";
-              callSt.expr = mkExternCall(sym, "void", std::move(cArgs), sp);
-              callSt.span = sp;
-              out.push_back(std::move(callSt));
+              const uint32_t packedFieldId = (baseFieldIdx & 0xFFFFu);
+              emitAccCall(out, sym, chunkOrdTmp, entTmp,
+                          packedFieldId, opCode, std::move(fldGet), bufTmp, sp);
             }
-            ++scalarFieldId;
           }
           if (hasEmitCall) {
             emitScopeRestoreStmt(out, mkTmp, sp);
@@ -367,19 +367,12 @@ struct AccRewriteCtx {
       }
       if (s.kind == "ecs_for_query" && stmtHasAcc(s)) {
         const HirSpan sp = s.span;
-        const uint32_t lid = loopOrderSeq++;
-        std::string ordVar = "__acc_chunk_ord_" + std::to_string(lid);
-        out.push_back(mkAccVar(ordVar, "u64", true, mkU64Lit(static_cast<uint64_t>(lid) << 32, sp), sp));
-        std::string savedVar = activeChunkOrderVar;
-        activeChunkOrderVar = ordVar;
         rewriteStmts(s.body);
-        activeChunkOrderVar = std::move(savedVar);
-        auto inc = std::make_unique<HirExpr>();
-        inc->kind = "binary"; inc->op = "+"; inc->type = "u64";
-        inc->left = mkLocalVar(ordVar, "u64", sp);
-        inc->right = mkU64Lit(1, sp);
-        inc->span = sp;
-        s.body.insert(s.body.begin(), mkAccAssign(ordVar, "u64", std::move(inc), sp));
+        std::vector<HirStmt> newBody;
+        newBody.reserve(s.body.size() + 1);
+        emitIncCounterStmt(newBody, chunkOrderCtrVar, "u64", sp);
+        for (auto &bs : s.body) newBody.push_back(std::move(bs));
+        s.body = std::move(newBody);
         out.push_back(std::move(s));
         continue;
       }
@@ -475,8 +468,18 @@ bool verifyAndLowerEcsV4Accumulate(HirProgram &prog,
       }
     }
 
-    AccRewriteCtx ctx{prog, sysName, sysIdx, 0, 0, 0, 0, "", outInfo.queries, diags};
-    ctx.rewriteStmts(fn.body);
+    if (stmtsHaveAcc(fn.body)) {
+      const std::string coCtr = "__acc_chunk_ord_ctr";
+      const std::string seqCtr = "__acc_local_seq_ctr";
+      AccRewriteCtx ctx{prog, sysName, sysIdx, 0, coCtr, seqCtr, outInfo.queries, diags};
+      ctx.rewriteStmts(fn.body);
+      std::vector<HirStmt> prefixed;
+      prefixed.reserve(fn.body.size() + 2);
+      prefixed.push_back(mkAccVar(coCtr, "u64", true, mkU64Lit(0, fn.span), fn.span));
+      prefixed.push_back(mkAccVar(seqCtr, "u32", true, mkU32Lit(0, fn.span), fn.span));
+      for (auto &bs : fn.body) prefixed.push_back(std::move(bs));
+      fn.body = std::move(prefixed);
+    }
     if (fn.ecsSystem.has_value()) ++sysIdx;
   }
 

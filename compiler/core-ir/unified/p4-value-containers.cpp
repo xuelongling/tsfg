@@ -121,43 +121,19 @@ struct FormatLowerer {
   std::map<std::string, std::pair<std::string, std::string>> zoneBeginHelperByLabel;
   std::map<std::string, std::pair<std::string, std::string>> zoneEndHelperByLabel;
 
-  std::pair<std::string, std::string> ensureZoneBeginHelper(llvm::StringRef label, const HirSpan &sp) {
-    auto it = zoneBeginHelperByLabel.find(label.str());
-    if (it != zoneBeginHelperByLabel.end()) return it->second;
+  std::pair<std::string, std::string> ensureZoneHelper(bool isBegin, llvm::StringRef label, const HirSpan &sp) {
+    auto &cache = isBegin ? zoneBeginHelperByLabel : zoneEndHelperByLabel;
+    auto it = cache.find(label.str());
+    if (it != cache.end()) return it->second;
     HirFunction hf;
-    hf.id = "p4:pz_begin_" + std::to_string(seq++);
-    hf.name = "__tsfg_p4_pz_begin_" + std::to_string(seq);
+    const std::string tag = isBegin ? "pz_begin_" : "pz_end_";
+    const std::string extSym = isBegin ? "__tsfg_p4_profile_zone_begin" : "__tsfg_p4_profile_zone_end";
+    hf.id = "p4:" + tag + std::to_string(seq++);
+    hf.name = "__tsfg_p4_" + tag + std::to_string(seq);
     hf.kind = "function";
-    hf.returnType = "u64";
+    hf.returnType = isBegin ? "u64" : "void";
     hf.span = sp;
-    hf.body.push_back(mkVar("mk", "u64", false, mkScopeMark(sp), sp));
-    hf.body.push_back(mkVar("buf", "ScratchSpan<u8>", false,
-                            mkScratchAlloc("u8", mkU32(static_cast<uint32_t>(label.size()), sp), sp), sp));
-    hf.body.push_back(mkVar("pos", "u32", true, mkU32(0, sp), sp));
-    appendLiteralWriteStmts(hf.body, label, sp);
-    hf.body.push_back(mkExprStmt(mkScratchWrite("fmt_finalize", mkLocal("buf", "ScratchSpan<u8>", sp),
-                                                mkLocal("pos", "u32", sp), mkU32(0, sp), sp), sp));
-    hf.body.push_back(mkVar("tok", "u64", false,
-                            mkCall("extern:__tsfg_p4_profile_zone_begin", "__tsfg_p4_profile_zone_begin",
-                                   "u64", mkExpr1(mkLocal("buf", "ScratchSpan<u8>", sp)), sp), sp));
-    hf.body.push_back(mkScopeRestore("mk", sp));
-    hf.body.push_back(mkRet(mkLocal("tok", "u64", sp), sp));
-    std::pair<std::string, std::string> ref{hf.id, hf.name};
-    synthFns.push_back(std::move(hf));
-    zoneBeginHelperByLabel[label.str()] = ref;
-    return ref;
-  }
-
-  std::pair<std::string, std::string> ensureZoneEndHelper(llvm::StringRef label, const HirSpan &sp) {
-    auto it = zoneEndHelperByLabel.find(label.str());
-    if (it != zoneEndHelperByLabel.end()) return it->second;
-    HirFunction hf;
-    hf.id = "p4:pz_end_" + std::to_string(seq++);
-    hf.name = "__tsfg_p4_pz_end_" + std::to_string(seq);
-    hf.kind = "function";
-    hf.returnType = "void";
-    hf.span = sp;
-    hf.params.push_back({"tok", "u64", false, false, -1, nullptr});
+    if (!isBegin) hf.params.push_back({"tok", "u64", false, false, -1, nullptr});
     hf.body.push_back(mkVar("mk", "u64", false, mkScopeMark(sp), sp));
     hf.body.push_back(mkVar("buf", "ScratchSpan<u8>", false,
                             mkScratchAlloc("u8", mkU32(static_cast<uint32_t>(label.size()), sp), sp), sp));
@@ -166,16 +142,30 @@ struct FormatLowerer {
     hf.body.push_back(mkExprStmt(mkScratchWrite("fmt_finalize", mkLocal("buf", "ScratchSpan<u8>", sp),
                                                 mkLocal("pos", "u32", sp), mkU32(0, sp), sp), sp));
     std::vector<std::unique_ptr<HirExpr>> cargs;
-    cargs.push_back(mkLocal("tok", "u64", sp));
+    if (!isBegin) cargs.push_back(mkLocal("tok", "u64", sp));
     cargs.push_back(mkLocal("buf", "ScratchSpan<u8>", sp));
-    hf.body.push_back(mkExprStmt(mkCall("extern:__tsfg_p4_profile_zone_end", "__tsfg_p4_profile_zone_end",
-                                        "void", std::move(cargs), sp), sp));
-    hf.body.push_back(mkScopeRestore("mk", sp));
-    hf.body.push_back(mkRet(nullptr, sp));
+    auto call = mkCall("extern:" + extSym, extSym, hf.returnType, std::move(cargs), sp);
+    if (isBegin) {
+      hf.body.push_back(mkVar("tok", "u64", false, std::move(call), sp));
+      hf.body.push_back(mkScopeRestore("mk", sp));
+      hf.body.push_back(mkRet(mkLocal("tok", "u64", sp), sp));
+    } else {
+      hf.body.push_back(mkExprStmt(std::move(call), sp));
+      hf.body.push_back(mkScopeRestore("mk", sp));
+      hf.body.push_back(mkRet(nullptr, sp));
+    }
     std::pair<std::string, std::string> ref{hf.id, hf.name};
     synthFns.push_back(std::move(hf));
-    zoneEndHelperByLabel[label.str()] = ref;
+    cache[label.str()] = ref;
     return ref;
+  }
+
+  std::pair<std::string, std::string> ensureZoneBeginHelper(llvm::StringRef label, const HirSpan &sp) {
+    return ensureZoneHelper(true, label, sp);
+  }
+
+  std::pair<std::string, std::string> ensureZoneEndHelper(llvm::StringRef label, const HirSpan &sp) {
+    return ensureZoneHelper(false, label, sp);
   }
 
   void appendLiteralWriteStmts(std::vector<HirStmt> &body, llvm::StringRef bytes, const HirSpan &sp) {
@@ -591,7 +581,9 @@ void P4Lowerer::rewriteExprPath1(std::unique_ptr<HirExpr> &e) {
 void P4Lowerer::rewriteBlock(std::vector<HirStmt> &stmts, bool allowScratch, bool inTry,
                     std::map<std::string, ScratchLocal> &activeScratch,
                     std::vector<std::string> &fnMarks,
-                    std::vector<std::string> &loopMarks,
+                    std::vector<std::string> &breakMarks,
+                    std::vector<std::string> &continueMarks,
+                    std::vector<std::string> &throwMarks,
                     std::vector<std::pair<std::string, bool>> &markOrder) {
     // 1. Identify non-escaping local container candidates in this block (when `allowScratch && !inTry`).
     std::map<std::string, const P4ContainerInfo *> cands;
@@ -873,7 +865,9 @@ void P4Lowerer::rewriteBlock(std::vector<HirStmt> &stmts, bool allowScratch, boo
         out.push_back(mkVar(sl.markName, "u64", false, mkScopeMark(sp), sp));
         blockMarks.push_back(sl.markName);
         fnMarks.push_back(sl.markName);
-        loopMarks.push_back(sl.markName);
+        breakMarks.push_back(sl.markName);
+        continueMarks.push_back(sl.markName);
+        throwMarks.push_back(sl.markName);
         markOrder.push_back({sl.markName, true});
         if (ci->kind == "SmallVec") {
           sl.lenOrSizeName = "__p4_len_" + s.name + "_" + std::to_string(tmpSeq++);
@@ -933,14 +927,14 @@ void P4Lowerer::rewriteBlock(std::vector<HirStmt> &stmts, bool allowScratch, boo
       rewriteScratchPureExpr(rewriteScratchPureExpr, s.update);
       if (s.init) {
         std::vector<HirStmt> tmp; tmp.push_back(std::move(*s.init));
-        std::vector<std::string> noFn, noLoop;
+        std::vector<std::string> noFn, noBrk, noCont, noThr;
         std::vector<std::pair<std::string, bool>> noOrder;
-        rewriteBlock(tmp, false, inTry, activeScratch, noFn, noLoop, noOrder);
+        rewriteBlock(tmp, false, inTry, activeScratch, noFn, noBrk, noCont, noThr, noOrder);
         *s.init = std::move(tmp[0]);
       }
 
       if (s.kind == "return" || s.kind == "throw") {
-        // Evaluate return expr into a temp before rewinding arena marks!
+        // Evaluate return/throw expr into a temp before rewinding arena marks!
         if (s.kind == "return" && s.expr && !fnMarks.empty()) {
           std::string rv = "__p4_ret_" + std::to_string(tmpSeq++);
           std::string retTy = s.expr->type;
@@ -950,32 +944,56 @@ void P4Lowerer::rewriteBlock(std::vector<HirStmt> &stmts, bool allowScratch, boo
           justRestored.clear();
           continue;
         }
+        if (s.kind == "throw") {
+          if (s.expr && !throwMarks.empty()) {
+            std::string tv = "__p4_thr_" + std::to_string(tmpSeq++);
+            std::string thrTy = s.expr->type.empty() ? "unknown" : s.expr->type;
+            out.push_back(mkVar(tv, thrTy, false, std::move(s.expr), sp));
+            emitRestores(throwMarks, sp);
+            s.expr = mkLocal(tv, thrTy, sp);
+          } else {
+            emitRestores(throwMarks, sp);
+          }
+          justRestored.clear();
+          out.push_back(std::move(s));
+          continue;
+        }
         emitRestores(fnMarks, sp);
         justRestored.clear();
         out.push_back(std::move(s));
         continue;
       }
-      if (s.kind == "break" || s.kind == "continue") {
-        emitRestores(loopMarks, sp);
+      if (s.kind == "break") {
+        emitRestores(breakMarks, sp);
+        justRestored.clear();
+        out.push_back(std::move(s));
+        continue;
+      }
+      if (s.kind == "continue") {
+        emitRestores(continueMarks, sp);
         justRestored.clear();
         out.push_back(std::move(s));
         continue;
       }
 
       const bool childInTry = inTry || (s.kind == "try");
-      bool isLoop = (s.kind == "while" || s.kind == "for" || s.kind == "do_while" || s.kind == "for_of");
-      std::vector<std::string> freshLoopMarks;
-      std::vector<std::string> &subLoopMarks = isLoop ? freshLoopMarks : loopMarks;
-      std::vector<std::string> noFn, noLoop;
+      const bool hasTryHandler = (s.kind == "try") && (s.hasCatch || !s.finallyBody.empty());
+      const bool isLoop = (s.kind == "while" || s.kind == "for" || s.kind == "do_while" || s.kind == "for_of");
+      const bool isSwitch = (s.kind == "switch");
+      std::vector<std::string> freshBreakMarks, freshContinueMarks, freshThrowMarks;
+      std::vector<std::string> &subBreakMarks = (isLoop || isSwitch) ? freshBreakMarks : breakMarks;
+      std::vector<std::string> &subContinueMarks = isLoop ? freshContinueMarks : continueMarks;
+      std::vector<std::string> &subThrowMarks = hasTryHandler ? freshThrowMarks : throwMarks;
+      std::vector<std::string> noFn, noBrk, noCont, noThr;
       std::vector<std::pair<std::string, bool>> noOrder;
-      rewriteBlock(s.thenStmts, allowScratch, childInTry, activeScratch, fnMarks, subLoopMarks, markOrder);
-      rewriteBlock(s.elseStmts, allowScratch, childInTry, activeScratch, fnMarks, subLoopMarks, markOrder);
-      rewriteBlock(s.body, allowScratch, childInTry, activeScratch, fnMarks, subLoopMarks, markOrder);
-      rewriteBlock(s.catchBody, false, true, activeScratch, noFn, noLoop, noOrder);
-      rewriteBlock(s.finallyBody, false, true, activeScratch, noFn, noLoop, noOrder);
+      rewriteBlock(s.thenStmts, allowScratch, childInTry, activeScratch, fnMarks, subBreakMarks, subContinueMarks, subThrowMarks, markOrder);
+      rewriteBlock(s.elseStmts, allowScratch, childInTry, activeScratch, fnMarks, subBreakMarks, subContinueMarks, subThrowMarks, markOrder);
+      rewriteBlock(s.body, allowScratch, childInTry, activeScratch, fnMarks, subBreakMarks, subContinueMarks, subThrowMarks, markOrder);
+      rewriteBlock(s.catchBody, false, true, activeScratch, noFn, noBrk, noCont, noThr, noOrder);
+      rewriteBlock(s.finallyBody, false, true, activeScratch, noFn, noBrk, noCont, noThr, noOrder);
       for (auto &c : s.cases) {
         rewriteScratchPureExpr(rewriteScratchPureExpr, c.test);
-        rewriteBlock(c.body, false, childInTry, activeScratch, fnMarks, subLoopMarks, markOrder);
+        rewriteBlock(c.body, false, childInTry, activeScratch, fnMarks, subBreakMarks, subContinueMarks, subThrowMarks, markOrder);
       }
       out.push_back(std::move(s));
     }
@@ -988,7 +1006,9 @@ void P4Lowerer::rewriteBlock(std::vector<HirStmt> &stmts, bool allowScratch, boo
         else ++it;
       }
       fnMarks.erase(std::remove(fnMarks.begin(), fnMarks.end(), m), fnMarks.end());
-      loopMarks.erase(std::remove(loopMarks.begin(), loopMarks.end(), m), loopMarks.end());
+      breakMarks.erase(std::remove(breakMarks.begin(), breakMarks.end(), m), breakMarks.end());
+      continueMarks.erase(std::remove(continueMarks.begin(), continueMarks.end(), m), continueMarks.end());
+      throwMarks.erase(std::remove(throwMarks.begin(), throwMarks.end(), m), throwMarks.end());
       markOrder.erase(std::remove_if(markOrder.begin(), markOrder.end(),
                                      [&](const auto &p) { return p.first == m; }), markOrder.end());
     }
@@ -1113,9 +1133,9 @@ bool lowerP4ValueContainers(HirProgram &prog, std::vector<HirDiagnostic> &diags)
       lw.rewriteFormBBlock(fn.body, activeFormB);
     }
     std::map<std::string, P4Lowerer::ScratchLocal> activeScratch;
-    std::vector<std::string> fnMarks, loopMarks;
+    std::vector<std::string> fnMarks, breakMarks, continueMarks, throwMarks;
     std::vector<std::pair<std::string, bool>> markOrder;
-    lw.rewriteBlock(fn.body, allowScratch, false, activeScratch, fnMarks, loopMarks, markOrder);
+    lw.rewriteBlock(fn.body, allowScratch, false, activeScratch, fnMarks, breakMarks, continueMarks, throwMarks, markOrder);
   }
 
   for (auto &hf : lw.helpers) prog.functions.push_back(std::move(hf));
