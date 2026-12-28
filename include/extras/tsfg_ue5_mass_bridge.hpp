@@ -224,31 +224,54 @@ inline void decompose_mat4_to_ue5_transform(
     const float r02 = c2x * inv_sz, r12 = c2y * inv_sz, r22 = c2z * inv_sz;
 
     float qx = 0.0f, qy = 0.0f, qz = 0.0f, qw = 1.0f;
-    const float trace = r00 + r11 + r22;
-    if (trace > 0.0f) {
-        const float s = std::sqrt(trace + 1.0f) * 2.0f;
-        qw = 0.25f * s;
-        qx = (r21 - r12) / s;
-        qy = (r02 - r20) / s;
-        qz = (r10 - r01) / s;
-    } else if (r00 > r11 && r00 > r22) {
-        const float s = std::sqrt(1.0f + r00 - r11 - r22) * 2.0f;
-        qw = (r21 - r12) / s;
-        qx = 0.25f * s;
-        qy = (r01 + r10) / s;
-        qz = (r02 + r20) / s;
-    } else if (r11 > r22) {
-        const float s = std::sqrt(1.0f + r11 - r00 - r22) * 2.0f;
-        qw = (r02 - r20) / s;
-        qx = (r01 + r10) / s;
-        qy = 0.25f * s;
-        qz = (r12 + r21) / s;
-    } else {
-        const float s = std::sqrt(1.0f + r22 - r00 - r11) * 2.0f;
-        qw = (r10 - r01) / s;
-        qx = (r02 + r20) / s;
-        qy = (r12 + r21) / s;
-        qz = 0.25f * s;
+    if ((sx > 1e-8f) && (sy > 1e-8f) && (sz > 1e-8f)) {
+        const float trace = r00 + r11 + r22;
+        if (trace > 0.0f) {
+            const float s = std::sqrt(std::fmax(0.0f, trace + 1.0f)) * 2.0f;
+            if (s > 1e-8f) {
+                qw = 0.25f * s;
+                qx = (r21 - r12) / s;
+                qy = (r02 - r20) / s;
+                qz = (r10 - r01) / s;
+            }
+        } else if (r00 > r11 && r00 > r22) {
+            const float s = std::sqrt(std::fmax(0.0f, 1.0f + r00 - r11 - r22)) * 2.0f;
+            if (s > 1e-8f) {
+                qw = (r21 - r12) / s;
+                qx = 0.25f * s;
+                qy = (r01 + r10) / s;
+                qz = (r02 + r20) / s;
+            }
+        } else if (r11 > r22) {
+            const float s = std::sqrt(std::fmax(0.0f, 1.0f + r11 - r00 - r22)) * 2.0f;
+            if (s > 1e-8f) {
+                qw = (r02 - r20) / s;
+                qx = (r01 + r10) / s;
+                qy = 0.25f * s;
+                qz = (r12 + r21) / s;
+            }
+        } else {
+            const float s = std::sqrt(std::fmax(0.0f, 1.0f + r22 - r00 - r11)) * 2.0f;
+            if (s > 1e-8f) {
+                qw = (r10 - r01) / s;
+                qx = (r02 + r20) / s;
+                qy = (r12 + r21) / s;
+                qz = 0.25f * s;
+            }
+        }
+        const float qn = std::sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+        if (qn > 1e-8f && std::isfinite(qn)) {
+            const float inv_qn = 1.0f / qn;
+            qx *= inv_qn;
+            qy *= inv_qn;
+            qz *= inv_qn;
+            qw *= inv_qn;
+        } else {
+            qx = 0.0f;
+            qy = 0.0f;
+            qz = 0.0f;
+            qw = 1.0f;
+        }
     }
 
     out.rot[0] = static_cast<Scalar>(qx);

@@ -112,27 +112,6 @@ fn categoryToCStr(category: []const u8, buf: *[64]u8) [*:0]const u8 {
     return @ptrCast(buf);
 }
 
-fn appendJsonEscaped(out: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
-    try out.append(allocator, '"');
-    for (s) |ch| {
-        switch (ch) {
-            '"' => try out.appendSlice(allocator, "\\\""),
-            '\\' => try out.appendSlice(allocator, "\\\\"),
-            '\n' => try out.appendSlice(allocator, "\\n"),
-            '\r' => try out.appendSlice(allocator, "\\r"),
-            '\t' => try out.appendSlice(allocator, "\\t"),
-            else => {
-                if (ch < 0x20) {
-                    try out.print(allocator, "\\u{x:0>4}", .{ch});
-                } else {
-                    try out.append(allocator, ch);
-                }
-            },
-        }
-    }
-    try out.append(allocator, '"');
-}
-
 fn writeJsonEscaped(writer: anytype, s: []const u8) !void {
     try writer.writeByte('"');
     for (s) |ch| {
@@ -196,6 +175,8 @@ const SpinLock = struct {
     }
 };
 
+const HOOK_WORDS: usize = (@sizeOf(TsfgProfilerHooks) + @sizeOf(usize) - 1) / @sizeOf(usize);
+
 pub const TraceRecorder = struct {
     allocator: std.mem.Allocator,
     enabled: bool = false,
@@ -203,8 +184,16 @@ pub const TraceRecorder = struct {
     max_events: usize = 4096,
     lock: SpinLock = .{},
     events: std.ArrayList(TraceEvent) = .empty,
-    hooks_storage: TsfgProfilerHooks = .{ .struct_size = @sizeOf(TsfgProfilerHooks) },
-    hooks_ptr: std.atomic.Value(?*const TsfgProfilerHooks) = std.atomic.Value(?*const TsfgProfilerHooks).init(null),
+    // Word-atomic seqlock storage so readers always observe a consistent (cb, user_ctx) snapshot.
+    hook_words: [HOOK_WORDS]std.atomic.Value(usize) = initZeroHookWords(),
+    hooks_seq: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    hooks_active: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    fn initZeroHookWords() [HOOK_WORDS]std.atomic.Value(usize) {
+        var arr: [HOOK_WORDS]std.atomic.Value(usize) = undefined;
+        for (&arr) |*w| w.* = std.atomic.Value(usize).init(0);
+        return arr;
+    }
 
     pub fn init(allocator: std.mem.Allocator, enabled: bool) TraceRecorder {
         return .{
@@ -215,29 +204,54 @@ pub const TraceRecorder = struct {
     }
 
     pub fn deinit(self: *TraceRecorder) void {
-        self.hooks_ptr.store(null, .release);
+        self.setHooks(null);
         self.events.deinit(self.allocator);
     }
 
     pub inline fn hasHooks(self: *const TraceRecorder) bool {
-        return self.hooks_ptr.load(.monotonic) != null;
+        return self.hooks_active.load(.acquire);
     }
 
     pub inline fn isActive(self: *const TraceRecorder) bool {
-        return self.enabled or (self.hooks_ptr.load(.monotonic) != null);
+        return self.enabled or self.hooks_active.load(.acquire);
+    }
+
+    fn loadHooksSnapshot(self: *const TraceRecorder) ?TsfgProfilerHooks {
+        if (!self.hooks_active.load(.acquire)) return null;
+        var raw_words: [HOOK_WORDS]usize = undefined;
+        while (true) {
+            const s1 = self.hooks_seq.load(.seq_cst);
+            if ((s1 & 1) != 0) {
+                std.atomic.spinLoopHint();
+                continue;
+            }
+            for (&raw_words, 0..) |*dst, i| {
+                dst.* = self.hook_words[i].load(.seq_cst);
+            }
+            const s2 = self.hooks_seq.load(.seq_cst);
+            if (s1 == s2) break;
+        }
+        var out: TsfgProfilerHooks = .{ .struct_size = 0 };
+        const raw_bytes = std.mem.sliceAsBytes(&raw_words);
+        @memcpy(std.mem.asBytes(&out), raw_bytes[0..@sizeOf(TsfgProfilerHooks)]);
+        if (out.struct_size < @sizeOf(TsfgProfilerHooks)) return null;
+        return out;
     }
 
     pub fn setHooks(self: *TraceRecorder, hooks_opt: ?*const TsfgProfilerHooks) void {
         self.lock.lock();
         defer self.lock.unlock();
+        var raw_words: [HOOK_WORDS]usize = @splat(0);
         if (hooks_opt) |h| {
-            self.hooks_ptr.store(null, .release);
-            self.hooks_storage = h.*;
-            self.hooks_ptr.store(&self.hooks_storage, .release);
-        } else {
-            self.hooks_ptr.store(null, .release);
-            self.hooks_storage = .{ .struct_size = @sizeOf(TsfgProfilerHooks) };
+            @memcpy(std.mem.sliceAsBytes(&raw_words)[0..@sizeOf(TsfgProfilerHooks)], std.mem.asBytes(h));
         }
+        const s = self.hooks_seq.load(.monotonic);
+        self.hooks_seq.store(s +% 1, .seq_cst);
+        for (raw_words, 0..) |w, i| {
+            self.hook_words[i].store(w, .seq_cst);
+        }
+        self.hooks_seq.store(s +% 2, .seq_cst);
+        self.hooks_active.store(hooks_opt != null, .release);
     }
 
     pub fn setEnabled(self: *TraceRecorder, enabled: bool) void {
@@ -250,7 +264,7 @@ pub const TraceRecorder = struct {
     }
 
     pub fn beginScope(self: *const TraceRecorder, category: []const u8, name: []const u8) i64 {
-        const hp = self.hooks_ptr.load(.acquire);
+        const hp = self.loadHooksSnapshot();
         if (!self.enabled and hp == null) return 0;
         if (hp) |hooks| {
             if (hooks.on_zone_begin) |cb| {
@@ -264,7 +278,7 @@ pub const TraceRecorder = struct {
 
     pub fn endScope(self: *TraceRecorder, start_ticks: i64, category: []const u8, name: []const u8, detail_i64: i64) void {
         if (start_ticks == 0) return;
-        const hp = self.hooks_ptr.load(.acquire);
+        const hp = self.loadHooksSnapshot();
         if (!self.enabled and hp == null) return;
         const end_ticks = nowTicks();
         if (hp) |hooks| {
@@ -278,18 +292,19 @@ pub const TraceRecorder = struct {
     }
 
     pub fn beginZone(self: *TraceRecorder, category: [*:0]const u8, name: []const u8, extra_u64: u64) i64 {
-        const hp = self.hooks_ptr.load(.acquire);
+        const hp = self.loadHooksSnapshot();
         if (!self.enabled and hp == null) return 0;
         if (hp) |hooks| {
             if (hooks.on_zone_begin) |cb| {
                 cb(hooks.user_ctx, name.ptr, @intCast(name.len), category, platform.currentThreadId(), extra_u64);
             }
         }
-        return nowTicks();
+        const t = nowTicks();
+        return if (t == 0) 1 else t;
     }
 
     pub fn endZone(self: *TraceRecorder, start_ticks: i64, category: []const u8, name: []const u8, extra_u64: u64) void {
-        const hp = self.hooks_ptr.load(.acquire);
+        const hp = self.loadHooksSnapshot();
         if (!self.enabled and hp == null) return;
         if (hp) |hooks| {
             if (hooks.on_zone_end) |cb| {
@@ -303,7 +318,7 @@ pub const TraceRecorder = struct {
     }
 
     pub fn recordZoneDurationNs(self: *TraceRecorder, category: [*:0]const u8, name: []const u8, duration_ns: u64, extra_u64: u64) void {
-        const hp = self.hooks_ptr.load(.acquire);
+        const hp = self.loadHooksSnapshot();
         if (!self.enabled and hp == null) return;
         const tid = platform.currentThreadId();
         if (hp) |hooks| {
@@ -317,7 +332,7 @@ pub const TraceRecorder = struct {
     }
 
     pub fn recordCounter(self: *TraceRecorder, name: []const u8, value_i64: i64) void {
-        const hp = self.hooks_ptr.load(.acquire);
+        const hp = self.loadHooksSnapshot();
         if (!self.enabled and hp == null) return;
         const tid = platform.currentThreadId();
         if (hp) |hooks| {
@@ -340,7 +355,7 @@ pub const TraceRecorder = struct {
     }
 
     pub fn recordFrameMark(self: *TraceRecorder, frame_idx: u32, frame_ns: u64) void {
-        const hp = self.hooks_ptr.load(.acquire);
+        const hp = self.loadHooksSnapshot();
         if (!self.enabled and hp == null) return;
         if (hp) |hooks| {
             if (hooks.on_frame_mark) |cb| cb(hooks.user_ctx, frame_idx, frame_ns);
@@ -405,23 +420,10 @@ pub const TraceRecorder = struct {
     pub fn toChromeTraceJsonAlloc(self: *TraceRecorder, allocator: std.mem.Allocator) ![]u8 {
         self.lock.lock();
         defer self.lock.unlock();
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(allocator);
-        try out.appendSlice(allocator, "{\"traceEvents\":[");
-        for (self.events.items, 0..) |ev, i| {
-            if (i > 0) try out.append(allocator, ',');
-            try out.appendSlice(allocator, "{\"cat\":");
-            try appendJsonEscaped(&out, allocator, ev.category);
-            try out.appendSlice(allocator, ",\"name\":");
-            try appendJsonEscaped(&out, allocator, ev.name);
-            try out.print(
-                allocator,
-                ",\"ph\":\"X\",\"ts\":{d},\"dur\":{d},\"pid\":{d},\"tid\":{d},\"args\":{{\"detail\":{d}}}}}",
-                .{ ev.ts_us, ev.dur_us, ev.pid, ev.tid, ev.detail_i64 },
-            );
-        }
-        try out.appendSlice(allocator, "]}");
-        return out.toOwnedSlice(allocator);
+        var aw: std.Io.Writer.Allocating = .init(allocator);
+        errdefer aw.deinit();
+        try writePerfettoJson(&aw.writer, self.events.items);
+        return aw.toOwnedSlice();
     }
 };
 
@@ -515,4 +517,94 @@ test "TraceRecorder beginScope/endScope fires hooks at real entry/exit with non-
     try std.testing.expectEqual(@as(i64, 34_000), items[0].object.get("dur").?.integer);
     try std.testing.expectEqual(@as(i64, 50_000), items[1].object.get("ts").?.integer);
     try std.testing.expectEqual(@as(i64, 100_000), items[2].object.get("ts").?.integer);
+}
+
+test "RF-P4 TraceRecorder: toChromeTraceJsonAlloc matches Perfetto ns+ph, beginZone non-zero, setHooks race-free" {
+    const alloc = std.testing.allocator;
+    var rec = TraceRecorder.init(alloc, true);
+    defer rec.deinit();
+
+    rec.recordDurationUs(CAT_GPU, "gpu.pass", 12, 34, 8);
+    rec.recordCounter("fuel", 99);
+    rec.recordFrameMark(3, 100_000);
+    const t_zone = rec.beginZone("exec", "zone_a", 0);
+    try std.testing.expect(t_zone != 0);
+    rec.endZone(t_zone, "exec", "zone_a", 0);
+
+    const json_bytes = try rec.toChromeTraceJsonAlloc(alloc);
+    defer alloc.free(json_bytes);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, json_bytes, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("ns", parsed.value.object.get("displayTimeUnit").?.string);
+    const items = parsed.value.object.get("traceEvents").?.array.items;
+    try std.testing.expectEqualStrings("X", items[0].object.get("ph").?.string);
+    try std.testing.expectEqual(@as(i64, 12_000), items[0].object.get("ts").?.integer);
+    try std.testing.expectEqual(@as(i64, 34_000), items[0].object.get("dur").?.integer);
+    try std.testing.expectEqualStrings("C", items[1].object.get("ph").?.string);
+    try std.testing.expectEqual(@as(i64, 99), items[1].object.get("args").?.object.get("value").?.integer);
+    try std.testing.expectEqualStrings("i", items[2].object.get("ph").?.string);
+    try std.testing.expectEqual(@as(i64, 100_000), items[2].object.get("ts").?.integer);
+    try std.testing.expectEqual(@as(i64, 3), items[2].object.get("args").?.object.get("frame").?.integer);
+    var perf_buf: std.Io.Writer.Allocating = .init(alloc);
+    defer perf_buf.deinit();
+    try writePerfettoJson(&perf_buf.writer, rec.events.items);
+    try std.testing.expectEqualStrings(perf_buf.written(), json_bytes);
+
+    // Concurrent setHooks() toggling between two distinct (cb, user_ctx) pairs must NEVER tear!
+    const RaceState = struct {
+        torn: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        tag_a: usize = 0xAAAA_1111,
+        tag_b: usize = 0xBBBB_2222,
+        rec_ptr: *TraceRecorder,
+
+        fn cbA(ctx: ?*anyopaque, _: [*]const u8, _: u32, _: [*:0]const u8, _: u32, _: u64) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (ctx != @as(?*anyopaque, &self.tag_a)) self.torn.store(true, .release);
+        }
+        fn cbB(ctx: ?*anyopaque, _: [*]const u8, _: u32, _: [*:0]const u8, _: u32, _: u64) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (ctx != @as(?*anyopaque, &self.tag_b)) self.torn.store(true, .release);
+        }
+        fn reader(rs: *@This()) void {
+            while (!rs.stop.load(.acquire)) {
+                _ = rs.rec_ptr.beginScope("exec", "race");
+            }
+        }
+    };
+    // Keep tag_a/tag_b distinct from RaceState address by passing pointers to separate sentinel structs.
+    const Sentinel = struct {
+        expected: u64,
+        torn: *std.atomic.Value(bool),
+        fn onA(ctx: ?*anyopaque, _: [*]const u8, _: u32, _: [*:0]const u8, _: u32, _: u64) callconv(.c) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (s.expected != 0xA1A1) s.torn.store(true, .release);
+        }
+        fn onB(ctx: ?*anyopaque, _: [*]const u8, _: u32, _: [*:0]const u8, _: u32, _: u64) callconv(.c) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (s.expected != 0xB2B2) s.torn.store(true, .release);
+        }
+    };
+    _ = RaceState;
+    var torn = std.atomic.Value(bool).init(false);
+    var stop = std.atomic.Value(bool).init(false);
+    var sa = Sentinel{ .expected = 0xA1A1, .torn = &torn };
+    var sb = Sentinel{ .expected = 0xB2B2, .torn = &torn };
+    var race_rec = TraceRecorder.init(alloc, false);
+    defer race_rec.deinit();
+    const ha = TsfgProfilerHooks{ .struct_size = @sizeOf(TsfgProfilerHooks), .user_ctx = &sa, .on_zone_begin = &Sentinel.onA };
+    const hb = TsfgProfilerHooks{ .struct_size = @sizeOf(TsfgProfilerHooks), .user_ctx = &sb, .on_zone_begin = &Sentinel.onB };
+    const th = try std.Thread.spawn(.{}, struct {
+        fn run(r: *TraceRecorder, st_flag: *std.atomic.Value(bool)) void {
+            while (!st_flag.load(.acquire)) {
+                _ = r.beginScope("exec", "race");
+            }
+        }
+    }.run, .{ &race_rec, &stop });
+    for (0..4000) |i| {
+        if (i % 2 == 0) race_rec.setHooks(&ha) else race_rec.setHooks(&hb);
+    }
+    stop.store(true, .release);
+    th.join();
+    try std.testing.expect(!torn.load(.acquire));
 }

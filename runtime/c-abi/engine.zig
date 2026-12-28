@@ -554,6 +554,7 @@ pub const TsfgEngine = struct {
             p.destroy();
             self.pool = null;
         }
+        ecs.spatial_builtins.detachWorld(self.rt.ecs_p4_state, &self.dynamic_world);
         self.rt.ecs_p4_world = null;
         self.dynamic_world.deinit();
         self.world.deinit();

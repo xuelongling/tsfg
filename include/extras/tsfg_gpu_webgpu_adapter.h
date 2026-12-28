@@ -13,6 +13,7 @@
 #include <string.h>
 
 #ifdef TSFG_GPU_WEBGPU_HAVE_SDK
+#include <stdlib.h>
 #include <webgpu/webgpu.h>
 #endif
 
@@ -34,21 +35,48 @@ typedef struct TsfgWebGpuAdapterCtx {
     uint32_t buffer_count;
 } TsfgWebGpuAdapterCtx;
 
+static inline int tsfg_wgpu_range_fits(size_t offset, size_t len, size_t cap) {
+    return offset <= cap && len <= cap - offset;
+}
+
+static inline int32_t tsfg_wgpu_validate_bg(const TsfgWebGpuAdapterCtx* ctx, const TsfgGpuBindGroupDesc* bg) {
+    if (!bg) return 0;
+    if (bg->binding_count > 0 && !bg->entries) return -2;
+    if (bg->push_constants_len > 0 && !bg->push_constants_ptr) return -2;
+    for (uint32_t i = 0; i < bg->binding_count; ++i) {
+        const TsfgGpuBindingEntry* e = &bg->entries[i];
+        if (e->kind == 3u) return -6; /* multi-texture Bindless rejected on WebGPU 1.0 */
+        if (e->buffer_handle == 0 || e->buffer_handle > ctx->buffer_count) return -2;
+        size_t bsz = ctx->buffer_sizes[e->buffer_handle - 1u];
+        if (e->offset > bsz) return -2;
+        size_t eff_sz = e->size ? e->size : (bsz - e->offset);
+        if (eff_sz == 0 || !tsfg_wgpu_range_fits(e->offset, eff_sz, bsz)) return -2;
+    }
+    return 0;
+}
+
 static inline int32_t tsfg_wgpu_create_pipeline(
     void* user_ctx, const TsfgGpuPipelineDesc* desc, uint64_t* out_pipeline) {
     TsfgWebGpuAdapterCtx* ctx = (TsfgWebGpuAdapterCtx*)user_ctx;
     if (!ctx || !desc || !out_pipeline || desc->struct_size < sizeof(TsfgGpuPipelineDesc)) return -2;
+    if (!desc->code_ptr || desc->code_len == 0 || desc->code_len == (size_t)-1) return -2;
     if (desc->target_format != TSFG_GPU_TARGET_WGSL) return -3;
     if (ctx->pipeline_count >= TSFG_WGPU_MAX_PIPELINES) return -4;
 #ifdef TSFG_GPU_WEBGPU_HAVE_SDK
+    /* Copy length-delimited WGSL source into a NUL-terminated buffer (never over-read past code_len). */
+    char* wgsl_z = (char*)malloc(desc->code_len + 1u);
+    if (!wgsl_z) return -4;
+    memcpy(wgsl_z, desc->code_ptr, desc->code_len);
+    wgsl_z[desc->code_len] = '\0';
     WGPUShaderModuleWGSLDescriptor wgsl_desc;
     memset(&wgsl_desc, 0, sizeof(wgsl_desc));
     wgsl_desc.chain.sType = WGPUSType_ShaderModuleWGSLDescriptor;
-    wgsl_desc.code = (const char*)desc->code_ptr;
+    wgsl_desc.code = wgsl_z;
     WGPUShaderModuleDescriptor sm_desc;
     memset(&sm_desc, 0, sizeof(sm_desc));
     sm_desc.nextInChain = &wgsl_desc.chain;
     WGPUShaderModule sm = wgpuDeviceCreateShaderModule((WGPUDevice)ctx->device, &sm_desc);
+    free(wgsl_z);
     if (!sm) return -5;
     WGPUComputePipelineDescriptor cp_desc;
     memset(&cp_desc, 0, sizeof(cp_desc));
@@ -66,25 +94,44 @@ static inline int32_t tsfg_wgpu_ensure_buffer(
     void* user_ctx, uint64_t buffer_key, size_t byte_size, uint32_t usage_flags, uint64_t* out_buffer) {
     TsfgWebGpuAdapterCtx* ctx = (TsfgWebGpuAdapterCtx*)user_ctx;
     if (!ctx || !out_buffer || byte_size == 0) return -2;
+    uint32_t replace_idx = TSFG_WGPU_MAX_BUFFERS;
     for (uint32_t i = 0; i < ctx->buffer_count; ++i) {
-        if (ctx->buffer_keys[i] == buffer_key && ctx->buffer_sizes[i] >= byte_size) {
-            *out_buffer = (uint64_t)(i + 1u);
-            return 0;
+        if (ctx->buffer_keys[i] == buffer_key) {
+            if (ctx->buffer_sizes[i] >= byte_size) {
+                *out_buffer = (uint64_t)(i + 1u);
+                return 0;
+            }
+            replace_idx = i;
+            break;
         }
     }
-    if (ctx->buffer_count >= TSFG_WGPU_MAX_BUFFERS) return -4;
+    if (replace_idx == TSFG_WGPU_MAX_BUFFERS && ctx->buffer_count >= TSFG_WGPU_MAX_BUFFERS) return -4;
 #ifdef TSFG_GPU_WEBGPU_HAVE_SDK
+    if (byte_size > (size_t)-4) return -2;
     WGPUBufferDescriptor bdesc;
     memset(&bdesc, 0, sizeof(bdesc));
-    bdesc.size = (uint64_t)((byte_size + 3u) & ~3u);
+    bdesc.size = (uint64_t)((byte_size + 3u) & ~(size_t)3u);
     bdesc.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_CopySrc;
     if (usage_flags & TSFG_GPU_BUF_STORAGE) bdesc.usage |= WGPUBufferUsage_Storage;
     if (usage_flags & TSFG_GPU_BUF_UNIFORM) bdesc.usage |= WGPUBufferUsage_Uniform;
     if (usage_flags & TSFG_GPU_BUF_INDIRECT) bdesc.usage |= WGPUBufferUsage_Indirect;
-    ctx->buffers[ctx->buffer_count] = wgpuDeviceCreateBuffer((WGPUDevice)ctx->device, &bdesc);
-    if (!ctx->buffers[ctx->buffer_count]) return -5;
+    WGPUBuffer new_buf = wgpuDeviceCreateBuffer((WGPUDevice)ctx->device, &bdesc);
+    if (!new_buf) return -5;
+    if (replace_idx < ctx->buffer_count) {
+        if (ctx->buffers[replace_idx]) wgpuBufferRelease((WGPUBuffer)ctx->buffers[replace_idx]);
+        ctx->buffers[replace_idx] = new_buf;
+        ctx->buffer_sizes[replace_idx] = byte_size;
+        *out_buffer = (uint64_t)(replace_idx + 1u);
+        return 0;
+    }
+    ctx->buffers[ctx->buffer_count] = new_buf;
 #else
     (void)usage_flags;
+    if (replace_idx < ctx->buffer_count) {
+        ctx->buffer_sizes[replace_idx] = byte_size;
+        *out_buffer = (uint64_t)(replace_idx + 1u);
+        return 0;
+    }
 #endif
     ctx->buffer_keys[ctx->buffer_count] = buffer_key;
     ctx->buffer_sizes[ctx->buffer_count] = byte_size;
@@ -94,9 +141,11 @@ static inline int32_t tsfg_wgpu_ensure_buffer(
 
 static inline int32_t tsfg_wgpu_upload_slice(
     void* user_ctx, void* cmd_ctx, uint64_t buffer, size_t dst_offset, const void* src_ptr, size_t byte_len) {
-    (void)cmd_ctx; (void)dst_offset;
+    (void)cmd_ctx;
     TsfgWebGpuAdapterCtx* ctx = (TsfgWebGpuAdapterCtx*)user_ctx;
-    if (!ctx || buffer == 0 || buffer > ctx->buffer_count || !src_ptr || byte_len == 0) return -2;
+    if (!ctx || buffer == 0 || buffer > ctx->buffer_count || !src_ptr) return -2;
+    if (!tsfg_wgpu_range_fits(dst_offset, byte_len, ctx->buffer_sizes[buffer - 1u])) return -2;
+    if (byte_len == 0) return 0;
 #ifdef TSFG_GPU_WEBGPU_HAVE_SDK
     wgpuQueueWriteBuffer((WGPUQueue)ctx->queue, (WGPUBuffer)ctx->buffers[buffer - 1u],
                          (uint64_t)dst_offset, src_ptr, byte_len);
@@ -109,15 +158,42 @@ static inline int32_t tsfg_wgpu_dispatch_3d(
     const TsfgGpuBindGroupDesc* bg, uint32_t gx, uint32_t gy, uint32_t gz) {
     TsfgWebGpuAdapterCtx* ctx = (TsfgWebGpuAdapterCtx*)user_ctx;
     if (!ctx || pipeline == 0 || pipeline > ctx->pipeline_count) return -2;
-    if (bg && bg->entries) {
-        for (uint32_t i = 0; i < bg->binding_count; ++i) {
-            if (bg->entries[i].kind == 3u) return -6; /* multi-texture Bindless rejected on WebGPU 1.0 */
-        }
-    }
+    int32_t bg_rc = tsfg_wgpu_validate_bg(ctx, bg);
+    if (bg_rc != 0) return bg_rc;
 #ifdef TSFG_GPU_WEBGPU_HAVE_SDK
     WGPUComputePassEncoder pass = (WGPUComputePassEncoder)cmd_ctx;
-    wgpuComputePassEncoderSetPipeline(pass, (WGPUComputePipeline)ctx->pipelines[pipeline - 1u]);
+    WGPUComputePipeline pipe = (WGPUComputePipeline)ctx->pipelines[pipeline - 1u];
+    WGPUBindGroup wgpu_bg = NULL;
+    if (bg && bg->binding_count > 0) {
+        WGPUBindGroupLayout bgl = wgpuComputePipelineGetBindGroupLayout(pipe, 0);
+        if (!bgl) return -5;
+        WGPUBindGroupEntry* entries = (WGPUBindGroupEntry*)calloc(bg->binding_count, sizeof(WGPUBindGroupEntry));
+        if (!entries) {
+            wgpuBindGroupLayoutRelease(bgl);
+            return -4;
+        }
+        for (uint32_t i = 0; i < bg->binding_count; ++i) {
+            const TsfgGpuBindingEntry* e = &bg->entries[i];
+            size_t bsz = ctx->buffer_sizes[e->buffer_handle - 1u];
+            entries[i].binding = e->binding;
+            entries[i].buffer = (WGPUBuffer)ctx->buffers[e->buffer_handle - 1u];
+            entries[i].offset = (uint64_t)e->offset;
+            entries[i].size = (uint64_t)(e->size ? e->size : (bsz - e->offset));
+        }
+        WGPUBindGroupDescriptor bg_desc;
+        memset(&bg_desc, 0, sizeof(bg_desc));
+        bg_desc.layout = bgl;
+        bg_desc.entryCount = bg->binding_count;
+        bg_desc.entries = entries;
+        wgpu_bg = wgpuDeviceCreateBindGroup((WGPUDevice)ctx->device, &bg_desc);
+        free(entries);
+        wgpuBindGroupLayoutRelease(bgl);
+        if (!wgpu_bg) return -5;
+    }
+    wgpuComputePassEncoderSetPipeline(pass, pipe);
+    if (wgpu_bg) wgpuComputePassEncoderSetBindGroup(pass, 0, wgpu_bg, 0, NULL);
     wgpuComputePassEncoderDispatchWorkgroups(pass, gx, gy, gz);
+    if (wgpu_bg) wgpuBindGroupRelease(wgpu_bg);
 #else
     (void)cmd_ctx; (void)gx; (void)gy; (void)gz;
 #endif
@@ -127,17 +203,49 @@ static inline int32_t tsfg_wgpu_dispatch_3d(
 static inline int32_t tsfg_wgpu_dispatch_indirect(
     void* user_ctx, void* cmd_ctx, uint64_t pipeline,
     const TsfgGpuBindGroupDesc* bg, uint64_t args_buffer, size_t args_offset) {
-    (void)bg;
     TsfgWebGpuAdapterCtx* ctx = (TsfgWebGpuAdapterCtx*)user_ctx;
     if (!ctx || pipeline == 0 || pipeline > ctx->pipeline_count ||
         args_buffer == 0 || args_buffer > ctx->buffer_count) return -2;
+    if (!tsfg_wgpu_range_fits(args_offset, 12u, ctx->buffer_sizes[args_buffer - 1u])) return -2;
+    int32_t bg_rc = tsfg_wgpu_validate_bg(ctx, bg);
+    if (bg_rc != 0) return bg_rc;
 #ifdef TSFG_GPU_WEBGPU_HAVE_SDK
     WGPUComputePassEncoder pass = (WGPUComputePassEncoder)cmd_ctx;
-    wgpuComputePassEncoderSetPipeline(pass, (WGPUComputePipeline)ctx->pipelines[pipeline - 1u]);
+    WGPUComputePipeline pipe = (WGPUComputePipeline)ctx->pipelines[pipeline - 1u];
+    WGPUBindGroup wgpu_bg = NULL;
+    if (bg && bg->binding_count > 0) {
+        WGPUBindGroupLayout bgl = wgpuComputePipelineGetBindGroupLayout(pipe, 0);
+        if (!bgl) return -5;
+        WGPUBindGroupEntry* entries = (WGPUBindGroupEntry*)calloc(bg->binding_count, sizeof(WGPUBindGroupEntry));
+        if (!entries) {
+            wgpuBindGroupLayoutRelease(bgl);
+            return -4;
+        }
+        for (uint32_t i = 0; i < bg->binding_count; ++i) {
+            const TsfgGpuBindingEntry* e = &bg->entries[i];
+            size_t bsz = ctx->buffer_sizes[e->buffer_handle - 1u];
+            entries[i].binding = e->binding;
+            entries[i].buffer = (WGPUBuffer)ctx->buffers[e->buffer_handle - 1u];
+            entries[i].offset = (uint64_t)e->offset;
+            entries[i].size = (uint64_t)(e->size ? e->size : (bsz - e->offset));
+        }
+        WGPUBindGroupDescriptor bg_desc;
+        memset(&bg_desc, 0, sizeof(bg_desc));
+        bg_desc.layout = bgl;
+        bg_desc.entryCount = bg->binding_count;
+        bg_desc.entries = entries;
+        wgpu_bg = wgpuDeviceCreateBindGroup((WGPUDevice)ctx->device, &bg_desc);
+        free(entries);
+        wgpuBindGroupLayoutRelease(bgl);
+        if (!wgpu_bg) return -5;
+    }
+    wgpuComputePassEncoderSetPipeline(pass, pipe);
+    if (wgpu_bg) wgpuComputePassEncoderSetBindGroup(pass, 0, wgpu_bg, 0, NULL);
     wgpuComputePassEncoderDispatchWorkgroupsIndirect(
         pass, (WGPUBuffer)ctx->buffers[args_buffer - 1u], (uint64_t)args_offset);
+    if (wgpu_bg) wgpuBindGroupRelease(wgpu_bg);
 #else
-    (void)cmd_ctx; (void)args_offset;
+    (void)cmd_ctx;
 #endif
     return 0;
 }
@@ -150,9 +258,11 @@ static inline int32_t tsfg_wgpu_memory_barrier(void* user_ctx, void* cmd_ctx, ui
 
 static inline int32_t tsfg_wgpu_readback_slice(
     void* user_ctx, void* cmd_ctx, uint64_t buffer, size_t src_offset, void* dst_ptr, size_t byte_len) {
-    (void)cmd_ctx; (void)src_offset;
+    (void)cmd_ctx;
     TsfgWebGpuAdapterCtx* ctx = (TsfgWebGpuAdapterCtx*)user_ctx;
-    if (!ctx || buffer == 0 || buffer > ctx->buffer_count || !dst_ptr || byte_len == 0) return -2;
+    if (!ctx || buffer == 0 || buffer > ctx->buffer_count || !dst_ptr) return -2;
+    if (!tsfg_wgpu_range_fits(src_offset, byte_len, ctx->buffer_sizes[buffer - 1u])) return -2;
+    if (byte_len == 0) return 0;
 #ifdef TSFG_GPU_WEBGPU_HAVE_SDK
     const void* mapped = wgpuBufferGetConstMappedRange(
         (WGPUBuffer)ctx->buffers[buffer - 1u], src_offset, byte_len);

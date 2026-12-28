@@ -110,16 +110,23 @@ pub const VulkanBackendVtableCtx = struct {
 
     pub fn deinit(self: *VulkanBackendVtableCtx) void {
         if (comptime IS_VULKAN_AVAILABLE) {
+            const pending_timeout = self.dev.device_lost and self.dev.in_flight_internal_submits > 0;
             for (self.pipelines.items) |kv| {
                 pipeline_mod.destroyKernelVersion(self.dev, kv);
             }
-            for (self.buffers.items) |*b| {
-                self.dev.destroyBuffer(b);
+            if (!pending_timeout) {
+                for (self.buffers.items) |*b| {
+                    self.dev.destroyBuffer(b);
+                }
             }
         }
         self.pipelines.deinit(self.allocator);
         self.buffers.deinit(self.allocator);
         self.buffer_keys.deinit(self.allocator);
+    }
+
+    inline fn rangeFits(offset: usize, len: usize, capacity: usize) bool {
+        return offset <= capacity and len <= capacity - offset;
     }
 
     pub fn fillDesc(self: *VulkanBackendVtableCtx) host_types.TsfgComputeBackendDesc {
@@ -172,19 +179,20 @@ pub const VulkanBackendVtableCtx = struct {
         var cmd: vk.VkCommandBuffer = null;
         const cb_ai = vk.VkCommandBufferAllocateInfo{ .commandPool = dev.cmd_pool };
         if (dev.vk.AllocateCommandBuffers(dev.device, &cb_ai, &cmd) != vk.VK_SUCCESS or cmd == null) return -5;
-        defer dev.vk.FreeCommandBuffers(dev.device, dev.cmd_pool, 1, &cmd);
+        var keep_in_flight = false;
+        defer if (!keep_in_flight) dev.vk.FreeCommandBuffers(dev.device, dev.cmd_pool, 1, &cmd);
 
         var dset: vk.VkDescriptorSet = 0;
         var dset_pool: vk.VkDescriptorPool = dev.desc_pool;
         var temp_pool: vk.VkDescriptorPool = 0;
-        defer {
+        defer if (!keep_in_flight) {
             if (dset != 0 and temp_pool == 0) {
                 _ = dev.vk.FreeDescriptorSets(dev.device, dset_pool, 1, &dset);
             }
             if (temp_pool != 0) {
                 dev.vk.DestroyDescriptorPool(dev.device, temp_pool, null);
             }
-        }
+        };
 
         const bi = vk.VkCommandBufferBeginInfo{};
         if (dev.vk.BeginCommandBuffer(cmd, &bi) != vk.VK_SUCCESS) return -5;
@@ -284,10 +292,13 @@ pub const VulkanBackendVtableCtx = struct {
                         for (entries, 0..) |en, i| {
                             if (en.buffer_handle == 0 or en.buffer_handle > self.buffers.items.len) return -2;
                             const gb = self.buffers.items[@intCast(en.buffer_handle - 1)];
+                            if (en.offset > gb.byte_size) return -2;
+                            const eff_range: usize = if (en.size > 0) en.size else (gb.byte_size - en.offset);
+                            if (eff_range == 0 or !rangeFits(en.offset, eff_range, gb.byte_size)) return -2;
                             buf_infos[i] = .{
                                 .buffer = gb.buffer,
                                 .offset = en.offset,
-                                .range = if (en.size > 0) en.size else gb.byte_size,
+                                .range = eff_range,
                             };
                             writes[i] = .{
                                 .dstSet = dset,
@@ -299,7 +310,14 @@ pub const VulkanBackendVtableCtx = struct {
                         dev.vk.UpdateDescriptorSets(dev.device, @intCast(n), writes.ptr, 0, null);
                         dev.vk.CmdBindDescriptorSets(cmd, vk.VK_PIPELINE_BIND_POINT_COMPUTE, target_pl, 0, 1, &dset, 0, null);
                     }
-                    if (bg.push_constants_ptr != null and bg.push_constants_len > 0) {
+                    if (bg.push_constants_len > 0) {
+                        if (bg.push_constants_ptr == null) return -2;
+                        if (bg.push_constants_len > kv.push_constant_bytes or
+                            bg.push_constants_len > types.MAX_PUSH_CONSTANT_BYTES or
+                            (bg.push_constants_len % 4) != 0)
+                        {
+                            return -2;
+                        }
                         dev.vk.CmdPushConstants(cmd, target_pl, vk.VK_SHADER_STAGE_COMPUTE_BIT, 0, bg.push_constants_len, bg.push_constants_ptr.?);
                     }
                 }
@@ -318,10 +336,29 @@ pub const VulkanBackendVtableCtx = struct {
         var fence: vk.VkFence = 0;
         const fci = vk.VkFenceCreateInfo{};
         if (dev.vk.CreateFence(dev.device, &fci, null, &fence) != vk.VK_SUCCESS) return -5;
-        defer dev.vk.DestroyFence(dev.device, fence, null);
+        defer if (!keep_in_flight) dev.vk.DestroyFence(dev.device, fence, null);
         const sub = vk.VkSubmitInfo{ .pCommandBuffers = &cmd };
-        if (dev.submitToQueue(&sub, fence) != vk.VK_SUCCESS) return -5;
-        if (dev.vk.WaitForFences(dev.device, 1, &fence, 1, 10_000_000_000) != vk.VK_SUCCESS) return -5;
+        const qres = dev.submitToQueue(&sub, fence);
+        if (qres == vk.VK_ERROR_DEVICE_LOST) {
+            dev.device_lost = true;
+            return -5;
+        }
+        if (qres != vk.VK_SUCCESS) return -5;
+        dev.in_flight_internal_submits += 1;
+        defer if (!keep_in_flight and dev.in_flight_internal_submits > 0) {
+            dev.in_flight_internal_submits -= 1;
+        };
+        const wres = dev.vk.WaitForFences(dev.device, 1, &fence, 1, 10_000_000_000);
+        if (wres == vk.VK_ERROR_DEVICE_LOST) {
+            dev.device_lost = true;
+            return -5;
+        }
+        if (wres != vk.VK_SUCCESS) {
+            // Preserve in-flight command buffer, fence, and descriptor resources to avoid Vulkan UB.
+            keep_in_flight = true;
+            dev.device_lost = true;
+            return -5;
+        }
         return 0;
     }
 
@@ -368,10 +405,15 @@ pub const VulkanBackendVtableCtx = struct {
         if (comptime !IS_VULKAN_AVAILABLE) return -10;
         const self = fromCtx(raw) orelse return -1;
         if (byte_size == 0) return -2;
+        var existing_slot: ?usize = null;
         for (self.buffer_keys.items, 0..) |bk, i| {
-            if (bk == key and self.buffers.items[i].byte_size >= byte_size) {
-                out_buf.* = @intCast(i + 1);
-                return 0;
+            if (bk == key) {
+                if (self.buffers.items[i].byte_size >= byte_size) {
+                    out_buf.* = @intCast(i + 1);
+                    return 0;
+                }
+                existing_slot = i;
+                break;
             }
         }
         var vk_usage: u32 = vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT | vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -380,6 +422,12 @@ pub const VulkanBackendVtableCtx = struct {
         if ((usage & host_types.TSFG_GPU_BUF_INDIRECT) != 0) vk_usage |= vk.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         const is_ubo = (usage & host_types.TSFG_GPU_BUF_UNIFORM) != 0 and (usage & host_types.TSFG_GPU_BUF_STORAGE) == 0;
         var gb = self.dev.createHostVisibleBufferWithUsage(byte_size, vk_usage, is_ubo) catch return -5;
+        if (existing_slot) |slot_idx| {
+            self.dev.destroyBuffer(&self.buffers.items[slot_idx]);
+            self.buffers.items[slot_idx] = gb;
+            out_buf.* = @intCast(slot_idx + 1);
+            return 0;
+        }
         self.buffers.append(self.allocator, gb) catch {
             self.dev.destroyBuffer(&gb);
             return -4;
@@ -399,7 +447,7 @@ pub const VulkanBackendVtableCtx = struct {
         if (handle == 0 or handle > self.buffers.items.len or src_ptr == null) return -2;
         if (len == 0) return 0;
         const gb = self.buffers.items[@intCast(handle - 1)];
-        if (dst_off + len > gb.byte_size) return -2;
+        if (!rangeFits(dst_off, len, gb.byte_size)) return -2;
         var mapped: ?*anyopaque = null;
         if (self.dev.vk.MapMemory(self.dev.device, gb.memory, dst_off, len, 0, &mapped) != vk.VK_SUCCESS or mapped == null) return -5;
         defer self.dev.vk.UnmapMemory(self.dev.device, gb.memory);
@@ -429,11 +477,12 @@ pub const VulkanBackendVtableCtx = struct {
         if (comptime !IS_VULKAN_AVAILABLE) return -10;
         const self = fromCtx(raw) orelse return -1;
         if (pipe == 0 or pipe > self.pipelines.items.len or args_h == 0 or args_h > self.buffers.items.len) return -2;
-        const args_buf = self.buffers.items[@intCast(args_h - 1)].buffer;
+        const gb = self.buffers.items[@intCast(args_h - 1)];
+        if ((args_off % 4) != 0 or !rangeFits(args_off, 12, gb.byte_size)) return -2;
         const rc = self.recordAndSubmit(.{ .indirect = .{
             .pipe = self.pipelines.items[@intCast(pipe - 1)],
             .bg = bg,
-            .args_buf = args_buf,
+            .args_buf = gb.buffer,
             .args_off = args_off,
         } });
         if (rc == 0) self.dispatch_indirect_count += 1;
@@ -454,7 +503,7 @@ pub const VulkanBackendVtableCtx = struct {
         if (handle == 0 or handle > self.buffers.items.len or dst_ptr == null) return -2;
         if (len == 0) return 0;
         const gb = self.buffers.items[@intCast(handle - 1)];
-        if (src_off + len > gb.byte_size) return -2;
+        if (!rangeFits(src_off, len, gb.byte_size)) return -2;
         var mapped: ?*anyopaque = null;
         if (self.dev.vk.MapMemory(self.dev.device, gb.memory, src_off, len, 0, &mapped) != vk.VK_SUCCESS or mapped == null) return -5;
         defer self.dev.vk.UnmapMemory(self.dev.device, gb.memory);
@@ -768,4 +817,40 @@ test "P4-5B live Lavapipe: GpuMirrorTable 60f, 256-chunk DispatchIndirect 2-pass
     try std.testing.expect(saw_gpu_dispatch);
     try std.testing.expect(saw_gpu_indirect);
     try std.testing.expect(saw_gpu_barrier);
+
+    // 4. vkEnsureBuffer grow replaces in-place (same handle slot, zero leak) + overflow & push_constant guards!
+    var h_grow: u64 = 0;
+    try std.testing.expectEqual(@as(i32, 0), desc.ensure_buffer.?(desc.user_ctx, 0xDEAD_BEEF_1234, 16, host_types.TSFG_GPU_BUF_STORAGE, &h_grow));
+    const slot_count_before = vctx.buffers.items.len;
+    var h_grow2: u64 = 0;
+    try std.testing.expectEqual(@as(i32, 0), desc.ensure_buffer.?(desc.user_ctx, 0xDEAD_BEEF_1234, 128, host_types.TSFG_GPU_BUF_STORAGE, &h_grow2));
+    try std.testing.expectEqual(h_grow, h_grow2);
+    try std.testing.expectEqual(slot_count_before, vctx.buffers.items.len);
+    try std.testing.expectEqual(@as(usize, 128), vctx.buffers.items[@intCast(h_grow - 1)].byte_size);
+
+    var dummy_byte: [16]u8 = @splat(0);
+    // Overflow-safe range rejection (dst_off + len wraps usize!).
+    try std.testing.expectEqual(@as(i32, -2), desc.upload_slice.?(desc.user_ctx, null, h_grow, std.math.maxInt(usize) - 4, &dummy_byte, 16));
+    try std.testing.expectEqual(@as(i32, -2), desc.readback_slice.?(desc.user_ctx, null, h_grow, std.math.maxInt(usize) - 4, &dummy_byte, 16));
+    try std.testing.expectEqual(@as(i32, -2), desc.dispatch_indirect.?(desc.user_ctx, null, p_inc, &bg20, h_grow, 120));
+    try std.testing.expectEqual(@as(i32, -2), desc.dispatch_indirect.?(desc.user_ctx, null, p_inc, &bg20, h_grow, std.math.maxInt(usize) - 4));
+    // Oversized push_constants rejected before CmdPushConstants.
+    var big_pc: [160]u8 = @splat(0);
+    const bg_bad_pc = host_types.TsfgGpuBindGroupDesc{
+        .struct_size = @sizeOf(host_types.TsfgGpuBindGroupDesc),
+        .binding_count = 0,
+        .push_constants_len = big_pc.len,
+        .push_constants_ptr = &big_pc,
+    };
+    try std.testing.expectEqual(@as(i32, -2), desc.dispatch_3d.?(desc.user_ctx, null, p_inc, &bg_bad_pc, 1, 1, 1));
+    // Descriptor offset > byte_size rejected cleanly.
+    const bad_en = [_]host_types.TsfgGpuBindingEntry{.{
+        .binding = 0, .kind = 0, .access = 2, .is_bindless = 0, .buffer_handle = h_grow, .offset = 256, .size = 0,
+    }};
+    const bg_bad_off = host_types.TsfgGpuBindGroupDesc{
+        .struct_size = @sizeOf(host_types.TsfgGpuBindGroupDesc),
+        .binding_count = 1,
+        .entries = &bad_en,
+    };
+    try std.testing.expectEqual(@as(i32, -2), desc.dispatch_3d.?(desc.user_ctx, null, p_inc, &bg_bad_off, 1, 1, 1));
 }

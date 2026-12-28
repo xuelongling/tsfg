@@ -42,12 +42,32 @@ typedef struct TsfgD3D12AdapterCtx {
     uint32_t                  buffer_count;
 } TsfgD3D12AdapterCtx;
 
+static inline int tsfg_d3d12_range_fits(size_t offset, size_t len, size_t cap) {
+    return offset <= cap && len <= cap - offset;
+}
+
+static inline int32_t tsfg_d3d12_validate_bg(const TsfgD3D12AdapterCtx* ctx, const TsfgGpuBindGroupDesc* bg) {
+    if (!bg) return 0;
+    if (bg->binding_count > 0 && !bg->entries) return -2;
+    if (bg->push_constants_len > 0 && !bg->push_constants_ptr) return -2;
+    for (uint32_t i = 0; i < bg->binding_count; ++i) {
+        const TsfgGpuBindingEntry* e = &bg->entries[i];
+        if (e->buffer_handle == 0 || e->buffer_handle > ctx->buffer_count) return -2;
+        size_t bsz = ctx->buffer_sizes[e->buffer_handle - 1u];
+        if (e->offset > bsz) return -2;
+        size_t eff_sz = e->size ? e->size : (bsz - e->offset);
+        if (eff_sz == 0 || !tsfg_d3d12_range_fits(e->offset, eff_sz, bsz)) return -2;
+    }
+    return 0;
+}
+
 static inline int32_t tsfg_d3d12_create_pipeline(
     void* user_ctx,
     const TsfgGpuPipelineDesc* desc,
     uint64_t* out_pipeline) {
     TsfgD3D12AdapterCtx* ctx = (TsfgD3D12AdapterCtx*)user_ctx;
     if (!ctx || !desc || !out_pipeline || desc->struct_size < sizeof(TsfgGpuPipelineDesc)) return -2;
+    if (!desc->code_ptr || desc->code_len == 0) return -2;
     if (desc->target_format != TSFG_GPU_TARGET_DXIL && desc->target_format != TSFG_GPU_TARGET_HLSL) return -3;
     if (ctx->pipeline_count >= TSFG_D3D12_MAX_PIPELINES) return -4;
 #ifdef TSFG_GPU_D3D12_HAVE_SDK
@@ -75,13 +95,18 @@ static inline int32_t tsfg_d3d12_ensure_buffer(
     uint64_t* out_buffer) {
     TsfgD3D12AdapterCtx* ctx = (TsfgD3D12AdapterCtx*)user_ctx;
     if (!ctx || !out_buffer || byte_size == 0) return -2;
+    uint32_t replace_idx = TSFG_D3D12_MAX_CACHED_BUFFERS;
     for (uint32_t i = 0; i < ctx->buffer_count; ++i) {
-        if (ctx->buffer_keys[i] == buffer_key && ctx->buffer_sizes[i] >= byte_size) {
-            *out_buffer = (uint64_t)(i + 1u);
-            return 0;
+        if (ctx->buffer_keys[i] == buffer_key) {
+            if (ctx->buffer_sizes[i] >= byte_size) {
+                *out_buffer = (uint64_t)(i + 1u);
+                return 0;
+            }
+            replace_idx = i;
+            break;
         }
     }
-    if (ctx->buffer_count >= TSFG_D3D12_MAX_CACHED_BUFFERS) return -4;
+    if (replace_idx == TSFG_D3D12_MAX_CACHED_BUFFERS && ctx->buffer_count >= TSFG_D3D12_MAX_CACHED_BUFFERS) return -4;
 #ifdef TSFG_GPU_D3D12_HAVE_SDK
     D3D12_HEAP_PROPERTIES heap;
     memset(&heap, 0, sizeof(heap));
@@ -105,9 +130,21 @@ static inline int32_t tsfg_d3d12_ensure_buffer(
             &IID_ID3D12Resource, (void**)&res))) {
         return -5;
     }
+    if (replace_idx < ctx->buffer_count) {
+        if (ctx->buffers[replace_idx]) ctx->buffers[replace_idx]->lpVtbl->Release(ctx->buffers[replace_idx]);
+        ctx->buffers[replace_idx] = res;
+        ctx->buffer_sizes[replace_idx] = byte_size;
+        *out_buffer = (uint64_t)(replace_idx + 1u);
+        return 0;
+    }
     ctx->buffers[ctx->buffer_count] = res;
 #else
     (void)usage_flags;
+    if (replace_idx < ctx->buffer_count) {
+        ctx->buffer_sizes[replace_idx] = byte_size;
+        *out_buffer = (uint64_t)(replace_idx + 1u);
+        return 0;
+    }
 #endif
     ctx->buffer_keys[ctx->buffer_count] = buffer_key;
     ctx->buffer_sizes[ctx->buffer_count] = byte_size;
@@ -118,9 +155,11 @@ static inline int32_t tsfg_d3d12_ensure_buffer(
 static inline int32_t tsfg_d3d12_upload_slice(
     void* user_ctx, void* cmd_ctx, uint64_t buffer,
     size_t dst_offset, const void* src_ptr, size_t byte_len) {
-    (void)cmd_ctx; (void)dst_offset;
+    (void)cmd_ctx;
     TsfgD3D12AdapterCtx* ctx = (TsfgD3D12AdapterCtx*)user_ctx;
-    if (!ctx || buffer == 0 || buffer > ctx->buffer_count || !src_ptr || byte_len == 0) return -2;
+    if (!ctx || buffer == 0 || buffer > ctx->buffer_count || !src_ptr) return -2;
+    if (!tsfg_d3d12_range_fits(dst_offset, byte_len, ctx->buffer_sizes[buffer - 1u])) return -2;
+    if (byte_len == 0) return 0;
 #ifdef TSFG_GPU_D3D12_HAVE_SDK
     ID3D12Resource* res = ctx->buffers[buffer - 1u];
     void* mapped = NULL;
@@ -137,18 +176,33 @@ static inline int32_t tsfg_d3d12_dispatch_3d(
     const TsfgGpuBindGroupDesc* bg, uint32_t gx, uint32_t gy, uint32_t gz) {
     TsfgD3D12AdapterCtx* ctx = (TsfgD3D12AdapterCtx*)user_ctx;
     if (!ctx || pipeline == 0 || pipeline > ctx->pipeline_count) return -2;
+    int32_t bg_rc = tsfg_d3d12_validate_bg(ctx, bg);
+    if (bg_rc != 0) return bg_rc;
 #ifdef TSFG_GPU_D3D12_HAVE_SDK
     ID3D12GraphicsCommandList* cl = (ID3D12GraphicsCommandList*)cmd_ctx;
     if (!cl) return -2;
     cl->lpVtbl->SetComputeRootSignature(cl, ctx->bindless_root_sig);
     cl->lpVtbl->SetPipelineState(cl, ctx->pipelines[pipeline - 1u]);
+    if (bg && bg->entries) {
+        for (uint32_t i = 0; i < bg->binding_count; ++i) {
+            const TsfgGpuBindingEntry* e = &bg->entries[i];
+            if (e->is_bindless) continue;
+            ID3D12Resource* res = ctx->buffers[e->buffer_handle - 1u];
+            D3D12_GPU_VIRTUAL_ADDRESS addr = res->lpVtbl->GetGPUVirtualAddress(res) + (D3D12_GPU_VIRTUAL_ADDRESS)e->offset;
+            if (e->kind == 1u) {
+                cl->lpVtbl->SetComputeRootConstantBufferView(cl, e->binding, addr);
+            } else {
+                cl->lpVtbl->SetComputeRootUnorderedAccessView(cl, e->binding, addr);
+            }
+        }
+    }
     if (bg && bg->push_constants_ptr && bg->push_constants_len > 0) {
         cl->lpVtbl->SetComputeRoot32BitConstants(
             cl, 0, (bg->push_constants_len + 3u) / 4u, bg->push_constants_ptr, 0);
     }
     cl->lpVtbl->Dispatch(cl, gx, gy, gz);
 #else
-    (void)cmd_ctx; (void)bg; (void)gx; (void)gy; (void)gz;
+    (void)cmd_ctx; (void)gx; (void)gy; (void)gz;
 #endif
     return 0;
 }
@@ -159,11 +213,27 @@ static inline int32_t tsfg_d3d12_dispatch_indirect(
     TsfgD3D12AdapterCtx* ctx = (TsfgD3D12AdapterCtx*)user_ctx;
     if (!ctx || pipeline == 0 || pipeline > ctx->pipeline_count ||
         args_buffer == 0 || args_buffer > ctx->buffer_count) return -2;
+    if (!tsfg_d3d12_range_fits(args_offset, 12u, ctx->buffer_sizes[args_buffer - 1u])) return -2;
+    int32_t bg_rc = tsfg_d3d12_validate_bg(ctx, bg);
+    if (bg_rc != 0) return bg_rc;
 #ifdef TSFG_GPU_D3D12_HAVE_SDK
     ID3D12GraphicsCommandList* cl = (ID3D12GraphicsCommandList*)cmd_ctx;
     if (!cl) return -2;
     cl->lpVtbl->SetComputeRootSignature(cl, ctx->bindless_root_sig);
     cl->lpVtbl->SetPipelineState(cl, ctx->pipelines[pipeline - 1u]);
+    if (bg && bg->entries) {
+        for (uint32_t i = 0; i < bg->binding_count; ++i) {
+            const TsfgGpuBindingEntry* e = &bg->entries[i];
+            if (e->is_bindless) continue;
+            ID3D12Resource* res = ctx->buffers[e->buffer_handle - 1u];
+            D3D12_GPU_VIRTUAL_ADDRESS addr = res->lpVtbl->GetGPUVirtualAddress(res) + (D3D12_GPU_VIRTUAL_ADDRESS)e->offset;
+            if (e->kind == 1u) {
+                cl->lpVtbl->SetComputeRootConstantBufferView(cl, e->binding, addr);
+            } else {
+                cl->lpVtbl->SetComputeRootUnorderedAccessView(cl, e->binding, addr);
+            }
+        }
+    }
     if (bg && bg->push_constants_ptr && bg->push_constants_len > 0) {
         cl->lpVtbl->SetComputeRoot32BitConstants(
             cl, 0, (bg->push_constants_len + 3u) / 4u, bg->push_constants_ptr, 0);
@@ -171,7 +241,7 @@ static inline int32_t tsfg_d3d12_dispatch_indirect(
     cl->lpVtbl->ExecuteIndirect(
         cl, ctx->indirect_sig, 1, ctx->buffers[args_buffer - 1u], (UINT64)args_offset, NULL, 0);
 #else
-    (void)cmd_ctx; (void)bg; (void)args_offset;
+    (void)cmd_ctx;
 #endif
     return 0;
 }
@@ -195,9 +265,11 @@ static inline int32_t tsfg_d3d12_memory_barrier(void* user_ctx, void* cmd_ctx, u
 static inline int32_t tsfg_d3d12_readback_slice(
     void* user_ctx, void* cmd_ctx, uint64_t buffer,
     size_t src_offset, void* dst_ptr, size_t byte_len) {
-    (void)cmd_ctx; (void)src_offset;
+    (void)cmd_ctx;
     TsfgD3D12AdapterCtx* ctx = (TsfgD3D12AdapterCtx*)user_ctx;
-    if (!ctx || buffer == 0 || buffer > ctx->buffer_count || !dst_ptr || byte_len == 0) return -2;
+    if (!ctx || buffer == 0 || buffer > ctx->buffer_count || !dst_ptr) return -2;
+    if (!tsfg_d3d12_range_fits(src_offset, byte_len, ctx->buffer_sizes[buffer - 1u])) return -2;
+    if (byte_len == 0) return 0;
 #ifdef TSFG_GPU_D3D12_HAVE_SDK
     ID3D12Resource* res = ctx->buffers[buffer - 1u];
     void* mapped = NULL;

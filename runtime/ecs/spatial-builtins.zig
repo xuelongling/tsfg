@@ -15,6 +15,7 @@ const acc_chan = @import("accumulate-channel.zig");
 const legacy = @import("legacy-world.zig");
 const storage = @import("archetype-storage.zig");
 const pool_mod = @import("work-stealing-pool.zig");
+const platform = @import("../tsfg-platform.zig");
 const world_cow = @import("world-snapshot-cow.zig");
 
 const TsfgVal = values.TsfgVal;
@@ -38,7 +39,20 @@ const SpatialSnapshot = struct {
     }
 };
 
+const StateSpinLock = struct {
+    state: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    fn lock(self: *StateSpinLock) void {
+        while (self.state.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+    fn unlock(self: *StateSpinLock) void {
+        self.state.store(0, .release);
+    }
+};
+
 const ActiveProfileZone = struct {
+    tid: u32,
     token: u64,
     name: []const u8,
     category: [*:0]const u8,
@@ -50,6 +64,7 @@ const ActiveProfileZone = struct {
 /// `DynamicEcsWorld` bridge with standalone scalar accumulator map fallback).
 pub const EcsP4BuiltinState = struct {
     allocator: std.mem.Allocator,
+    lock: StateSpinLock = .{},
     grid2d: SpatialGrid2D,
     grid3d: SpatialGrid3D,
     bvh: StaticBVH,
@@ -99,6 +114,7 @@ pub const EcsP4BuiltinState = struct {
     }
 
     pub fn destroy(self: *EcsP4BuiltinState) void {
+        self.clearBoundWorldUnlocked();
         if (self.acc_queue) |*q| {
             q.deinit();
             self.acc_queue = null;
@@ -118,7 +134,33 @@ pub const EcsP4BuiltinState = struct {
         self.allocator.destroy(self);
     }
 
+    fn clearBoundWorldUnlocked(self: *EcsP4BuiltinState) void {
+        if (self.bound_world) |w| {
+            if (w.spatial_cow_hook) |h| {
+                if (h.ctx == @as(*anyopaque, self)) {
+                    w.spatial_cow_hook = null;
+                }
+            }
+            self.bound_world = null;
+        }
+    }
+
+    pub fn detachBoundWorld(self: *EcsP4BuiltinState, world: *storage.DynamicEcsWorld) void {
+        self.lock.lock();
+        defer self.lock.unlock();
+        if (world.spatial_cow_hook) |h| {
+            if (h.ctx == @as(*anyopaque, self)) {
+                world.spatial_cow_hook = null;
+            }
+        }
+        if (self.bound_world == world) {
+            self.bound_world = null;
+        }
+    }
+
     pub fn internString(self: *EcsP4BuiltinState, text: []const u8) ![]const u8 {
+        self.lock.lock();
+        defer self.lock.unlock();
         if (self.interned_strings.getKey(text)) |existing| return existing;
         const dup = try self.allocator.dupe(u8, text);
         errdefer self.allocator.free(dup);
@@ -127,13 +169,20 @@ pub const EcsP4BuiltinState = struct {
     }
 
     pub fn ensureAccQueue(self: *EcsP4BuiltinState) !*acc_chan.WaveAccumulateQueue {
+        self.lock.lock();
+        defer self.lock.unlock();
         if (self.acc_queue) |*q| return q;
         self.acc_queue = try acc_chan.WaveAccumulateQueue.init(self.allocator, 16);
         return &self.acc_queue.?;
     }
 
     pub fn attachWorld(self: *EcsP4BuiltinState, world: *storage.DynamicEcsWorld) void {
-        self.bound_world = world;
+        self.lock.lock();
+        defer self.lock.unlock();
+        if (self.bound_world != world) {
+            self.clearBoundWorldUnlocked();
+            self.bound_world = world;
+        }
         if (world.spatial_cow_hook == null) {
             self.bindWorldCowHook(world);
         }
@@ -212,6 +261,8 @@ pub const EcsP4BuiltinState = struct {
 
     pub fn flushAccumulate(self: *EcsP4BuiltinState) u32 {
         @setFloatMode(.strict);
+        self.lock.lock();
+        defer self.lock.unlock();
         var applied: u32 = 0;
         if (self.acc_queue) |*q| {
             if (q.totalDeltaCount() > 0) {
@@ -229,6 +280,10 @@ pub const EcsP4BuiltinState = struct {
             std.mem.sort(ScriptAccDelta, self.acc_deltas.items, {}, ScriptAccDelta.lessThan);
         }
         for (self.acc_deltas.items) |d| {
+            // Enforce consistent scalar kind per composite field key (no cross-kind bit confusion).
+            if (self.acc_value_kinds.get(d.field_key)) |existing_kind| {
+                if (existing_kind != @intFromEnum(d.kind)) continue;
+            }
             const cur = self.acc_values.get(d.field_key) orelse 0;
             const next_bits: u64 = switch (d.kind) {
                 .f32 => blk: {
@@ -238,9 +293,9 @@ pub const EcsP4BuiltinState = struct {
                         .add => cf + df,
                         .sub => cf - df,
                         .mul => cf * df,
-                        .min => if (df < cf) df else cf,
-                        .max => if (df > cf) df else cf,
-                        else => cf,
+                        .min => if (std.math.isNan(cf) or std.math.isNan(df)) @bitCast(values.CANON_NAN_F32_BITS) else if (df < cf) df else cf,
+                        .max => if (std.math.isNan(cf) or std.math.isNan(df)) @bitCast(values.CANON_NAN_F32_BITS) else if (df > cf) df else cf,
+                        .and_op, .or_op, .xor_op => continue,
                     };
                     const out_f = if (std.math.isNan(rf)) @as(f32, @bitCast(values.CANON_NAN_F32_BITS)) else rf;
                     break :blk @as(u32, @bitCast(out_f));
@@ -252,9 +307,9 @@ pub const EcsP4BuiltinState = struct {
                         .add => cf + df,
                         .sub => cf - df,
                         .mul => cf * df,
-                        .min => if (df < cf) df else cf,
-                        .max => if (df > cf) df else cf,
-                        else => cf,
+                        .min => if (std.math.isNan(cf) or std.math.isNan(df)) @bitCast(values.CANON_NAN_F64_BITS) else if (df < cf) df else cf,
+                        .max => if (std.math.isNan(cf) or std.math.isNan(df)) @bitCast(values.CANON_NAN_F64_BITS) else if (df > cf) df else cf,
+                        .and_op, .or_op, .xor_op => continue,
                     };
                     const out_f = if (std.math.isNan(rf)) @as(f64, @bitCast(values.CANON_NAN_F64_BITS)) else rf;
                     break :blk @bitCast(out_f);
@@ -268,8 +323,10 @@ pub const EcsP4BuiltinState = struct {
                 .i64 => @bitCast(applySignedOp(i64, @bitCast(cur), @bitCast(d.bits), d.op)),
                 .u64 => applyUnsignedOp(u64, cur, d.bits, d.op),
             };
-            self.acc_values.put(self.allocator, d.field_key, next_bits) catch {};
-            self.acc_value_kinds.put(self.allocator, d.field_key, @intFromEnum(d.kind)) catch {};
+            self.acc_values.ensureUnusedCapacity(self.allocator, 1) catch continue;
+            self.acc_value_kinds.ensureUnusedCapacity(self.allocator, 1) catch continue;
+            self.acc_values.putAssumeCapacity(d.field_key, next_bits);
+            self.acc_value_kinds.putAssumeCapacity(d.field_key, @intFromEnum(d.kind));
             applied +|= 1;
         }
         self.acc_deltas.clearRetainingCapacity();
@@ -309,11 +366,24 @@ pub fn destroyOpaqueState(ptr: ?*anyopaque) void {
     st.destroy();
 }
 
+pub fn detachWorld(state_ptr: ?*anyopaque, world: *storage.DynamicEcsWorld) void {
+    const raw = state_ptr orelse return;
+    const st: *EcsP4BuiltinState = @ptrCast(@alignCast(raw));
+    st.detachBoundWorld(world);
+}
+
 pub fn ensureState(rt: *R06Runtime) !*EcsP4BuiltinState {
     if (rt.ecs_p4_state) |raw| {
         const st: *EcsP4BuiltinState = @ptrCast(@alignCast(raw));
-        if (st.bound_world == null) {
-            if (rt.ecs_p4_world) |wraw| st.attachWorld(@ptrCast(@alignCast(wraw)));
+        const cur_world: ?*storage.DynamicEcsWorld = if (rt.ecs_p4_world) |wraw| @ptrCast(@alignCast(wraw)) else null;
+        if (st.bound_world != cur_world) {
+            if (cur_world) |cw| {
+                st.attachWorld(cw);
+            } else {
+                st.lock.lock();
+                st.clearBoundWorldUnlocked();
+                st.lock.unlock();
+            }
         }
         return st;
     }
@@ -397,23 +467,33 @@ fn resolveWorldCompField(
     world: *const storage.DynamicEcsWorld,
     field_id: u32,
     comp_arg_opt: ?TsfgVal,
-) ?struct { comp_id: u32, field_idx: u16 } {
+) ?struct { comp_id: u32, field_idx: u16, sub_comp: u8 } {
     if (comp_arg_opt) |ca| {
-        if (ca.tag == values.TAG_SCRATCH_SPAN or ca.tag == values.TAG_STRING) {
+        const cid: u32 = if (ca.tag == values.TAG_SCRATCH_SPAN or ca.tag == values.TAG_STRING) blk: {
             var cname_buf: [128]u8 = undefined;
             const cname = decodeTextArg(rt, ca, &cname_buf, false) orelse return null;
-            const cid = world.findComponentByName(cname) orelse return null;
-            if (field_id > std.math.maxInt(u16)) return null;
-            return .{ .comp_id = cid, .field_idx = @intCast(field_id) };
+            break :blk world.findComponentByName(cname) orelse return null;
+        } else argAsU32(ca);
+        // Packed layout agreed with compiler: field_idx = fieldId & 0xFFFF, sub_comp = (fieldId >> 16) & 0xF.
+        if ((field_id >> 20) != 0) return null;
+        const field_idx: u16 = @truncate(field_id & 0xFFFF);
+        const sub_comp: u8 = @intCast((field_id >> 16) & 0xF);
+        if (sub_comp >= 4) return null;
+        const schema = world.getSchema(cid) orelse return null;
+        if (field_idx >= schema.fields.len) return null;
+        const fspec = schema.fields[field_idx];
+        if (fspec.kind == .fixed_blob) {
+            if (fspec.byte_size < 8 or fspec.byte_size > 16 or (fspec.byte_size % 4) != 0) return null;
+            if (sub_comp >= fspec.byte_size / 4) return null;
+        } else if (sub_comp != 0) {
+            return null;
         }
-        const cid = argAsU32(ca);
-        if (world.getSchema(cid) == null or field_id > std.math.maxInt(u16)) return null;
-        return .{ .comp_id = cid, .field_idx = @intCast(field_id) };
+        return .{ .comp_id = cid, .field_idx = field_idx, .sub_comp = sub_comp };
     }
     if (field_id >= 65536) {
         const cid = field_id >> 16;
         const fidx: u16 = @truncate(field_id);
-        if (world.getSchema(cid) != null) return .{ .comp_id = cid, .field_idx = fidx };
+        if (world.getSchema(cid) != null) return .{ .comp_id = cid, .field_idx = fidx, .sub_comp = 0 };
     }
     return null;
 }
@@ -555,26 +635,34 @@ pub fn tryCallBuiltin(rt: *R06Runtime, name_utf8: []const u8, args: []const Tsfg
         const cat_slice = std.mem.span(cat_z);
         const start_ticks = rt.trace.beginZone(cat_z, interned_name, 0);
         const token: u64 = @bitCast(start_ticks);
+        const tid = platform.currentThreadId();
+        st.lock.lock();
         st.active_zones.append(st.allocator, .{
+            .tid = tid,
             .token = token,
             .name = interned_name,
             .category = cat_z,
             .cat_slice = cat_slice,
         }) catch {};
+        st.lock.unlock();
         return .{ .ok = TsfgVal.fromU64(token) };
     }
     if (std.mem.eql(u8, op, "profile_zone_end") and args.len >= 1) {
         const token = argAsU64(args[0]);
         if (token == 0) return .{ .ok = TsfgVal.undef() };
+        const tid = platform.currentThreadId();
         var saved: ?ActiveProfileZone = null;
+        st.lock.lock();
         var idx = st.active_zones.items.len;
         while (idx > 0) {
             idx -= 1;
-            if (st.active_zones.items[idx].token == token) {
+            const z = st.active_zones.items[idx];
+            if (z.tid == tid and z.token == token) {
                 saved = st.active_zones.orderedRemove(idx);
                 break;
             }
         }
+        st.lock.unlock();
         var name_buf: [128]u8 = undefined;
         var cat_buf: [128]u8 = undefined;
         const provided_name = if (args.len >= 2) (decodeTextArg(rt, args[1], &name_buf, true) orelse "") else "";
@@ -595,35 +683,51 @@ pub fn tryCallBuiltin(rt: *R06Runtime, name_utf8: []const u8, args: []const Tsfg
         return .{ .ok = TsfgVal.undef() };
     }
 
-    // --- Deterministic Script-Level Accumulate<C> Helpers (all 10 numeric scalar kinds) ---
+    // --- Deterministic Script-Level Accumulate<C> Helpers (all 10 numeric scalar kinds + Vec*f lanes) ---
     if (std.mem.eql(u8, op, "acc_reset")) {
+        st.lock.lock();
         if (st.acc_queue) |*q| q.reset();
         st.acc_deltas.clearRetainingCapacity();
         st.acc_values.clearRetainingCapacity();
         st.acc_value_kinds.clearRetainingCapacity();
+        st.lock.unlock();
         return .{ .ok = TsfgVal.undef() };
     }
     if (std.mem.eql(u8, op, "acc_set_f32") and args.len >= 3) {
         const fk = fieldCompositeKey(argAsU64(args[0]), argAsU32(args[1]));
         const bits: u32 = @bitCast(argAsF32(args[2]));
+        st.lock.lock();
+        defer st.lock.unlock();
         st.acc_values.put(st.allocator, fk, bits) catch return .{ .err = 12 };
-        st.acc_value_kinds.put(st.allocator, fk, 0) catch return .{ .err = 12 };
+        st.acc_value_kinds.put(st.allocator, fk, @intFromEnum(acc_chan.AccumulateValueKind.f32)) catch return .{ .err = 12 };
         return .{ .ok = TsfgVal.undef() };
     }
     if (std.mem.eql(u8, op, "acc_get_f32") and args.len >= 2) {
         const fk = fieldCompositeKey(argAsU64(args[0]), argAsU32(args[1]));
+        st.lock.lock();
+        defer st.lock.unlock();
+        if (st.acc_value_kinds.get(fk)) |k| {
+            if (k != @intFromEnum(acc_chan.AccumulateValueKind.f32)) return .{ .ok = TsfgVal.fromF32Bits(0) };
+        }
         const bits: u32 = @truncate(st.acc_values.get(fk) orelse 0);
         return .{ .ok = TsfgVal.fromF32Bits(bits) };
     }
     if (std.mem.eql(u8, op, "acc_set_i32") and args.len >= 3) {
         const fk = fieldCompositeKey(argAsU64(args[0]), argAsU32(args[1]));
         const bits: u32 = @truncate(argAsU64(args[2]));
+        st.lock.lock();
+        defer st.lock.unlock();
         st.acc_values.put(st.allocator, fk, bits) catch return .{ .err = 12 };
-        st.acc_value_kinds.put(st.allocator, fk, 2) catch return .{ .err = 12 };
+        st.acc_value_kinds.put(st.allocator, fk, @intFromEnum(acc_chan.AccumulateValueKind.i32)) catch return .{ .err = 12 };
         return .{ .ok = TsfgVal.undef() };
     }
     if (std.mem.eql(u8, op, "acc_get_i32") and args.len >= 2) {
         const fk = fieldCompositeKey(argAsU64(args[0]), argAsU32(args[1]));
+        st.lock.lock();
+        defer st.lock.unlock();
+        if (st.acc_value_kinds.get(fk)) |k| {
+            if (k != @intFromEnum(acc_chan.AccumulateValueKind.i32)) return .{ .ok = TsfgVal.fromI32(0) };
+        }
         const val: i32 = @bitCast(@as(u32, @truncate(st.acc_values.get(fk) orelse 0)));
         return .{ .ok = TsfgVal.fromI32(val) };
     }
@@ -643,11 +747,31 @@ pub fn tryCallBuiltin(rt: *R06Runtime, name_utf8: []const u8, args: []const Tsfg
             if (resolveWorldCompField(rt, world, field_id, comp_arg)) |resolved| {
                 const queue = st.ensureAccQueue() catch return .{ .err = 12 };
                 const raw_gen: u32 = @truncate(ent_id >> 32);
+                // Reject raw_gen == 0 as stale (do NOT coerce to generation 1).
+                if (raw_gen == 0) {
+                    const stale_handle = legacy.EntityHandle{ .index = @truncate(ent_id), .generation = 0 };
+                    const wbuf = queue.tryWorkerBuffer(pool_mod.currentWorkerId()) catch return .{ .err = 12 };
+                    st.lock.lock();
+                    defer st.lock.unlock();
+                    wbuf.push(.{
+                        .key = .{ .system_idx = sys_idx, .worker_chunk_order = chunk_order, .local_seq = local_seq, .target_entity = stale_handle },
+                        .comp_id = resolved.comp_id,
+                        .field_idx = resolved.field_idx,
+                        .sub_comp = resolved.sub_comp,
+                        .op = op_enum,
+                        .val_kind = kind,
+                        .val_bits = bits,
+                    }) catch return .{ .err = 12 };
+                    return .{ .ok = TsfgVal.undef() };
+                }
                 const handle = legacy.EntityHandle{
                     .index = @truncate(ent_id),
-                    .generation = if (raw_gen == 0) 1 else raw_gen,
+                    .generation = raw_gen,
                 };
-                queue.workerBuffer(pool_mod.currentWorkerId()).push(.{
+                const wbuf = queue.tryWorkerBuffer(pool_mod.currentWorkerId()) catch return .{ .err = 12 };
+                st.lock.lock();
+                defer st.lock.unlock();
+                wbuf.push(.{
                     .key = .{
                         .system_idx = sys_idx,
                         .worker_chunk_order = chunk_order,
@@ -656,6 +780,7 @@ pub fn tryCallBuiltin(rt: *R06Runtime, name_utf8: []const u8, args: []const Tsfg
                     },
                     .comp_id = resolved.comp_id,
                     .field_idx = resolved.field_idx,
+                    .sub_comp = resolved.sub_comp,
                     .op = op_enum,
                     .val_kind = kind,
                     .val_bits = bits,
@@ -664,6 +789,8 @@ pub fn tryCallBuiltin(rt: *R06Runtime, name_utf8: []const u8, args: []const Tsfg
             }
         }
 
+        st.lock.lock();
+        defer st.lock.unlock();
         st.acc_deltas.append(st.allocator, .{
             .system_idx = sys_idx,
             .chunk_order = chunk_order,
@@ -849,4 +976,96 @@ test "P4-5B profile_zone_begin/end (ScratchSpan zero-GC + empty fallback) and al
     const aos = try world.getComponentBytes(e0, cid);
     try std.testing.expectEqual(@as(i8, -5), @as(i8, @bitCast(aos[col.field_specs[0].offset])));
     try std.testing.expectEqual(@as(f32, 3.25), @as(f32, @bitCast(std.mem.readInt(u32, aos[col.field_specs[8].offset..][0..4], .little))));
+}
+
+test "RF-P4 spatial-builtins: world rebind clears hook, LIFO zones, Vec3f packed fieldId, NaN/kind/zero-gen" {
+    const alloc = std.testing.allocator;
+    const rt = try R06Runtime.create(alloc, 4 * 1024 * 1024, 65536);
+    defer rt.destroy();
+    rt.ecs_p4_destroy_fn = &destroyOpaqueState;
+
+    var w1 = storage.DynamicEcsWorld.init(alloc);
+    defer w1.deinit();
+    var w2 = storage.DynamicEcsWorld.init(alloc);
+    defer w2.deinit();
+
+    // 1. World rebind clears stale spatial_cow_hook on old world.
+    rt.ecs_p4_world = &w1;
+    const st = try ensureState(rt);
+    try std.testing.expect(w1.spatial_cow_hook != null);
+    rt.ecs_p4_world = &w2;
+    _ = try ensureState(rt);
+    try std.testing.expect(w1.spatial_cow_hook == null);
+    try std.testing.expect(w2.spatial_cow_hook != null);
+    try std.testing.expectEqual(&w2, st.bound_world.?);
+
+    // 2. Same-tick nested LIFO zones keyed by (tid, token).
+    rt.trace.setEnabled(true);
+    const z_outer = try pushScratchUtf8(rt.activeArena(), "outer");
+    const z_inner = try pushScratchUtf8(rt.activeArena(), "inner");
+    const t_outer = (tryCallBuiltin(rt, "__tsfg_p4_profile_zone_begin", &.{z_outer})).ok.payload;
+    const t_inner = (tryCallBuiltin(rt, "__tsfg_p4_profile_zone_begin", &.{z_inner})).ok.payload;
+    try std.testing.expect(t_outer != 0 and t_inner != 0);
+    const empty = try pushScratchUtf8(rt.activeArena(), "");
+    _ = tryCallBuiltin(rt, "__tsfg_p4_profile_zone_end", &.{ TsfgVal.fromU64(t_inner), empty });
+    _ = tryCallBuiltin(rt, "__tsfg_p4_profile_zone_end", &.{ TsfgVal.fromU64(t_outer), empty });
+    try std.testing.expectEqual(@as(usize, 0), st.active_zones.items.len);
+    try std.testing.expectEqualStrings("inner", rt.trace.events.items[0].name);
+    try std.testing.expectEqualStrings("outer", rt.trace.events.items[1].name);
+
+    // 3. Vec3f packed fieldId = field_idx | (sub_comp << 16) + zero-gen rejected as stale!
+    const cid = try w2.registerComponentSchema("VecComp", &.{
+        .{ .name = "vel", .kind = .fixed_blob, .byte_size = 12, .align_bytes = 4 },
+    });
+    const e0 = try w2.spawn(storage.DynamicEcsWorld.maskFor(cid));
+    var init_vec: [12]u8 = @splat(0);
+    std.mem.writeInt(u32, init_vec[4..8], @bitCast(@as(f32, 1.5)), .little);
+    try w2.setFieldValue(e0, cid, 0, .{ .fixed_blob = &init_vec });
+    const ent_packed: u64 = (@as(u64, e0.generation) << 32) | e0.index;
+    const comp_span = try pushScratchUtf8(rt.activeArena(), "VecComp");
+    const fid_y: u32 = 0 | (1 << 16); // field 0, sub_comp 1 (.y)
+    _ = tryCallBuiltin(rt, "__tsfg_p4_acc_emit_f32", &.{
+        TsfgVal.fromU32(0), TsfgVal.fromU64(0), TsfgVal.fromU32(0),
+        TsfgVal.fromU64(ent_packed), TsfgVal.fromU32(fid_y), TsfgVal.fromU32(0),
+        TsfgVal.fromF32Bits(@bitCast(@as(f32, 2.5))), comp_span,
+    });
+    // Zero-generation handle targeting index e0.index MUST be rejected as stale (not coerced to 1!).
+    const zero_gen_ent: u64 = e0.index;
+    _ = tryCallBuiltin(rt, "__tsfg_p4_acc_emit_f32", &.{
+        TsfgVal.fromU32(0), TsfgVal.fromU64(0), TsfgVal.fromU32(1),
+        TsfgVal.fromU64(zero_gen_ent), TsfgVal.fromU32(fid_y), TsfgVal.fromU32(0),
+        TsfgVal.fromF32Bits(@bitCast(@as(f32, 99.0))), comp_span,
+    });
+    const applied = (tryCallBuiltin(rt, "__tsfg_p4_acc_flush", &.{})).ok.asU32();
+    try std.testing.expectEqual(@as(u32, 1), applied);
+    const vel_out = (try w2.getFieldValue(e0, cid, 0)).fixed_blob;
+    try std.testing.expectEqual(@as(f32, 4.0), @as(f32, @bitCast(std.mem.readInt(u32, vel_out[4..8], .little))));
+
+    // 4. Standalone accumulator: NaN propagation in min/max and kind consistency enforcement.
+    _ = tryCallBuiltin(rt, "__tsfg_p4_acc_reset", &.{});
+    const standalone_e: u64 = 0x9999_0000_0001;
+    _ = tryCallBuiltin(rt, "__tsfg_p4_acc_set_f32", &.{ TsfgVal.fromU64(standalone_e), TsfgVal.fromU32(7), TsfgVal.fromF32Bits(@bitCast(@as(f32, 5.0))) });
+    // Attempt cross-kind i32 emit onto f32 key -> must be ignored without corrupting f32 bits!
+    _ = tryCallBuiltin(rt, "__tsfg_p4_acc_emit_i32", &.{
+        TsfgVal.fromU32(0), TsfgVal.fromU64(0), TsfgVal.fromU32(0),
+        TsfgVal.fromU64(standalone_e), TsfgVal.fromU32(7), TsfgVal.fromU32(0),
+        TsfgVal.fromI32(12345),
+    });
+    try std.testing.expectEqual(@as(u32, 0), (tryCallBuiltin(rt, "__tsfg_p4_acc_flush", &.{})).ok.asU32());
+    const after_mismatch = (tryCallBuiltin(rt, "__tsfg_p4_acc_get_f32", &.{ TsfgVal.fromU64(standalone_e), TsfgVal.fromU32(7) })).ok.asF32();
+    try std.testing.expectEqual(@as(f32, 5.0), after_mismatch);
+    // NaN in min -> canonical NaN (matches accumulate-channel.zig).
+    _ = tryCallBuiltin(rt, "__tsfg_p4_acc_emit_f32", &.{
+        TsfgVal.fromU32(0), TsfgVal.fromU64(0), TsfgVal.fromU32(0),
+        TsfgVal.fromU64(standalone_e), TsfgVal.fromU32(7), TsfgVal.fromU32(@intFromEnum(acc_chan.AccumulateOp.min)),
+        TsfgVal.fromF32Bits(0x7FC0_0042),
+    });
+    try std.testing.expectEqual(@as(u32, 1), (tryCallBuiltin(rt, "__tsfg_p4_acc_flush", &.{})).ok.asU32());
+    const nan_out = (tryCallBuiltin(rt, "__tsfg_p4_acc_get_f32", &.{ TsfgVal.fromU64(standalone_e), TsfgVal.fromU32(7) })).ok;
+    try std.testing.expectEqual(values.CANON_NAN_F32_BITS, @as(u32, @truncate(nan_out.payload)));
+
+    // Explicitly verify destroy() clears w2.spatial_cow_hook!
+    rt.ecs_p4_state = null;
+    st.destroy();
+    try std.testing.expect(w2.spatial_cow_hook == null);
 }

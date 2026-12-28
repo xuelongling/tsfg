@@ -96,6 +96,7 @@ pub const AccumulateEntry = struct {
     key: AccumulateKey,
     comp_id: u32,
     field_idx: u16,
+    sub_comp: u8 = 0,
     op: AccumulateOp,
     val_kind: AccumulateValueKind,
     val_bits: u64,
@@ -411,7 +412,9 @@ fn applyIntOp(comptime T: type, cur: T, delta: T, op: AccumulateOp) T {
     };
 }
 
-fn applyEntryToColumn(world: *DynamicEcsWorld, entry: *const AccumulateEntry, merge_tick: u64) enum { applied, stale, invalid } {
+const ApplyEntryOutcome = enum { applied, stale, invalid };
+
+fn applyEntryToColumn(world: *DynamicEcsWorld, entry: *const AccumulateEntry, merge_tick: u64) EcsError!ApplyEntryOutcome {
     const h = entry.key.target_entity;
     if (h.index >= world.records.items.len) return .stale;
     const rec = world.records.items[h.index];
@@ -425,11 +428,40 @@ fn applyEntryToColumn(world: *DynamicEcsWorld, entry: *const AccumulateEntry, me
     if (entry.field_idx >= col.field_specs.len) return .invalid;
     const spec = col.field_specs[entry.field_idx];
     const row: usize = rec.row;
+
+    // Validate field kind, sub-component lane, and operator BEFORE detaching CoW or mutating column.
+    switch (spec.kind) {
+        .f32 => {
+            if (entry.sub_comp != 0 or entry.val_kind != .f32) return .invalid;
+            if (entry.op == .and_op or entry.op == .or_op or entry.op == .xor_op) return .invalid;
+        },
+        .f64 => {
+            if (entry.sub_comp != 0 or entry.val_kind != .f64) return .invalid;
+            if (entry.op == .and_op or entry.op == .or_op or entry.op == .xor_op) return .invalid;
+        },
+        .i32 => if (entry.sub_comp != 0 or entry.val_kind != .i32) return .invalid,
+        .u32 => if (entry.sub_comp != 0 or entry.val_kind != .u32) return .invalid,
+        .i64 => if (entry.sub_comp != 0 or entry.val_kind != .i64) return .invalid,
+        .u64 => if (entry.sub_comp != 0 or entry.val_kind != .u64) return .invalid,
+        .i8 => if (entry.sub_comp != 0 or entry.val_kind != .i8) return .invalid,
+        .u8 => if (entry.sub_comp != 0 or entry.val_kind != .u8) return .invalid,
+        .i16 => if (entry.sub_comp != 0 or entry.val_kind != .i16) return .invalid,
+        .u16 => if (entry.sub_comp != 0 or entry.val_kind != .u16) return .invalid,
+        .fixed_blob => {
+            if (entry.val_kind != .f32) return .invalid;
+            if (spec.byte_size < 8 or spec.byte_size > 16 or (spec.byte_size % 4) != 0) return .invalid;
+            if (entry.sub_comp >= spec.byte_size / 4) return .invalid;
+            if (entry.op == .and_op or entry.op == .or_op or entry.op == .xor_op) return .invalid;
+        },
+        else => return .invalid,
+    }
+
+    // Detach any active SnapshotRing CoW snapshot before mutating SoA field_buffers, AoS col.data, or tick.
+    try world.notifyColWrite(chunk, col_idx);
     const fb = col.field_buffers[entry.field_idx];
 
     switch (spec.kind) {
         .f32 => {
-            if (entry.val_kind != .f32) return .invalid;
             const cur = std.mem.readInt(u32, fb[row * 4 ..][0..4], .little);
             const cur_f: f32 = @bitCast(cur);
             const delta_f: f32 = @bitCast(@as(u32, @truncate(entry.val_bits)));
@@ -437,7 +469,6 @@ fn applyEntryToColumn(world: *DynamicEcsWorld, entry: *const AccumulateEntry, me
             std.mem.writeInt(u32, fb[row * 4 ..][0..4], @bitCast(res), .little);
         },
         .f64 => {
-            if (entry.val_kind != .f64) return .invalid;
             const cur = std.mem.readInt(u64, fb[row * 8 ..][0..8], .little);
             const cur_f: f64 = @bitCast(cur);
             const delta_f: f64 = @bitCast(entry.val_bits);
@@ -445,51 +476,51 @@ fn applyEntryToColumn(world: *DynamicEcsWorld, entry: *const AccumulateEntry, me
             std.mem.writeInt(u64, fb[row * 8 ..][0..8], @bitCast(res), .little);
         },
         .i32 => {
-            if (entry.val_kind != .i32) return .invalid;
             const cur = std.mem.readInt(i32, fb[row * 4 ..][0..4], .little);
             const delta: i32 = @bitCast(@as(u32, @truncate(entry.val_bits)));
             std.mem.writeInt(i32, fb[row * 4 ..][0..4], applyIntOp(i32, cur, delta, entry.op), .little);
         },
         .u32 => {
-            if (entry.val_kind != .u32) return .invalid;
             const cur = std.mem.readInt(u32, fb[row * 4 ..][0..4], .little);
             const delta: u32 = @truncate(entry.val_bits);
             std.mem.writeInt(u32, fb[row * 4 ..][0..4], applyIntOp(u32, cur, delta, entry.op), .little);
         },
         .i64 => {
-            if (entry.val_kind != .i64) return .invalid;
             const cur = std.mem.readInt(i64, fb[row * 8 ..][0..8], .little);
             const delta: i64 = @bitCast(entry.val_bits);
             std.mem.writeInt(i64, fb[row * 8 ..][0..8], applyIntOp(i64, cur, delta, entry.op), .little);
         },
         .u64 => {
-            if (entry.val_kind != .u64) return .invalid;
             const cur = std.mem.readInt(u64, fb[row * 8 ..][0..8], .little);
             std.mem.writeInt(u64, fb[row * 8 ..][0..8], applyIntOp(u64, cur, entry.val_bits, entry.op), .little);
         },
         .i8 => {
-            if (entry.val_kind != .i8) return .invalid;
             const cur: i8 = @bitCast(fb[row]);
             const delta: i8 = @bitCast(@as(u8, @truncate(entry.val_bits)));
             fb[row] = @bitCast(applyIntOp(i8, cur, delta, entry.op));
         },
         .u8 => {
-            if (entry.val_kind != .u8) return .invalid;
             const cur: u8 = fb[row];
             const delta: u8 = @truncate(entry.val_bits);
             fb[row] = applyIntOp(u8, cur, delta, entry.op);
         },
         .i16 => {
-            if (entry.val_kind != .i16) return .invalid;
             const cur = std.mem.readInt(i16, fb[row * 2 ..][0..2], .little);
             const delta: i16 = @bitCast(@as(u16, @truncate(entry.val_bits)));
             std.mem.writeInt(i16, fb[row * 2 ..][0..2], applyIntOp(i16, cur, delta, entry.op), .little);
         },
         .u16 => {
-            if (entry.val_kind != .u16) return .invalid;
             const cur = std.mem.readInt(u16, fb[row * 2 ..][0..2], .little);
             const delta: u16 = @truncate(entry.val_bits);
             std.mem.writeInt(u16, fb[row * 2 ..][0..2], applyIntOp(u16, cur, delta, entry.op), .little);
+        },
+        .fixed_blob => {
+            const lane_off = row * spec.fieldColStride() + @as(usize, entry.sub_comp) * 4;
+            const cur = std.mem.readInt(u32, fb[lane_off..][0..4], .little);
+            const cur_f: f32 = @bitCast(cur);
+            const delta_f: f32 = @bitCast(@as(u32, @truncate(entry.val_bits)));
+            const res = applyF32Op(cur_f, delta_f, entry.op) orelse return .invalid;
+            std.mem.writeInt(u32, fb[lane_off..][0..4], @bitCast(res), .little);
         },
         else => return .invalid,
     }
@@ -502,46 +533,110 @@ fn lessThanEntryPtr(_: void, a: *const AccumulateEntry, b: *const AccumulateEntr
     return AccumulateKey.lessThan(a.key, b.key);
 }
 
+const AccSpinLock = struct {
+    state: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    fn lock(self: *AccSpinLock) void {
+        while (self.state.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+    fn unlock(self: *AccSpinLock) void {
+        self.state.store(0, .release);
+    }
+};
+
 /// Multi-worker lock-free `Accumulate<C>` queue merged deterministically at wave barriers
 /// using entity-sharded sorting on `(system_idx, worker_chunk_order, local_seq, target_entity)`.
+/// Dynamically allocates a dedicated cacheline-padded slot per unique worker ID up to `MAX_ACC_WORKERS`
+/// (zero silent modulo aliasing across workers).
 pub const WaveAccumulateQueue = struct {
     allocator: std.mem.Allocator,
-    workers: []PaddedAccWorker,
+    slots: [MAX_ACC_WORKERS]std.atomic.Value(?*PaddedAccWorker),
+    slot_worker_ids: [MAX_ACC_WORKERS]usize,
+    slot_count: std.atomic.Value(usize),
+    slot_lock: AccSpinLock = .{},
 
     pub fn init(allocator: std.mem.Allocator, worker_count: usize) EcsError!WaveAccumulateQueue {
         const wc = @max(worker_count, 1);
         if (wc > MAX_ACC_WORKERS) return error.InvalidSchema;
-        const workers = allocator.alloc(PaddedAccWorker, wc) catch return error.OutOfMemory;
-        var built: usize = 0;
-        errdefer {
-            for (0..built) |i| workers[i].inner.deinit();
-            allocator.free(workers);
-        }
+        var self = WaveAccumulateQueue{
+            .allocator = allocator,
+            .slots = undefined,
+            .slot_worker_ids = @splat(0),
+            .slot_count = std.atomic.Value(usize).init(0),
+        };
+        for (&self.slots) |*s| s.* = std.atomic.Value(?*PaddedAccWorker).init(null);
+        errdefer self.deinit();
         for (0..wc) |i| {
-            workers[i].inner = try WorkerAccumulateBuffer.init(allocator, @intCast(i));
-            built += 1;
+            const w = allocator.create(PaddedAccWorker) catch return error.OutOfMemory;
+            w.inner = WorkerAccumulateBuffer.init(allocator, @intCast(i)) catch |err| {
+                allocator.destroy(w);
+                return err;
+            };
+            self.slot_worker_ids[i] = i;
+            self.slots[i].store(w, .release);
+            self.slot_count.store(i + 1, .release);
         }
-        return .{ .allocator = allocator, .workers = workers };
+        return self;
     }
 
     pub fn deinit(self: *WaveAccumulateQueue) void {
-        for (self.workers) |*w| w.inner.deinit();
-        self.allocator.free(self.workers);
+        const n = self.slot_count.load(.acquire);
+        for (0..n) |i| {
+            if (self.slots[i].load(.acquire)) |w| {
+                w.inner.deinit();
+                self.allocator.destroy(w);
+                self.slots[i].store(null, .release);
+            }
+        }
+        self.slot_count.store(0, .release);
     }
 
     pub fn reset(self: *WaveAccumulateQueue) void {
-        for (self.workers) |*w| w.inner.reset();
+        const n = self.slot_count.load(.acquire);
+        for (0..n) |i| {
+            if (self.slots[i].load(.acquire)) |w| w.inner.reset();
+        }
     }
 
     pub fn totalDeltaCount(self: *const WaveAccumulateQueue) usize {
         var total: usize = 0;
-        for (self.workers) |*w| total += w.inner.total_deltas;
+        const n = self.slot_count.load(.acquire);
+        for (0..n) |i| {
+            if (self.slots[i].load(.acquire)) |w| total += w.inner.total_deltas;
+        }
         return total;
     }
 
+    pub fn tryWorkerBuffer(self: *WaveAccumulateQueue, worker_idx: usize) EcsError!*WorkerAccumulateBuffer {
+        // Fast path: preallocated direct slot when ID matches slot index.
+        const n_fast = self.slot_count.load(.acquire);
+        if (worker_idx < n_fast and self.slot_worker_ids[worker_idx] == worker_idx) {
+            if (self.slots[worker_idx].load(.acquire)) |w| return &w.inner;
+        }
+        // Slow path: lookup or dynamically allocate a dedicated slot under spinlock (zero aliasing).
+        self.slot_lock.lock();
+        defer self.slot_lock.unlock();
+        const cur = self.slot_count.load(.monotonic);
+        for (0..cur) |i| {
+            if (self.slot_worker_ids[i] == worker_idx) {
+                return &self.slots[i].load(.monotonic).?.inner;
+            }
+        }
+        if (cur >= MAX_ACC_WORKERS) return error.InvalidSchema;
+        const w = self.allocator.create(PaddedAccWorker) catch return error.OutOfMemory;
+        w.inner = WorkerAccumulateBuffer.init(self.allocator, @intCast(cur)) catch |err| {
+            self.allocator.destroy(w);
+            return err;
+        };
+        self.slot_worker_ids[cur] = worker_idx;
+        self.slots[cur].store(w, .release);
+        self.slot_count.store(cur + 1, .release);
+        return &w.inner;
+    }
+
     pub fn workerBuffer(self: *WaveAccumulateQueue, worker_idx: usize) *WorkerAccumulateBuffer {
-        const slot = if (worker_idx < self.workers.len) worker_idx else (worker_idx % self.workers.len);
-        return &self.workers[slot].inner;
+        return self.tryWorkerBuffer(worker_idx) catch @panic("WaveAccumulateQueue exceeded MAX_ACC_WORKERS or OOM");
     }
 
     pub fn recorderForCurrentWorker(
@@ -578,7 +673,9 @@ pub const WaveAccumulateQueue = struct {
             self.allocator.free(shards);
         }
 
-        for (self.workers) |*w| {
+        const slot_n = self.slot_count.load(.acquire);
+        for (0..slot_n) |si| {
+            const w = self.slots[si].load(.acquire) orelse continue;
             for (w.inner.segments.items) |seg| {
                 for (seg.items[0..seg.len]) |*entry| {
                     const shard_idx: usize = @as(usize, entry.key.target_entity.index) % num_shards;
@@ -600,7 +697,7 @@ pub const WaveAccumulateQueue = struct {
                 std.mem.sort(*const AccumulateEntry, shard.items, {}, lessThanEntryPtr);
             }
             for (shard.items) |entry| {
-                switch (applyEntryToColumn(world, entry, merge_tick)) {
+                switch (try applyEntryToColumn(world, entry, merge_tick)) {
                     .applied => stats.applied += 1,
                     .stale => stats.rejected_stale += 1,
                     .invalid => stats.rejected_invalid += 1,
@@ -762,4 +859,75 @@ test "Wave P4-4 Accumulate<C>: ops (add/sub/mul/min/max/and/or/xor), stale entit
     try std.testing.expectEqual(@as(f32, 18.0), try world.getFieldF32(e0, cid, 0));
     try std.testing.expectEqual(@as(u32, 0b1010), try world.getFieldU32(e0, cid, 1));
     try std.testing.expectEqual(world.currentTick(), st.merge_tick);
+}
+
+test "RF-P4 Accumulate: CoW SnapshotRing preservation, >16 workers zero aliasing, and Vec3f sub_comp" {
+    const allocator = std.testing.allocator;
+    const cow = @import("world-snapshot-cow.zig");
+    var world = DynamicEcsWorld.init(allocator);
+    defer world.deinit();
+
+    const cid = try world.registerComponentSchema("Body", &.{
+        .{ .name = "vel", .kind = .fixed_blob, .byte_size = 12, .align_bytes = 4 },
+        .{ .name = "hp", .kind = .f32 },
+    });
+    const m = DynamicEcsWorld.maskFor(cid);
+    const e0 = try world.spawn(m);
+    var v0: [12]u8 = @splat(0);
+    std.mem.writeInt(u32, v0[0..4], @bitCast(@as(f32, 1.0)), .little);
+    std.mem.writeInt(u32, v0[4..8], @bitCast(@as(f32, 2.0)), .little);
+    std.mem.writeInt(u32, v0[8..12], @bitCast(@as(f32, 3.0)), .little);
+    try world.setFieldValue(e0, cid, 0, .{ .fixed_blob = &v0 });
+    try world.setFieldF32(e0, cid, 1, 50.0);
+
+    var ring = try cow.SnapshotRing.init(allocator, 8);
+    defer ring.deinitWithWorld(&world);
+    const hash_before = cow.worldStateHash(&world);
+    try ring.snapshot(&world, 1);
+
+    // Worker pool init with 16 slots, but emit from worker IDs 0, 16, 17, 32, 200 -> zero aliasing!
+    var queue = try WaveAccumulateQueue.init(allocator, 16);
+    defer queue.deinit();
+    const b0 = try queue.tryWorkerBuffer(0);
+    const b16 = try queue.tryWorkerBuffer(16);
+    const b17 = try queue.tryWorkerBuffer(17);
+    const b32 = try queue.tryWorkerBuffer(32);
+    const b200 = try queue.tryWorkerBuffer(200);
+    try std.testing.expect(b0 != b16 and b16 != b17 and b16 != b32 and b32 != b200);
+
+    try b0.recordF32(.{ .system_idx = 0, .worker_chunk_order = 0, .local_seq = 0, .target_entity = e0 }, cid, 1, .add, 10.0);
+    try b16.recordF32(.{ .system_idx = 0, .worker_chunk_order = 1, .local_seq = 0, .target_entity = e0 }, cid, 1, .add, 20.0);
+    try b17.push(.{
+        .key = .{ .system_idx = 0, .worker_chunk_order = 2, .local_seq = 0, .target_entity = e0 },
+        .comp_id = cid,
+        .field_idx = 0,
+        .sub_comp = 2, // vel.z
+        .op = .add,
+        .val_kind = .f32,
+        .val_bits = @as(u32, @bitCast(@as(f32, 4.5))),
+    });
+    try b32.push(.{
+        .key = .{ .system_idx = 0, .worker_chunk_order = 3, .local_seq = 0, .target_entity = e0 },
+        .comp_id = cid,
+        .field_idx = 0,
+        .sub_comp = 3, // out-of-range lane for 12B Vec3f -> rejected invalid
+        .op = .add,
+        .val_kind = .f32,
+        .val_bits = @as(u32, @bitCast(@as(f32, 9.0))),
+    });
+
+    const st = try queue.mergeDeterministic(&world, null, 4);
+    try std.testing.expectEqual(@as(usize, 3), st.applied);
+    try std.testing.expectEqual(@as(usize, 1), st.rejected_invalid);
+    try std.testing.expectEqual(@as(f32, 80.0), try world.getFieldF32(e0, cid, 1));
+    const v_after = (try world.getFieldValue(e0, cid, 0)).fixed_blob;
+    try std.testing.expectEqual(@as(f32, 1.0), @as(f32, @bitCast(std.mem.readInt(u32, v_after[0..4], .little))));
+    try std.testing.expectEqual(@as(f32, 7.5), @as(f32, @bitCast(std.mem.readInt(u32, v_after[8..12], .little))));
+
+    // Restoring SnapshotRing tick 1 MUST recover bit-exact pre-merge state!
+    try ring.restore(&world, 1);
+    try std.testing.expectEqual(hash_before, cow.worldStateHash(&world));
+    try std.testing.expectEqual(@as(f32, 50.0), try world.getFieldF32(e0, cid, 1));
+    const v_restored = (try world.getFieldValue(e0, cid, 0)).fixed_blob;
+    try std.testing.expectEqualSlices(u8, &v0, v_restored);
 }

@@ -197,14 +197,26 @@ pub fn executeEcsMultiPassWithBackend(
 
     var columns_uploaded: usize = 0;
     var uploaded_any = false;
+    var chunk_key: u32 = @truncate(matched_chunks.items[0].chunk_idx);
+    if (matched_chunks.items.len > 1) {
+        var h: u64 = 0x9E37_79B9_7F4A_7C15;
+        for (matched_chunks.items) |cref| {
+            const pair = (@as(u64, @intCast(cref.arch_idx)) << 32) ^ @as(u64, @intCast(cref.chunk_idx));
+            h = (h ^ pair) *% 0xBF58_476D_1CE4_E5B9;
+            h ^= h >> 30;
+        }
+        chunk_key = @truncate(h ^ (h >> 32));
+    }
+    const world_tag: u64 = @intFromPtr(world);
     for (column_slots, 0..) |slot, si| {
         const esz = slot_elem_sizes[si];
-        const total_bytes = total_entities * esz;
+        const total_bytes = std.math.mul(usize, total_entities, esz) catch return error.InvalidBufferRange;
         const buf_bytes = @max(total_bytes, 4);
         const key = mirror_mod.MirrorColumnKey{
+            .world_tag = world_tag,
             .comp_id = slot.comp_id,
             .field_idx = @intCast(slot.field_idx),
-            .chunk_idx = 0xFFFF,
+            .chunk_idx = chunk_key,
         };
         var skip_upload = false;
         if (mirror_opt) |mt| {
@@ -260,7 +272,7 @@ pub fn executeEcsMultiPassWithBackend(
     }
 
     for (passes, 0..) |p, pi| {
-        if (p.bindings.len == 0) return error.InvalidLayout;
+        if (p.bindings.len == 0 or p.bindings.len > 4096) return error.InvalidLayout;
         const entries = allocator.alloc(host_types.TsfgGpuBindingEntry, p.bindings.len) catch return error.OutOfMemory;
         defer allocator.free(entries);
         for (p.bindings, 0..) |pb, bi| {
@@ -269,7 +281,7 @@ pub fn executeEcsMultiPassWithBackend(
                     if (ci >= slot_handles.len) return error.InvalidLayout;
                     break :blk slot_handles[ci];
                 },
-                .aux_buffer => |ab| if (bi < p.aux_handles.len) p.aux_handles[bi] else @intCast(ab.buffer),
+                .aux_buffer => if (bi < p.aux_handles.len and p.aux_handles[bi] != 0) p.aux_handles[bi] else return error.InvalidLayout,
                 .external_buffer => |eh| eh,
             };
             entries[bi] = .{
@@ -305,6 +317,8 @@ pub fn executeEcsMultiPassWithBackend(
     }
 
     if (mirror_opt) |mt| {
+        // Check simulated device loss BEFORE mutating mirror dirty flags or telemetry.
+        if (opts.inject_device_loss_before_commit) return error.DeviceLost;
         mt.telemetry.frame_count += 1;
         mt.telemetry.dispatch_3d_calls += passes.len;
         mt.telemetry.barrier_calls += barriers_emitted;
@@ -317,7 +331,6 @@ pub fn executeEcsMultiPassWithBackend(
                 mt.columns.items[mi].last_touch_frame = mt.telemetry.frame_count;
             }
         }
-        if (opts.inject_device_loss_before_commit) return error.DeviceLost;
         return .{
             .entities_processed = total_entities,
             .chunks_processed = matched_chunks.items.len,
@@ -347,6 +360,18 @@ pub fn executeEcsMultiPassWithBackend(
         writable_count += 1;
     }
     if (opts.inject_device_loss_before_commit) return error.DeviceLost;
+
+    // Release column borrows before CoW snapshot detach (`notifyColWrite` rejects borrowed columns).
+    for (active_locks[0..acquired]) |lk| {
+        if (lk.write) lk.col.releaseWrite() else lk.col.releaseRead();
+    }
+    acquired = 0;
+    for (active_locks) |lk| {
+        if (!lk.write) continue;
+        const chunk = world.archetypes.items[lk.arch_idx].chunks.items[lk.chunk_idx];
+        const col_idx = chunk.findColumnIndex(lk.comp_id) orelse return error.ComponentMissing;
+        try world.notifyColWrite(chunk, col_idx);
+    }
 
     const commit_tick: ?u64 = if (writable_count > 0) advanceWorldTickIfPresent(world) else null;
     var tick_updated = false;
@@ -396,6 +421,8 @@ pub fn executeEcsMultiPassAutoBackend(
     if (external_backend) |eb| {
         return executeEcsMultiPassWithBackend(allocator, eb, world, required_mask, excluded_mask, column_slots, passes, mirror_opt, opts);
     }
+    // Persistent mirror handles must not alias a temporary local VulkanBackendVtableCtx destroyed on return.
+    if (mirror_opt != null) return error.InvalidLayout;
     const vk_dev = fallback_vk_dev orelse return error.NoGpuDevice;
     var vctx = vtable_mod.VulkanBackendVtableCtx.init(allocator, vk_dev);
     defer vctx.deinit();
@@ -656,6 +683,18 @@ pub fn executeEcsMultiPassPipeline(
     if (opts.inject_device_loss_before_commit) {
         dev.simulateDeviceLost();
         return error.DeviceLost;
+    }
+
+    // Release column borrows before CoW snapshot detach (`notifyColWrite` rejects borrowed columns).
+    for (active_locks[0..acquired]) |lk| {
+        if (lk.write) lk.col.releaseWrite() else lk.col.releaseRead();
+    }
+    acquired = 0;
+    for (active_locks) |lk| {
+        if (!lk.write) continue;
+        const chunk = world.archetypes.items[lk.arch_idx].chunks.items[lk.chunk_idx];
+        const col_idx = chunk.findColumnIndex(lk.comp_id) orelse return error.ComponentMissing;
+        try world.notifyColWrite(chunk, col_idx);
     }
 
     // 7. Infallible atomic dual-layer commit: scatter SoA field_buffers + refresh packed AoS + tick.
@@ -991,4 +1030,87 @@ test "E6 DynamicEcsWorld SoA <-> Multi-Pass Vulkan Compute Bridge dual-layer syn
         const pos_aos = try world.getComponentBytes(handles[i], pos_id);
         try std.testing.expectEqual(@as(u32, @bitCast(snap_x[i])), std.mem.readInt(u32, pos_aos[0..4], .little));
     }
+}
+
+test "RF-P4 ecs-gpu-bridge: CoW SnapshotRing preservation on GPU writeback and mirror_opt auto-backend guard" {
+    const alloc = std.testing.allocator;
+    const cow = @import("../ecs/world-snapshot-cow.zig");
+    var world = DynamicEcsWorld.init(alloc);
+    defer world.deinit();
+
+    const pos_id = try world.registerComponentSchema("Pos", &.{
+        .{ .name = "x", .kind = .f32 },
+    });
+    const mask = DynamicEcsWorld.maskFor(pos_id);
+    const e0 = try world.spawn(mask);
+    try world.setFieldF32(e0, pos_id, 0, 12.5);
+
+    var ring = try cow.SnapshotRing.init(alloc, 8);
+    defer ring.deinitWithWorld(&world);
+    const hash_before = cow.worldStateHash(&world);
+    try ring.snapshot(&world, 1);
+
+    const is_win = @import("builtin").target.os.tag == .windows;
+    var dev = VulkanGpuDevice.init(
+        alloc,
+        if (is_win) "E:\\tsfg-cache\\lavapipe\\vulkan-1.dll" else "libvulkan.so.1",
+        if (is_win) "E:\\tsfg-cache\\lavapipe\\lvp_icd.x86_64.json" else "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json:/usr/share/vulkan/icd.d/lvp_icd.json",
+        4 * 1024 * 1024,
+    ) catch |err| switch (err) {
+        error.LoaderMissing, error.NoVulkanDevice => return,
+        else => return err,
+    };
+    defer dev.deinit();
+
+    const spv = try emitEcsTestSpirv(alloc, 1, 64, 7.5, true);
+    defer alloc.free(spv);
+    const layout1 = types.KernelLayoutSpec{
+        .bindings = &.{.{ .binding = 0, .kind = .storage_readwrite }},
+        .push_constant_bytes = 0,
+        .workgroup_size = .{ 64, 1, 1 },
+    };
+    const kv = try dev.compileKernelVersion(1, spv, layout1);
+    defer pipeline_mod.destroyKernelVersion(&dev, kv);
+
+    const slots = [_]EcsColumnSlot{.{ .comp_id = pos_id, .field_idx = 0, .access = .read_write }};
+    const b0 = [_]EcsPassBinding{.{ .binding = 0, .source = .{ .ecs_column = 0 } }};
+    const passes = [_]EcsGpuPass{.{ .kernel = kv, .bindings = &b0 }};
+    _ = try executeEcsMultiPassPipeline(alloc, &dev, &world, mask, 0, &slots, &passes, .{});
+    try std.testing.expectEqual(@as(f32, 20.0), try world.getFieldF32(e0, pos_id, 0));
+
+    // Restoring SnapshotRing tick 1 MUST recover exact pre-GPU-writeback state!
+    try ring.restore(&world, 1);
+    try std.testing.expectEqual(hash_before, cow.worldStateHash(&world));
+    try std.testing.expectEqual(@as(f32, 12.5), try world.getFieldF32(e0, pos_id, 0));
+
+    // executeEcsMultiPassAutoBackend rejects mirror_opt != null when external_backend == null.
+    var vctx = vtable_mod.VulkanBackendVtableCtx.init(alloc, &dev);
+    defer vctx.deinit();
+    var mirror = try mirror_mod.GpuMirrorTable.init(alloc, vctx.fillDesc());
+    defer mirror.deinit();
+    const b_passes = [_]BackendEcsGpuPass{.{ .pipeline = 1, .bindings = &b0 }};
+    try std.testing.expectError(
+        error.InvalidLayout,
+        executeEcsMultiPassAutoBackend(alloc, null, &dev, &world, mask, 0, &slots, &b_passes, &mirror, .{}),
+    );
+    // inject_device_loss_before_commit with mirror_opt leaves mirror telemetry untouched!
+    var p_id: u64 = 0;
+    const pd = host_types.TsfgGpuPipelineDesc{
+        .struct_size = @sizeOf(host_types.TsfgGpuPipelineDesc),
+        .target_format = host_types.TSFG_GPU_TARGET_SPIRV,
+        .workgroup_size = .{ 64, 1, 1 },
+        .binding_count = 1,
+        .code_ptr = spv.ptr,
+        .code_len = spv.len,
+    };
+    const bdesc = vctx.fillDesc();
+    try std.testing.expectEqual(@as(i32, 0), bdesc.create_pipeline.?(bdesc.user_ctx, &pd, &p_id));
+    const b_passes_ok = [_]BackendEcsGpuPass{.{ .pipeline = p_id, .bindings = &b0 }};
+    try std.testing.expectError(
+        error.DeviceLost,
+        executeEcsMultiPassWithBackend(alloc, bdesc, &world, mask, 0, &slots, &b_passes_ok, &mirror, .{ .inject_device_loss_before_commit = true }),
+    );
+    try std.testing.expectEqual(@as(u64, 0), mirror.telemetry.frame_count);
+    try std.testing.expectEqual(@as(u64, 0), mirror.telemetry.dispatch_3d_calls);
+    try std.testing.expect(!mirror.columns.items[0].gpu_dirty);
 }
