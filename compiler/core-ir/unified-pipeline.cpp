@@ -501,6 +501,10 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
   }
 
   // 2a-math. Lower deterministic math, fixed-point (`fx32`/`fx64`/`Vec2fx`/`Vec3fx`), and PRNG builtins.
+  VersionedCodecSnapshot vcSnap;
+  if (emitMode != "abi" && emitMode != "spirv" && programHasVersionedCodec(prog)) {
+    captureVersionedCodecSnapshot(prog, vcSnap);
+  }
   bool usedDetMathFixedPrng = false;
   if (emitMode != "abi" && emitMode != "spirv" && programHasDetMathFixedPrng(prog)) {
     usedDetMathFixedPrng = true;
@@ -566,7 +570,8 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
   if (emitMode != "abi" && emitMode != "spirv") {
     if (programHasSchemaCodecOrViews(prog)) {
       usedSchemaCodec = true;
-      if (!verifyAndLowerSchemaCodecAndViews(prog, valueTypesInfo, verifyDiags)) {
+      if (!verifyAndLowerSchemaCodecAndViews(prog, valueTypesInfo, verifyDiags,
+                                             vcSnap.captured ? &vcSnap : nullptr)) {
         for (const auto &d : verifyDiags) {
           llvm::errs() << "[" << d.code << "] " << d.message;
           if (!d.span.file.empty()) {

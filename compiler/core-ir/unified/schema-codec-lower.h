@@ -4,6 +4,7 @@
 #pragma once
 
 #include "../unified-hir.h"
+#include "schema-codec-versioned.h"
 #include "value-types-lower.h"
 #include <set>
 #include <string>
@@ -15,11 +16,12 @@ namespace tsfg::unified {
 bool programHasSchemaCodecOrViews(const HirProgram &prog);
 
 // Validate and lower `JsonCodec.decode<T>`, `BinaryCodec.encode<T>`, `BinaryCodec.decode<T>`,
-// and `Uint8ArrayView`/`Int32ArrayView`/`Float32ArrayView` into pure HIR shared identically
-// by Bytecode and LLVM AOT (zero new `.tbc` opcodes, VM === AOT).
+// `VersionedCodec.encode/decode/schemaHash<T>`, and `Uint8ArrayView`/`Int32ArrayView`/`Float32ArrayView`
+// into pure HIR shared identically by Bytecode and LLVM AOT (zero new `.tbc` opcodes, VM === AOT).
 bool verifyAndLowerSchemaCodecAndViews(HirProgram &prog,
                                        const ValueTypesModuleInfo &vtInfo,
-                                       std::vector<HirDiagnostic> &diags);
+                                       std::vector<HirDiagnostic> &diags,
+                                       const VersionedCodecSnapshot *vcSnap = nullptr);
 
 // Internal helpers implemented in `schema-codec-json.cpp`.
 std::string ensureJsonU16CharHelper(const HirSpan &sp,
