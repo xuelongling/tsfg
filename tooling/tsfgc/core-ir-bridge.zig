@@ -118,6 +118,7 @@ pub const CompileRequest = struct {
     emit_only_fn_ids: ?[]const u8 = null,
     abi_hash: ?[]const u8 = null,
     static_schema_hash: ?[]const u8 = null,
+    gpu_targets: ?[]const u8 = null,
 };
 
 pub const CompileOutput = struct {
@@ -469,6 +470,11 @@ pub const CoreIrBridge = struct {
                 const k_arg = try self.allocator.print("--kernel={s}", .{kn});
                 try owned_args.append(self.allocator, k_arg);
                 try argv.append(self.allocator, k_arg);
+            }
+            if (req.gpu_targets) |gt| {
+                const gt_arg = try self.allocator.print("--gpu-targets={s}", .{gt});
+                try owned_args.append(self.allocator, gt_arg);
+                try argv.append(self.allocator, gt_arg);
             }
             var cap = try ju.runProcessCapture(self.allocator, self.io, argv.items, hir_bytes, null);
             defer cap.deinit(self.allocator);

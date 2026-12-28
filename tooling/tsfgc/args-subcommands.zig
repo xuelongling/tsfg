@@ -177,6 +177,17 @@ pub fn parseAot(arena: std.mem.Allocator, raw_args: []const []const u8) !Command
             }
         } else if (std.mem.startsWith(u8, a, "--emit-opt-goals=")) {
             opts.emit_opt_goals = a[17..];
+        } else if (std.mem.eql(u8, a, "--gpu-targets") or std.mem.startsWith(u8, a, "--gpu-targets=")) {
+            const raw_gt: []const u8 = if (std.mem.startsWith(u8, a, "--gpu-targets="))
+                a[14..]
+            else switch (try args.requireVal(arena, "aot", raw_args, i)) {
+                .val => |v| blk: {
+                    i += 1;
+                    break :blk v;
+                },
+                .err => |e| return .{ .usage_error = e },
+            };
+            opts.gpu_targets = raw_gt;
         } else if (std.mem.eql(u8, a, "--args")) {
             switch (try args.requireVal(arena, "aot", raw_args, i)) {
                 .val => |v| {

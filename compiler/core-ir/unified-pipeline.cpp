@@ -149,6 +149,7 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
   std::string outMetaPath;
   std::string emitOptGoalsPath;
   std::string kernelName;
+  std::string gpuTargetsCsv = "spirv";
   std::string moduleIdOverride;
   std::string abiHashOverride;
   std::string staticSchemaHashOverride;
@@ -280,6 +281,10 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
       callModeExplicit = true;
     } else if (arg.starts_with("--kernel=")) {
       kernelName = arg.drop_front(9).str();
+    } else if (arg.starts_with("--gpu-targets=")) {
+      gpuTargetsCsv = arg.drop_front(14).str();
+    } else if (arg == "--gpu-targets" && i + 1 < argc) {
+      gpuTargetsCsv = argv[++i];
     } else if (arg.starts_with("--out=")) {
       outPath = arg.drop_front(6).str();
     } else if (arg == "--out" && i + 1 < argc) {
@@ -670,11 +675,34 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
   }
 
   if (emitMode == "spirv") {
+    GpuTargetSelection gpuSel;
+    std::string tgtErr;
+    if (!parseGpuTargetsCsv(gpuTargetsCsv, gpuSel, tgtErr)) {
+      llvm::errs() << tgtErr << '\n';
+      return 2;
+    }
     SpirvEmitResult spvRes;
     std::string spvErr;
-    if (!emitUnifiedSpirv(prog, kernelName, spvRes, spvErr)) {
+    if (!emitUnifiedGpuTargets(prog, kernelName, gpuSel, spvRes, spvErr)) {
       llvm::errs() << spvErr << '\n';
       return 3;
+    }
+    // Emit sibling .msl/.wgsl/.hlsl files when --out is specified in binary mode.
+    if (!spirvJson && !outPath.empty()) {
+      llvm::StringRef stem(outPath);
+      if (stem.ends_with(".spv")) stem = stem.drop_back(4);
+      if (gpuSel.msl && !writeTextOutput(stem.str() + ".msl", spvRes.mslSource, ioErr)) {
+        llvm::errs() << ioErr << '\n';
+        return 2;
+      }
+      if (gpuSel.wgsl && !writeTextOutput(stem.str() + ".wgsl", spvRes.wgslSource, ioErr)) {
+        llvm::errs() << ioErr << '\n';
+        return 2;
+      }
+      if (gpuSel.hlsl && !writeTextOutput(stem.str() + ".hlsl", spvRes.hlslSource, ioErr)) {
+        llvm::errs() << ioErr << '\n';
+        return 2;
+      }
     }
     if (!writeSidecarJson(outMetaPath, spvRes.metadata, ioErr)) {
       llvm::errs() << ioErr << '\n';
@@ -684,19 +712,32 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
       llvm::json::Array wordArr;
       wordArr.reserve(spvRes.words.size());
       for (uint32_t w : spvRes.words) wordArr.push_back(static_cast<int64_t>(w));
-      llvm::json::Value obj = llvm::json::Object{
+      llvm::json::Object obj{
           {"metadata", std::move(spvRes.metadata)},
           {"words", std::move(wordArr)},
           {"spirvMlir", spvRes.spirvMlirText},
       };
-      std::string text = canonicalJson(obj) + "\n";
+      if (gpuSel.msl) obj["msl"] = spvRes.mslSource;
+      if (gpuSel.wgsl) obj["wgsl"] = spvRes.wgslSource;
+      if (gpuSel.hlsl) obj["hlsl"] = spvRes.hlslSource;
+      std::string text = canonicalJson(llvm::json::Value(std::move(obj))) + "\n";
       if (!writeTextOutput(outPath, text, ioErr)) {
         llvm::errs() << ioErr << '\n';
         return 2;
       }
       return 0;
     }
-    // Emit raw little-endian SPIR-V 1.3 binary words (magic 0x07230203)
+    if (!gpuSel.spirv) {
+      std::string text = !spvRes.hlslSource.empty()
+                             ? spvRes.hlslSource
+                             : (!spvRes.wgslSource.empty() ? spvRes.wgslSource : spvRes.mslSource);
+      if (!writeTextOutput(outPath, text, ioErr)) {
+        llvm::errs() << ioErr << '\n';
+        return 2;
+      }
+      return 0;
+    }
+    // Emit raw little-endian SPIR-V 1.3 (v2) or 1.5+ (v3) binary words (magic 0x07230203)
     std::vector<uint8_t> rawBytes;
     rawBytes.reserve(spvRes.words.size() * 4);
     for (uint32_t w : spvRes.words) {

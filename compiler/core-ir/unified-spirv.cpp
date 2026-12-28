@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "unified-spirv.h"
+#include "unified/spirv/spirv-bindless-v3.h"
 #include "unified/spirv/spirv-shared-atomics.h"
 #include "mlir/Dialect/SPIRV/IR/SPIRVAttributes.h"
 #include "mlir/Dialect/SPIRV/IR/SPIRVDialect.h"
@@ -35,10 +36,15 @@ struct SpirvLocal {
 struct SpirvBindingInfo {
   spv::GlobalVariableOp var;
   mlir::Type elemType;
+  mlir::Type blockType;
+  mlir::Type sampledImageType;
   std::string tsfgElemType;
-  std::string addressSpace; // storage_readonly | storage_readwrite | uniform
+  std::string addressSpace; // storage_readonly | storage_readwrite | uniform | bindless_buffer_array | bindless_texture_2d_array | push_constant
   uint32_t binding = 0;
   bool isBuffer = false;
+  bool isBindless = false;
+  bool isBindlessTex = false;
+  bool isPushConstant = false;
   const HirTypeDecl *structDecl = nullptr;
 };
 
@@ -46,35 +52,41 @@ struct SpirvKernelBuilder {
   const HirProgram &prog;
   const HirFunction &fn;
   const HirGpuKernel &gk;
+  const GpuKernelV3Analysis &v3;
   mlir::MLIRContext &ctx;
   mlir::OpBuilder b;
   mlir::Location loc;
-  mlir::Type i1Ty, i32Ty, f32Ty;
-  mlir::VectorType vec3I32Ty;
+  mlir::Type i1Ty, i32Ty, f16Ty, f32Ty;
+  mlir::VectorType vec2I32Ty, vec3I32Ty, vec2F32Ty, vec4F32Ty;
 
   SpirvBuiltinsState builtins;
   SpirvWorkgroupSharedState sharedVars;
   std::map<std::string, SpirvBindingInfo> bindingsByName;
+  std::vector<spv::GlobalVariableOp> allModuleGlobals;
   std::map<std::string, SpirvLocal> locals;
   std::vector<std::pair<mlir::Block *, mlir::Block *>> loopBlocks; // {continueBlk, mergeBlk}
   std::string error;
 
   SpirvKernelBuilder(const HirProgram &p, const HirFunction &f, const HirGpuKernel &k,
-                     mlir::MLIRContext &c)
-      : prog(p), fn(f), gk(k), ctx(c), b(&c), loc(b.getUnknownLoc()),
-        i1Ty(b.getI1Type()), i32Ty(b.getI32Type()), f32Ty(b.getF32Type()),
-        vec3I32Ty(mlir::VectorType::get({3}, b.getI32Type())) {}
+                     const GpuKernelV3Analysis &a, mlir::MLIRContext &c)
+      : prog(p), fn(f), gk(k), v3(a), ctx(c), b(&c), loc(b.getUnknownLoc()),
+        i1Ty(b.getI1Type()), i32Ty(b.getI32Type()), f16Ty(b.getF16Type()), f32Ty(b.getF32Type()),
+        vec2I32Ty(mlir::VectorType::get({2}, b.getI32Type())),
+        vec3I32Ty(mlir::VectorType::get({3}, b.getI32Type())),
+        vec2F32Ty(mlir::VectorType::get({2}, b.getF32Type())),
+        vec4F32Ty(mlir::VectorType::get({4}, b.getF32Type())) {}
 
   mlir::Type mapElemType(llvm::StringRef tsfgTy, uint32_t &strideOut, bool explicitLayout = true) {
     uint32_t sz = 4, al = 4;
     mlir::Type t = mapSpirvElementType(prog, b, tsfgTy, explicitLayout, sz, al, error);
     if (!t) return nullptr;
-    strideOut = spirvAlignedStride(sz, al);
+    strideOut = (tsfgTy == "f16") ? 2u : spirvAlignedStride(sz, al);
     return t;
   }
 
   mlir::Type mapLocalType(llvm::StringRef tsfgTy) {
     if (tsfgTy == "bool" || tsfgTy == "boolean") return i1Ty;
+    if (tsfgTy == "f16") return f16Ty;
     if (tsfgTy == "f32" || tsfgTy == "f64" || tsfgTy == "number") return f32Ty;
     if (isIntScalarType(tsfgTy)) return i32Ty;
     uint32_t stride = 4;
@@ -124,6 +136,23 @@ struct SpirvKernelBuilder {
     if (!val) return val;
     mlir::Type targetTy = mapLocalType(toTsfg);
     if (!targetTy || val.getType() == targetTy) return val;
+    if (val.getType().isF16() && targetTy.isF32()) {
+      return spv::FConvertOp::create(b, loc, f32Ty, val).getResult();
+    }
+    if (val.getType().isF32() && targetTy.isF16()) {
+      return spv::FConvertOp::create(b, loc, f16Ty, val).getResult();
+    }
+    if (val.getType().isInteger(32) && targetTy.isF16()) {
+      mlir::Value fv = isSignedIntType(fromTsfg)
+                           ? spv::ConvertSToFOp::create(b, loc, f32Ty, val).getResult()
+                           : spv::ConvertUToFOp::create(b, loc, f32Ty, val).getResult();
+      return spv::FConvertOp::create(b, loc, f16Ty, fv).getResult();
+    }
+    if (val.getType().isF16() && targetTy.isInteger(32)) {
+      mlir::Value fv = spv::FConvertOp::create(b, loc, f32Ty, val).getResult();
+      return isSignedIntType(toTsfg) ? spv::ConvertFToSOp::create(b, loc, i32Ty, fv).getResult()
+                                     : spv::ConvertFToUOp::create(b, loc, i32Ty, fv).getResult();
+    }
     if (val.getType().isInteger(32) && targetTy.isF32()) {
       if (isSignedIntType(fromTsfg)) return spv::ConvertSToFOp::create(b, loc, f32Ty, val).getResult();
       return spv::ConvertUToFOp::create(b, loc, f32Ty, val).getResult();
@@ -188,10 +217,26 @@ struct SpirvKernelBuilder {
     return spv::AccessChainOp::create(b, loc, elemPtrTy, basePtr, mlir::ValueRange{zero, idxVal}).getResult();
   }
 
+  mlir::Value emitBindlessBufferElemPtr(const SpirvBindingInfo &bi, mlir::Value slotIdx,
+                                        mlir::Value elemIdx) {
+    auto basePtr = spv::AddressOfOp::create(b, loc, bi.var).getResult();
+    auto blockPtrTy = spv::PointerType::get(bi.blockType, spv::StorageClass::StorageBuffer);
+    auto slotPtr =
+        spv::AccessChainOp::create(b, loc, blockPtrTy, basePtr, mlir::ValueRange{slotIdx})
+            .getResult();
+    auto elemPtrTy = spv::PointerType::get(bi.elemType, spv::StorageClass::StorageBuffer);
+    return spv::AccessChainOp::create(b, loc, elemPtrTy, slotPtr,
+                                      mlir::ValueRange{constI32(0), elemIdx})
+        .getResult();
+  }
+
   mlir::Value emitUniformPtr(const SpirvBindingInfo &bi) {
     auto basePtr = spv::AddressOfOp::create(b, loc, bi.var).getResult();
     auto zero = constI32(0);
-    auto sc = (bi.addressSpace == "uniform") ? spv::StorageClass::Uniform : spv::StorageClass::StorageBuffer;
+    auto sc = bi.isPushConstant
+                  ? spv::StorageClass::PushConstant
+                  : ((bi.addressSpace == "uniform") ? spv::StorageClass::Uniform
+                                                    : spv::StorageClass::StorageBuffer);
     auto elemPtrTy = spv::PointerType::get(bi.elemType, sc);
     return spv::AccessChainOp::create(b, loc, elemPtrTy, basePtr, mlir::ValueRange{zero}).getResult();
   }
@@ -286,6 +331,102 @@ struct SpirvKernelBuilder {
     if (e->kind == "gpu_shared") {
       // Module-level Workgroup GlobalVariable is already declared; declaration stmt is a no-op.
       return nullptr;
+    }
+    if (e->kind == "gpu_indirect_args" && e->args.size() == 3) {
+      mlir::Value gx = lowerExpr(e->args[0].get());
+      mlir::Value gy = lowerExpr(e->args[1].get());
+      mlir::Value gz = lowerExpr(e->args[2].get());
+      if (!gx || !gy || !gz) return nullptr;
+      gx = coerceValue(gx, e->args[0]->type, "u32");
+      gy = coerceValue(gy, e->args[1]->type, "u32");
+      gz = coerceValue(gz, e->args[2]->type, "u32");
+      auto stTy = spv::StructType::get({i32Ty, i32Ty, i32Ty});
+      return spv::CompositeConstructOp::create(b, loc, stTy, mlir::ValueRange{gx, gy, gz})
+          .getResult();
+    }
+    if (e->kind == "gpu_subgroup") {
+      if (e->op == "gpuSubgroupAdd" && e->args.size() == 1) {
+        mlir::Value val = lowerExpr(e->args[0].get());
+        if (!val) return nullptr;
+        if (val.getType().isF32()) {
+          return spv::GroupNonUniformFAddOp::create(
+                     b, loc, f32Ty, spv::Scope::Subgroup, spv::GroupOperation::Reduce, val,
+                     mlir::Value{})
+              .getResult();
+        }
+        return spv::GroupNonUniformIAddOp::create(
+                   b, loc, i32Ty, spv::Scope::Subgroup, spv::GroupOperation::Reduce, val,
+                   mlir::Value{})
+            .getResult();
+      }
+      if (e->op == "gpuSubgroupBroadcast" && e->args.size() == 2) {
+        mlir::Value val = lowerExpr(e->args[0].get());
+        mlir::Value lane = lowerExpr(e->args[1].get());
+        if (!val || !lane) return nullptr;
+        lane = coerceValue(lane, e->args[1]->type, "u32");
+        return spv::GroupNonUniformBroadcastOp::create(
+                   b, loc, val.getType(), spv::Scope::Subgroup, val, lane)
+            .getResult();
+      }
+      error = "[unified-spirv-subgroup] unsupported subgroup op '" + e->op + "'";
+      return nullptr;
+    }
+    if (e->kind == "gpu_packed") {
+      if (e->op == "unpackHalf2x16" && e->args.size() == 1) {
+        mlir::Value a = lowerExpr(e->args[0].get());
+        if (!a) return nullptr;
+        a = coerceValue(a, e->args[0]->type, "u32");
+        return spv::GLUnpackHalf2x16Op::create(b, loc, vec2F32Ty, a).getResult();
+      }
+      if (e->op == "packHalf2x16" && e->args.size() == 1) {
+        mlir::Value a = lowerExpr(e->args[0].get());
+        if (!a) return nullptr;
+        return spv::GLPackHalf2x16Op::create(b, loc, i32Ty, a).getResult();
+      }
+      error = "[unified-spirv-packed] unsupported packed op '" + e->op + "'";
+      return nullptr;
+    }
+    if (e->kind == "gpu_tex" && e->receiver && e->receiver->kind == "elem_get" &&
+        e->receiver->receiver && e->receiver->receiver->kind == "local" && e->args.size() == 2) {
+      auto bit = bindingsByName.find(e->receiver->receiver->name);
+      if (bit == bindingsByName.end() || !bit->second.isBindlessTex) {
+        error = "[unified-spirv-tex] gpuTexture op requires BindlessTextures2D slot";
+        return nullptr;
+      }
+      mlir::Value slotIdx =
+          lowerExpr(!e->receiver->args.empty() ? e->receiver->args[0].get()
+                                               : e->receiver->right.get());
+      mlir::Value c0 = lowerExpr(e->args[0].get());
+      mlir::Value c1 = lowerExpr(e->args[1].get());
+      if (!slotIdx || !c0 || !c1) return nullptr;
+      slotIdx = coerceValue(slotIdx, "u32", "u32");
+      auto basePtr = spv::AddressOfOp::create(b, loc, bit->second.var).getResult();
+      auto slotPtrTy = spv::PointerType::get(bit->second.sampledImageType,
+                                             spv::StorageClass::UniformConstant);
+      auto slotPtr =
+          spv::AccessChainOp::create(b, loc, slotPtrTy, basePtr, mlir::ValueRange{slotIdx})
+              .getResult();
+      auto sampled = spv::LoadOp::create(b, loc, slotPtr).getResult();
+      if (e->op == "gpuTextureLoad2D") {
+        c0 = coerceValue(c0, e->args[0]->type, "u32");
+        c1 = coerceValue(c1, e->args[1]->type, "u32");
+        auto imgTy = llvm::cast<spv::SampledImageType>(bit->second.sampledImageType).getImageType();
+        auto img = spv::ImageOp::create(b, loc, imgTy, sampled).getResult();
+        auto coord =
+            spv::CompositeConstructOp::create(b, loc, vec2I32Ty, mlir::ValueRange{c0, c1})
+                .getResult();
+        return spv::ImageFetchOp::create(b, loc, vec4F32Ty, img, coord,
+                                         spv::ImageOperandsAttr{}, mlir::ValueRange{})
+            .getResult();
+      }
+      c0 = coerceValue(c0, e->args[0]->type, "f32");
+      c1 = coerceValue(c1, e->args[1]->type, "f32");
+      auto uv = spv::CompositeConstructOp::create(b, loc, vec2F32Ty, mlir::ValueRange{c0, c1})
+                    .getResult();
+      return spv::ImageSampleExplicitLodOp::create(b, loc, vec4F32Ty, sampled, uv,
+                                                   spv::ImageOperands::Lod,
+                                                   mlir::ValueRange{constF32(0.0f)})
+          .getResult();
     }
     if (e->kind == "gpu_atomic") {
       if (!e->receiver || e->receiver->kind != "local") {
@@ -395,18 +536,21 @@ struct SpirvKernelBuilder {
       return nullptr;
     }
     if (e->kind == "prop_get") {
-      // UniformBuffer<T>.value or struct field access
+      // UniformBuffer<T>.value, PushConstants<P>.value, or nested `params.value.field`
       if (e->receiver && e->receiver->kind == "local") {
         auto bit = bindingsByName.find(e->receiver->name);
-        if (bit != bindingsByName.end() && !bit->second.isBuffer) {
+        if (bit != bindingsByName.end() && !bit->second.isBuffer && !bit->second.isBindless) {
           if (e->name == "value") {
             auto ptr = emitUniformPtr(bit->second);
             return spv::LoadOp::create(b, loc, ptr).getResult();
           }
           if (bit->second.structDecl) {
             auto basePtr = spv::AddressOfOp::create(b, loc, bit->second.var).getResult();
-            auto sc = (bit->second.addressSpace == "uniform") ? spv::StorageClass::Uniform
-                                                              : spv::StorageClass::StorageBuffer;
+            auto sc = bit->second.isPushConstant
+                          ? spv::StorageClass::PushConstant
+                          : ((bit->second.addressSpace == "uniform")
+                                 ? spv::StorageClass::Uniform
+                                 : spv::StorageClass::StorageBuffer);
             uint32_t stride = 4;
             mlir::Type ft = mapElemType(e->type, stride);
             if (!ft) return nullptr;
@@ -435,6 +579,19 @@ struct SpirvKernelBuilder {
       return recvVal;
     }
     if (e->kind == "elem_get") {
+      if (e->receiver && e->receiver->kind == "elem_get" && e->receiver->receiver &&
+          e->receiver->receiver->kind == "local") {
+        auto bit = bindingsByName.find(e->receiver->receiver->name);
+        if (bit != bindingsByName.end() && bit->second.isBindless && !bit->second.isBindlessTex) {
+          mlir::Value slotIdx =
+              lowerExpr(!e->receiver->args.empty() ? e->receiver->args[0].get()
+                                                   : e->receiver->right.get());
+          mlir::Value elemIdx = lowerExpr(!e->args.empty() ? e->args[0].get() : e->right.get());
+          if (!slotIdx || !elemIdx) return nullptr;
+          auto elemPtr = emitBindlessBufferElemPtr(bit->second, slotIdx, elemIdx);
+          return spv::LoadOp::create(b, loc, elemPtr).getResult();
+        }
+      }
       if (e->receiver && e->receiver->kind == "local") {
         if (const auto *si = sharedVars.findByLocal(e->receiver->name)) {
           mlir::Value idx = lowerExpr(!e->args.empty() ? e->args[0].get() : e->right.get());
@@ -454,6 +611,44 @@ struct SpirvKernelBuilder {
       return nullptr;
     }
     if (e->kind == "elem_set") {
+      if (e->receiver && e->receiver->kind == "elem_get" && e->receiver->receiver &&
+          e->receiver->receiver->kind == "local") {
+        auto bit = bindingsByName.find(e->receiver->receiver->name);
+        if (bit != bindingsByName.end() && bit->second.isBindless && !bit->second.isBindlessTex) {
+          mlir::Value slotIdx =
+              lowerExpr(!e->receiver->args.empty() ? e->receiver->args[0].get()
+                                                   : e->receiver->right.get());
+          mlir::Value elemIdx = lowerExpr(!e->args.empty() ? e->args[0].get() : e->left.get());
+          const HirExpr *rhsNode = (e->args.size() >= 2) ? e->args[1].get() : e->right.get();
+          mlir::Value rhs = lowerExpr(rhsNode);
+          if (!slotIdx || !elemIdx || !rhs) return nullptr;
+          auto elemPtr = emitBindlessBufferElemPtr(bit->second, slotIdx, elemIdx);
+          if (!e->op.empty() && e->op != "=") {
+            std::string binOp = e->op.substr(0, e->op.size() - 1);
+            mlir::Value oldVal = spv::LoadOp::create(b, loc, elemPtr).getResult();
+            rhs = emitBinary(binOp, bit->second.tsfgElemType, bit->second.tsfgElemType, oldVal, rhs);
+            if (!rhs) return nullptr;
+          }
+          if (rhs.getType() != bit->second.elemType) {
+            if (auto srcSt = llvm::dyn_cast<spv::StructType>(rhs.getType())) {
+              if (auto dstSt = llvm::dyn_cast<spv::StructType>(bit->second.elemType);
+                  dstSt && srcSt.getNumElements() == dstSt.getNumElements()) {
+                llvm::SmallVector<mlir::Value, 8> fields;
+                for (unsigned i = 0; i < srcSt.getNumElements(); ++i) {
+                  fields.push_back(spv::CompositeExtractOp::create(
+                                       b, loc, rhs, llvm::ArrayRef<int32_t>{static_cast<int32_t>(i)})
+                                       .getResult());
+                }
+                rhs = spv::CompositeConstructOp::create(b, loc, dstSt, fields).getResult();
+              }
+            } else {
+              rhs = coerceValue(rhs, rhsNode ? rhsNode->type : e->type, bit->second.tsfgElemType);
+            }
+          }
+          spv::StoreOp::create(b, loc, elemPtr, rhs);
+          return rhs;
+        }
+      }
       if (e->receiver && e->receiver->kind == "local") {
         if (const auto *si = sharedVars.findByLocal(e->receiver->name)) {
           mlir::Value idx = lowerExpr(!e->args.empty() ? e->args[0].get() : e->left.get());
@@ -810,7 +1005,32 @@ struct SpirvKernelBuilder {
   }
 
   bool build(SpirvEmitResult &out) {
-    const auto vce = spv::VerCapExtAttr::get(spv::Version::V_1_3, {spv::Capability::Shader}, {}, &ctx);
+    const bool useV3 = v3.usesV3Features;
+    llvm::SmallVector<spv::Capability, 8> caps = {spv::Capability::Shader};
+    llvm::SmallVector<spv::Extension, 4> exts;
+    if (v3.usesBindlessBuffers || v3.usesBindlessTextures) {
+      caps.push_back(spv::Capability::RuntimeDescriptorArray);
+      caps.push_back(spv::Capability::ShaderNonUniform);
+      exts.push_back(spv::Extension::SPV_EXT_descriptor_indexing);
+      if (v3.usesBindlessBuffers) {
+        caps.push_back(spv::Capability::StorageBufferArrayNonUniformIndexing);
+      }
+      if (v3.usesBindlessTextures) {
+        caps.push_back(spv::Capability::SampledImageArrayNonUniformIndexing);
+      }
+    }
+    if (v3.usesSubgroups) {
+      caps.push_back(spv::Capability::GroupNonUniform);
+      caps.push_back(spv::Capability::GroupNonUniformArithmetic);
+      caps.push_back(spv::Capability::GroupNonUniformBallot);
+    }
+    if (v3.usesFloat16) {
+      caps.push_back(spv::Capability::Float16);
+      caps.push_back(spv::Capability::StorageBuffer16BitAccess);
+      exts.push_back(spv::Extension::SPV_KHR_16bit_storage);
+    }
+    const spv::Version spvVer = useV3 ? spv::Version::V_1_5 : spv::Version::V_1_3;
+    const auto vce = spv::VerCapExtAttr::get(spvVer, caps, exts, &ctx);
     mlir::OwningOpRef<spv::ModuleOp> mod(spv::ModuleOp::create(
         b, loc, spv::AddressingModel::Logical, spv::MemoryModel::GLSL450,
         std::optional<spv::VerCapExtAttr>(vce), std::nullopt));
@@ -821,12 +1041,80 @@ struct SpirvKernelBuilder {
     //    `WorkgroupId`, `LocalInvocationIndex`). Unused variables are erased before EntryPoint.
     builtins.declareAll(b, loc);
 
-    // 2. Declare StorageBuffer / Uniform descriptor bindings.
+    // 2. Declare StorageBuffer / Uniform / Bindless descriptor arrays / PushConstants.
     llvm::json::Array bindingsMeta;
+    uint32_t nextDescBinding = 0;
     for (const auto &gb : gk.bindings) {
+      std::string symName = "tsfg_binding_" + std::to_string(nextDescBinding) + "_" + gb.name;
+      if (gb.addressSpace == "bindless_texture_2d_array") {
+        auto imgTy = spv::ImageType::get(
+            f32Ty, spv::Dim::Dim2D, spv::ImageDepthInfo::NoDepth,
+            spv::ImageArrayedInfo::NonArrayed, spv::ImageSamplingInfo::SingleSampled,
+            spv::ImageSamplerUseInfo::NeedSampler, spv::ImageFormat::Unknown);
+        auto sampledTy = spv::SampledImageType::get(imgTy);
+        auto descArrTy = spv::RuntimeArrayType::get(sampledTy);
+        auto ptrTy = spv::PointerType::get(descArrTy, spv::StorageClass::UniformConstant);
+        uint32_t db = nextDescBinding++;
+        auto gv = spv::GlobalVariableOp::create(b, loc, ptrTy, symName, 0u, db);
+        allModuleGlobals.push_back(gv);
+        bindingsByName[gb.name] = {gv, sampledTy, mlir::Type{}, sampledTy, gb.elementType,
+                                   gb.addressSpace, db, false, true, true, false, nullptr};
+        bindingsMeta.push_back(llvm::json::Object{
+            {"name", gb.name},
+            {"set", 0},
+            {"binding", static_cast<int64_t>(db)},
+            {"addressSpace", gb.addressSpace},
+            {"kind", "bindless_texture_2d_array"},
+            {"access", "readonly"},
+            {"isBindless", true},
+            {"nonUniformIndex", v3.nonUniformBindings.count(gb.name) > 0},
+            {"elementType", gb.elementType},
+        });
+        continue;
+      }
+
       uint32_t elemStride = 4;
       mlir::Type elemTy = mapElemType(gb.elementType, elemStride, /*explicitLayout=*/true);
       if (!elemTy) return false;
+
+      if (gb.addressSpace == "push_constant") {
+        auto blockTy = spv::StructType::get({elemTy}, {0}, {}, {{spv::Decoration::Block, b.getUnitAttr()}});
+        auto ptrTy = spv::PointerType::get(blockTy, spv::StorageClass::PushConstant);
+        auto gv = spv::GlobalVariableOp::create(b, loc, ptrTy, "tsfg_pc_" + gb.name,
+                                                mlir::FlatSymbolRefAttr{});
+        allModuleGlobals.push_back(gv);
+        bindingsByName[gb.name] = {gv, elemTy, blockTy, mlir::Type{}, gb.elementType,
+                                   gb.addressSpace, 0u, false, false, false, true,
+                                   prog.findType(gb.elementType)};
+        continue;
+      }
+
+      if (gb.addressSpace == "bindless_buffer_array") {
+        auto rtArr = spv::RuntimeArrayType::get(elemTy, elemStride);
+        auto blockTy = spv::StructType::get({rtArr}, {0}, {}, {{spv::Decoration::Block, b.getUnitAttr()}});
+        auto descArrTy = spv::RuntimeArrayType::get(blockTy);
+        auto ptrTy = spv::PointerType::get(descArrTy, spv::StorageClass::StorageBuffer);
+        uint32_t db = nextDescBinding++;
+        auto gv = spv::GlobalVariableOp::create(b, loc, ptrTy, symName, 0u, db);
+        allModuleGlobals.push_back(gv);
+        bindingsByName[gb.name] = {gv, elemTy, blockTy, mlir::Type{}, gb.elementType,
+                                   gb.addressSpace, db, false, true, false, false,
+                                   prog.findType(gb.elementType)};
+        bindingsMeta.push_back(llvm::json::Object{
+            {"name", gb.name},
+            {"set", 0},
+            {"binding", static_cast<int64_t>(db)},
+            {"addressSpace", gb.addressSpace},
+            {"kind", "bindless_buffer_array"},
+            {"access", "readwrite"},
+            {"isBindless", true},
+            {"nonUniformIndex", v3.nonUniformBindings.count(gb.name) > 0},
+            {"elementType", gb.elementType},
+            {"elementStride", static_cast<int64_t>(elemStride)},
+        });
+        continue;
+      }
+
       bool isBuf = (gb.addressSpace == "storage_readonly" || gb.addressSpace == "storage_readwrite");
       mlir::Type blockTy;
       spv::StorageClass sc;
@@ -839,18 +1127,24 @@ struct SpirvKernelBuilder {
         sc = spv::StorageClass::Uniform;
       }
       auto ptrTy = spv::PointerType::get(blockTy, sc);
-      std::string symName = "tsfg_binding_" + std::to_string(gb.binding) + "_" + gb.name;
-      auto gv = spv::GlobalVariableOp::create(b, loc, ptrTy, symName, 0u, static_cast<unsigned>(gb.binding));
+      uint32_t db = nextDescBinding++;
+      auto gv = spv::GlobalVariableOp::create(b, loc, ptrTy, symName, 0u, db);
       if (gb.addressSpace == "storage_readonly") {
         gv->setAttr("non_writable", b.getUnitAttr());
       }
-      bindingsByName[gb.name] = {gv, elemTy, gb.elementType, gb.addressSpace,
-                                 static_cast<uint32_t>(gb.binding), isBuf, prog.findType(gb.elementType)};
+      allModuleGlobals.push_back(gv);
+      bindingsByName[gb.name] = {gv, elemTy, blockTy, mlir::Type{}, gb.elementType,
+                                 gb.addressSpace, db, isBuf, false, false, false,
+                                 prog.findType(gb.elementType)};
       bindingsMeta.push_back(llvm::json::Object{
           {"name", gb.name},
           {"set", 0},
-          {"binding", gb.binding},
+          {"binding", static_cast<int64_t>(db)},
           {"addressSpace", gb.addressSpace},
+          {"kind", isBuf ? "storage_buffer" : "uniform_buffer"},
+          {"access", gb.addressSpace == "storage_readwrite" ? "readwrite" : "readonly"},
+          {"isBindless", false},
+          {"nonUniformIndex", false},
           {"elementType", gb.elementType},
           {"elementStride", static_cast<int64_t>(elemStride)},
       });
@@ -882,9 +1176,19 @@ struct SpirvKernelBuilder {
     }
 
     // 4. Emit EntryPoint + 3D LocalSize ExecutionMode.
+    // SPIR-V 1.4+ requires ALL statically referenced module globals in the EntryPoint interface.
     b.setInsertionPointToEnd(&modBody);
-    llvm::SmallVector<mlir::Attribute, 8> iface;
+    llvm::SmallVector<mlir::Attribute, 16> iface;
     builtins.finalizeInterface(ctx, iface);
+    if (useV3) {
+      for (auto gv : allModuleGlobals) {
+        iface.push_back(mlir::SymbolRefAttr::get(&ctx, gv.getSymName()));
+      }
+      for (auto &[sname, sinfo] : sharedVars.bySharedName) {
+        (void)sname;
+        iface.push_back(mlir::SymbolRefAttr::get(&ctx, sinfo.var.getSymName()));
+      }
+    }
     const int32_t wgX = gk.workgroupDims[0] > 0 ? gk.workgroupDims[0] : gk.workgroupSize;
     const int32_t wgY = gk.workgroupDims[1] > 0 ? gk.workgroupDims[1] : 1;
     const int32_t wgZ = gk.workgroupDims[2] > 0 ? gk.workgroupDims[2] : 1;
@@ -920,23 +1224,44 @@ struct SpirvKernelBuilder {
       return false;
     }
 
+    out.words.assign(words.begin(), words.end());
+    uint32_t patchedNonUniform = 0;
+    if (v3.usesBindlessBuffers || v3.usesBindlessTextures) {
+      if (!patchSpirvBinaryNonUniform(out.words, v3.bindlessBindingNames, patchedNonUniform, error)) {
+        return false;
+      }
+    }
+
     out.kernelName = gk.name;
     out.workgroupSize = wgX * wgY * wgZ;
     out.workgroupDims = {wgX, wgY, wgZ};
     out.totalSharedBytes = gk.totalSharedBytes;
-    out.words.assign(words.begin(), words.end());
+    out.pushConstantBytes = v3.pushConstantBytes;
+    out.nonUniformCount = std::max(v3.nonUniformCount, patchedNonUniform);
+    out.uniformBindlessCount = v3.uniformBindlessCount;
+    out.usesSubgroups = v3.usesSubgroups;
+    out.indirectDispatch = v3.indirectDispatch;
+    out.webgpuMegaBuffer = v3.webgpuMegaBuffer;
     out.metadata = llvm::json::Object{
         {"family", "tsfg.unified-spirv"},
-        {"spirvVersion", "1.3"},
+        {"spirvVersion", useV3 ? "1.5" : "1.3"},
         {"magic", "0x07230203"},
         {"kernel", gk.name},
         {"workgroupSize", llvm::json::Array{wgX, wgY, wgZ}},
         {"workgroupDims", llvm::json::Array{wgX, wgY, wgZ}},
         {"sharedBuffers", std::move(sharedMeta)},
         {"totalSharedBytes", static_cast<int64_t>(gk.totalSharedBytes)},
+        {"pushConstantBytes", static_cast<int64_t>(v3.pushConstantBytes)},
+        {"usesSubgroups", v3.usesSubgroups},
+        {"indirectDispatch", v3.indirectDispatch},
+        {"webgpuMegaBuffer", v3.webgpuMegaBuffer},
+        {"nonUniformCount", static_cast<int64_t>(out.nonUniformCount)},
+        {"uniformBindlessCount", static_cast<int64_t>(v3.uniformBindlessCount)},
+        {"spirvNonUniformInjected", static_cast<int64_t>(patchedNonUniform)},
         {"wordCount", static_cast<int64_t>(out.words.size())},
         {"byteSize", static_cast<int64_t>(out.words.size() * 4)},
         {"bindings", std::move(bindingsMeta)},
+        {"gpuKernelLayout", buildTmetaGpuKernelV3Json(fn, gk, v3)},
     };
     return true;
   }
@@ -952,9 +1277,10 @@ void loadUnifiedSpirvDialects(mlir::MLIRContext &ctx) {
   ctx.getOrLoadDialect<spv::SPIRVDialect>();
 }
 
-bool emitUnifiedSpirvWithContext(const HirProgram &prog, llvm::StringRef kernelName,
-                                 mlir::MLIRContext &ctx, SpirvEmitResult &out,
-                                 std::string &errorOut) {
+bool emitUnifiedGpuTargetsWithContext(const HirProgram &prog, llvm::StringRef kernelName,
+                                      const GpuTargetSelection &targets,
+                                      mlir::MLIRContext &ctx, SpirvEmitResult &out,
+                                      std::string &errorOut) {
   const HirFunction *selected = nullptr;
   for (const auto &fn : prog.functions) {
     if (fn.kind != "gpu_kernel" && !fn.gpuKernel.has_value()) continue;
@@ -968,22 +1294,99 @@ bool emitUnifiedSpirvWithContext(const HirProgram &prog, llvm::StringRef kernelN
     return false;
   }
 
-  SpirvKernelBuilder builder(prog, *selected, *selected->gpuKernel, ctx);
-  if (!builder.build(out)) {
-    errorOut = builder.error;
+  GpuKernelV3Analysis v3;
+  std::vector<HirDiagnostic> v3Diags;
+  if (!analyzeGpuKernelV3(prog, *selected, targets.wgsl, v3, v3Diags)) {
+    std::string msg;
+    for (const auto &d : v3Diags) {
+      if (!msg.empty()) msg.push_back('\n');
+      msg += "[" + d.code + "] " + d.message;
+    }
+    errorOut = msg.empty() ? "[r11-gpu-v3] GPU Compute v3 analysis failed" : msg;
     return false;
+  }
+
+  out = SpirvEmitResult{};
+  const auto &gk = *selected->gpuKernel;
+  const int32_t wgX = gk.workgroupDims[0] > 0 ? gk.workgroupDims[0] : gk.workgroupSize;
+  const int32_t wgY = gk.workgroupDims[1] > 0 ? gk.workgroupDims[1] : 1;
+  const int32_t wgZ = gk.workgroupDims[2] > 0 ? gk.workgroupDims[2] : 1;
+  out.kernelName = gk.name;
+  out.workgroupSize = wgX * wgY * wgZ;
+  out.workgroupDims = {wgX, wgY, wgZ};
+  out.totalSharedBytes = gk.totalSharedBytes;
+  out.pushConstantBytes = v3.pushConstantBytes;
+  out.nonUniformCount = v3.nonUniformCount;
+  out.uniformBindlessCount = v3.uniformBindlessCount;
+  out.usesSubgroups = v3.usesSubgroups;
+  out.indirectDispatch = v3.indirectDispatch;
+  out.webgpuMegaBuffer = v3.webgpuMegaBuffer;
+
+  if (targets.spirv) {
+    SpirvKernelBuilder builder(prog, *selected, gk, v3, ctx);
+    if (!builder.build(out)) {
+      errorOut = builder.error;
+      return false;
+    }
+  } else {
+    out.metadata = llvm::json::Object{
+        {"family", "tsfg.unified-spirv"},
+        {"kernel", gk.name},
+        {"workgroupSize", llvm::json::Array{wgX, wgY, wgZ}},
+        {"pushConstantBytes", static_cast<int64_t>(v3.pushConstantBytes)},
+        {"usesSubgroups", v3.usesSubgroups},
+        {"indirectDispatch", v3.indirectDispatch},
+        {"webgpuMegaBuffer", v3.webgpuMegaBuffer},
+        {"nonUniformCount", static_cast<int64_t>(v3.nonUniformCount)},
+        {"uniformBindlessCount", static_cast<int64_t>(v3.uniformBindlessCount)},
+        {"gpuKernelLayout", buildTmetaGpuKernelV3Json(*selected, gk, v3)},
+    };
+  }
+
+  llvm::json::Array emittedTargets;
+  if (targets.spirv) emittedTargets.push_back("spirv");
+  if (targets.msl) {
+    if (!emitMslV3(prog, *selected, gk, v3, out.mslSource, errorOut)) return false;
+    emittedTargets.push_back("msl");
+  }
+  if (targets.wgsl) {
+    if (!emitWgslV3(prog, *selected, gk, v3, out.wgslSource, errorOut)) return false;
+    emittedTargets.push_back("wgsl");
+  }
+  if (targets.hlsl) {
+    if (!emitHlslV3(prog, *selected, gk, v3, out.hlslSource, errorOut)) return false;
+    emittedTargets.push_back("hlsl");
+  }
+  if (auto *obj = out.metadata.getAsObject()) {
+    (*obj)["targets"] = std::move(emittedTargets);
   }
   return true;
 }
 
-bool emitUnifiedSpirv(const HirProgram &prog, llvm::StringRef kernelName,
-                      SpirvEmitResult &out, std::string &errorOut) {
+bool emitUnifiedSpirvWithContext(const HirProgram &prog, llvm::StringRef kernelName,
+                                 mlir::MLIRContext &ctx, SpirvEmitResult &out,
+                                 std::string &errorOut) {
+  GpuTargetSelection sel;
+  sel.spirv = true;
+  return emitUnifiedGpuTargetsWithContext(prog, kernelName, sel, ctx, out, errorOut);
+}
+
+bool emitUnifiedGpuTargets(const HirProgram &prog, llvm::StringRef kernelName,
+                           const GpuTargetSelection &targets,
+                           SpirvEmitResult &out, std::string &errorOut) {
   mlir::DialectRegistry registry;
   registerUnifiedSpirvDialects(registry);
   mlir::MLIRContext ctx(registry);
   ctx.disableMultithreading();
   loadUnifiedSpirvDialects(ctx);
-  return emitUnifiedSpirvWithContext(prog, kernelName, ctx, out, errorOut);
+  return emitUnifiedGpuTargetsWithContext(prog, kernelName, targets, ctx, out, errorOut);
+}
+
+bool emitUnifiedSpirv(const HirProgram &prog, llvm::StringRef kernelName,
+                      SpirvEmitResult &out, std::string &errorOut) {
+  GpuTargetSelection sel;
+  sel.spirv = true;
+  return emitUnifiedGpuTargets(prog, kernelName, sel, out, errorOut);
 }
 
 } // namespace tsfg::unified

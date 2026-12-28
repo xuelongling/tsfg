@@ -1134,3 +1134,91 @@ pub const BoundaryResult = struct {
     source_end: u32 = 0,
     fuel_remaining: u64 = 0,
 };
+
+// ============================================================================
+// 6. Wave P4-4A: Pure-C 7-Function Zero-Embedded-RHI Compute Backend Delegate
+// ============================================================================
+pub const TSFG_GPU_BACKEND_UNKNOWN: u32 = 0;
+pub const TSFG_GPU_BACKEND_VULKAN: u32 = 1;
+pub const TSFG_GPU_BACKEND_D3D12: u32 = 2;
+pub const TSFG_GPU_BACKEND_METAL: u32 = 3;
+pub const TSFG_GPU_BACKEND_WEBGPU: u32 = 4;
+pub const TSFG_GPU_BACKEND_GODOT_RD: u32 = 5;
+pub const TSFG_GPU_BACKEND_MOCK: u32 = 6;
+
+pub const TSFG_GPU_TARGET_SPIRV: u32 = 0;
+pub const TSFG_GPU_TARGET_DXIL: u32 = 1;
+pub const TSFG_GPU_TARGET_HLSL: u32 = 2;
+pub const TSFG_GPU_TARGET_MSL: u32 = 3;
+pub const TSFG_GPU_TARGET_WGSL: u32 = 4;
+
+pub const TSFG_GPU_BUF_STORAGE: u32 = 0x01;
+pub const TSFG_GPU_BUF_UNIFORM: u32 = 0x02;
+pub const TSFG_GPU_BUF_INDIRECT: u32 = 0x04;
+pub const TSFG_GPU_BUF_READBACK: u32 = 0x08;
+pub const TSFG_GPU_BUF_UPLOAD: u32 = 0x10;
+
+pub const TSFG_GPU_BARRIER_COMPUTE_TO_COMPUTE: u32 = 0x01;
+pub const TSFG_GPU_BARRIER_COMPUTE_TO_INDIRECT: u32 = 0x02;
+pub const TSFG_GPU_BARRIER_TRANSFER_TO_COMPUTE: u32 = 0x04;
+pub const TSFG_GPU_BARRIER_COMPUTE_TO_TRANSFER: u32 = 0x08;
+
+pub const TSFG_GPU_CAP_BINDLESS_BUFFERS: u32 = 0x01;
+pub const TSFG_GPU_CAP_BINDLESS_TEXTURES: u32 = 0x02;
+pub const TSFG_GPU_CAP_DISPATCH_INDIRECT: u32 = 0x04;
+pub const TSFG_GPU_CAP_SUBGROUPS: u32 = 0x08;
+pub const TSFG_GPU_CAP_FLOAT16: u32 = 0x10;
+
+pub const TsfgGpuPipelineDesc = extern struct {
+    struct_size: u32 = @sizeOf(TsfgGpuPipelineDesc),
+    target_format: u32 = TSFG_GPU_TARGET_SPIRV,
+    workgroup_size: [3]u32 = .{ 64, 1, 1 },
+    push_constant_bytes: u32 = 0,
+    binding_count: u32 = 0,
+    flags: u32 = 0,
+    entry_name: ?[*:0]const u8 = null,
+    code_ptr: ?*const anyopaque = null,
+    code_len: usize = 0,
+};
+
+pub const TsfgGpuBindingEntry = extern struct {
+    binding: u32 = 0,
+    kind: u32 = 0,
+    access: u32 = 0,
+    is_bindless: u32 = 0,
+    buffer_handle: u64 = 0,
+    offset: usize = 0,
+    size: usize = 0,
+};
+
+pub const TsfgGpuBindGroupDesc = extern struct {
+    struct_size: u32 = @sizeOf(TsfgGpuBindGroupDesc),
+    binding_count: u32 = 0,
+    push_constants_len: u32 = 0,
+    reserved: u32 = 0,
+    entries: ?[*]const TsfgGpuBindingEntry = null,
+    push_constants_ptr: ?*const anyopaque = null,
+};
+
+pub const TsfgGpuCreatePipelineFn = *const fn (?*anyopaque, *const TsfgGpuPipelineDesc, *u64) callconv(.c) i32;
+pub const TsfgGpuEnsureBufferFn = *const fn (?*anyopaque, u64, usize, u32, *u64) callconv(.c) i32;
+pub const TsfgGpuUploadSliceFn = *const fn (?*anyopaque, ?*anyopaque, u64, usize, ?*const anyopaque, usize) callconv(.c) i32;
+pub const TsfgGpuDispatch3DFn = *const fn (?*anyopaque, ?*anyopaque, u64, ?*const TsfgGpuBindGroupDesc, u32, u32, u32) callconv(.c) i32;
+pub const TsfgGpuDispatchIndirectFn = *const fn (?*anyopaque, ?*anyopaque, u64, ?*const TsfgGpuBindGroupDesc, u64, usize) callconv(.c) i32;
+pub const TsfgGpuMemoryBarrierFn = *const fn (?*anyopaque, ?*anyopaque, u32) callconv(.c) i32;
+pub const TsfgGpuReadbackSliceFn = *const fn (?*anyopaque, ?*anyopaque, u64, usize, ?*anyopaque, usize) callconv(.c) i32;
+
+pub const TsfgComputeBackendDesc = extern struct {
+    struct_size: u32 = @sizeOf(TsfgComputeBackendDesc),
+    backend_kind: u32 = TSFG_GPU_BACKEND_UNKNOWN,
+    flags: u32 = 0,
+    reserved: u32 = 0,
+    user_ctx: ?*anyopaque = null,
+    create_pipeline: ?TsfgGpuCreatePipelineFn = null,
+    ensure_buffer: ?TsfgGpuEnsureBufferFn = null,
+    upload_slice: ?TsfgGpuUploadSliceFn = null,
+    dispatch_3d: ?TsfgGpuDispatch3DFn = null,
+    dispatch_indirect: ?TsfgGpuDispatchIndirectFn = null,
+    memory_barrier: ?TsfgGpuMemoryBarrierFn = null,
+    readback_slice: ?TsfgGpuReadbackSliceFn = null,
+};

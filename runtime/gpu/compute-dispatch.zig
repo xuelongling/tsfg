@@ -416,7 +416,7 @@ pub const VulkanGpuDevice = struct {
         return null;
     }
 
-    fn createHostVisibleBufferWithUsage(self: *VulkanGpuDevice, byte_size: usize, usage: u32, is_uniform: bool) GpuError!GpuBuffer {
+    pub fn createHostVisibleBufferWithUsage(self: *VulkanGpuDevice, byte_size: usize, usage: u32, is_uniform: bool) GpuError!GpuBuffer {
         if (self.device_lost) return error.DeviceLost;
         if (byte_size == 0) return error.InvalidBufferRange;
         const est_used = std.math.add(usize, self.memory_used_bytes, byte_size) catch return error.GpuOutOfMemory;

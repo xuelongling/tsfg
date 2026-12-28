@@ -310,6 +310,7 @@ pub const TsfgEngine = struct {
     host_job_dispatcher: ?*HostJobDispatcher = null,
     worker_threads: usize = 4,
     gpu_device: ?gpu.VulkanGpuDevice = null,
+    compute_backend: ?host_types.TsfgComputeBackendDesc = null,
     vm_modules: std.ArrayList(*bytecode.VerifiedModule) = .empty,
     vm_instances: std.ArrayList(*vm.VmInstance) = .empty,
     loaded_modules: std.ArrayList(*TsfgModule) = .empty,
@@ -355,6 +356,7 @@ pub const TsfgEngine = struct {
             .host_job_dispatcher = null,
             .worker_threads = eff_workers,
             .gpu_device = null,
+            .compute_backend = null,
         };
         eng.rt.log_engine_handle = eng;
         eng.hot.setEngineHandle(eng);
@@ -541,6 +543,7 @@ pub const TsfgEngine = struct {
             dev.deinit();
             self.gpu_device = null;
         }
+        self.compute_backend = null;
         if (self.host_job_dispatcher) |d| {
             d.destroy();
             self.host_job_dispatcher = null;

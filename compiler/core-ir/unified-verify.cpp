@@ -3,6 +3,7 @@
 #include "c-abi/aot-entry-emit.h"
 #include "unified/aot/aot-loop-simd.h"
 #include "unified/ecs-v2-verify.h"
+#include "unified/spirv/spirv-bindless-v3.h"
 #include "unified/spirv/spirv-shared-atomics.h"
 #include "unified/verify-scratch-vec.h"
 #include "llvm/IR/DataLayout.h"
@@ -629,9 +630,10 @@ bool verifyUnifiedHir(const HirProgram &prog, VerifiedEffects &outEffects,
     }
     bv.checkStmtList(fn.body, {});
 
-    // @gpu_kernel verification (E6: 3D workgroup dims, <= 16 KiB shared memory, 32-bit int atomics)
+    // @gpu_kernel verification (E6 v2 + P4-4A v3 Bindless/BDA/PushConstants/WebGPU)
     if (fn.kind == "gpu_kernel" || fn.gpuKernel.has_value()) {
       verifyGpuKernelV2(prog, fn, outEffects.transitiveEffectsByFn[fn.id], diags);
+      verifyGpuKernelV3(prog, fn, /*wantWgslTarget=*/false, diags);
     } else {
       verifyNonGpuFunctionForGpuIntrinsics(fn, diags);
     }

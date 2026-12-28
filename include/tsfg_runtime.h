@@ -1195,6 +1195,98 @@ TSFG_RT_API int32_t             tsfg_ecs_replay_get_frame_hash(TsfgEcsReplayHand
 TSFG_RT_API uint32_t            tsfg_ecs_replay_active_frames(TsfgEcsReplayHandle replay);
 TSFG_RT_API int32_t             tsfg_ecs_replay_export(TsfgEngineHandle eng, TsfgEcsReplayHandle replay, uint8_t** out_ptr, size_t* out_len);
 
+/* ========================================================================= */
+/* Wave P4-4A: Zero-Embedded-RHI 7-Function Compute Backend Delegate         */
+/* ========================================================================= */
+#define TSFG_GPU_BACKEND_UNKNOWN   0u
+#define TSFG_GPU_BACKEND_VULKAN    1u
+#define TSFG_GPU_BACKEND_D3D12     2u
+#define TSFG_GPU_BACKEND_METAL     3u
+#define TSFG_GPU_BACKEND_WEBGPU    4u
+#define TSFG_GPU_BACKEND_GODOT_RD  5u
+#define TSFG_GPU_BACKEND_MOCK      6u
+
+#define TSFG_GPU_TARGET_SPIRV      0u
+#define TSFG_GPU_TARGET_DXIL       1u
+#define TSFG_GPU_TARGET_HLSL       2u
+#define TSFG_GPU_TARGET_MSL        3u
+#define TSFG_GPU_TARGET_WGSL       4u
+
+#define TSFG_GPU_BUF_STORAGE       0x01u
+#define TSFG_GPU_BUF_UNIFORM       0x02u
+#define TSFG_GPU_BUF_INDIRECT      0x04u
+#define TSFG_GPU_BUF_READBACK      0x08u
+#define TSFG_GPU_BUF_UPLOAD        0x10u
+
+#define TSFG_GPU_BARRIER_COMPUTE_TO_COMPUTE   0x01u
+#define TSFG_GPU_BARRIER_COMPUTE_TO_INDIRECT  0x02u
+#define TSFG_GPU_BARRIER_TRANSFER_TO_COMPUTE  0x04u
+#define TSFG_GPU_BARRIER_COMPUTE_TO_TRANSFER  0x08u
+
+#define TSFG_GPU_CAP_BINDLESS_BUFFERS   0x01u
+#define TSFG_GPU_CAP_BINDLESS_TEXTURES  0x02u
+#define TSFG_GPU_CAP_DISPATCH_INDIRECT  0x04u
+#define TSFG_GPU_CAP_SUBGROUPS          0x08u
+#define TSFG_GPU_CAP_FLOAT16            0x10u
+
+typedef struct TsfgGpuPipelineDesc {
+    uint32_t    struct_size;
+    uint32_t    target_format;       /* TSFG_GPU_TARGET_* */
+    uint32_t    workgroup_size[3];
+    uint32_t    push_constant_bytes;
+    uint32_t    binding_count;
+    uint32_t    flags;
+    const char* entry_name;
+    const void* code_ptr;
+    size_t      code_len;
+} TsfgGpuPipelineDesc;
+
+typedef struct TsfgGpuBindingEntry {
+    uint32_t binding;
+    uint32_t kind;         /* 0=storage, 1=uniform, 2=bindless_buf_array, 3=bindless_tex_array */
+    uint32_t access;       /* 0=readonly, 1=writeonly, 2=readwrite */
+    uint32_t is_bindless;
+    uint64_t buffer_handle;
+    size_t   offset;
+    size_t   size;
+} TsfgGpuBindingEntry;
+
+typedef struct TsfgGpuBindGroupDesc {
+    uint32_t                   struct_size;
+    uint32_t                   binding_count;
+    uint32_t                   push_constants_len;
+    uint32_t                   reserved;
+    const TsfgGpuBindingEntry* entries;
+    const void*                push_constants_ptr;
+} TsfgGpuBindGroupDesc;
+
+typedef int32_t (*TsfgGpuCreatePipelineFn)(void* user_ctx, const TsfgGpuPipelineDesc* desc, uint64_t* out_pipeline);
+typedef int32_t (*TsfgGpuEnsureBufferFn)(void* user_ctx, uint64_t buffer_key, size_t byte_size, uint32_t usage_flags, uint64_t* out_buffer);
+typedef int32_t (*TsfgGpuUploadSliceFn)(void* user_ctx, void* cmd_ctx, uint64_t buffer, size_t dst_offset, const void* src_ptr, size_t byte_len);
+typedef int32_t (*TsfgGpuDispatch3DFn)(void* user_ctx, void* cmd_ctx, uint64_t pipeline, const TsfgGpuBindGroupDesc* bind_group, uint32_t group_x, uint32_t group_y, uint32_t group_z);
+typedef int32_t (*TsfgGpuDispatchIndirectFn)(void* user_ctx, void* cmd_ctx, uint64_t pipeline, const TsfgGpuBindGroupDesc* bind_group, uint64_t args_buffer, size_t args_offset);
+typedef int32_t (*TsfgGpuMemoryBarrierFn)(void* user_ctx, void* cmd_ctx, uint32_t barrier_flags);
+typedef int32_t (*TsfgGpuReadbackSliceFn)(void* user_ctx, void* cmd_ctx, uint64_t buffer, size_t src_offset, void* dst_ptr, size_t byte_len);
+
+/* Pure-C 7-function host compute delegate (struct_size versioned, zero embedded RHI). */
+typedef struct TsfgComputeBackendDesc {
+    uint32_t                  struct_size;
+    uint32_t                  backend_kind;
+    uint32_t                  flags;
+    uint32_t                  reserved;
+    void*                     user_ctx;
+    TsfgGpuCreatePipelineFn   create_pipeline;
+    TsfgGpuEnsureBufferFn     ensure_buffer;
+    TsfgGpuUploadSliceFn      upload_slice;
+    TsfgGpuDispatch3DFn       dispatch_3d;
+    TsfgGpuDispatchIndirectFn dispatch_indirect;
+    TsfgGpuMemoryBarrierFn    memory_barrier;
+    TsfgGpuReadbackSliceFn    readback_slice;
+} TsfgComputeBackendDesc;
+
+TSFG_RT_API int32_t tsfg_engine_set_compute_backend(TsfgEngineHandle eng, const TsfgComputeBackendDesc* desc);
+TSFG_RT_API int32_t tsfg_engine_has_compute_backend(TsfgEngineHandle eng);
+
 #ifdef __cplusplus
 }
 #endif

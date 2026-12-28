@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "spirv-shared-atomics.h"
+#include "spirv-bindless-v3.h"
 #include "mlir/Dialect/SPIRV/IR/SPIRVAttributes.h"
 #include "mlir/Dialect/SPIRV/IR/SPIRVEnums.h"
 #include <algorithm>
@@ -34,7 +35,7 @@ bool isValidGpuAtomicOp(llvm::StringRef op) {
 bool isGpuBindingElemAbiSafe(llvm::StringRef rawType, const HirProgram &prog,
                              std::set<std::string> &visiting, std::string &reasonOut) {
   llvm::StringRef t = rawType.trim();
-  if (t.empty() || t == "void") return true;
+  if (t.empty() || t == "void" || t == "f16" || t == "IndirectDispatchArgs") return true;
   if (isScalarType(t) && t != "undefined" && t != "null") return true;
   if (isSimdMathValueType(t)) return true;
   if (t == "string" || t == "any" || t == "unknown" || isArrayType(t) ||
@@ -272,6 +273,7 @@ void verifyGpuKernelV2(const HirProgram &prog, const HirFunction &fn,
     }
 
     for (const auto &b : gk.bindings) {
+      if (b.addressSpace == "bindless_texture_2d_array") continue;
       std::set<std::string> visiting;
       std::string reason;
       if (!isGpuBindingElemAbiSafe(b.elementType, prog, visiting, reason)) {
@@ -348,6 +350,19 @@ mlir::Type mapSpirvElementType(const HirProgram &prog, mlir::OpBuilder &b,
   mlir::Type i32Ty = b.getI32Type();
   mlir::Type f32Ty = b.getF32Type();
 
+  if (tsfgTy == "f16") {
+    sizeOut = 2;
+    alignOut = 2;
+    return b.getF16Type();
+  }
+  if (tsfgTy == "IndirectDispatchArgs") {
+    sizeOut = 12;
+    alignOut = 4;
+    if (explicitLayout) {
+      return spv::StructType::get({i32Ty, i32Ty, i32Ty}, {0, 4, 8});
+    }
+    return spv::StructType::get({i32Ty, i32Ty, i32Ty});
+  }
   if (tsfgTy == "f32" || tsfgTy == "f64" || tsfgTy == "number") {
     sizeOut = 4;
     alignOut = 4;
