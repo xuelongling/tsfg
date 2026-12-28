@@ -377,6 +377,7 @@ pub fn parseTrace(arena: std.mem.Allocator, raw_args: []const []const u8) !Comma
     var args_list: []const []const u8 = &.{};
     var fuel: ?u64 = null;
     var out_path: ?[]const u8 = null;
+    var trace_perfetto: ?[]const u8 = null;
     var include_gpu = false;
 
     var i: usize = 2;
@@ -427,6 +428,18 @@ pub fn parseTrace(arena: std.mem.Allocator, raw_args: []const []const u8) !Comma
                 },
                 .err => |e| return .{ .usage_error = e },
             }
+        } else if (std.mem.eql(u8, a, "--trace-perfetto")) {
+            switch (try args.requireVal(arena, "trace", raw_args, i)) {
+                .val => |v| {
+                    trace_perfetto = v;
+                    i += 1;
+                },
+                .err => |e| return .{ .usage_error = e },
+            }
+        } else if (std.mem.startsWith(u8, a, "--trace-perfetto=")) {
+            const v = a["--trace-perfetto=".len..];
+            if (v.len == 0) return .{ .usage_error = "tsfgc trace usage: option '--trace-perfetto' requires a value" };
+            trace_perfetto = v;
         } else if (std.mem.eql(u8, a, "--gpu")) {
             include_gpu = true;
         } else if (args.isHelpFlag(a)) {
@@ -435,16 +448,48 @@ pub fn parseTrace(arena: std.mem.Allocator, raw_args: []const []const u8) !Comma
             return .{ .usage_error = try arena.print("tsfgc trace usage: unknown option '{s}'", .{a}) };
         }
     }
-    const final_out = out_path orelse return .{ .usage_error = "tsfgc trace usage: --out <trace.json> is required" };
+    if (out_path == null and trace_perfetto == null) {
+        return .{ .usage_error = "tsfgc trace usage: --out <trace.json> or --trace-perfetto <out.json> is required" };
+    }
     return .{ .trace = .{
         .ts_file = raw_args[1],
         .tier = tier,
         .entry = entry,
         .args = args_list,
         .fuel = fuel,
-        .out_path = final_out,
+        .out_path = out_path,
+        .trace_perfetto = trace_perfetto,
         .include_gpu = include_gpu,
     } };
+}
+
+pub fn parseReplayDiff(arena: std.mem.Allocator, raw_args: []const []const u8) !Command {
+    if (raw_args.len >= 2 and args.isHelpFlag(raw_args[1])) {
+        return .{ .help = .{ .text = args.subcommandHelp("replay-diff"), .exit_code = 0 } };
+    }
+    var trace_a: ?[]const u8 = null;
+    var trace_b: ?[]const u8 = null;
+    var json = false;
+    var i: usize = 1;
+    while (i < raw_args.len) : (i += 1) {
+        const a = raw_args[i];
+        if (std.mem.eql(u8, a, "--json")) {
+            json = true;
+        } else if (args.isHelpFlag(a)) {
+            return .{ .help = .{ .text = args.subcommandHelp("replay-diff"), .exit_code = 0 } };
+        } else if (std.mem.startsWith(u8, a, "-")) {
+            return .{ .usage_error = try arena.print("tsfgc replay-diff usage: unknown option '{s}'", .{a}) };
+        } else if (trace_a == null) {
+            trace_a = a;
+        } else if (trace_b == null) {
+            trace_b = a;
+        } else {
+            return .{ .usage_error = try arena.print("tsfgc replay-diff usage: unexpected argument '{s}'", .{a}) };
+        }
+    }
+    const fa = trace_a orelse return .{ .usage_error = "tsfgc replay-diff usage: <traceA> <traceB> required" };
+    const fb = trace_b orelse return .{ .usage_error = "tsfgc replay-diff usage: <traceB> required" };
+    return .{ .replay_diff = .{ .trace_a = fa, .trace_b = fb, .json = json } };
 }
 
 pub fn parseInspect(arena: std.mem.Allocator, raw_args: []const []const u8) !Command {

@@ -11,7 +11,7 @@ pub const HELP_TEXT =
     "  init <target-dir> [--template minimal|ecs-game|c-host] [--force]\n" ++
     "  check <file.ts> [--entry <fn>] [--json] [--timings]\n" ++
     "  build [project-dir|tsfg.project.json] [--project <path>] [--out <dir>] [--cache <dir>] [--clean] [--aot] [--emit tbc,hot-dll|tbc,hot-so|tbc,hot-dylib|tbc,wasm|tbc,static-obj|...] [--mode exe|dll|so|dylib|hot-dll|hot-so|hot-dylib|wasm|hot-wasm|obj|static-obj] [--target windows-x86_64-msvc|linux-x86_64-gnu|linux-aarch64-gnu|linux-aarch64-musl|ohos-arm64|macos-arm64|android-arm64|ios-arm64|ios-arm64-sim|wasm32-web] [--web-threading auto|single|shared] [--profile dev-hotreload|release-patchable|release-lto|debug|release] [--strip-reflection] [--reflection full|stripped] [--watch] [--json-events] [--poll-ms N] [--max-events N] [--timings] [--report <path>]\n" ++
-    "  run <file.ts|file.tbc> [--entry <fn>] [--args a,b] [--fuel N] [--unfused] [--hybrid-aot] [--hybrid-base <base.tbc>] [--hybrid-tmeta <file.tmeta>] [--hybrid-lib <lib.dll|.so>] [--profile-trace <path>] [--collect-profile <path.tprof>] [--emit-profile <path.tprof>] [--pgo-profile <path.tprof>] [--breakpoint-pc N] [--json]\n" ++
+    "  run <file.ts|file.tbc> [--entry <fn>] [--args a,b] [--fuel N] [--unfused] [--hybrid-aot] [--hybrid-base <base.tbc>] [--hybrid-tmeta <file.tmeta>] [--hybrid-lib <lib.dll|.so>] [--profile-trace <path>] [--trace-perfetto <out.json>] [--collect-profile <path.tprof>] [--emit-profile <path.tprof>] [--pgo-profile <path.tprof>] [--breakpoint-pc N] [--json]\n" ++
     "  optimize-tbc <in.tbc> --profile <in.tprof> -o <out.tbc> [--allow-stale-profile] [--min-hot-count N] [--no-inline] [--no-macros] [--no-reg-compact] [--json]\n" ++
     "  aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu|linux-aarch64-gnu|linux-aarch64-musl|ohos-arm64|macos-arm64|android-arm64|ios-arm64|ios-arm64-sim|wasm32-web] [--web-threading auto|single|shared] [--entry <fn>] [--entries a,b] [--mode exe|dll|so|dylib|hot-dll|hot-so|hot-dylib|wasm|hot-wasm|obj|static-obj] [--static-module <slug>] [--emit tbc,hot-dll|tbc,hot-so|tbc,hot-dylib|tbc,wasm|tbc,static-obj|...] [--out <path>] [--profile dev-hotreload|release-patchable|release-lto|debug|release] [--fast-dev] [--emit-only-fn-ids a,b] [--isa x86-64-v2|avx2|simd128|neon|arm64-neon] [--timings] [--report <path>] [--run] [--args a,b] [--fuel N]\n" ++
     "    AOT modes: exe (standalone binary), dll/so/dylib (standalone private runtime), hot-dll/hot-so/hot-dylib (shared host TsfgEngineHandle via tsfg_hot_bind_host_api), wasm (wasm32-web main module), hot-wasm (wasm32-web dylink.0 side module), obj (unlinked object), static-obj (symbol-isolated static AOT object; required on ios-arm64/ios-arm64-sim)\n" ++
@@ -20,7 +20,8 @@ pub const HELP_TEXT =
     "  pack-patch --tbc <patch.tbc> --signing-key <priv.key> [--base-tmeta <shipped.tmeta>] [--base-hash <hex64>] [--epoch N] [--slot-map <map>] [--platform pc|android|ios|console] -o <patch.tpak> [--json]\n" ++
     "  verify-patch <patch.tpak> --public-key <pub.key> [--min-epoch N] [--base-hash <hex64>] [--json]\n" ++
     "  bench [filter|file.ts|dir] [--compiler-incremental] [--json] [--report <path>] [--iters N] [--warmup W]\n" ++
-    "  trace <entry.ts> [--tier vm|aot] [--entry <fn>] [--args a,b] [--fuel N] [--gpu] --out <trace.json>\n" ++
+    "  trace <entry.ts> [--tier vm|aot] [--entry <fn>] [--args a,b] [--fuel N] [--gpu] [--out <trace.json>] [--trace-perfetto <out.json>]\n" ++
+    "  replay-diff <traceA> <traceB> [--json]\n" ++
     "  inspect <artifact.tbc|.tmeta|.tsfgabi|.tpkg|.d.ts>\n" ++
     "  lsp              Start native JSON-RPC 2.0 tsfg-frontend --lsp over stdio\n" ++
     "  dap              Start native Debug Adapter Protocol server over stdio\n" ++
@@ -83,6 +84,7 @@ pub const RunOpts = struct {
     hybrid_tmeta: ?[]const u8 = null,
     hybrid_lib: ?[]const u8 = null,
     profile_trace: ?[]const u8 = null,
+    trace_perfetto: ?[]const u8 = null,
     emit_profile: ?[]const u8 = null,
     pgo_profile: ?[]const u8 = null,
     emit_opt_goals: ?[]const u8 = null,
@@ -154,8 +156,15 @@ pub const TraceOpts = struct {
     entry: []const u8 = "main",
     args: []const []const u8 = &.{},
     fuel: ?u64 = null,
-    out_path: []const u8,
+    out_path: ?[]const u8 = null,
+    trace_perfetto: ?[]const u8 = null,
     include_gpu: bool = false,
+};
+
+pub const ReplayDiffOpts = struct {
+    trace_a: []const u8,
+    trace_b: []const u8,
+    json: bool = false,
 };
 
 pub const WatchOpts = struct {
@@ -236,6 +245,7 @@ pub const Command = union(enum) {
     pkg: PkgOpts,
     bench: BenchOpts,
     trace: TraceOpts,
+    replay_diff: ReplayDiffOpts,
     inspect: []const u8,
     lsp,
     dap,
@@ -273,12 +283,13 @@ pub fn subcommandHelp(cmd: []const u8) []const u8 {
     if (std.mem.eql(u8, cmd, "init")) return "Usage: tsfgc init <target-dir> [--template minimal|ecs-game|c-host] [--force]\n";
     if (std.mem.eql(u8, cmd, "check")) return "Usage: tsfgc check <file.ts> [--entry <fn>] [--json] [--timings]\n";
     if (std.mem.eql(u8, cmd, "build")) return "Usage: tsfgc build [project-dir|tsfg.project.json] [--project <path>] [--out <dir>] [--cache <dir>] [--clean] [--aot] [--emit tbc,hot-dll|tbc,hot-so|tbc,hot-dylib|tbc,wasm|tbc,static-obj|...] [--mode exe|dll|so|dylib|hot-dll|hot-so|hot-dylib|wasm|hot-wasm|obj|static-obj] [--target windows-x86_64-msvc|linux-x86_64-gnu|linux-aarch64-gnu|macos-arm64|android-arm64|ios-arm64|ios-arm64-sim|wasm32-web] [--web-threading auto|single|shared] [--profile dev-hotreload|release-patchable|release-lto|debug|release] [--strip-reflection] [--reflection full|stripped] [--watch] [--json-events] [--poll-ms N] [--max-events N] [--timings] [--report <path>]\n";
-    if (std.mem.eql(u8, cmd, "run")) return "Usage: tsfgc run <file.ts|file.tbc> [--entry <fn>] [--args a,b] [--fuel N] [--unfused] [--hybrid-aot] [--hybrid-base <base.tbc>] [--hybrid-tmeta <file.tmeta>] [--hybrid-lib <lib.dll|.so>] [--profile-trace <path>] [--collect-profile <path.tprof>] [--emit-profile <path.tprof>] [--pgo-profile <path.tprof>] [--breakpoint-pc N] [--json]\n";
+    if (std.mem.eql(u8, cmd, "run")) return "Usage: tsfgc run <file.ts|file.tbc> [--entry <fn>] [--args a,b] [--fuel N] [--unfused] [--hybrid-aot] [--hybrid-base <base.tbc>] [--hybrid-tmeta <file.tmeta>] [--hybrid-lib <lib.dll|.so>] [--profile-trace <path>] [--trace-perfetto <out.json>] [--collect-profile <path.tprof>] [--emit-profile <path.tprof>] [--pgo-profile <path.tprof>] [--breakpoint-pc N] [--json]\n";
     if (std.mem.eql(u8, cmd, "optimize-tbc") or std.mem.eql(u8, cmd, "optimize-bytecode")) return "Usage: tsfgc optimize-tbc <in.tbc> --profile <in.tprof> -o <out.tbc> [--allow-stale-profile] [--min-hot-count N] [--no-inline] [--no-macros] [--no-reg-compact] [--json]\n";
     if (std.mem.eql(u8, cmd, "aot")) return "Usage: tsfgc aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu|linux-aarch64-gnu|macos-arm64|android-arm64|ios-arm64|ios-arm64-sim|wasm32-web] [--web-threading auto|single|shared] [--entry <fn>] [--entries a,b] [--mode exe|dll|so|dylib|hot-dll|hot-so|hot-dylib|wasm|hot-wasm|obj|static-obj] [--static-module <slug>] [--emit tbc,hot-dll|tbc,hot-so|tbc,hot-dylib|tbc,wasm|tbc,static-obj|...] [--out <path>] [--profile dev-hotreload|release-patchable|release-lto|debug|release] [--fast-dev] [--emit-only-fn-ids a,b] [--isa x86-64-v2|avx2|simd128|neon|arm64-neon] [--timings] [--report <path>] [--run] [--args a,b] [--fuel N]\n  Modes: exe = standalone executable, dll/so/dylib = standalone private runtime library, hot-dll/hot-so/hot-dylib = host-shared runtime module (exports tsfg_hot_bind_host_api), wasm = wasm32-web main module, hot-wasm = wasm32-web dylink.0 side module, obj = unlinked object file, static-obj = symbol-isolated static AOT object (exports tsfg_static_module_<slug>_desc; required on ios-arm64/ios-arm64-sim)\n";
     if (std.mem.eql(u8, cmd, "pkg")) return "Usage: tsfgc pkg <build|pack|verify|info> [target] [--target <target-triple>] [--out <path>] [--abi-hash <hash>] [--contract-set-id <id>]\n";
     if (std.mem.eql(u8, cmd, "bench")) return "Usage: tsfgc bench [filter|file.ts|dir] [--compiler-incremental] [--json] [--report <path>] [--iters N] [--warmup W]\n";
-    if (std.mem.eql(u8, cmd, "trace")) return "Usage: tsfgc trace <entry.ts> [--tier vm|aot] [--entry <fn>] [--args a,b] [--fuel N] [--gpu] --out <trace.json>\n";
+    if (std.mem.eql(u8, cmd, "trace")) return "Usage: tsfgc trace <entry.ts> [--tier vm|aot] [--entry <fn>] [--args a,b] [--fuel N] [--gpu] [--out <trace.json>] [--trace-perfetto <out.json>]\n";
+    if (std.mem.eql(u8, cmd, "replay-diff")) return "Usage: tsfgc replay-diff <traceA> <traceB> [--json]\n";
     if (std.mem.eql(u8, cmd, "inspect")) return "Usage: tsfgc inspect <artifact.tbc|.tmeta|.tsfgabi|.tpkg|.d.ts>\n";
     if (std.mem.eql(u8, cmd, "lsp")) return "Usage: tsfgc lsp  (JSON-RPC 2.0 Language Server over stdio)\n";
     if (std.mem.eql(u8, cmd, "dap")) return "Usage: tsfgc dap  (Debug Adapter Protocol server over stdio)\n";
@@ -319,6 +330,7 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Comman
     if (std.mem.eql(u8, sub, "pkg")) return subcmds.parsePkg(arena, raw_args);
     if (std.mem.eql(u8, sub, "bench")) return subcmds.parseBench(arena, raw_args);
     if (std.mem.eql(u8, sub, "trace")) return subcmds.parseTrace(arena, raw_args);
+    if (std.mem.eql(u8, sub, "replay-diff")) return subcmds.parseReplayDiff(arena, raw_args);
     if (std.mem.eql(u8, sub, "inspect")) return subcmds.parseInspect(arena, raw_args);
     if (std.mem.eql(u8, sub, "service") or std.mem.eql(u8, sub, "watch")) return subcmds.parseWatch(arena, raw_args, std.mem.eql(u8, sub, "watch"));
     if (std.mem.eql(u8, sub, "bindgen")) return subcmds.parseBindgen(arena, raw_args);
@@ -327,7 +339,7 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Comman
 
     if (!std.mem.startsWith(u8, sub, "-")) {
         return .{ .usage_error = try arena.print(
-            "tsfgc usage: unknown command '{s}'. Available commands: init, check, build, run, test, optimize-tbc, keygen, pack-patch, verify-patch, aot, pkg, bench, trace, inspect, lsp, dap, watch, service, bindgen, audit, version, help",
+            "tsfgc usage: unknown command '{s}'. Available commands: init, check, build, run, test, optimize-tbc, keygen, pack-patch, verify-patch, aot, pkg, bench, trace, replay-diff, inspect, lsp, dap, watch, service, bindgen, audit, version, help",
             .{sub},
         ) };
     }
@@ -913,6 +925,18 @@ fn parseRun(arena: std.mem.Allocator, raw_args: []const []const u8) !Command {
                 },
                 .err => |e| return .{ .usage_error = e },
             }
+        } else if (std.mem.eql(u8, a, "--trace-perfetto")) {
+            switch (try requireVal(arena, "run", raw_args, i)) {
+                .val => |v| {
+                    opts.trace_perfetto = v;
+                    i += 1;
+                },
+                .err => |e| return .{ .usage_error = e },
+            }
+        } else if (std.mem.startsWith(u8, a, "--trace-perfetto=")) {
+            const v = a["--trace-perfetto=".len..];
+            if (v.len == 0) return .{ .usage_error = "tsfgc run usage: option '--trace-perfetto' requires a value" };
+            opts.trace_perfetto = v;
         } else if (std.mem.eql(u8, a, "--collect-profile") or std.mem.eql(u8, a, "--emit-profile")) {
             switch (try requireVal(arena, "run", raw_args, i)) {
                 .val => |v| {
