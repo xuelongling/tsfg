@@ -5270,6 +5270,25 @@ pub const DISPATCH_TABLE: [256]TailDispatchFn = blk: {
     break :blk tab;
 };
 
+fn hasWholeKernelTileFn(mod: *const bc.VerifiedModule) bool {
+    var has_whole = false;
+    var non_tile: usize = 0;
+    for (mod.functions) |*f| {
+        if (f.predecoded.has_tile_program and f.predecoded.tile_programs.len > 0) {
+            switch (f.predecoded.tile_programs[0].kind) {
+                .sieve_scratch_u8, .sieve_bool_array, .spectral_eval_row, .spectral_dot_norm,
+                .spectral_eval_row_scratch, .bounce_step_loop, .mandelbrot_f64, .nbody_step_loop,
+                .fannkuch_loop, .byte_reader_fnv_loop, .byte_fnv1a_u8_loop, .byte_writer_record_loop,
+                => has_whole = true,
+                else => {},
+            }
+        } else if (f.predecoded.has_inst8 and f.predecoded.inst8_stream.len > 0) {
+            non_tile += 1;
+        }
+    }
+    return has_whole and non_tile <= 4;
+}
+
 pub fn execFusedThreaded(
     self: *VmInstance,
     entry_mod: *const bc.VerifiedModule,
@@ -5354,6 +5373,8 @@ pub fn execFusedThreaded(
     if (self.limits.enable_stencil and
         self.total_hot_patches == 0 and
         entry_mod == self.mod and
+        !entry_func.predecoded.has_tile_program and
+        !(self.limits.enable_tile_simd and hasWholeKernelTileFn(entry_mod)) and
         !self.pgo_deopt.isPinnedUnfused(entry_mod, self.mod, entry_fn_idx))
     {
         const can_free_now = (self.stencil_depth == 0 and self.call_frames.sp == 0);

@@ -1354,3 +1354,186 @@ test "Wave 1 fix (#812-2): emitRasProlog seeds entry_tags and zeroes tail when e
     try std.testing.expectEqual(@as(u64, 77), r_st.value.payload);
     try std.testing.expectEqual(r_un.fuel_consumed, r_st.fuel_consumed);
 }
+
+test "Wave 2 (v9-cv): checked_to_f32 f64 fast path, -0.0, NaN canon, and overflow trap parity" {
+    if (comptime !STENCIL_ENABLED_PLATFORM) return;
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 256);
+    defer rt.destroy();
+    const vm_eval = @import("eval-bridge.zig");
+
+    const f64_pool = [_]u64{
+        @bitCast(@as(f64, 0.00390625)),
+        @bitCast(@as(f64, -0.0)),
+        types.CANON_NAN_F64,
+        @bitCast(@as(f64, 1.0e40)), // overflows f32 -> r01-t-narrow
+    };
+    const mkOps = struct {
+        fn make(comptime cidx: i32) [4]bc.RawOpSpec {
+            return .{
+                .{ .op = .fuel, .a = 1 },
+                .{ .op = .const_f64, .dst = 0, .imm32 = cidx },
+                .{ .op = .conv_scalar, .dst = 1, .a = 0, .imm32 = @intFromEnum(bc.ConvCode.checked_to_f32) },
+                .{ .op = .ret, .a = 1 },
+            };
+        }
+    }.make;
+    const ops0 = mkOps(0);
+    const ops1 = mkOps(1);
+    const ops2 = mkOps(2);
+    const ops3 = mkOps(3);
+    const ops_dyn = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .conv_scalar, .dst = 1, .a = 0, .imm32 = @intFromEnum(bc.ConvCode.checked_to_f32) },
+        .{ .op = .ret, .a = 1 },
+    };
+    var fids: [5][32]u8 = @splat(@splat(0));
+    for (0..5) |i| fids[i][0] = @intCast(230 + i);
+    const bytes = try bc.encodeModule(alloc, .{
+        .module_id = @splat(0xF8),
+        .abi_hash = @as([32]u8, @splat(0xF2)),
+        .static_schema_hash = @as([32]u8, @splat(0xF3)),
+        .const_pool_f64 = &f64_pool,
+        .functions = &.{
+            .{ .function_id = fids[0], .param_count = 0, .reg_count = 2, .ops = &ops0 },
+            .{ .function_id = fids[1], .param_count = 0, .reg_count = 2, .ops = &ops1 },
+            .{ .function_id = fids[2], .param_count = 0, .reg_count = 2, .ops = &ops2 },
+            .{ .function_id = fids[3], .param_count = 0, .reg_count = 2, .ops = &ops3 },
+            .{ .function_id = fids[4], .param_count = 1, .reg_count = 2, .ops = &ops_dyn },
+        },
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xF2)));
+    defer mod.deinit();
+
+    for (0..4) |i| {
+        const r_un = vm_eval.eval_bytecode(rt, &mod, fids[i], &.{}, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = false, .enable_stencil = false });
+        const r_st = vm_eval.eval_bytecode(rt, &mod, fids[i], &.{}, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = true, .enable_stencil = true });
+        try std.testing.expectEqual(r_un.status, r_st.status);
+        try std.testing.expectEqualStrings(r_un.code, r_st.code);
+        try std.testing.expectEqual(r_un.fuel_consumed, r_st.fuel_consumed);
+        if (r_un.status == .ok) try std.testing.expectEqual(r_un.value.payload, r_st.value.payload);
+    }
+    const arg_neg0 = TypedVal.fromF64Bits(@bitCast(@as(f64, -0.0)));
+    const arg_ovf = TypedVal.fromF64Bits(@bitCast(@as(f64, 1.0e40)));
+    const r_d0 = vm_eval.eval_bytecode(rt, &mod, fids[4], &.{arg_neg0}, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = true, .enable_stencil = true });
+    try std.testing.expectEqual(types.OutcomeStatus.ok, r_d0.status);
+    try std.testing.expectEqual(@as(u64, 0x8000_0000), r_d0.value.payload);
+    const r_d1 = vm_eval.eval_bytecode(rt, &mod, fids[4], &.{arg_ovf}, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = true, .enable_stencil = true });
+    try std.testing.expectEqual(types.OutcomeStatus.trap, r_d1.status);
+    try std.testing.expectEqualStrings("r01-t-narrow", r_d1.code);
+}
+
+test "Wave 2 (v9-cv): direct_slab compile stats, retireAll/reclaimRetired, and init-only skip" {
+    if (comptime !STENCIL_ENABLED_PLATFORM) return;
+    const alloc = std.testing.allocator;
+    const init_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 0, .imm32 = 7 },
+        .{ .op = .global_set, .a = 0, .imm32 = 0 },
+        .{ .op = .ret },
+    };
+    const hot_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 0, .imm32 = 42 },
+        .{ .op = .ret, .a = 0 },
+    };
+    var fid0: [32]u8 = @splat(0);
+    var fid1: [32]u8 = @splat(0);
+    fid0[0] = 240;
+    fid1[0] = 241;
+    const bytes = try bc.encodeModule(alloc, .{
+        .module_id = @splat(0xF9),
+        .abi_hash = @as([32]u8, @splat(0xF2)),
+        .static_schema_hash = @as([32]u8, @splat(0xF3)),
+        .global_count = 1,
+        .functions = &.{
+            .{ .function_id = fid0, .param_count = 0, .reg_count = 1, .ops = &init_ops },
+            .{ .function_id = fid1, .param_count = 0, .reg_count = 1, .ops = &hot_ops },
+        },
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xF2)));
+    defer mod.deinit();
+
+    var cache: StencilCache = .{};
+    defer cache.deinit(alloc);
+    try std.testing.expect(cache.ensureModulePcFn(alloc, &mod, 1, 0, 0, true) == null);
+    try std.testing.expectEqual(@as(usize, 0), cache.slabs.items.len);
+    const sfn = cache.ensureModulePcFn(alloc, &mod, 1, 1, 0, true);
+    try std.testing.expect(sfn != null);
+    try std.testing.expectEqual(@as(usize, 1), cache.slabs.items.len);
+    try std.testing.expectEqual(cache.cumulative_compile_ns, cache.compile_ns);
+    try std.testing.expect(cache.initial_compile_ns > 0);
+    if (builtin.target.os.tag == .windows) try std.testing.expect(cache.slabs.items[0].seh_registered);
+    cache.retireAll(alloc, false);
+    try std.testing.expectEqual(@as(usize, 1), cache.retired_slabs.items.len);
+    try std.testing.expectEqual(@as(u64, 1), cache.reclaimRetired(alloc, true));
+    try std.testing.expectEqual(@as(usize, 0), cache.retired_slabs.items.len);
+}
+
+test "Wave 2 (v9-cv): callTrsSkinDirect x86_64_sysv parity, 0 VecStore allocs, and fallback" {
+    if (comptime !STENCIL_ENABLED_PLATFORM) return;
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 256);
+    defer rt.destroy();
+    const interp_mod = @import("interpreter.zig");
+
+    var v_desc = [_]predecode.VecChainDesc{
+        .{ .dst = 0, .r0 = 0, .r1 = 1, .r2 = 0xFF, .r3 = 3, .r4 = 4, .r5 = 5, .dst_vreg = 0, .flags = 0 },
+        .{ .dst = 2, .r0 = 0, .r1 = 0, .r2 = 2, .r3 = 6, .r4 = 0xFF, .r5 = 0xFF, .dst_vreg = 6, .flags = 0 },
+        .{ .dst = 0, .r0 = 7, .r1 = 8, .r2 = 9, .r3 = 0xFF, .r4 = 0xFF, .r5 = 0xFF, .dst_vreg = 0, .flags = 0 },
+    };
+    const dummy_ops = [_]bc.RawOpSpec{ .{ .op = .fuel, .a = 1 }, .{ .op = .ret } };
+    var fid0: [32]u8 = @splat(0);
+    fid0[0] = 242;
+    const bytes = try bc.encodeModule(alloc, .{
+        .module_id = @splat(0xFA),
+        .abi_hash = @as([32]u8, @splat(0xF2)),
+        .static_schema_hash = @as([32]u8, @splat(0xF3)),
+        .functions = &.{.{ .function_id = fid0, .param_count = 0, .reg_count = 10, .ops = &dummy_ops }},
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xF2)));
+    defer mod.deinit();
+    const inst = try interp_mod.VmInstance.create(rt, &mod, &rt.capabilities, .{});
+    defer inst.destroy();
+    try inst.reg_file.ensureVregCapacity(rt.allocator, 16);
+    const vp = inst.reg_file.vregs;
+    vp[0] = .{ 1, 0, 0, 0 }; vp[1] = .{ 0, 1, 0, 0 }; vp[2] = .{ 0, 0, 1, 0 }; vp[3] = .{ 1, 2, 3, 1 };
+    vp[4] = .{ 0, 0, 0, 1 }; // identity quat
+    vp[5] = .{ 0, 0, 0, 0 }; // acc
+    var vals: [10]u64 = @splat(0);
+    var tags: [10]ValTag = @splat(.f32);
+    vals[0] = reg_file_mod.packInlineVregRaw(0); tags[0] = .mat4f;
+    vals[1] = reg_file_mod.packInlineVregRaw(4); tags[1] = .quatf;
+    vals[2] = reg_file_mod.packInlineVregRaw(5); tags[2] = .vec3f;
+    inline for (.{ 3, 4, 5, 6 }) |r| vals[r] = @as(u32, @bitCast(@as(f32, 1.0)));
+    vals[7] = @as(u32, @bitCast(@as(f32, 2.0)));
+    vals[8] = @as(u32, @bitCast(@as(f32, 3.0)));
+    vals[9] = @as(u32, @bitCast(@as(f32, 4.0)));
+    var fs = LoopFrameState{
+        .vm = inst, .phys_ops = 0, .entry_fctx = undefined, .entry_cf_sp = 0, .entry_cs_len = 0, .depth_limit = 32,
+        .cur_mod = &mod, .cur_func = &mod.functions[0], .cur_fn_idx = 0,
+        .const_f64 = mod.const_pool_f64.ptr, .ops_base = mod.functions[0].predecoded.inst8_stream.ptr,
+        .side16_base = mod.functions[0].predecoded.fused_stream.ptr, .array_ics = mod.functions[0].predecoded.array_ics.ptr,
+        .blocks = mod.functions[0].predecoded.fused_blocks.ptr, .cur_base_sp = 0, .cur_frame_idx = 0,
+        .cur_reg_count = 10, .scalars = &vals, .tags = &tags, .vregs = vp.ptr,
+        .cur_mask = &mod.functions[0].predecoded.may_hold_ref, .cur_pure = true,
+        .blk_start = 0, .blk_cost = 1, .phys_limit = 1000, .fuel_enabled = false,
+        .sc_epoch = 0, .fuel_snap = 0, .active_arena = rt.activeArena(),
+        .callee_mod = &mod, .compact_descs = mod.compact_descs.ptr,
+    };
+    const allocs_before = rt.vec_store.getAllocCount();
+    try std.testing.expectEqual(@as(u8, 1), sx.callTrsSkinDirect(&fs, &vals, &tags, &v_desc));
+    try std.testing.expectEqual(allocs_before, rt.vec_store.getAllocCount());
+    try std.testing.expectEqual(ValTag.vec3f, tags[2]);
+    const out = vp[6];
+    // Local pos=(2,3,4), parent trans=(1,2,3) -> world trans=(3,5,7), world*(2,3,4,1)=(5,8,11)
+    try std.testing.expectEqual(@as(f32, 5.0), out[0]);
+    try std.testing.expectEqual(@as(f32, 8.0), out[1]);
+    try std.testing.expectEqual(@as(f32, 11.0), out[2]);
+    // Tag mismatch returns 0 so caller falls back to .fastcall_builtin.
+    tags[7] = .i32;
+    try std.testing.expectEqual(@as(u8, 0), sx.callTrsSkinDirect(&fs, &vals, &tags, &v_desc));
+}

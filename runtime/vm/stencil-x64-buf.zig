@@ -1027,67 +1027,41 @@ pub const StencilCodeBuf = struct {
 
     pub fn emitLeafThunks(self: *StencilCodeBuf) void {
         while ((self.pos & 15) != 0) self.b(0x90);
-        const S = struct {
-            var ready: std.atomic.Value(bool) = .init(false);
-            var bytes: [4096]u8 = undefined;
-            var len: u32 = 0;
-            var off_arr_get: u32 = 0;
-            var off_arr_set: u32 = 0;
-            var off_obj_get: u32 = 0;
-            var off_obj_set: u32 = 0;
+        const C = struct {
+            const meta = blk: {
+                @setEvalBranchQuota(500_000);
+                var tmp: [4096]u8 = @splat(0);
+                var tc = StencilCodeBuf{ .buf = tmp[0..], .pos = 0 };
+                tc.emitLeafThunksUncached();
+                if (tc.overflow or tc.pos > tmp.len) @compileError("leaf thunks exceed 4096 B");
+                break :blk .{
+                    .len = tc.pos,
+                    .off_arr_get = tc.thunk_arr_span_get,
+                    .off_arr_set = tc.thunk_arr_span_set,
+                    .off_obj_get = tc.thunk_gcobj_field_get,
+                    .off_obj_set = tc.thunk_gcobj_field_set,
+                };
+            };
+            const bytes: [meta.len]u8 = blk: {
+                @setEvalBranchQuota(500_000);
+                var tmp: [4096]u8 = @splat(0);
+                var tc = StencilCodeBuf{ .buf = tmp[0..], .pos = 0 };
+                tc.emitLeafThunksUncached();
+                break :blk tmp[0..meta.len].*;
+            };
         };
-        if (S.ready.load(.acquire)) {
-            const n = S.len;
-            if (self.pos + n <= self.buf.len) {
-                @memcpy(self.buf[self.pos..][0..n], S.bytes[0..n]);
-                const base: u32 = @intCast(self.pos);
-                self.thunk_arr_span_get = base + S.off_arr_get;
-                self.thunk_arr_span_set = base + S.off_arr_set;
-                self.thunk_gcobj_field_get = base + S.off_obj_get;
-                self.thunk_gcobj_field_set = base + S.off_obj_set;
-            } else {
-                self.overflow = true;
-            }
-            self.pos += n;
-            return;
+        const n = C.meta.len;
+        if (self.pos + n <= self.buf.len) {
+            @memcpy(self.buf[self.pos..][0..n], C.bytes[0..n]);
+            const base: u32 = @intCast(self.pos);
+            self.thunk_arr_span_get = base + C.meta.off_arr_get;
+            self.thunk_arr_span_set = base + C.meta.off_arr_set;
+            self.thunk_gcobj_field_get = base + C.meta.off_obj_get;
+            self.thunk_gcobj_field_set = base + C.meta.off_obj_set;
+        } else {
+            self.overflow = true;
         }
-        const save_buf = self.buf;
-        const save_pos = self.pos;
-        const save_ovf = self.overflow;
-        self.buf = S.bytes[0..];
-        self.pos = 0;
-        self.overflow = false;
-        self.emitLeafThunksUncached();
-        const gen_len: u32 = @intCast(self.pos);
-        const g_ag = self.thunk_arr_span_get;
-        const g_as = self.thunk_arr_span_set;
-        const g_og = self.thunk_gcobj_field_get;
-        const g_os = self.thunk_gcobj_field_set;
-        const gen_ovf = self.overflow;
-        self.buf = save_buf;
-        self.pos = save_pos;
-        self.overflow = save_ovf;
-        if (!gen_ovf and gen_len <= S.bytes.len) {
-            S.len = gen_len;
-            S.off_arr_get = g_ag;
-            S.off_arr_set = g_as;
-            S.off_obj_get = g_og;
-            S.off_obj_set = g_os;
-            S.ready.store(true, .release);
-            if (self.pos + gen_len <= self.buf.len) {
-                @memcpy(self.buf[self.pos..][0..gen_len], S.bytes[0..gen_len]);
-                const base: u32 = @intCast(self.pos);
-                self.thunk_arr_span_get = base + g_ag;
-                self.thunk_arr_span_set = base + g_as;
-                self.thunk_gcobj_field_get = base + g_og;
-                self.thunk_gcobj_field_set = base + g_os;
-            } else {
-                self.overflow = true;
-            }
-            self.pos += gen_len;
-            return;
-        }
-        self.emitLeafThunksUncached();
+        self.pos += n;
     }
 
     fn emitLeafThunksUncached(self: *StencilCodeBuf) void {

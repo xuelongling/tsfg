@@ -439,6 +439,8 @@ pub const StencilCache = struct {
     retired_offset_lists: std.ArrayList([]u64) = .empty,
     compiled_fns: u32 = 0,
     total_fns: u32 = 0,
+    initial_compile_ns: u64 = 0,
+    cumulative_compile_ns: u64 = 0,
     compile_ns: u64 = 0,
     fast_code_bytes: u64 = 0,
     cold_code_bytes: u64 = 0,
@@ -535,6 +537,7 @@ pub const StencilCache = struct {
         if (self.compiled_mod == mod and self.compiled_epoch == epoch and self.attempted) {
             return self.getPcFn(fn_idx, pc);
         }
+        if (fn_idx >= mod.functions.len or !stencilFnShouldCompile(&mod.functions[fn_idx])) return null;
         if (self.entries.len > 0 or self.slabs.items.len > 0) {
             self.retireAll(allocator, can_free_now);
         }
@@ -549,7 +552,10 @@ pub const StencilCache = struct {
             self.compiled_epoch = epoch;
             return null;
         };
-        self.compile_ns = readMonotonicNs() -| start_ns;
+        const dt_ns = readMonotonicNs() -| start_ns;
+        if (self.initial_compile_ns == 0) self.initial_compile_ns = dt_ns;
+        self.cumulative_compile_ns +|= dt_ns;
+        self.compile_ns = self.cumulative_compile_ns;
         return self.getPcFn(fn_idx, pc);
     }
 };
@@ -1066,54 +1072,46 @@ pub const BlockCache = struct {
 
 pub fn stencilOpcodeSupported(opc: u8) bool {
     return switch (opc) {
-        @intFromEnum(Op.nop), @intFromEnum(Op.fuel), regtypes.OP_CONST_I32_SS, regtypes.OP_CONST_U32_SS, regtypes.OP_CONST_F32_SS,
-        regtypes.OP_CONST_BOOL_SS, regtypes.OP_CONST_F64_SS, regtypes.OP_MOV_SS, @intFromEnum(Op.const_i32),
-        @intFromEnum(Op.const_u32), @intFromEnum(Op.const_bool), @intFromEnum(Op.const_undef), @intFromEnum(Op.const_null),
-        @intFromEnum(Op.const_f64), @intFromEnum(Op.mov), @intFromEnum(Op.assert_non_null), regtypes.OP_ADD_I32_SS,
-        regtypes.OP_SUB_I32_SS, regtypes.OP_MUL_I32_SS, regtypes.OP_NEG_I32_SS, regtypes.OP_ADD_I32_IMM_SS,
-        regtypes.OP_SUB_I32_IMM_SS, regtypes.OP_MUL_I32_IMM_SS, regtypes.OP_BIT_AND_I32_SS, regtypes.OP_BIT_OR_I32_SS,
-        regtypes.OP_BIT_XOR_I32_SS, regtypes.OP_SHL_I32_SS, regtypes.OP_SHR_I32_SS, regtypes.OP_USHR_I32_SS,
-        regtypes.OP_CONV_I32_TO_U32_SS, regtypes.OP_VEC_MOV, regtypes.OP_FASTCALL_BUILTIN, regtypes.OP_BOOL_NOT_SS,
-        regtypes.OP_LT_I32_SS, regtypes.OP_LE_I32_SS, regtypes.OP_GT_I32_SS, regtypes.OP_GE_I32_SS, @intFromEnum(Op.add_i32),
-        @intFromEnum(Op.sub_i32), @intFromEnum(Op.mul_i32), @intFromEnum(Op.lt_i32), @intFromEnum(Op.le_i32),
-        @intFromEnum(Op.gt_i32), @intFromEnum(Op.ge_i32), @intFromEnum(Op.bool_not), regtypes.OP_ADD_F64_SS,
-        regtypes.OP_SUB_F64_SS, regtypes.OP_MUL_F64_SS, regtypes.OP_DIV_F64_SS, regtypes.OP_ADD_F32_SS, regtypes.OP_SUB_F32_SS,
-        regtypes.OP_MUL_F32_SS, regtypes.OP_DIV_F32_SS, regtypes.OP_NEG_F64_SS, regtypes.OP_FMUL_FADD_F64_SS,
-        regtypes.OP_FMUL_FSUB_F64_SS, regtypes.OP_FMUL_FADD_F32_SS, regtypes.OP_FMUL_FSUB_F32_SS, regtypes.OP_LT_F64_SS,
-        regtypes.OP_LE_F64_SS, regtypes.OP_GT_F64_SS, regtypes.OP_GE_F64_SS, @intFromEnum(Op.const_f32),
-        @intFromEnum(Op.int_wrap), @intFromEnum(Op.lt_u32), @intFromEnum(Op.add_f64), @intFromEnum(Op.sub_f64),
-        @intFromEnum(Op.mul_f64), @intFromEnum(Op.div_f64), @intFromEnum(Op.neg_f64), @intFromEnum(Op.lt_f64),
-        @intFromEnum(Op.le_f64), @intFromEnum(Op.gt_f64), @intFromEnum(Op.ge_f64), @intFromEnum(Op.add_f32),
-        @intFromEnum(Op.sub_f32), @intFromEnum(Op.mul_f32), @intFromEnum(Op.div_f32), regtypes.OP_WARM_PURE_SIDECAR,
-        @intFromEnum(Op.strict_eq), @intFromEnum(Op.guard_fn_id), @intFromEnum(Op.br), @intFromEnum(Op.cond_br),
-        regtypes.OP_BR_IF_NULL_FAST, regtypes.OP_BR_IF_NOT_NULL_FAST, regtypes.OP_BR_IF_LT_I32_FAST,
-        regtypes.OP_BR_IF_LE_I32_FAST, regtypes.OP_BR_IF_EQ_I32_FAST, regtypes.OP_BR_IF_NE_I32_FAST,
-        regtypes.OP_FUEL_BR_IF_LT_I32_FAST, regtypes.OP_FUEL_BR_IF_LE_I32_FAST, regtypes.OP_FUEL_BR_IF_EQ_I32_FAST,
-        regtypes.OP_FUEL_BR_IF_NE_I32_FAST, regtypes.OP_BR_IF_LT_U32_FAST, regtypes.OP_BR_IF_LE_U32_FAST,
-        regtypes.OP_FUEL_BR_IF_LT_U32_FAST, regtypes.OP_FUEL_BR_IF_LE_U32_FAST, regtypes.OP_BR_IF_LT_F64_SS,
-        regtypes.OP_BR_IF_NLT_F64_SS, regtypes.OP_FUEL_BR_IF_LT_F64_SS, regtypes.OP_FUEL_BR_IF_NLT_F64_SS,
-        regtypes.OP_BR_IF_LE_F64_SS, regtypes.OP_BR_IF_NLE_F64_SS, regtypes.OP_FUEL_BR_IF_LE_F64_SS,
-        regtypes.OP_FUEL_BR_IF_NLE_F64_SS, regtypes.OP_BR_IF_LT_F32_SS, regtypes.OP_BR_IF_NLT_F32_SS,
-        regtypes.OP_FUEL_BR_IF_LT_F32_SS, regtypes.OP_FUEL_BR_IF_NLT_F32_SS, regtypes.OP_BR_IF_LE_F32_SS,
-        regtypes.OP_BR_IF_NLE_F32_SS, regtypes.OP_FUEL_BR_IF_LE_F32_SS, regtypes.OP_FUEL_BR_IF_NLE_F32_SS,
-        regtypes.OP_SUPER_FOR_INC1_LT_I32_SS, regtypes.OP_FOR_INC_STRIDE_LT_I32_SS, regtypes.OP_FUEL_FOR_INC_STRIDE_LT_I32_SS,
-        regtypes.OP_NEW_COMPACT8_FAST, regtypes.OP_FIELD_GET_COMPACT_SCALAR, regtypes.OP_FIELD_GET_COMPACT_REF,
-        regtypes.OP_FIELD_SET_COMPACT_SCALAR, regtypes.OP_FIELD_SET_COMPACT_REF, @intFromEnum(Op.mark_init),
-        regtypes.OP_ARRAY_GET_I32_IC_SS, regtypes.OP_ARRAY_GET_F64_IC_SS, regtypes.OP_ARRAY_GET_BOOL_IC_SS,
-        regtypes.OP_ARRAY_GET_PACKED_REF_IC, regtypes.OP_ARRAY_SET_I32_IC_SS, regtypes.OP_ARRAY_SET_F64_IC_SS,
-        regtypes.OP_ARRAY_SET_BOOL_IC_SS, regtypes.OP_SCRATCH_GET_SS, regtypes.OP_SCRATCH_SET_SS,
-        regtypes.OP_CALL_INTRA_SCALAR_FAST, @intFromEnum(Op.call_direct), @intFromEnum(Op.call_method), @intFromEnum(Op.call_hot),
-        @intFromEnum(Op.call_vtable), @intFromEnum(Op.call_host), @intFromEnum(Op.ret), regtypes.OP_SUPER_ADD_I32_IMM_SS,
-        @intFromEnum(Op.super_add_i32_imm), @intFromEnum(Op.super_inc_local_i32), regtypes.OP_SUPER_SUB_MUL_I32_IMM_SS,
-        @intFromEnum(Op.super_sub_mul_i32_imm), regtypes.OP_SUPER_LOCAL_ARITH_MOV_SS, regtypes.OP_SUPER_ARITH2_SS,
-        regtypes.OP_SUPER_FOR_INC_LT_BACKEDGE_SS, regtypes.OP_SUPER_FOR_INC_IMM_BACKEDGE_SS, @intFromEnum(Op.super_br_if_lt_i32),
-        @intFromEnum(Op.super_br_if_cmp_i32), @intFromEnum(Op.super_fuel_br_if_cmp), @intFromEnum(Op.vec_op),
-        @intFromEnum(Op.vec_field_get), @intFromEnum(Op.math_unary), @intFromEnum(Op.math_binary),
-        @intFromEnum(Op.super_field_get_ic_arith), @intFromEnum(Op.super_field_inc_ic), @intFromEnum(Op.array_len),
-        @intFromEnum(Op.array_new), @intFromEnum(Op.array_push), @intFromEnum(Op.array_pop), @intFromEnum(Op.field_get),
-        @intFromEnum(Op.field_set), regtypes.OP_MACRO_ARITH_I32_SS, regtypes.OP_ARRAY_SWAP_I32_IC, @intFromEnum(Op.conv_scalar),
-        @intFromEnum(Op.super_br_if_eq_imm), @intFromEnum(Op.macro_branch_loop), @intFromEnum(Op.scratch_span_get),
-        @intFromEnum(Op.scratch_span_set), @intFromEnum(Op.gc_safepoint),
+        @intFromEnum(Op.nop), @intFromEnum(Op.fuel), @intFromEnum(Op.const_i32), @intFromEnum(Op.const_u32), @intFromEnum(Op.const_bool),
+        @intFromEnum(Op.const_undef), @intFromEnum(Op.const_null), @intFromEnum(Op.const_f64), @intFromEnum(Op.const_f32), @intFromEnum(Op.mov),
+        @intFromEnum(Op.assert_non_null), @intFromEnum(Op.add_i32), @intFromEnum(Op.sub_i32), @intFromEnum(Op.mul_i32), @intFromEnum(Op.lt_i32),
+        @intFromEnum(Op.le_i32), @intFromEnum(Op.gt_i32), @intFromEnum(Op.ge_i32), @intFromEnum(Op.bool_not), @intFromEnum(Op.int_wrap),
+        @intFromEnum(Op.lt_u32), @intFromEnum(Op.add_f64), @intFromEnum(Op.sub_f64), @intFromEnum(Op.mul_f64), @intFromEnum(Op.div_f64),
+        @intFromEnum(Op.neg_f64), @intFromEnum(Op.lt_f64), @intFromEnum(Op.le_f64), @intFromEnum(Op.gt_f64), @intFromEnum(Op.ge_f64),
+        @intFromEnum(Op.add_f32), @intFromEnum(Op.sub_f32), @intFromEnum(Op.mul_f32), @intFromEnum(Op.div_f32), @intFromEnum(Op.strict_eq),
+        @intFromEnum(Op.guard_fn_id), @intFromEnum(Op.br), @intFromEnum(Op.cond_br), @intFromEnum(Op.mark_init), @intFromEnum(Op.call_direct),
+        @intFromEnum(Op.call_method), @intFromEnum(Op.call_hot), @intFromEnum(Op.call_vtable), @intFromEnum(Op.call_host), @intFromEnum(Op.ret),
+        @intFromEnum(Op.super_add_i32_imm), @intFromEnum(Op.super_inc_local_i32), @intFromEnum(Op.super_sub_mul_i32_imm),
+        @intFromEnum(Op.super_br_if_lt_i32), @intFromEnum(Op.super_br_if_cmp_i32), @intFromEnum(Op.super_fuel_br_if_cmp),
+        @intFromEnum(Op.vec_op), @intFromEnum(Op.vec_field_get), @intFromEnum(Op.math_unary), @intFromEnum(Op.math_binary),
+        @intFromEnum(Op.super_field_get_ic_arith), @intFromEnum(Op.super_field_inc_ic), @intFromEnum(Op.array_len), @intFromEnum(Op.array_new),
+        @intFromEnum(Op.array_push), @intFromEnum(Op.array_pop), @intFromEnum(Op.field_get), @intFromEnum(Op.field_set), @intFromEnum(Op.conv_scalar),
+        @intFromEnum(Op.super_br_if_eq_imm), @intFromEnum(Op.macro_branch_loop), @intFromEnum(Op.scratch_span_get), @intFromEnum(Op.scratch_span_set),
+        @intFromEnum(Op.gc_safepoint), regtypes.OP_CONST_I32_SS, regtypes.OP_CONST_U32_SS, regtypes.OP_CONST_F32_SS, regtypes.OP_CONST_BOOL_SS,
+        regtypes.OP_CONST_F64_SS, regtypes.OP_MOV_SS, regtypes.OP_ADD_I32_SS, regtypes.OP_SUB_I32_SS, regtypes.OP_MUL_I32_SS, regtypes.OP_NEG_I32_SS,
+        regtypes.OP_ADD_I32_IMM_SS, regtypes.OP_SUB_I32_IMM_SS, regtypes.OP_MUL_I32_IMM_SS, regtypes.OP_BIT_AND_I32_SS, regtypes.OP_BIT_OR_I32_SS,
+        regtypes.OP_BIT_XOR_I32_SS, regtypes.OP_SHL_I32_SS, regtypes.OP_SHR_I32_SS, regtypes.OP_USHR_I32_SS, regtypes.OP_CONV_I32_TO_U32_SS,
+        regtypes.OP_VEC_MOV, regtypes.OP_FASTCALL_BUILTIN, regtypes.OP_BOOL_NOT_SS, regtypes.OP_LT_I32_SS, regtypes.OP_LE_I32_SS,
+        regtypes.OP_GT_I32_SS, regtypes.OP_GE_I32_SS, regtypes.OP_ADD_F64_SS, regtypes.OP_SUB_F64_SS, regtypes.OP_MUL_F64_SS,
+        regtypes.OP_DIV_F64_SS, regtypes.OP_ADD_F32_SS, regtypes.OP_SUB_F32_SS, regtypes.OP_MUL_F32_SS, regtypes.OP_DIV_F32_SS,
+        regtypes.OP_NEG_F64_SS, regtypes.OP_FMUL_FADD_F64_SS, regtypes.OP_FMUL_FSUB_F64_SS, regtypes.OP_FMUL_FADD_F32_SS, regtypes.OP_FMUL_FSUB_F32_SS,
+        regtypes.OP_LT_F64_SS, regtypes.OP_LE_F64_SS, regtypes.OP_GT_F64_SS, regtypes.OP_GE_F64_SS, regtypes.OP_WARM_PURE_SIDECAR,
+        regtypes.OP_BR_IF_NULL_FAST, regtypes.OP_BR_IF_NOT_NULL_FAST, regtypes.OP_BR_IF_LT_I32_FAST, regtypes.OP_BR_IF_LE_I32_FAST,
+        regtypes.OP_BR_IF_EQ_I32_FAST, regtypes.OP_BR_IF_NE_I32_FAST, regtypes.OP_FUEL_BR_IF_LT_I32_FAST, regtypes.OP_FUEL_BR_IF_LE_I32_FAST,
+        regtypes.OP_FUEL_BR_IF_EQ_I32_FAST, regtypes.OP_FUEL_BR_IF_NE_I32_FAST, regtypes.OP_BR_IF_LT_U32_FAST, regtypes.OP_BR_IF_LE_U32_FAST,
+        regtypes.OP_FUEL_BR_IF_LT_U32_FAST, regtypes.OP_FUEL_BR_IF_LE_U32_FAST, regtypes.OP_BR_IF_LT_F64_SS, regtypes.OP_BR_IF_NLT_F64_SS,
+        regtypes.OP_FUEL_BR_IF_LT_F64_SS, regtypes.OP_FUEL_BR_IF_NLT_F64_SS, regtypes.OP_BR_IF_LE_F64_SS, regtypes.OP_BR_IF_NLE_F64_SS,
+        regtypes.OP_FUEL_BR_IF_LE_F64_SS, regtypes.OP_FUEL_BR_IF_NLE_F64_SS, regtypes.OP_BR_IF_LT_F32_SS, regtypes.OP_BR_IF_NLT_F32_SS,
+        regtypes.OP_FUEL_BR_IF_LT_F32_SS, regtypes.OP_FUEL_BR_IF_NLT_F32_SS, regtypes.OP_BR_IF_LE_F32_SS, regtypes.OP_BR_IF_NLE_F32_SS,
+        regtypes.OP_FUEL_BR_IF_LE_F32_SS, regtypes.OP_FUEL_BR_IF_NLE_F32_SS, regtypes.OP_SUPER_FOR_INC1_LT_I32_SS,
+        regtypes.OP_FOR_INC_STRIDE_LT_I32_SS, regtypes.OP_FUEL_FOR_INC_STRIDE_LT_I32_SS, regtypes.OP_NEW_COMPACT8_FAST,
+        regtypes.OP_FIELD_GET_COMPACT_SCALAR, regtypes.OP_FIELD_GET_COMPACT_REF, regtypes.OP_FIELD_SET_COMPACT_SCALAR,
+        regtypes.OP_FIELD_SET_COMPACT_REF, regtypes.OP_ARRAY_GET_I32_IC_SS, regtypes.OP_ARRAY_GET_F64_IC_SS, regtypes.OP_ARRAY_GET_BOOL_IC_SS,
+        regtypes.OP_ARRAY_GET_PACKED_REF_IC, regtypes.OP_ARRAY_SET_I32_IC_SS, regtypes.OP_ARRAY_SET_F64_IC_SS, regtypes.OP_ARRAY_SET_BOOL_IC_SS,
+        regtypes.OP_SCRATCH_GET_SS, regtypes.OP_SCRATCH_SET_SS, regtypes.OP_CALL_INTRA_SCALAR_FAST, regtypes.OP_SUPER_ADD_I32_IMM_SS,
+        regtypes.OP_SUPER_SUB_MUL_I32_IMM_SS, regtypes.OP_SUPER_LOCAL_ARITH_MOV_SS, regtypes.OP_SUPER_ARITH2_SS,
+        regtypes.OP_SUPER_FOR_INC_LT_BACKEDGE_SS, regtypes.OP_SUPER_FOR_INC_IMM_BACKEDGE_SS, regtypes.OP_MACRO_ARITH_I32_SS,
+        regtypes.OP_ARRAY_SWAP_I32_IC,
         => true,
         else => false,
     };
@@ -1491,9 +1489,180 @@ fn prevOpCanCallFallthrough(opc: u8) bool {
     };
 }
 
-fn tryEmitConvScalarFast(
+const SYSV_CC: std.builtin.CallingConvention = if (builtin.target.cpu.arch == .x86_64) .{ .x86_64_sysv = .{} } else .c;
+
+pub fn callFusedVecDirect(fs: *LoopFrameState, vals: [*]u64, tags: [*]ValTag, imm32_u: u32) callconv(SYSV_CC) u8 {
+    @setFloatMode(.strict);
+    @setRuntimeSafety(false);
+    const ins: Inst8 = .{ .op = regtypes.OP_FASTCALL_BUILTIN, .dst = 0, .a = 0, .b = 0, .imm32 = @bitCast(imm32_u) };
+    return @intFromBool(dispatch_fast.helpersForSuper.execFastCallBuiltin(fs.vm, fs, vals, tags, ins));
+}
+
+pub fn callTrsSkinDirect(fs: *LoopFrameState, vals: [*]u64, tags: [*]ValTag, descs: [*]const predecode.VecChainDesc) callconv(SYSV_CC) u8 {
+    @setFloatMode(.strict);
+    @setRuntimeSafety(false);
+    const vregs = fs.vm.reg_file.vregs;
+    const vlen = vregs.len;
+    const qd = descs[0];
+    const xd = descs[1];
+    const vd = descs[2];
+    if (vlen == 0 or tags[qd.r0] != .mat4f or tags[qd.r1] != .quatf or tags[xd.r2] != .vec3f or
+        tags[vd.r0] != .f32 or tags[vd.r1] != .f32 or tags[vd.r2] != .f32) return 0;
+    const pm_raw = vals[qd.r0];
+    const q_raw = vals[qd.r1];
+    const acc_raw = vals[xd.r2];
+    if (!reg_file_mod.isInlineVregRaw(pm_raw) or !reg_file_mod.isInlineVregRaw(q_raw) or !reg_file_mod.isInlineVregRaw(acc_raw)) return 0;
+    const pm_abs = reg_file_mod.inlineVregAbsIdx(pm_raw);
+    const q_abs = reg_file_mod.inlineVregAbsIdx(q_raw);
+    const acc_abs = reg_file_mod.inlineVregAbsIdx(acc_raw);
+    const dst_abs = fs.cur_vreg_base + xd.dst_vreg;
+    if (pm_abs + 4 > vlen or q_abs >= vlen or acc_abs >= vlen or dst_abs >= vlen) return 0;
+    const vec_math = rt_mod.vec_math;
+    const readF = struct {
+        inline fn f(vs: [*]const u64, ts: [*]const ValTag, r: usize) ?f32 {
+            @setFloatMode(.strict);
+            const t = ts[r];
+            if (t == .f32) return @bitCast(@as(u32, @truncate(vs[r])));
+            if (t == .f64) {
+                const db: f64 = @bitCast(vs[r]);
+                const fv: f32 = @floatCast(db);
+                if (!std.math.isNan(db) and !std.math.isInf(db) and std.math.isInf(fv)) return null;
+                return fv;
+            }
+            return null;
+        }
+    }.f;
+    var sx: f32 = undefined; var sy: f32 = undefined; var sz: f32 = undefined;
+    if ((qd.flags & 1) != 0) {
+        if (tags[qd.r3] != .vec3f or !reg_file_mod.isInlineVregRaw(vals[qd.r3])) return 0;
+        const sa = reg_file_mod.inlineVregAbsIdx(vals[qd.r3]);
+        if (sa >= vlen) return 0;
+        const sv = vregs.ptr[sa];
+        sx = sv[0]; sy = sv[1]; sz = sv[2];
+    } else {
+        sx = readF(vals, tags, qd.r3) orelse return 0;
+        sy = readF(vals, tags, qd.r4) orelse return 0;
+        sz = readF(vals, tags, qd.r5) orelse return 0;
+    }
+    const w = readF(vals, tags, xd.r3) orelse return 0;
+    const lx = vec_math.canonF32(@bitCast(@as(u32, @truncate(vals[vd.r0]))));
+    const ly = vec_math.canonF32(@bitCast(@as(u32, @truncate(vals[vd.r1]))));
+    const lz = vec_math.canonF32(@bitCast(@as(u32, @truncate(vals[vd.r2]))));
+    const vp = vregs.ptr;
+    const pm: [4][4]f32 = .{ vp[pm_abs + 0], vp[pm_abs + 1], vp[pm_abs + 2], vp[pm_abs + 3] };
+    const q = vp[q_abs]; const acc = vp[acc_abs];
+    const pos = vec_math.quatRotateVec3Arr(q, .{ lx, ly, lz, 0.0 });
+    var lm: [4][4]f32 = undefined; var wm: [4][4]f32 = undefined;
+    vec_math.mat4TrsArr(pos, q, .{ vec_math.canonF32(sx), vec_math.canonF32(sy), vec_math.canonF32(sz), 0.0 }, &lm);
+    vec_math.mat4MulArr(&pm, &lm, &wm);
+    const p4 = vec_math.mat4TransformVec4Arr(&wm, .{ lx, ly, lz, vec_math.canonF32(w) });
+    vp[dst_abs] = vec_math.v3AddArr(acc, .{ p4[0], p4[1], p4[2], 0.0 });
+    vals[xd.dst] = reg_file_mod.packInlineVregRaw(dst_abs);
+    tags[xd.dst] = .vec3f;
+    return 1;
+}
+
+fn emitSysvVecThunk(cb: *StencilCodeBuf, target_addr: u64) u32 {
+    while ((cb.pos & 15) != 0) cb.b(0x90);
+    const start: u32 = @intCast(cb.pos);
+    cb.b(0x48); cb.b(0x83); cb.b(0xEC); cb.b(40); // Exact 4B prolog: UWOP_ALLOC_SMALL 40
+    cb.storeR64(4, 32, R_FS);
+    cb.movR64R64(R_RSI, R_VALS); cb.movR64R64(R_RDX, R_TAGS);
+    cb.movImm64(R_RAX, target_addr);
+    cb.b(0xFF); cb.b(0xD0); // call *%rax
+    cb.loadR64(R_FS, 4, 32);
+    cb.b(0x48); cb.b(0x83); cb.b(0xC4); cb.b(40);
+    cb.jmpMem64(R_FS, OFF_FS_STENCIL_RET);
+    return start;
+}
+
+fn tryEmitFusedVecFast(
     cb: *StencilCodeBuf, alloc: std.mem.Allocator, func: *const bc.VerifiedFunction,
-    pc: usize, bs: u16, bc_cost: u16, ins: Inst8, bcache: *BlockCache,
+    pc: usize, bs: u16, bc_cost: u16, ins: Inst8, bcache: *BlockCache, fv_thunk_off: u32, trs_thunk_off: u32,
+) !bool {
+    if (cb.in_ras or fv_thunk_off == std.math.maxInt(u32) or ins.op != regtypes.OP_FASTCALL_BUILTIN) return false;
+    const imm_u: u32 = @bitCast(ins.imm32);
+    const fc_id: u8 = @truncate(imm_u);
+    if (fc_id < 128) return false;
+    const di: usize = imm_u >> 8;
+    bcache.clear();
+    const use_trs = fc_id == predecode.FC_TRS_SKIN_ACCUM and trs_thunk_off != std.math.maxInt(u32) and di + 2 < func.predecoded.vec_chain_descs.len;
+    if (use_trs) {
+        cb.movImm64(R_RCX_TMP, @intFromPtr(func.predecoded.vec_chain_descs.ptr + di));
+    } else {
+        cb.movImm32z(R_RCX_TMP, imm_u);
+    }
+    const lea_po = cb.leaRipRel(R_R10);
+    cb.storeR64(R_FS, OFF_FS_STENCIL_RET, R_R10);
+    cb.jmpRel32Off(if (use_trs) trs_thunk_off else fv_thunk_off);
+    const ret_off: u32 = @intCast(cb.pos);
+    if (!cb.overflow and lea_po + 4 <= cb.buf.len) {
+        std.mem.writeInt(i32, cb.buf[lea_po..][0..4], @intCast(@as(i64, ret_off) - (@as(i64, lea_po) + 4)), .little);
+    }
+    cb.b(0x84); cb.b(0xC0); // test %al, %al
+    try cb.emitColdJcc(alloc, CC_E, pc, bs, bc_cost, .fastcall_builtin);
+    return true;
+}
+
+fn mixColdFix(f: ColdExitFixup) usize {
+    var h: u64 = @as(u64, f.bc_pc) | (@as(u64, f.blk_start) << 32) | (@as(u64, f.blk_cost) << 48);
+    h ^= @as(u64, @intFromEnum(f.slot)) | (@as(u64, @intFromBool(f.set_deopt_tgt)) << 8) | (@as(u64, f.deopt_tgt_pc) << 16);
+    h = (h ^ (@as(u64, f.flush_plan_idx) << 1)) *% 0x9E3779B97F4A7C15;
+    h ^= @as(u64, f.jump_to_bc_fn) ^ (@as(u64, f.jump_to_bc_pc) << 20) ^ (@as(u64, f.ras_fn_idx) << 40);
+    return @truncate((h ^ (h >> 30)) *% 0xBF58476D1CE4E5B9);
+}
+
+inline fn coldFixEq(a: ColdExitFixup, b: ColdExitFixup) bool {
+    return a.bc_pc == b.bc_pc and a.blk_start == b.blk_start and a.blk_cost == b.blk_cost and
+        a.slot == b.slot and a.set_deopt_tgt == b.set_deopt_tgt and a.deopt_tgt_pc == b.deopt_tgt_pc and
+        a.flush_plan_idx == b.flush_plan_idx and a.jump_to_bc_fn == b.jump_to_bc_fn and
+        a.jump_to_bc_pc == b.jump_to_bc_pc and a.ras_fn_idx == b.ras_fn_idx;
+}
+
+fn mixMissFix(f: RasMissFixup) usize {
+    var h: u64 = @as(u64, f.fn_idx) | (@as(u64, f.bc_pc) << 16) | (@as(u64, f.blk_start) << 32) | (@as(u64, f.blk_cost) << 48);
+    h = (h ^ @as(u64, f.target_idx)) *% 0x9E3779B97F4A7C15;
+    h ^= @as(u64, f.arg_base) | (@as(u64, f.argc) << 16) | (@as(u64, f.dst) << 32) | (@as(u64, @intFromBool(f.is_post_deopt)) << 48);
+    h ^= (@as(u64, f.deopt_tgt_pc) << 24);
+    return @truncate((h ^ (h >> 30)) *% 0xBF58476D1CE4E5B9);
+}
+
+inline fn missFixEq(a: RasMissFixup, b: RasMissFixup) bool {
+    return a.fn_idx == b.fn_idx and a.bc_pc == b.bc_pc and a.blk_start == b.blk_start and a.blk_cost == b.blk_cost and
+        a.target_idx == b.target_idx and a.arg_base == b.arg_base and a.argc == b.argc and a.dst == b.dst and
+        a.is_post_deopt == b.is_post_deopt and a.deopt_tgt_pc == b.deopt_tgt_pc;
+}
+
+fn pow2Cap(n: usize) usize {
+    var c: usize = 64;
+    const need = n * 2 + 16;
+    while (c < need) c <<= 1;
+    return c;
+}
+
+const ScratchPool = struct {
+    var slot: std.atomic.Value(?[*]u8) = .init(null);
+    const DEFAULT_CAP: usize = 512 * 1024;
+    fn acquire(min_cap: usize) ?struct { buf: []u8, pooled: bool } {
+        if (min_cap <= DEFAULT_CAP) {
+            if (slot.swap(null, .acquire)) |p| return .{ .buf = p[0..DEFAULT_CAP], .pooled = true };
+            const s = std.heap.page_allocator.alloc(u8, DEFAULT_CAP) catch return null;
+            return .{ .buf = s, .pooled = true };
+        }
+        const s = std.heap.page_allocator.alloc(u8, min_cap) catch return null;
+        return .{ .buf = s, .pooled = false };
+    }
+    fn release(buf: []u8, pooled: bool) void {
+        if (pooled and buf.len == DEFAULT_CAP) {
+            if (slot.cmpxchgStrong(null, buf.ptr, .release, .monotonic) == null) return;
+        }
+        std.heap.page_allocator.free(buf);
+    }
+};
+
+fn tryEmitConvScalarFast(
+    cb: *StencilCodeBuf, alloc: std.mem.Allocator, mod: *const bc.VerifiedModule, func: *const bc.VerifiedFunction,
+    pc: usize, bs: u16, bc_cost: u16, ins: Inst8, bcache: *BlockCache, is_tgt: []const bool,
 ) !bool {
     if (ins.op == @intFromEnum(Op.strict_eq)) {
         bcache.invalidate(ins.dst);
@@ -1640,14 +1809,33 @@ fn tryEmitConvScalarFast(
             return true;
         },
         .checked_to_f32 => {
+            if (pc > 0 and !is_tgt[pc]) {
+                const prev = func.predecoded.inst8_stream[pc - 1];
+                if (prev.op == regtypes.OP_CONST_F64_SS and prev.dst == s16.a and prev.imm32 >= 0 and @as(usize, @intCast(prev.imm32)) < mod.const_pool_f64.len) {
+                    const db: f64 = @bitCast(mod.const_pool_f64[@intCast(prev.imm32)]);
+                    const fv: f32 = @floatCast(db);
+                    if (!std.math.isNan(db) and !std.math.isInf(db) and !std.math.isInf(fv)) {
+                        cb.movImm32z(R_RAX, @bitCast(fv)); cb.storeR64(R_VALS, ddst, R_RAX);
+                        if (!static_dst) cb.storeImm8(R_TAGS, @intCast(s16.dst), @intFromEnum(ValTag.f32));
+                        return true;
+                    }
+                }
+            }
             cb.loadU8z(R_RAX, R_TAGS, @intCast(s16.a)); cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.u32));
             const is_u32 = cb.jccRel32(CC_E);
             cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.i32));
             const is_i32 = cb.jccRel32(CC_E);
+            cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.f64));
+            const is_f64 = cb.jccRel32(CC_E);
             cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.f32));
             try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .cold_pure);
             cb.sseSsMem(0x10, 0, R_VALS, da);
             const d1 = cb.jmpRel32();
+            cb.patchRel32Here(is_f64);
+            cb.sseSdMem(0x10, 0, R_VALS, da); cb.cvtsd2ssRR(0, 0);
+            cb.movdGprFromXmm(R_RAX, 0); cb.andR32Imm32(R_RAX, 0x7F80_0000); cb.aluR32Imm(7, R_RAX, 0x7F80_0000);
+            try cb.emitColdJcc(alloc, CC_E, pc, bs, bc_cost, .cold_pure);
+            const d3 = cb.jmpRel32();
             cb.patchRel32Here(is_u32);
             cb.loadR32(R_RAX, R_VALS, da);
             cb.b(0xF3); cb.b(0x48); cb.b(0x0F); cb.b(0x2A); cb.b(0xC0); // cvtsi2ss %rax, %xmm0
@@ -1655,7 +1843,7 @@ fn tryEmitConvScalarFast(
             cb.patchRel32Here(is_i32);
             cb.loadR32(R_R9, R_VALS, da);
             cb.b(0xF3); cb.b(0x41); cb.b(0x0F); cb.b(0x2A); cb.b(0xC1); // cvtsi2ss %r9d, %xmm0
-            cb.patchRel32Here(d1); cb.patchRel32Here(d2);
+            cb.patchRel32Here(d1); cb.patchRel32Here(d2); cb.patchRel32Here(d3);
             cb.canonF32Xmm0AndStore(ddst);
             if (!static_dst) cb.storeImm8(R_TAGS, @intCast(s16.dst), @intFromEnum(ValTag.f32));
             return true;
@@ -1698,6 +1886,89 @@ fn tryEmitConvScalarFast(
             return true;
         },
         else => return false,
+    }
+}
+
+const LoopRange = struct { fi: usize, hdr: usize, latch: usize };
+
+fn emitOneFn(
+    cb: *StencilCodeBuf, ta: std.mem.Allocator, mod: *const bc.VerifiedModule, epoch: u64,
+    hook_info: HotHookCheckInfo, fi: usize, f: *const bc.VerifiedFunction, is_ras: bool,
+    scratch_tgt: []bool, scratch_ldr: []bool, pc_offs: []u64, resumable: []bool,
+    all_pc_offsets: []const []u64, fn_eligible: []const bool, bcache: *BlockCache,
+    hdr_body_offs: *std.AutoHashMapUnmanaged(u64, u32), loop_interior_ranges: *std.ArrayList(LoopRange),
+    fn_fast_offs: []u32, fn_body0_offs: []u32, fv_thunk_off: u32, trs_thunk_off: u32,
+) !void {
+    cb.in_ras = is_ras;
+    cb.ras_fn_idx = if (is_ras) @intCast(fi) else 0;
+    const ops = f.predecoded.inst8_stream;
+    const blocks = f.predecoded.fused_blocks;
+    @memset(pc_offs, std.math.maxInt(u64));
+    @memset(resumable, false);
+    const is_tgt = scratch_tgt[0..ops.len];
+    const is_leader = scratch_ldr[0..ops.len];
+    @memset(is_tgt, false);
+    @memset(is_leader, false);
+    is_tgt[0] = true;
+    is_leader[0] = true;
+    if (!is_ras) for (f.predecoded.fused_handlers) |h| {
+        if (h.handler_pc < ops.len) { is_tgt[h.handler_pc] = true; is_leader[h.handler_pc] = true; }
+    };
+    var has_back = false;
+    for (ops, 0..) |ins, pc_scan| {
+        if (inst8BranchTarget(f, pc_scan, ins)) |info| {
+            if (info.tgt) |t| if (t < ops.len) {
+                if (t <= pc_scan) has_back = true;
+                is_tgt[t] = true;
+                is_leader[t] = true;
+            };
+            if (info.exit_pc) |epc| if (epc < ops.len) { is_tgt[epc] = true; is_leader[epc] = true; };
+            if (info.is_terminator and pc_scan + 1 < ops.len) is_leader[pc_scan + 1] = true;
+        }
+    }
+    const loops: []const NaturalLoop = if (has_back) try findInnermostLoops(ta, f) else &.{};
+    while ((cb.pos & 15) != 0) cb.b(0x90);
+    if (is_ras) {
+        fn_fast_offs[fi] = @intCast(cb.pos);
+        cb.emitRasProlog(@intCast(fi), f);
+        fn_body0_offs[fi] = @intCast(cb.pos);
+    }
+    var cur_blk_start: u16 = 0;
+    var cur_blk_cost: u16 = blocks[0].phys_cost;
+    var prev_ended = true;
+    var pc: usize = 0;
+    while (pc < ops.len) {
+        if (is_ras) resumable[pc] = (pc == 0 or is_tgt[pc] or is_leader[pc] or prevOpCanCallFallthrough(ops[pc - 1].op));
+        var matched_loop: ?NaturalLoop = null;
+        for (loops) |lp| if (lp.hdr_pc == pc) { matched_loop = lp; break; };
+        if (matched_loop) |lp| {
+            if (buildLoopPinPlan(f, lp, is_tgt)) |plan| {
+                try emitPinnedLoop(cb, ta, mod, @intCast(fi), f, lp, plan, is_tgt, is_leader, pc_offs, hdr_body_offs);
+                try loop_interior_ranges.append(ta, .{ .fi = fi, .hdr = lp.hdr_pc, .latch = lp.latch_pc });
+                if (cb.overflow) break;
+                pc = lp.latch_pc + 1;
+                prev_ended = true;
+                continue;
+            }
+        }
+        if (!prev_ended and is_tgt[pc]) {
+            if (cur_blk_cost > blocks[pc].phys_cost) {
+                cb.loadR64(R_RAX, R_FS, OFF_FS_PHYS_OPS);
+                cb.aluR64Imm(0, R_RAX, @intCast(cur_blk_cost - blocks[pc].phys_cost));
+                cb.storeR64(R_FS, OFF_FS_PHYS_OPS, R_RAX);
+            }
+            cur_blk_start = @intCast(pc);
+            cur_blk_cost = blocks[pc].phys_cost;
+        } else if (is_leader[pc]) {
+            cur_blk_start = @intCast(pc);
+            cur_blk_cost = blocks[pc].phys_cost;
+        }
+        if (prev_ended or is_tgt[pc] or is_leader[pc]) bcache.clear();
+        pc_offs[pc] = if (bcache.has_any) std.math.maxInt(u64) else (@as(u64, cur_blk_start) << 48) | (@as(u64, cur_blk_cost) << 32) | @as(u64, @as(u32, @intCast(cb.pos)));
+        if (is_ras and bcache.has_any) resumable[pc] = false;
+        prev_ended = if (!is_ras and try tryEmitFusedVecFast(cb, ta, f, pc, cur_blk_start, cur_blk_cost, ops[pc], bcache, fv_thunk_off, trs_thunk_off)) false else if (try tryEmitConvScalarFast(cb, ta, mod, f, pc, cur_blk_start, cur_blk_cost, ops[pc], bcache, is_tgt)) false else try stencilEmitInst(cb, ta, mod, epoch, hook_info, @intCast(fi), f, pc, cur_blk_start, cur_blk_cost, ops[pc], all_pc_offsets, fn_eligible, bcache);
+        if (cb.overflow) break;
+        pc += 1;
     }
 }
 
@@ -1773,8 +2044,18 @@ fn stencilCompileModule(
     if (compiled_count == 0) return;
 
     var has_ras_fns = false;
+    var has_non_ras_fns = false;
+    var has_fused_vec_thunk = false;
     var max_ras_aligned: u32 = 0;
     for (mod.functions, 0..) |*f, i| {
+        if (fn_eligible[i] and f.predecoded.vreg_stride > 0) {
+            for (f.predecoded.inst8_stream) |ins| {
+                if (ins.op == regtypes.OP_FASTCALL_BUILTIN and @as(u8, @truncate(@as(u32, @bitCast(ins.imm32)))) >= 128) {
+                    has_fused_vec_thunk = true;
+                    break;
+                }
+            }
+        }
         const base_ras = fn_eligible[i] and i < 0xFFFF and
             f.predecoded.vreg_stride == 0 and
             !f.predecoded.has_uninit_nonparam_scalars and
@@ -1787,6 +2068,8 @@ fn stencilCompileModule(
             has_ras_fns = true;
             const aligned_rc: u32 = @intCast((@as(usize, f.reg_count) + 1) & ~@as(usize, 1));
             if (aligned_rc > max_ras_aligned) max_ras_aligned = aligned_rc;
+        } else if (fn_eligible[i]) {
+            has_non_ras_fns = true;
         }
         const ia = if (is_ras) analyzeFnInline(mod, f) else InlineAnalysis{};
         fn_inline_ok[i] = ia.ok;
@@ -1843,21 +2126,23 @@ fn stencilCompileModule(
         }
     }
 
-    const extra_seh_bytes: usize = if (has_ras_fns) (fn_count + 16) * @sizeOf(WinRuntimeFunction) + 64 else 64;
-    var slab_bytes = @max(SLAB_DEFAULT_BYTES, @min(@as(usize, 8 * 1024 * 1024), ISLAND_BYTES + 4096 + fn_count * 160 + total_inst_est * 208 + 16384));
+    const need_seh_ranges = has_ras_fns or has_fused_vec_thunk;
+    const est_slab_bytes = @max(SLAB_DEFAULT_BYTES, @min(@as(usize, 8 * 1024 * 1024), ISLAND_BYTES + 4096 + fn_count * 128 + total_inst_est * 185 + 8192));
+    const extra_seh_est: usize = if (need_seh_ranges) (fn_count + 16) * @sizeOf(WinRuntimeFunction) + 64 else 64;
+    var scratch_cap = est_slab_bytes;
     var ras_ranges: std.ArrayList(RasRange) = .empty;
 
     while (true) {
-        var slab = StencilSlab.allocRwWithSeh(slab_bytes, extra_seh_bytes) orelse return error.OutOfMemory;
-        var slab_owned = true;
-        errdefer if (slab_owned) slab.free();
-
-        populateSlabIsland(slab.ptr);
+        const direct_slab = (ScratchPool.slot.load(.monotonic) == null and scratch_cap <= 1024 * 1024);
+        var opt_slab: ?StencilSlab = if (direct_slab) StencilSlab.allocRwWithSeh(scratch_cap, extra_seh_est) else null;
+        var opt_slab_owned = opt_slab != null;
+        errdefer if (opt_slab_owned) if (opt_slab) |sl| sl.free();
+        const sc = if (opt_slab == null) (ScratchPool.acquire(@max(ScratchPool.DEFAULT_CAP, scratch_cap)) orelse return error.OutOfMemory) else null;
+        defer if (sc) |s| ScratchPool.release(s.buf, s.pooled);
+        const code_buf: []u8 = if (opt_slab) |sl| sl.ptr[0..(sl.size - (if (builtin.target.os.tag == .windows) @max(@as(usize, 64), extra_seh_est) else 0))] else sc.?.buf;
         ras_ranges.clearRetainingCapacity();
-
-        const code_cap = slab.size - (if (builtin.target.os.tag == .windows) @max(@as(usize, 64), extra_seh_bytes) else 0);
         var cb = StencilCodeBuf{
-            .buf = slab.ptr[0..code_cap],
+            .buf = code_buf,
             .pos = ISLAND_BYTES,
             .ras_eligible = fn_ras_eligible,
             .fn_returns_ref = fn_returns_ref,
@@ -1875,11 +2160,19 @@ fn stencilCompileModule(
         cb.emitLeafThunks();
 
         var hdr_body_offs: std.AutoHashMapUnmanaged(u64, u32) = .empty;
-        var loop_interior_ranges: std.ArrayList(struct { fi: usize, hdr: usize, latch: usize }) = .empty;
+        var loop_interior_ranges: std.ArrayList(LoopRange) = .empty;
 
-        const slab_base_addr = @intFromPtr(slab.ptr);
         const hook_info = probeHotHookLayout();
-        try cb.emitCallRetThunks(ta, mod, epoch, hook_info);
+        if (has_non_ras_fns) {
+            try cb.emitCallRetThunks(ta, mod, epoch, hook_info);
+        } else {
+            while ((cb.pos & 15) != 0) cb.b(0x90);
+            cb.fn_table_off = @intCast(cb.pos);
+            for (0..fn_count * 4) |_| cb.b(0xFF);
+            while ((cb.pos & 15) != 0) cb.b(0x90);
+            cb.fast_entry_table_off = @intCast(cb.pos);
+            for (0..fn_count * 4) |_| cb.b(0xFF);
+        }
         if (has_ras_fns) {
             try cb.emitRasThunks(ta, mod, epoch, hook_info);
             try ras_ranges.append(ta, .{ .begin_off = 0, .end_off = cb.vm_resume_ras_body_off, .kind = 0 });
@@ -1887,6 +2180,16 @@ fn stencilCompileModule(
             try ras_ranges.append(ta, .{ .begin_off = cb.resume_entry_helper_off, .end_off = cb.resume_entry_helper_end, .kind = 1 });
             try ras_ranges.append(ta, .{ .begin_off = cb.ras_exit_fast_off, .end_off = cb.ras_exit_stub_off, .kind = 0 });
             try ras_ranges.append(ta, .{ .begin_off = cb.ras_exit_stub_off, .end_off = cb.ras_exit_stub_end, .kind = 2 });
+        }
+        var fv_thunk_off: u32 = std.math.maxInt(u32);
+        var trs_thunk_off: u32 = std.math.maxInt(u32);
+        if (has_fused_vec_thunk) {
+            fv_thunk_off = emitSysvVecThunk(&cb, @intFromPtr(&callFusedVecDirect));
+            trs_thunk_off = emitSysvVecThunk(&cb, @intFromPtr(&callTrsSkinDirect));
+            const fv_end: u32 = @intCast(cb.pos);
+            if (!has_ras_fns) try ras_ranges.append(ta, .{ .begin_off = 0, .end_off = fv_thunk_off, .kind = 0 });
+            try ras_ranges.append(ta, .{ .begin_off = fv_thunk_off, .end_off = trs_thunk_off, .kind = 1 });
+            try ras_ranges.append(ta, .{ .begin_off = trs_thunk_off, .end_off = fv_end, .kind = 1 });
         }
 
         var bcache = BlockCache{};
@@ -1896,91 +2199,11 @@ fn stencilCompileModule(
         const normal_start: u32 = @intCast(cb.pos);
         for (mod.functions, 0..) |*f, fi| {
             if (!fn_eligible[fi] or fn_ras_eligible[fi]) continue;
-            cb.in_ras = false;
-            cb.ras_fn_idx = 0;
-            const ops = f.predecoded.inst8_stream;
-            const blocks = f.predecoded.fused_blocks;
-            const pc_offs = all_pc_offsets[fi];
-            @memset(pc_offs, std.math.maxInt(u64));
-            @memset(all_resumable[fi], false);
-
-            const is_tgt = scratch_tgt[0..ops.len];
-            const is_leader = scratch_ldr[0..ops.len];
-            @memset(is_tgt, false);
-            @memset(is_leader, false);
-            is_tgt[0] = true;
-            is_leader[0] = true;
-            for (f.predecoded.fused_handlers) |h| {
-                if (h.handler_pc < ops.len) {
-                    is_tgt[h.handler_pc] = true;
-                    is_leader[h.handler_pc] = true;
-                }
-            }
-            var has_back = false;
-            for (ops, 0..) |ins, pc_scan| {
-                if (inst8BranchTarget(f, pc_scan, ins)) |info| {
-                    if (info.tgt) |t| if (t < ops.len) {
-                        if (t <= pc_scan) has_back = true;
-                        is_tgt[t] = true;
-                        is_leader[t] = true;
-                    };
-                    if (info.exit_pc) |epc| if (epc < ops.len) {
-                        is_tgt[epc] = true;
-                        is_leader[epc] = true;
-                    };
-                    if (info.is_terminator and pc_scan + 1 < ops.len) is_leader[pc_scan + 1] = true;
-                }
-            }
-
-            const loops: []const NaturalLoop = if (has_back) try findInnermostLoops(ta, f) else &.{};
-            while ((cb.pos & 15) != 0) cb.b(0x90);
-            entries[fi].slab_base = slab.ptr;
-
-            var cur_blk_start: u16 = 0;
-            var cur_blk_cost: u16 = blocks[0].phys_cost;
-            var prev_ended = true;
-            var pc: usize = 0;
-            while (pc < ops.len) {
-                var matched_loop: ?NaturalLoop = null;
-                for (loops) |lp| if (lp.hdr_pc == pc) {
-                    matched_loop = lp;
-                    break;
-                };
-                if (matched_loop) |lp| {
-                    if (buildLoopPinPlan(f, lp, is_tgt)) |plan| {
-                        try emitPinnedLoop(&cb, ta, mod, @intCast(fi), f, lp, plan, is_tgt, is_leader, pc_offs, &hdr_body_offs);
-                        try loop_interior_ranges.append(ta, .{ .fi = fi, .hdr = lp.hdr_pc, .latch = lp.latch_pc });
-                        if (cb.overflow) break;
-                        pc = lp.latch_pc + 1;
-                        prev_ended = true;
-                        continue;
-                    }
-                }
-                if (!prev_ended and is_tgt[pc]) {
-                    if (cur_blk_cost > blocks[pc].phys_cost) {
-                        cb.loadR64(R_RAX, R_FS, OFF_FS_PHYS_OPS);
-                        cb.aluR64Imm(0, R_RAX, @intCast(cur_blk_cost - blocks[pc].phys_cost));
-                        cb.storeR64(R_FS, OFF_FS_PHYS_OPS, R_RAX);
-                    }
-                    cur_blk_start = @intCast(pc);
-                    cur_blk_cost = blocks[pc].phys_cost;
-                } else if (is_leader[pc]) {
-                    cur_blk_start = @intCast(pc);
-                    cur_blk_cost = blocks[pc].phys_cost;
-                }
-                if (prev_ended or is_tgt[pc] or is_leader[pc]) bcache.clear();
-                pc_offs[pc] = if (bcache.has_any)
-                    std.math.maxInt(u64)
-                else
-                    (@as(u64, cur_blk_start) << 48) | (@as(u64, cur_blk_cost) << 32) | @as(u64, @as(u32, @intCast(cb.pos)));
-                prev_ended = if (try tryEmitConvScalarFast(&cb, ta, f, pc, cur_blk_start, cur_blk_cost, ops[pc], &bcache)) false else try stencilEmitInst(&cb, ta, mod, epoch, hook_info, @intCast(fi), f, pc, cur_blk_start, cur_blk_cost, ops[pc], all_pc_offsets, fn_eligible, &bcache);
-                if (cb.overflow) break;
-                pc += 1;
-            }
+            try emitOneFn(&cb, ta, mod, epoch, hook_info, fi, f, false, scratch_tgt, scratch_ldr, all_pc_offsets[fi], all_resumable[fi], all_pc_offsets, fn_eligible, &bcache, &hdr_body_offs, &loop_interior_ranges, fn_fast_offs, fn_body0_offs, fv_thunk_off, trs_thunk_off);
             if (cb.overflow) break;
         }
         const normal_end: u32 = @intCast(cb.pos);
-        if (has_ras_fns and normal_end > normal_start) {
+        if (need_seh_ranges and normal_end > normal_start) {
             try ras_ranges.append(ta, .{ .begin_off = normal_start, .end_off = normal_end, .kind = 0 });
         }
 
@@ -1988,109 +2211,20 @@ fn stencilCompileModule(
         if (!cb.overflow and has_ras_fns) {
             for (mod.functions, 0..) |*f, fi| {
                 if (!fn_ras_eligible[fi]) continue;
-                cb.in_ras = true;
-                cb.ras_fn_idx = @intCast(fi);
-                const ops = f.predecoded.inst8_stream;
-                const blocks = f.predecoded.fused_blocks;
-                const pc_offs = all_pc_offsets[fi];
-                const resumable = all_resumable[fi];
-                @memset(pc_offs, std.math.maxInt(u64));
-                @memset(resumable, false);
-
-                const is_tgt = scratch_tgt[0..ops.len];
-                const is_leader = scratch_ldr[0..ops.len];
-                @memset(is_tgt, false);
-                @memset(is_leader, false);
-                is_tgt[0] = true;
-                is_leader[0] = true;
-                for (ops, 0..) |ins, pc_scan| {
-                    if (inst8BranchTarget(f, pc_scan, ins)) |info| {
-                        if (info.tgt) |t| if (t < ops.len) {
-                            is_tgt[t] = true;
-                            is_leader[t] = true;
-                        };
-                        if (info.exit_pc) |epc| if (epc < ops.len) {
-                            is_tgt[epc] = true;
-                            is_leader[epc] = true;
-                        };
-                        if (info.is_terminator and pc_scan + 1 < ops.len) is_leader[pc_scan + 1] = true;
-                    }
-                }
-
-                var has_back = false;
-                for (ops, 0..) |ins, pc_scan| {
-                    if (inst8BranchTarget(f, pc_scan, ins)) |info| {
-                        if (info.tgt) |t| if (t <= pc_scan) {
-                            has_back = true;
-                            break;
-                        };
-                    }
-                }
-                const loops: []const NaturalLoop = if (has_back) try findInnermostLoops(ta, f) else &.{};
                 while ((cb.pos & 15) != 0) cb.b(0x90);
                 const fe_start: u32 = @intCast(cb.pos);
-                fn_fast_offs[fi] = fe_start;
-                entries[fi].slab_base = slab.ptr;
-                cb.emitRasProlog(@intCast(fi), f);
-                fn_body0_offs[fi] = @intCast(cb.pos);
-
-                var cur_blk_start: u16 = 0;
-                var cur_blk_cost: u16 = blocks[0].phys_cost;
-                var prev_ended = true;
-                var pc: usize = 0;
-                while (pc < ops.len) {
-                    resumable[pc] = (pc == 0 or is_tgt[pc] or is_leader[pc] or prevOpCanCallFallthrough(ops[pc - 1].op));
-                    var matched_loop: ?NaturalLoop = null;
-                    for (loops) |lp| if (lp.hdr_pc == pc) {
-                        matched_loop = lp;
-                        break;
-                    };
-                    if (matched_loop) |lp| {
-                        if (buildLoopPinPlan(f, lp, is_tgt)) |plan| {
-                            try emitPinnedLoop(&cb, ta, mod, @intCast(fi), f, lp, plan, is_tgt, is_leader, pc_offs, &hdr_body_offs);
-                            try loop_interior_ranges.append(ta, .{ .fi = fi, .hdr = lp.hdr_pc, .latch = lp.latch_pc });
-                            if (cb.overflow) break;
-                            pc = lp.latch_pc + 1;
-                            prev_ended = true;
-                            continue;
-                        }
-                    }
-                    if (!prev_ended and is_tgt[pc]) {
-                        if (cur_blk_cost > blocks[pc].phys_cost) {
-                            cb.loadR64(R_RAX, R_FS, OFF_FS_PHYS_OPS);
-                            cb.aluR64Imm(0, R_RAX, @intCast(cur_blk_cost - blocks[pc].phys_cost));
-                            cb.storeR64(R_FS, OFF_FS_PHYS_OPS, R_RAX);
-                        }
-                        cur_blk_start = @intCast(pc);
-                        cur_blk_cost = blocks[pc].phys_cost;
-                    } else if (is_leader[pc]) {
-                        cur_blk_start = @intCast(pc);
-                        cur_blk_cost = blocks[pc].phys_cost;
-                    }
-                    if (prev_ended or is_tgt[pc] or is_leader[pc]) bcache.clear();
-                    pc_offs[pc] = if (bcache.has_any)
-                        std.math.maxInt(u64)
-                    else
-                        (@as(u64, cur_blk_start) << 48) | (@as(u64, cur_blk_cost) << 32) | @as(u64, @as(u32, @intCast(cb.pos)));
-                    if (bcache.has_any) resumable[pc] = false;
-                    prev_ended = if (try tryEmitConvScalarFast(&cb, ta, f, pc, cur_blk_start, cur_blk_cost, ops[pc], &bcache)) false else try stencilEmitInst(&cb, ta, mod, epoch, hook_info, @intCast(fi), f, pc, cur_blk_start, cur_blk_cost, ops[pc], all_pc_offsets, fn_eligible, &bcache);
-                    if (cb.overflow) break;
-                    pc += 1;
-                }
+                try emitOneFn(&cb, ta, mod, epoch, hook_info, fi, f, true, scratch_tgt, scratch_ldr, all_pc_offsets[fi], all_resumable[fi], all_pc_offsets, fn_eligible, &bcache, &hdr_body_offs, &loop_interior_ranges, fn_fast_offs, fn_body0_offs, fv_thunk_off, trs_thunk_off);
                 const fe_end: u32 = @intCast(cb.pos);
-                if (fe_end > fe_start) {
-                    try ras_ranges.append(ta, .{ .begin_off = fe_start, .end_off = fe_end, .kind = 1 });
-                }
+                if (fe_end > fe_start) try ras_ranges.append(ta, .{ .begin_off = fe_start, .end_off = fe_end, .kind = 1 });
                 if (cb.overflow) break;
             }
         }
         cb.in_ras = false;
 
         if (cb.overflow) {
-            if (slab_bytes >= 8 * 1024 * 1024) return error.OutOfMemory;
-            slab.free();
-            slab_owned = false;
-            slab_bytes *= 2;
+            if (opt_slab_owned) { if (opt_slab) |sl| sl.free(); opt_slab_owned = false; opt_slab = null; }
+            if (scratch_cap >= 8 * 1024 * 1024) return error.OutOfMemory;
+            scratch_cap *= 2;
             continue;
         }
 
@@ -2098,52 +2232,37 @@ fn stencilCompileModule(
         while ((cb.pos & 15) != 0) cb.b(0x90);
         const cold_start = cb.pos;
         const fast_bytes: u64 = @intCast(cold_start - ISLAND_BYTES);
-        var cold_dedup: std.AutoHashMapUnmanaged(ColdTrailerKey, u32) = .empty;
-        try cold_dedup.ensureTotalCapacity(ta, @intCast(@min(@as(usize, 16384), cb.cold_fixups.items.len + 16)));
+        const dd_cap = pow2Cap(cb.cold_fixups.items.len);
+        const dd_mask = dd_cap - 1;
+        const dd_idx = try ta.alloc(u32, dd_cap); const dd_pos = try ta.alloc(u32, dd_cap);
+        @memset(dd_idx, 0xFFFF_FFFF);
         const FlushFix = struct { patch_off: u32, fp_idx: u32 };
         var shared_flush_fixups: std.ArrayList(FlushFix) = .empty;
         const shared_flush_used = try ta.alloc(bool, cb.flush_plans.items.len);
         @memset(shared_flush_used, false);
-
-        for (cb.cold_fixups.items) |fix| {
+        for (cb.cold_fixups.items, 0..) |fix, fi_idx| {
             if (fix.in_ras) continue;
-            const key = ColdTrailerKey{
-                .bc_pc = fix.bc_pc,
-                .blk_start = fix.blk_start,
-                .blk_cost = fix.blk_cost,
-                .slot = fix.slot,
-                .set_deopt_tgt = fix.set_deopt_tgt,
-                .deopt_tgt_pc = fix.deopt_tgt_pc,
-                .flush_plan_idx = fix.flush_plan_idx,
-                .jump_to_bc_fn = fix.jump_to_bc_fn,
-                .jump_to_bc_pc = fix.jump_to_bc_pc,
-                .in_ras = false,
-                .ras_fn_idx = 0,
-            };
-            const trailer_pos: usize = if (cold_dedup.get(key)) |existing|
-                existing
-            else blk: {
+            var slot_i = mixColdFix(fix) & dd_mask;
+            var found_pos: ?u32 = null;
+            while (dd_idx[slot_i] != 0xFFFF_FFFF) : (slot_i = (slot_i + 1) & dd_mask) {
+                if (coldFixEq(cb.cold_fixups.items[dd_idx[slot_i]], fix)) { found_pos = dd_pos[slot_i]; break; }
+            }
+            const trailer_pos: usize = if (found_pos) |existing| existing else blk: {
                 const tp: u32 = @intCast(cb.pos);
                 if (fix.flush_plan_idx != std.math.maxInt(u32) and fix.jump_to_bc_fn == std.math.maxInt(u32)) {
-                    cb.storeImm32_64(R_FS, OFF_FS_BLK_START, fix.blk_start);
-                    cb.storeImm32_64(R_FS, OFF_FS_BLK_COST, fix.blk_cost);
-                    if (fix.set_deopt_tgt) {
-                        cb.storeImm32_64(R_FS, OFF_FS_DEOPT_TGT_PC, @intCast(fix.deopt_tgt_pc));
-                    }
+                    cb.storeImm32_64(R_FS, OFF_FS_BLK_START, fix.blk_start); cb.storeImm32_64(R_FS, OFF_FS_BLK_COST, fix.blk_cost);
+                    if (fix.set_deopt_tgt) cb.storeImm32_64(R_FS, OFF_FS_DEOPT_TGT_PC, @intCast(fix.deopt_tgt_pc));
                     cb.loadR64(R_IP, R_FS, OFF_FS_OPS_BASE);
                     const disp: i32 = @intCast(fix.bc_pc * @sizeOf(Inst8));
                     if (disp != 0) cb.leaR64(R_IP, R_IP, disp);
                     const sf_idx = try cb.emitMovImm64SelfFixup(ta, R_RAX);
                     cb.self_fixups.items[sf_idx].exact_off = @intCast(@as(usize, @intFromEnum(fix.slot)) * 16);
                     cb.movqXmmFromGpr(3, R_RAX);
-                    const jmp_po = cb.jmpRel32();
-                    try shared_flush_fixups.append(ta, .{ .patch_off = jmp_po, .fp_idx = fix.flush_plan_idx });
+                    try shared_flush_fixups.append(ta, .{ .patch_off = cb.jmpRel32(), .fp_idx = fix.flush_plan_idx });
                     shared_flush_used[fix.flush_plan_idx] = true;
-                } else {
-                    try cb.emitColdTrailer(ta, fix);
-                }
+                } else try cb.emitColdTrailer(ta, fix);
                 if (cb.overflow) break;
-                try cold_dedup.put(ta, key, tp);
+                dd_idx[slot_i] = @intCast(fi_idx); dd_pos[slot_i] = tp;
                 break :blk tp;
             };
             const rel: i64 = @as(i64, @intCast(trailer_pos)) - (@as(i64, fix.patch_off) + 4);
@@ -2170,7 +2289,7 @@ fn stencilCompileModule(
             }
         }
         const normal_cold_end: u32 = @intCast(cb.pos);
-        if (has_ras_fns and normal_cold_end > cold_start) {
+        if (need_seh_ranges and normal_cold_end > cold_start) {
             try ras_ranges.append(ta, .{ .begin_off = @intCast(cold_start), .end_off = normal_cold_end, .kind = 0 });
         }
 
@@ -2178,83 +2297,50 @@ fn stencilCompileModule(
         while ((cb.pos & 15) != 0) cb.b(0x90);
         const fe_cold_start: u32 = @intCast(cb.pos);
         if (has_ras_fns and !cb.overflow) {
-            cold_dedup.clearRetainingCapacity();
-            for (cb.cold_fixups.items) |fix| {
+            @memset(dd_idx, 0xFFFF_FFFF);
+            for (cb.cold_fixups.items, 0..) |fix, fi_idx| {
                 if (!fix.in_ras) continue;
-                const key = ColdTrailerKey{
-                    .bc_pc = fix.bc_pc,
-                    .blk_start = fix.blk_start,
-                    .blk_cost = fix.blk_cost,
-                    .slot = fix.slot,
-                    .set_deopt_tgt = fix.set_deopt_tgt,
-                    .deopt_tgt_pc = fix.deopt_tgt_pc,
-                    .flush_plan_idx = fix.flush_plan_idx,
-                    .jump_to_bc_fn = fix.jump_to_bc_fn,
-                    .jump_to_bc_pc = fix.jump_to_bc_pc,
-                    .in_ras = true,
-                    .ras_fn_idx = fix.ras_fn_idx,
-                };
-                const trailer_pos: usize = if (cold_dedup.get(key)) |existing|
-                    existing
-                else blk: {
+                var slot_i = mixColdFix(fix) & dd_mask;
+                var found_pos: ?u32 = null;
+                while (dd_idx[slot_i] != 0xFFFF_FFFF) : (slot_i = (slot_i + 1) & dd_mask) {
+                    if (coldFixEq(cb.cold_fixups.items[dd_idx[slot_i]], fix)) { found_pos = dd_pos[slot_i]; break; }
+                }
+                const trailer_pos: usize = if (found_pos) |existing| existing else blk: {
                     const tp: u32 = @intCast(cb.pos);
                     try cb.emitColdTrailer(ta, fix);
                     if (cb.overflow) break;
-                    try cold_dedup.put(ta, key, tp);
+                    dd_idx[slot_i] = @intCast(fi_idx); dd_pos[slot_i] = tp;
                     break :blk tp;
                 };
                 const rel: i64 = @as(i64, @intCast(trailer_pos)) - (@as(i64, fix.patch_off) + 4);
                 std.mem.writeInt(i32, cb.buf[fix.patch_off..][0..4], @intCast(rel), .little);
             }
-            const RasMissKey = struct {
-                fn_idx: u32,
-                bc_pc: u32,
-                blk_start: u16,
-                blk_cost: u16,
-                target_idx: u32,
-                arg_base: u16,
-                argc: u16,
-                dst: u16,
-                is_post_deopt: bool,
-                deopt_tgt_pc: u32,
-            };
             if (cb.ras_miss_fixups.items.len > 0) {
-                var miss_dedup: std.AutoHashMapUnmanaged(RasMissKey, u32) = .empty;
-                try miss_dedup.ensureTotalCapacity(ta, @intCast(@min(@as(usize, 8192), cb.ras_miss_fixups.items.len + 16)));
-                for (cb.ras_miss_fixups.items) |mf| {
+                const md_cap = pow2Cap(cb.ras_miss_fixups.items.len);
+                const md_mask = md_cap - 1;
+                const md_idx = try ta.alloc(u32, md_cap); const md_pos = try ta.alloc(u32, md_cap);
+                @memset(md_idx, 0xFFFF_FFFF);
+                for (cb.ras_miss_fixups.items, 0..) |mf, mi_idx| {
                     if (cb.overflow) break;
-                    const mk = RasMissKey{
-                        .fn_idx = mf.fn_idx,
-                        .bc_pc = mf.bc_pc,
-                        .blk_start = mf.blk_start,
-                        .blk_cost = mf.blk_cost,
-                        .target_idx = mf.target_idx,
-                        .arg_base = mf.arg_base,
-                        .argc = mf.argc,
-                        .dst = mf.dst,
-                        .is_post_deopt = mf.is_post_deopt,
-                        .deopt_tgt_pc = mf.deopt_tgt_pc,
-                    };
-                    const mp: u32 = if (miss_dedup.get(mk)) |existing|
-                        existing
-                    else blk: {
+                    var slot_i = mixMissFix(mf) & md_mask;
+                    var found_pos: ?u32 = null;
+                    while (md_idx[slot_i] != 0xFFFF_FFFF) : (slot_i = (slot_i + 1) & md_mask) {
+                        if (missFixEq(cb.ras_miss_fixups.items[md_idx[slot_i]], mf)) { found_pos = md_pos[slot_i]; break; }
+                    }
+                    const mp: u32 = if (found_pos) |existing| existing else blk: {
                         const tp: u32 = @intCast(cb.pos);
                         if (mf.is_post_deopt) {
                             cb.emitRasExitCall(mf.fn_idx, mf.bc_pc, mf.blk_start, mf.blk_cost, .deopt_tgt, true, mf.deopt_tgt_pc);
                         } else {
                             cb.movImm64(R_R10, @intFromPtr(mod)); cb.storeR64(R_FS, OFF_FS_CALLEE_MOD, R_R10);
-                            if (mf.target_idx != 0xFFFF_FFFF) {
-                                cb.storeImm32_32(R_FS, OFF_FS_CALLEE_IDX, mf.target_idx);
-                            } else {
-                                cb.storeR32(R_FS, OFF_FS_CALLEE_IDX, R_RAX);
-                            }
+                            if (mf.target_idx != 0xFFFF_FFFF) cb.storeImm32_32(R_FS, OFF_FS_CALLEE_IDX, mf.target_idx) else cb.storeR32(R_FS, OFF_FS_CALLEE_IDX, R_RAX);
                             cb.storeImm32_32(R_FS, OFF_FS_HOT_SLOT, 0xFFFF_FFFF);
                             cb.storeImm16(R_FS, OFF_FS_ARG_BASE, mf.arg_base); cb.storeImm16(R_FS, OFF_FS_ARGC, mf.argc);
                             cb.storeImm16(R_FS, OFF_FS_DST, mf.dst); cb.storeImm8(R_FS, OFF_FS_OVERLAP, 0);
                             cb.storeImm8(R_FS, OFF_FS_PREPEND_ENV, 0); cb.storeImm32_64(R_FS, OFF_FS_ENV_OBJ, 0);
                             cb.emitRasExitCall(mf.fn_idx, mf.bc_pc, mf.blk_start, mf.blk_cost, .call_push, false, 0);
                         }
-                        try miss_dedup.put(ta, mk, tp);
+                        md_idx[slot_i] = @intCast(mi_idx); md_pos[slot_i] = tp;
                         break :blk tp;
                     };
                     const rel: i64 = @as(i64, @intCast(mp)) - (@as(i64, mf.patch_off) + 4);
@@ -2268,10 +2354,9 @@ fn stencilCompileModule(
         }
 
         if (cb.overflow) {
-            if (slab_bytes >= 8 * 1024 * 1024) return error.OutOfMemory;
-            slab.free();
-            slab_owned = false;
-            slab_bytes *= 2;
+            if (opt_slab_owned) { if (opt_slab) |sl| sl.free(); opt_slab_owned = false; opt_slab = null; }
+            if (scratch_cap >= 8 * 1024 * 1024) return error.OutOfMemory;
+            scratch_cap *= 2;
             continue;
         }
 
@@ -2335,15 +2420,19 @@ fn stencilCompileModule(
         }
 
         if (cb.overflow) {
-            if (slab_bytes >= 8 * 1024 * 1024) return error.OutOfMemory;
-            slab.free();
-            slab_owned = false;
-            slab_bytes *= 2;
+            if (opt_slab_owned) { if (opt_slab) |sl| sl.free(); opt_slab_owned = false; opt_slab = null; }
+            if (scratch_cap >= 8 * 1024 * 1024) return error.OutOfMemory;
+            scratch_cap *= 2;
             continue;
         }
 
         const cold_end = cb.pos;
         const cold_bytes: u64 = @intCast(cold_end - cold_start);
+        const tight_seh = if (need_seh_ranges) ras_ranges.items.len * @sizeOf(WinRuntimeFunction) + 64 else 64;
+        var slab = if (opt_slab) |sl| sl else (StencilSlab.allocRwWithSeh(cold_end, tight_seh) orelse return error.OutOfMemory);
+        var slab_owned = true;
+        opt_slab_owned = false;
+        errdefer if (slab_owned) slab.free();
         slab.code_end = cold_end;
 
         // Populate `fn_table` (VM-entry stub offsets) & `fast_entry_table` (raw `sub $40, %rsp` offsets).
@@ -2351,15 +2440,21 @@ fn stencilCompileModule(
             const entry_off: u32 = if (fn_eligible[fi] and all_pc_offsets[fi].len > 0) @truncate(all_pc_offsets[fi][0]) else std.math.maxInt(u32);
             std.mem.writeInt(u32, cb.buf[cb.fn_table_off + fi * 4 ..][0..4], entry_off, .little);
             std.mem.writeInt(u32, cb.buf[cb.fast_entry_table_off + fi * 4 ..][0..4], fn_fast_offs[fi], .little);
+            if (fn_eligible[fi]) entries[fi].slab_base = slab.ptr;
         }
+        if (opt_slab == null) {
+            @memcpy(slab.ptr[ISLAND_BYTES..cold_end], cb.buf[ISLAND_BYTES..cold_end]);
+        }
+        populateSlabIsland(slab.ptr);
 
-        // Patch all self return absolute addresses
+        // Patch all self return absolute addresses directly in the tight slab.
+        const slab_base_addr = @intFromPtr(slab.ptr);
         for (cb.self_fixups.items) |sf| {
-            std.mem.writeInt(u64, cb.buf[sf.patch_off..][0..8], slab_base_addr + sf.exact_off, .little);
+            std.mem.writeInt(u64, slab.ptr[sf.patch_off..][0..8], slab_base_addr + sf.exact_off, .little);
         }
 
         // Phase 3 of strict W^X: transition RW -> RX + exact multi-entry Win64 SEH registration!
-        if (!slab.makeRxWithRanges(if (has_ras_fns) ras_ranges.items else &.{})) {
+        if (!slab.makeRxWithRanges(if (need_seh_ranges) ras_ranges.items else &.{})) {
             return error.OutOfMemory;
         }
 
