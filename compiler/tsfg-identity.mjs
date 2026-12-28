@@ -307,14 +307,23 @@ export function abiHash(abiCore) {
 export function reflectionDigest(tmetaCore) {
   const proj = {
     abiHash: tmetaCore.abiHash,
+    ...(Array.isArray(tmetaCore.accumulateQueries) && tmetaCore.accumulateQueries.length > 0
+      ? { accumulateQueries: tmetaCore.accumulateQueries }
+      : {}),
     components: tmetaCore.components,
     ...(Array.isArray(tmetaCore.coroutines) && tmetaCore.coroutines.length > 0
       ? { coroutines: tmetaCore.coroutines }
+      : {}),
+    ...(Array.isArray(tmetaCore.dodLayouts) && tmetaCore.dodLayouts.length > 0
+      ? { dodLayouts: tmetaCore.dodLayouts }
       : {}),
     ...(Array.isArray(tmetaCore.functionHashes) && tmetaCore.functionHashes.length > 0
       ? { functionHashes: tmetaCore.functionHashes }
       : {}),
     functions: tmetaCore.functions,
+    ...(Array.isArray(tmetaCore.gpuKernels) && tmetaCore.gpuKernels.length > 0
+      ? { gpuKernels: tmetaCore.gpuKernels }
+      : {}),
     queries: tmetaCore.queries,
     target: tmetaCore.target,
     types: tmetaCore.types,

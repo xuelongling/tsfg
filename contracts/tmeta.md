@@ -1,6 +1,6 @@
 <!-- SPDX-License-Identifier: MIT -->
 
-# tsfg.tmeta 1.5.0 (`.tmeta`)
+# tsfg.tmeta 1.6.0 (`.tmeta`)
 
 `tsfg.tmeta` is the unified canonical metadata envelope consumed by the Zig
 Runtime, ECS/Query scheduler, hot-reload controller, ECS schema migrator, and
@@ -78,3 +78,32 @@ developer tooling.
      `tooling/tsfgc/pkg-tmeta-policy.zig` validate all fields fail-closed while
      leaving `tsfg.r05-bytecode` `3.1.0`, `tsfg.hir` `0.15.0`, and `tsfg.abi`
      `1.4.0` unchanged.
+8. **GPU Compute v3, Deterministic `Accumulate<C>`, and DOD Layouts (`1.6.0`, ECP 2026-0020)**:
+   - Optional `gpuKernels[]` records `KernelLayoutSpec` entries sorted by
+     `name` ascending: `name` (unique non-empty string), `workgroupSize`
+     (3-element positive integer array `[x, y, z]`), `pushConstantBytes`
+     (`0..128`), `usesSubgroups` (boolean), `indirectDispatch` (boolean),
+     `webgpuMegaBuffer` (boolean), and `bindings[]` sorted by `binding`
+     ascending (`binding`, `name`, `kind`, `access`, `isBindless`,
+     `nonUniformIndex`). Supported binding kinds are `storage_buffer`,
+     `uniform_buffer`, `sampled_texture_2d`, `storage_texture_2d`, `sampler`,
+     `bindless_buffer_array`, and `bindless_texture_2d_array`; access modes are
+     `readonly`, `writeonly`, and `readwrite`. Raw 64-bit BDA pointer bindings
+     are forbidden.
+   - Optional `accumulateQueries[]` records deterministic `Accumulate<C>`
+     system parameters sorted by `(systemName, compName, fieldName, opKind)`:
+     non-empty `systemName`, `compName`, `fieldName`, and `opKind` in
+     `{add, and, max, min, mul, or, sub, xor}`.
+   - Optional `dodLayouts[]` records DataLayout reflection for IDE Inlay Hints
+     and `@stage` topology sorted by unique `typeName` ascending: `typeName`,
+     `kind` in `{abi_struct, component, coroutine, struct, value}`, `byteSize`
+     (non-negative integer), `alignment` (positive power-of-two integer),
+     `paddingBytes` (non-negative integer `<= byteSize`), and `soaCols`
+     (non-negative integer).
+   - Empty optional arrays are omitted canonically. When present and non-empty,
+     these sections enter `payload` and the RF-01 `reflectionDigest`
+     projection (`{abiHash,[accumulateQueries],components,[coroutines],[dodLayouts],[functionHashes],functions,[gpuKernels],queries,target,types}`).
+   - `tooling/tsfgc/pkg-tmeta-policy.zig` normalizes legacy Core IR
+     `tsfg.unified-tmeta` `gpuKernels` entries (scalar `workgroupSize` and
+     `addressSpace` tags) into canonical `1.6.0` form while validating
+     canonical envelopes fail-closed across JS and Zig.

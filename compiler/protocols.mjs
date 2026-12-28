@@ -56,6 +56,24 @@ const VALID_REFLECTION_MODES = new Set(['full', 'stripped']);
 const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 const SEMANTIC_HASH_RE = /^[0-9a-f]{16}$/;
 const VALID_VREG_RET_SLOTS = new Set([0, 1, 4]);
+const VALID_GPU_BINDING_KINDS = new Set([
+  'bindless_buffer_array',
+  'bindless_texture_2d_array',
+  'sampled_texture_2d',
+  'sampler',
+  'storage_buffer',
+  'storage_texture_2d',
+  'uniform_buffer',
+]);
+const VALID_GPU_BINDING_ACCESS = new Set(['readonly', 'readwrite', 'writeonly']);
+const VALID_ACCUMULATE_OPS = new Set(['add', 'and', 'max', 'min', 'mul', 'or', 'sub', 'xor']);
+const VALID_DOD_LAYOUT_KINDS = new Set(['abi_struct', 'component', 'coroutine', 'struct', 'value']);
+const MAX_GPU_PUSH_CONSTANT_BYTES = 128;
+const MAX_TMETA_P4_ENTRIES = 4096;
+
+function isPowerOfTwoPositiveInt(n) {
+  return Number.isInteger(n) && n >= 1 && (n & (n - 1)) === 0;
+}
 
 function isAbiTypeEntry(t) {
   return Boolean(
@@ -188,23 +206,80 @@ export function emitTmetaArtifact(spec, opts = {}) {
       .sort((a, b) => a.fnIndex - b.fnIndex)
     : null;
 
+  const gpuKernels = Array.isArray(spec.gpuKernels) && spec.gpuKernels.length > 0
+    ? [...spec.gpuKernels]
+      .map((k) => ({
+        bindings: [...(k.bindings ?? [])]
+          .map((b) => ({
+            access: b.access,
+            binding: b.binding,
+            isBindless: Boolean(b.isBindless),
+            kind: b.kind,
+            name: b.name,
+            nonUniformIndex: Boolean(b.nonUniformIndex),
+          }))
+          .sort((a, b) => a.binding - b.binding),
+        indirectDispatch: Boolean(k.indirectDispatch),
+        name: k.name,
+        pushConstantBytes: k.pushConstantBytes ?? 0,
+        usesSubgroups: Boolean(k.usesSubgroups),
+        webgpuMegaBuffer: Boolean(k.webgpuMegaBuffer),
+        workgroupSize: [...(k.workgroupSize ?? [1, 1, 1])],
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name))
+    : null;
+
+  const accumulateQueries = Array.isArray(spec.accumulateQueries) && spec.accumulateQueries.length > 0
+    ? [...spec.accumulateQueries]
+      .map((q) => ({
+        compName: q.compName,
+        fieldName: q.fieldName,
+        opKind: q.opKind,
+        systemName: q.systemName,
+      }))
+      .sort((a, b) =>
+        a.systemName.localeCompare(b.systemName) ||
+        a.compName.localeCompare(b.compName) ||
+        a.fieldName.localeCompare(b.fieldName) ||
+        a.opKind.localeCompare(b.opKind))
+    : null;
+
+  const dodLayouts = Array.isArray(spec.dodLayouts) && spec.dodLayouts.length > 0
+    ? [...spec.dodLayouts]
+      .map((d) => ({
+        alignment: d.alignment,
+        byteSize: d.byteSize,
+        kind: d.kind,
+        paddingBytes: d.paddingBytes,
+        soaCols: d.soaCols,
+        typeName: d.typeName,
+      }))
+      .sort((a, b) => a.typeName.localeCompare(b.typeName))
+    : null;
+
   const core = {
     abiHash: spec.abiHash,
+    ...(accumulateQueries ? { accumulateQueries } : {}),
     components,
     ...(coroutines ? { coroutines } : {}),
+    ...(dodLayouts ? { dodLayouts } : {}),
     ...(functionHashes ? { functionHashes } : {}),
     functions,
+    ...(gpuKernels ? { gpuKernels } : {}),
     queries,
     target,
     types,
   };
   const payload = {
     abiHash: spec.abiHash,
+    ...(accumulateQueries ? { accumulateQueries } : {}),
     components,
     contractSetId: spec.contractSetId ?? contractSetId(),
     ...(coroutines ? { coroutines } : {}),
+    ...(dodLayouts ? { dodLayouts } : {}),
     ...(functionHashes ? { functionHashes } : {}),
     functions,
+    ...(gpuKernels ? { gpuKernels } : {}),
     inputIdentity: spec.inputIdentity,
     queries,
     reflectionDigest: reflectionDigest(core),
@@ -286,12 +361,87 @@ export function validateTmetaArtifact(bytes, expected = {}) {
       seenFnIndices.add(fh.fnIndex);
     }
   }
+  if (payload.gpuKernels !== undefined) {
+    if (!Array.isArray(payload.gpuKernels) || payload.gpuKernels.length > MAX_TMETA_P4_ENTRIES) {
+      throw new TypeError('r04-tmeta-gpukernel-invalid: gpuKernels must be an array within limit');
+    }
+    const seenKernels = new Set();
+    for (const k of payload.gpuKernels) {
+      if (!k || typeof k !== 'object' || Array.isArray(k) ||
+          typeof k.name !== 'string' || k.name.length === 0 ||
+          !Array.isArray(k.workgroupSize) || k.workgroupSize.length !== 3 ||
+          !k.workgroupSize.every((d) => Number.isInteger(d) && d >= 1 && d <= 0xffffffff) ||
+          !Number.isInteger(k.pushConstantBytes) || k.pushConstantBytes < 0 || k.pushConstantBytes > MAX_GPU_PUSH_CONSTANT_BYTES ||
+          typeof k.usesSubgroups !== 'boolean' ||
+          typeof k.indirectDispatch !== 'boolean' ||
+          typeof k.webgpuMegaBuffer !== 'boolean' ||
+          !Array.isArray(k.bindings)) {
+        throw new TypeError('r04-tmeta-gpukernel-invalid: malformed gpuKernel entry');
+      }
+      if (seenKernels.has(k.name)) throw new TypeError(`r04-tmeta-gpukernel-dup: ${k.name}`);
+      seenKernels.add(k.name);
+      const seenBindings = new Set();
+      for (const b of k.bindings) {
+        if (!b || typeof b !== 'object' || Array.isArray(b) ||
+            !Number.isInteger(b.binding) || b.binding < 0 || b.binding > 0xffffffff ||
+            typeof b.name !== 'string' || b.name.length === 0 ||
+            !VALID_GPU_BINDING_KINDS.has(b.kind) ||
+            !VALID_GPU_BINDING_ACCESS.has(b.access) ||
+            typeof b.isBindless !== 'boolean' ||
+            typeof b.nonUniformIndex !== 'boolean') {
+          throw new TypeError('r04-tmeta-gpukernel-invalid: malformed gpuKernel binding entry');
+        }
+        if (seenBindings.has(b.binding)) throw new TypeError(`r04-tmeta-gpukernel-dup-binding: ${b.binding}`);
+        seenBindings.add(b.binding);
+      }
+    }
+  }
+  if (payload.accumulateQueries !== undefined) {
+    if (!Array.isArray(payload.accumulateQueries) || payload.accumulateQueries.length > MAX_TMETA_P4_ENTRIES) {
+      throw new TypeError('r04-tmeta-accumulate-invalid: accumulateQueries must be an array within limit');
+    }
+    const seenAcc = new Set();
+    for (const q of payload.accumulateQueries) {
+      if (!q || typeof q !== 'object' || Array.isArray(q) ||
+          typeof q.systemName !== 'string' || q.systemName.length === 0 ||
+          typeof q.compName !== 'string' || q.compName.length === 0 ||
+          typeof q.fieldName !== 'string' || q.fieldName.length === 0 ||
+          !VALID_ACCUMULATE_OPS.has(q.opKind)) {
+        throw new TypeError('r04-tmeta-accumulate-invalid: malformed accumulateQuery entry');
+      }
+      const key = `${q.systemName}\0${q.compName}\0${q.fieldName}\0${q.opKind}`;
+      if (seenAcc.has(key)) throw new TypeError(`r04-tmeta-accumulate-dup: ${q.systemName}.${q.compName}.${q.fieldName}`);
+      seenAcc.add(key);
+    }
+  }
+  if (payload.dodLayouts !== undefined) {
+    if (!Array.isArray(payload.dodLayouts) || payload.dodLayouts.length > MAX_TMETA_P4_ENTRIES) {
+      throw new TypeError('r04-tmeta-dod-invalid: dodLayouts must be an array within limit');
+    }
+    const seenTypes = new Set();
+    for (const d of payload.dodLayouts) {
+      if (!d || typeof d !== 'object' || Array.isArray(d) ||
+          typeof d.typeName !== 'string' || d.typeName.length === 0 ||
+          !VALID_DOD_LAYOUT_KINDS.has(d.kind) ||
+          !Number.isInteger(d.byteSize) || d.byteSize < 0 ||
+          !isPowerOfTwoPositiveInt(d.alignment) ||
+          !Number.isInteger(d.paddingBytes) || d.paddingBytes < 0 || d.paddingBytes > d.byteSize ||
+          !Number.isInteger(d.soaCols) || d.soaCols < 0) {
+        throw new TypeError('r04-tmeta-dod-invalid: malformed dodLayout entry');
+      }
+      if (seenTypes.has(d.typeName)) throw new TypeError(`r04-tmeta-dod-dup-type: ${d.typeName}`);
+      seenTypes.add(d.typeName);
+    }
+  }
   const recomputed = reflectionDigest({
     abiHash: payload.abiHash,
+    ...(payload.accumulateQueries !== undefined ? { accumulateQueries: payload.accumulateQueries } : {}),
     components: payload.components,
     ...(payload.coroutines !== undefined ? { coroutines: payload.coroutines } : {}),
+    ...(payload.dodLayouts !== undefined ? { dodLayouts: payload.dodLayouts } : {}),
     ...(payload.functionHashes !== undefined ? { functionHashes: payload.functionHashes } : {}),
     functions: payload.functions,
+    ...(payload.gpuKernels !== undefined ? { gpuKernels: payload.gpuKernels } : {}),
     queries: payload.queries,
     target: payload.target,
     types: payload.types,

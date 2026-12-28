@@ -1026,10 +1026,13 @@ pub fn buildCanonicalTmetaEnvelopeFromCoreWithReflectionAlloc(
         coros_field = coros_buf.items;
     }
     const fn_hashes_field = if (core_tmeta_bytes.len > 0) buildCanonicalFunctionHashesFieldAlloc(a, core_tmeta_bytes) catch "" else "";
+    const acc_field = if (core_tmeta_bytes.len > 0) buildCanonicalAccumulateQueriesFieldAlloc(a, core_tmeta_bytes) catch "" else "";
+    const dod_field = if (core_tmeta_bytes.len > 0) buildCanonicalDodLayoutsFieldAlloc(a, core_tmeta_bytes) catch "" else "";
+    const gpu_field = if (core_tmeta_bytes.len > 0) buildCanonicalGpuKernelsFieldAlloc(a, core_tmeta_bytes) catch "" else "";
 
     const core_json = try a.print(
-        "{{\"abiHash\":\"{s}\",\"components\":{s}{s}{s},\"functions\":[],\"queries\":{s},\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":{d},\"target\":\"{s}\",\"triple\":\"{s}\"}},\"types\":{s}}}",
-        .{ abi_hash, comp_json.items, coros_field, fn_hashes_field, queries_json.items, abi_spec.llvm_data_layout, abi_spec.pointer_bits, abi_spec.target, abi_spec.triple, types_json.items },
+        "{{\"abiHash\":\"{s}\"{s},\"components\":{s}{s}{s}{s},\"functions\":[]{s},\"queries\":{s},\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":{d},\"target\":\"{s}\",\"triple\":\"{s}\"}},\"types\":{s}}}",
+        .{ abi_hash, acc_field, comp_json.items, coros_field, dod_field, fn_hashes_field, gpu_field, queries_json.items, abi_spec.llvm_data_layout, abi_spec.pointer_bits, abi_spec.target, abi_spec.triple, types_json.items },
     );
     const refl = rt.r04_identity.reflectionDigestFromCanonical(core_json);
     const input_id = rt.r04_identity.sha256Parts(&.{ "input:", project_name });
@@ -1037,8 +1040,8 @@ pub fn buildCanonicalTmetaEnvelopeFromCoreWithReflectionAlloc(
     var pay: std.ArrayList(u8) = .empty;
     try pay.print(
         a,
-        "{{\"abiHash\":\"{s}\",\"components\":{s},\"contractSetId\":\"{s}\"{s}{s},\"functions\":[],\"inputIdentity\":\"{s}\",\"queries\":{s},\"reflectionDigest\":\"{s}\",\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":{d},\"target\":\"{s}\",\"triple\":\"{s}\"}},\"types\":{s}}}",
-        .{ abi_hash, comp_json.items, rt.r04_identity.CURRENT_CONTRACT_SET_ID, coros_field, fn_hashes_field, input_id, queries_json.items, refl, abi_spec.llvm_data_layout, abi_spec.pointer_bits, abi_spec.target, abi_spec.triple, types_json.items },
+        "{{\"abiHash\":\"{s}\"{s},\"components\":{s},\"contractSetId\":\"{s}\"{s}{s}{s},\"functions\":[]{s},\"inputIdentity\":\"{s}\",\"queries\":{s},\"reflectionDigest\":\"{s}\",\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":{d},\"target\":\"{s}\",\"triple\":\"{s}\"}},\"types\":{s}}}",
+        .{ abi_hash, acc_field, comp_json.items, rt.r04_identity.CURRENT_CONTRACT_SET_ID, coros_field, dod_field, fn_hashes_field, gpu_field, input_id, queries_json.items, refl, abi_spec.llvm_data_layout, abi_spec.pointer_bits, abi_spec.target, abi_spec.triple, types_json.items },
     );
 
     const p_hash = rt.r04_identity.payloadHash("tsfg.tmeta", "1", pay.items);
@@ -1197,4 +1200,233 @@ test "tmeta 1.5.0 emits canonical functionHashes sorted by fnIndex" {
     defer a.free(env);
     try rt.r04_protocols.validateTmetaEnvelope(a, env, ah);
     try std.testing.expect(std.mem.indexOf(u8, env, "\\\"functionHashes\\\":[{\\\"fnIndex\\\":0,") != null and std.mem.indexOf(u8, env, "\\\"unboxedSymbol\\\":\\\"__tsfg_ub_b\\\"") != null);
+}
+
+fn buildCanonicalAccumulateQueriesFieldAlloc(a: std.mem.Allocator, core_tmeta_bytes: []const u8) ![]const u8 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, core_tmeta_bytes, .{});
+    const arr = if (parsed.value == .object) (parsed.value.object.get("accumulateQueries") orelse return "") else return "";
+    if (arr != .array or arr.array.items.len == 0) return "";
+    var list: std.ArrayList(rt.r04_protocols.TmetaAccumulateQuery) = .empty;
+    for (arr.array.items) |item| {
+        if (item != .object) return error.InvalidAccumulateQuery;
+        const o = item.object;
+        const e: rt.r04_protocols.TmetaAccumulateQuery = .{
+            .compName = jsonOptStr(o, "compName") orelse return error.InvalidAccumulateQuery,
+            .fieldName = jsonOptStr(o, "fieldName") orelse return error.InvalidAccumulateQuery,
+            .opKind = jsonOptStr(o, "opKind") orelse return error.InvalidAccumulateQuery,
+            .systemName = jsonOptStr(o, "systemName") orelse return error.InvalidAccumulateQuery,
+        };
+        if (!rt.r04_protocols.isValidAccumulateOpKind(e.opKind)) return error.InvalidAccumulateQuery;
+        for (list.items) |prev| {
+            if (std.mem.eql(u8, prev.systemName, e.systemName) and std.mem.eql(u8, prev.compName, e.compName) and
+                std.mem.eql(u8, prev.fieldName, e.fieldName) and std.mem.eql(u8, prev.opKind, e.opKind))
+            {
+                return error.InvalidAccumulateQuery;
+            }
+        }
+        try list.append(a, e);
+    }
+    std.mem.sort(rt.r04_protocols.TmetaAccumulateQuery, list.items, {}, struct {
+        fn lt(_: void, x: rt.r04_protocols.TmetaAccumulateQuery, y: rt.r04_protocols.TmetaAccumulateQuery) bool {
+            const c1 = std.mem.order(u8, x.systemName, y.systemName);
+            if (c1 != .eq) return c1 == .lt;
+            const c2 = std.mem.order(u8, x.compName, y.compName);
+            if (c2 != .eq) return c2 == .lt;
+            const c3 = std.mem.order(u8, x.fieldName, y.fieldName);
+            if (c3 != .eq) return c3 == .lt;
+            return std.mem.order(u8, x.opKind, y.opKind) == .lt;
+        }
+    }.lt);
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, ",\"accumulateQueries\":[");
+    for (list.items, 0..) |e, i| {
+        if (i > 0) try out.append(a, ',');
+        try out.appendSlice(a, "{\"compName\":");
+        try ju.appendJsonString(&out, a, e.compName);
+        try out.appendSlice(a, ",\"fieldName\":");
+        try ju.appendJsonString(&out, a, e.fieldName);
+        try out.appendSlice(a, ",\"opKind\":");
+        try ju.appendJsonString(&out, a, e.opKind);
+        try out.appendSlice(a, ",\"systemName\":");
+        try ju.appendJsonString(&out, a, e.systemName);
+        try out.append(a, '}');
+    }
+    try out.append(a, ']');
+    return out.items;
+}
+
+fn buildCanonicalDodLayoutsFieldAlloc(a: std.mem.Allocator, core_tmeta_bytes: []const u8) ![]const u8 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, core_tmeta_bytes, .{});
+    const arr = if (parsed.value == .object) (parsed.value.object.get("dodLayouts") orelse return "") else return "";
+    if (arr != .array or arr.array.items.len == 0) return "";
+    var list: std.ArrayList(rt.r04_protocols.TmetaDodLayout) = .empty;
+    for (arr.array.items) |item| {
+        if (item != .object) return error.InvalidDodLayout;
+        const o = item.object;
+        const tname = jsonOptStr(o, "typeName") orelse return error.InvalidDodLayout;
+        const kind = jsonOptStr(o, "kind") orelse return error.InvalidDodLayout;
+        const byte_size = jsonOptU64(o, "byteSize") orelse return error.InvalidDodLayout;
+        const alignment = jsonOptU64(o, "alignment") orelse return error.InvalidDodLayout;
+        const padding_bytes = jsonOptU64(o, "paddingBytes") orelse return error.InvalidDodLayout;
+        const soa_cols = (try jsonOptU32(o, "soaCols")) orelse return error.InvalidDodLayout;
+        if (!rt.r04_protocols.isValidDodLayoutKind(kind) or alignment == 0 or (alignment & (alignment - 1)) != 0 or padding_bytes > byte_size) {
+            return error.InvalidDodLayout;
+        }
+        for (list.items) |prev| if (std.mem.eql(u8, prev.typeName, tname)) return error.InvalidDodLayout;
+        try list.append(a, .{ .alignment = alignment, .byteSize = byte_size, .kind = kind, .paddingBytes = padding_bytes, .soaCols = soa_cols, .typeName = tname });
+    }
+    std.mem.sort(rt.r04_protocols.TmetaDodLayout, list.items, {}, struct {
+        fn lt(_: void, x: rt.r04_protocols.TmetaDodLayout, y: rt.r04_protocols.TmetaDodLayout) bool {
+            return std.mem.order(u8, x.typeName, y.typeName) == .lt;
+        }
+    }.lt);
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, ",\"dodLayouts\":[");
+    for (list.items, 0..) |e, i| {
+        if (i > 0) try out.append(a, ',');
+        try out.print(a, "{{\"alignment\":{d},\"byteSize\":{d},\"kind\":", .{ e.alignment, e.byteSize });
+        try ju.appendJsonString(&out, a, e.kind);
+        try out.print(a, ",\"paddingBytes\":{d},\"soaCols\":{d},\"typeName\":", .{ e.paddingBytes, e.soaCols });
+        try ju.appendJsonString(&out, a, e.typeName);
+        try out.append(a, '}');
+    }
+    try out.append(a, ']');
+    return out.items;
+}
+
+fn buildCanonicalGpuKernelsFieldAlloc(a: std.mem.Allocator, core_tmeta_bytes: []const u8) ![]const u8 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, core_tmeta_bytes, .{});
+    const arr = if (parsed.value == .object) (parsed.value.object.get("gpuKernels") orelse return "") else return "";
+    if (arr != .array or arr.array.items.len == 0) return "";
+    const KernelEntry = struct {
+        name: []const u8,
+        wg: [3]u32,
+        push_bytes: u32,
+        uses_subgroups: bool,
+        indirect_dispatch: bool,
+        webgpu_mega_buffer: bool,
+        bindings: []const rt.r04_protocols.TmetaGpuBinding,
+    };
+    var list: std.ArrayList(KernelEntry) = .empty;
+    for (arr.array.items) |item| {
+        if (item != .object) return error.InvalidGpuKernel;
+        const o = item.object;
+        const kname = jsonOptStr(o, "name") orelse return error.InvalidGpuKernel;
+        var wg: [3]u32 = .{ 1, 1, 1 };
+        if (o.get("workgroupSize")) |wv| {
+            if (wv == .array and wv.array.items.len == 3) {
+                for (wv.array.items, 0..) |dv, di| {
+                    if (dv != .integer or dv.integer < 1 or dv.integer > std.math.maxInt(u32)) return error.InvalidGpuKernel;
+                    wg[di] = @intCast(dv.integer);
+                }
+            } else if (wv == .integer and wv.integer >= 1 and wv.integer <= std.math.maxInt(u32)) {
+                wg = .{ @intCast(wv.integer), 1, 1 };
+            } else return error.InvalidGpuKernel;
+        }
+        const push_bytes = (try jsonOptU32(o, "pushConstantBytes")) orelse 0;
+        if (push_bytes > rt.r04_protocols.MAX_GPU_PUSH_CONSTANT_BYTES) return error.InvalidGpuKernel;
+        var binds: std.ArrayList(rt.r04_protocols.TmetaGpuBinding) = .empty;
+        if (o.get("bindings")) |bv| {
+            if (bv != .array) return error.InvalidGpuKernel;
+            for (bv.array.items) |bi| {
+                if (bi != .object) return error.InvalidGpuKernel;
+                const bo = bi.object;
+                const bslot = (try jsonOptU32(bo, "binding")) orelse return error.InvalidGpuKernel;
+                const bname = jsonOptStr(bo, "name") orelse return error.InvalidGpuKernel;
+                var kind = jsonOptStr(bo, "kind");
+                var access = jsonOptStr(bo, "access");
+                if (kind == null or access == null) {
+                    if (jsonOptStr(bo, "addressSpace")) |as_str| {
+                        if (std.mem.eql(u8, as_str, "storage_readonly")) {
+                            kind = kind orelse "storage_buffer";
+                            access = access orelse "readonly";
+                        } else if (std.mem.eql(u8, as_str, "storage_readwrite")) {
+                            kind = kind orelse "storage_buffer";
+                            access = access orelse "readwrite";
+                        } else if (std.mem.eql(u8, as_str, "uniform")) {
+                            kind = kind orelse "uniform_buffer";
+                            access = access orelse "readonly";
+                        }
+                    }
+                }
+                const k_str = kind orelse return error.InvalidGpuKernel;
+                const a_str = access orelse return error.InvalidGpuKernel;
+                if (!rt.r04_protocols.isValidGpuBindingKind(k_str) or !rt.r04_protocols.isValidGpuBindingAccess(a_str)) {
+                    return error.InvalidGpuKernel;
+                }
+                for (binds.items) |prev| if (prev.binding == bslot) return error.InvalidGpuKernel;
+                try binds.append(a, .{
+                    .access = a_str,
+                    .binding = bslot,
+                    .isBindless = jsonOptBool(bo, "isBindless") orelse false,
+                    .kind = k_str,
+                    .name = bname,
+                    .nonUniformIndex = jsonOptBool(bo, "nonUniformIndex") orelse false,
+                });
+            }
+        }
+        std.mem.sort(rt.r04_protocols.TmetaGpuBinding, binds.items, {}, struct {
+            fn lt(_: void, x: rt.r04_protocols.TmetaGpuBinding, y: rt.r04_protocols.TmetaGpuBinding) bool {
+                return x.binding < y.binding;
+            }
+        }.lt);
+        for (list.items) |prev| if (std.mem.eql(u8, prev.name, kname)) return error.InvalidGpuKernel;
+        try list.append(a, .{
+            .name = kname,
+            .wg = wg,
+            .push_bytes = push_bytes,
+            .uses_subgroups = jsonOptBool(o, "usesSubgroups") orelse false,
+            .indirect_dispatch = jsonOptBool(o, "indirectDispatch") orelse false,
+            .webgpu_mega_buffer = jsonOptBool(o, "webgpuMegaBuffer") orelse false,
+            .bindings = try binds.toOwnedSlice(a),
+        });
+    }
+    std.mem.sort(KernelEntry, list.items, {}, struct {
+        fn lt(_: void, x: KernelEntry, y: KernelEntry) bool {
+            return std.mem.order(u8, x.name, y.name) == .lt;
+        }
+    }.lt);
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, ",\"gpuKernels\":[");
+    for (list.items, 0..) |k, ki| {
+        if (ki > 0) try out.append(a, ',');
+        try out.appendSlice(a, "{\"bindings\":[");
+        for (k.bindings, 0..) |b, bi| {
+            if (bi > 0) try out.append(a, ',');
+            try out.appendSlice(a, "{\"access\":");
+            try ju.appendJsonString(&out, a, b.access);
+            try out.print(a, ",\"binding\":{d},\"isBindless\":{s},\"kind\":", .{ b.binding, if (b.isBindless) "true" else "false" });
+            try ju.appendJsonString(&out, a, b.kind);
+            try out.appendSlice(a, ",\"name\":");
+            try ju.appendJsonString(&out, a, b.name);
+            try out.print(a, ",\"nonUniformIndex\":{s}}}", .{if (b.nonUniformIndex) "true" else "false"});
+        }
+        try out.print(a, "],\"indirectDispatch\":{s},\"name\":", .{if (k.indirect_dispatch) "true" else "false"});
+        try ju.appendJsonString(&out, a, k.name);
+        try out.print(a, ",\"pushConstantBytes\":{d},\"usesSubgroups\":{s},\"webgpuMegaBuffer\":{s},\"workgroupSize\":[{d},{d},{d}]}}", .{
+            k.push_bytes,
+            if (k.uses_subgroups) "true" else "false",
+            if (k.webgpu_mega_buffer) "true" else "false",
+            k.wg[0],
+            k.wg[1],
+            k.wg[2],
+        });
+    }
+    try out.append(a, ']');
+    return out.items;
+}
+
+test "tmeta 1.6.0 emits canonical gpuKernels, accumulateQueries, dodLayouts and normalizes legacy gpuKernels" {
+    const a = std.testing.allocator;
+    const ah = "sha256:0000000000000000000000000000000000000000000000000000000000000003";
+    const core =
+        \\{"accumulateQueries":[{"systemName":"zSys","compName":"Health","fieldName":"hp","opKind":"add"}],"dodLayouts":[{"typeName":"Health","kind":"component","byteSize":16,"alignment":8,"paddingBytes":4,"soaCols":2}],"gpuKernels":[{"name":"zLegacy","workgroupSize":64,"bindings":[{"binding":1,"name":"out","addressSpace":"storage_readwrite"},{"binding":0,"name":"in","addressSpace":"storage_readonly"}]},{"name":"aModern","workgroupSize":[32,2,1],"pushConstantBytes":16,"usesSubgroups":true,"indirectDispatch":true,"webgpuMegaBuffer":false,"bindings":[{"binding":0,"name":"bufs","kind":"bindless_buffer_array","access":"readwrite","isBindless":true,"nonUniformIndex":true}]}],"ecsSystems":[]}
+    ;
+    const env = try buildCanonicalTmetaEnvelopeFromCoreAlloc(a, "p4_demo", ah, core, rt.r04_identity.TARGET_NAME);
+    defer a.free(env);
+    try rt.r04_protocols.validateTmetaEnvelope(a, env, ah);
+    try std.testing.expect(std.mem.indexOf(u8, env, "\\\"gpuKernels\\\":[{\\\"bindings\\\":[") != null);
+    try std.testing.expect(std.mem.indexOf(u8, env, "\\\"workgroupSize\\\":[64,1,1]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, env, "\\\"accumulateQueries\\\":[{\\\"compName\\\":\\\"Health\\\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, env, "\\\"dodLayouts\\\":[{\\\"alignment\\\":8") != null);
 }

@@ -114,13 +114,89 @@ pub inline fn isValidVregRetSlots(slots: u8) bool {
     return slots == 0 or slots == 1 or slots == 4;
 }
 
+pub const MAX_GPU_PUSH_CONSTANT_BYTES: u32 = 128;
+pub const MAX_TMETA_P4_ENTRIES: usize = 4096;
+
+pub const TmetaGpuBinding = struct {
+    access: []const u8,
+    binding: u32,
+    isBindless: bool,
+    kind: []const u8,
+    name: []const u8,
+    nonUniformIndex: bool,
+};
+
+pub const TmetaGpuKernel = struct {
+    bindings: []const TmetaGpuBinding,
+    indirectDispatch: bool,
+    name: []const u8,
+    pushConstantBytes: u32,
+    usesSubgroups: bool,
+    webgpuMegaBuffer: bool,
+    workgroupSize: []const u32,
+};
+
+pub const TmetaAccumulateQuery = struct {
+    compName: []const u8,
+    fieldName: []const u8,
+    opKind: []const u8,
+    systemName: []const u8,
+};
+
+pub const TmetaDodLayout = struct {
+    alignment: u64,
+    byteSize: u64,
+    kind: []const u8,
+    paddingBytes: u64,
+    soaCols: u32,
+    typeName: []const u8,
+};
+
+pub fn isValidGpuBindingKind(s: []const u8) bool {
+    return std.mem.eql(u8, s, "storage_buffer") or
+        std.mem.eql(u8, s, "uniform_buffer") or
+        std.mem.eql(u8, s, "sampled_texture_2d") or
+        std.mem.eql(u8, s, "storage_texture_2d") or
+        std.mem.eql(u8, s, "sampler") or
+        std.mem.eql(u8, s, "bindless_buffer_array") or
+        std.mem.eql(u8, s, "bindless_texture_2d_array");
+}
+
+pub fn isValidGpuBindingAccess(s: []const u8) bool {
+    return std.mem.eql(u8, s, "readonly") or
+        std.mem.eql(u8, s, "writeonly") or
+        std.mem.eql(u8, s, "readwrite");
+}
+
+pub fn isValidAccumulateOpKind(s: []const u8) bool {
+    return std.mem.eql(u8, s, "add") or
+        std.mem.eql(u8, s, "and") or
+        std.mem.eql(u8, s, "max") or
+        std.mem.eql(u8, s, "min") or
+        std.mem.eql(u8, s, "mul") or
+        std.mem.eql(u8, s, "or") or
+        std.mem.eql(u8, s, "sub") or
+        std.mem.eql(u8, s, "xor");
+}
+
+pub fn isValidDodLayoutKind(s: []const u8) bool {
+    return std.mem.eql(u8, s, "abi_struct") or
+        std.mem.eql(u8, s, "component") or
+        std.mem.eql(u8, s, "coroutine") or
+        std.mem.eql(u8, s, "struct") or
+        std.mem.eql(u8, s, "value");
+}
+
 pub const TmetaPayload = struct {
     abiHash: []const u8,
+    accumulateQueries: ?[]const TmetaAccumulateQuery = null,
     components: []const []const u8,
     contractSetId: []const u8,
     coroutines: ?[]const TmetaCoroutine = null,
+    dodLayouts: ?[]const TmetaDodLayout = null,
     functionHashes: ?[]const TmetaFunctionHash = null,
     functions: []const TmetaFunction,
+    gpuKernels: ?[]const TmetaGpuKernel = null,
     inputIdentity: []const u8,
     reflectionDigest: []const u8,
     target: TargetInfo,
@@ -185,6 +261,48 @@ pub fn validateTmetaEnvelope(allocator: std.mem.Allocator, bytes: []const u8, ex
             for (fn_hashes[0..fi]) |prev| {
                 if (prev.fnIndex == fh.fnIndex) return error.MalformedJson;
             }
+        }
+    }
+    if (p.gpuKernels) |kernels| {
+        if (kernels.len > MAX_TMETA_P4_ENTRIES) return error.MalformedJson;
+        for (kernels, 0..) |k, ki| {
+            if (k.name.len == 0 or k.workgroupSize.len != 3 or k.pushConstantBytes > MAX_GPU_PUSH_CONSTANT_BYTES) {
+                return error.MalformedJson;
+            }
+            for (k.workgroupSize) |dim| if (dim == 0) return error.MalformedJson;
+            for (kernels[0..ki]) |prev| if (std.mem.eql(u8, prev.name, k.name)) return error.MalformedJson;
+            for (k.bindings, 0..) |b, bi| {
+                if (b.name.len == 0 or !isValidGpuBindingKind(b.kind) or !isValidGpuBindingAccess(b.access)) {
+                    return error.MalformedJson;
+                }
+                for (k.bindings[0..bi]) |prev| if (prev.binding == b.binding) return error.MalformedJson;
+            }
+        }
+    }
+    if (p.accumulateQueries) |acc_list| {
+        if (acc_list.len > MAX_TMETA_P4_ENTRIES) return error.MalformedJson;
+        for (acc_list, 0..) |q, qi| {
+            if (q.systemName.len == 0 or q.compName.len == 0 or q.fieldName.len == 0 or !isValidAccumulateOpKind(q.opKind)) {
+                return error.MalformedJson;
+            }
+            for (acc_list[0..qi]) |prev| {
+                if (std.mem.eql(u8, prev.systemName, q.systemName) and
+                    std.mem.eql(u8, prev.compName, q.compName) and
+                    std.mem.eql(u8, prev.fieldName, q.fieldName) and
+                    std.mem.eql(u8, prev.opKind, q.opKind))
+                {
+                    return error.MalformedJson;
+                }
+            }
+        }
+    }
+    if (p.dodLayouts) |layouts| {
+        if (layouts.len > MAX_TMETA_P4_ENTRIES) return error.MalformedJson;
+        for (layouts, 0..) |d, di| {
+            if (d.typeName.len == 0 or !isValidDodLayoutKind(d.kind) or d.alignment == 0 or (d.alignment & (d.alignment - 1)) != 0 or d.paddingBytes > d.byteSize) {
+                return error.MalformedJson;
+            }
+            for (layouts[0..di]) |prev| if (std.mem.eql(u8, prev.typeName, d.typeName)) return error.MalformedJson;
         }
     }
 }
@@ -839,6 +957,53 @@ test "validateTmetaEnvelope accepts valid functionHashes (1.5.0) and rejects mal
         "[{\"fnIndex\":0,\"name\":\"a\",\"semanticHash\":\"0123456789abcdef\"},{\"fnIndex\":0,\"name\":\"b\",\"semanticHash\":\"fedcba9876543210\"}]",
     };
     for (bad_cases) |bad| {
+        const bad_env = try buildEnv(alloc, &d, bad);
+        defer alloc.free(bad_env);
+        try std.testing.expectError(error.MalformedJson, validateTmetaEnvelope(alloc, bad_env, &d));
+    }
+}
+
+test "validateTmetaEnvelope accepts valid 1.6.0 gpuKernels/accumulateQueries/dodLayouts and rejects malformed entries" {
+    const alloc = std.testing.allocator;
+    const d = id.sha256Parts(&.{"tmeta-p4-test"});
+    const buildEnv = struct {
+        fn make(a: std.mem.Allocator, digest: []const u8, extra_fields: []const u8) ![]u8 {
+            const payload = try a.print(
+                "{{\"abiHash\":\"{s}\"{s},\"components\":[],\"contractSetId\":\"{s}\",\"functions\":[],\"inputIdentity\":\"{s}\",\"queries\":[],\"reflectionDigest\":\"{s}\",\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":64,\"target\":\"windows-x86_64-msvc\",\"triple\":\"x86_64-pc-windows-msvc\"}},\"types\":[]}}",
+                .{ digest, extra_fields, id.CURRENT_CONTRACT_SET_ID, digest, digest, id.WINDOWS_X64_DATALAYOUT },
+            );
+            defer a.free(payload);
+            const ph = id.payloadHash("tsfg.tmeta", "1", payload);
+            const env_json = try std.json.Stringify.valueAlloc(a, id.RawEnvelope{
+                .family = "tsfg.tmeta",
+                .payload = payload,
+                .payloadHash = &ph,
+                .schemaHash = id.SCHEMA_TMETA,
+                .version = 1,
+            }, .{});
+            defer a.free(env_json);
+            return a.print("{s}\n", .{env_json});
+        }
+    }.make;
+
+    const ok_extra =
+        ",\"accumulateQueries\":[{\"compName\":\"Health\",\"fieldName\":\"hp\",\"opKind\":\"add\",\"systemName\":\"damage\"}],\"dodLayouts\":[{\"alignment\":8,\"byteSize\":24,\"kind\":\"component\",\"paddingBytes\":4,\"soaCols\":3,\"typeName\":\"Health\"}],\"gpuKernels\":[{\"bindings\":[{\"access\":\"readwrite\",\"binding\":0,\"isBindless\":true,\"kind\":\"bindless_buffer_array\",\"name\":\"particles\",\"nonUniformIndex\":true}],\"indirectDispatch\":true,\"name\":\"stepBoids\",\"pushConstantBytes\":32,\"usesSubgroups\":true,\"webgpuMegaBuffer\":false,\"workgroupSize\":[64,1,1]}]";
+    const ok_env = try buildEnv(alloc, &d, ok_extra);
+    defer alloc.free(ok_env);
+    try validateTmetaEnvelope(alloc, ok_env, &d);
+
+    const bad_extras = [_][]const u8{
+        ",\"gpuKernels\":[{\"bindings\":[],\"indirectDispatch\":false,\"name\":\"k\",\"pushConstantBytes\":132,\"usesSubgroups\":false,\"webgpuMegaBuffer\":false,\"workgroupSize\":[64,1,1]}]",
+        ",\"gpuKernels\":[{\"bindings\":[],\"indirectDispatch\":false,\"name\":\"k\",\"pushConstantBytes\":0,\"usesSubgroups\":false,\"webgpuMegaBuffer\":false,\"workgroupSize\":[0,1,1]}]",
+        ",\"gpuKernels\":[{\"bindings\":[{\"access\":\"readonly\",\"binding\":0,\"isBindless\":false,\"kind\":\"raw_bda_ptr\",\"name\":\"p\",\"nonUniformIndex\":false}],\"indirectDispatch\":false,\"name\":\"k\",\"pushConstantBytes\":0,\"usesSubgroups\":false,\"webgpuMegaBuffer\":false,\"workgroupSize\":[64,1,1]}]",
+        ",\"gpuKernels\":[{\"bindings\":[{\"access\":\"readonly\",\"binding\":0,\"isBindless\":false,\"kind\":\"storage_buffer\",\"name\":\"a\",\"nonUniformIndex\":false},{\"access\":\"readonly\",\"binding\":0,\"isBindless\":false,\"kind\":\"storage_buffer\",\"name\":\"b\",\"nonUniformIndex\":false}],\"indirectDispatch\":false,\"name\":\"k\",\"pushConstantBytes\":0,\"usesSubgroups\":false,\"webgpuMegaBuffer\":false,\"workgroupSize\":[64,1,1]}]",
+        ",\"accumulateQueries\":[{\"compName\":\"H\",\"fieldName\":\"x\",\"opKind\":\"pow\",\"systemName\":\"s\"}]",
+        ",\"accumulateQueries\":[{\"compName\":\"H\",\"fieldName\":\"x\",\"opKind\":\"add\",\"systemName\":\"s\"},{\"compName\":\"H\",\"fieldName\":\"x\",\"opKind\":\"add\",\"systemName\":\"s\"}]",
+        ",\"dodLayouts\":[{\"alignment\":6,\"byteSize\":16,\"kind\":\"component\",\"paddingBytes\":0,\"soaCols\":2,\"typeName\":\"BadAlign\"}]",
+        ",\"dodLayouts\":[{\"alignment\":8,\"byteSize\":16,\"kind\":\"component\",\"paddingBytes\":20,\"soaCols\":2,\"typeName\":\"BadPad\"}]",
+        ",\"dodLayouts\":[{\"alignment\":8,\"byteSize\":16,\"kind\":\"component\",\"paddingBytes\":0,\"soaCols\":2,\"typeName\":\"Dup\"},{\"alignment\":8,\"byteSize\":16,\"kind\":\"component\",\"paddingBytes\":0,\"soaCols\":2,\"typeName\":\"Dup\"}]",
+    };
+    for (bad_extras) |bad| {
         const bad_env = try buildEnv(alloc, &d, bad);
         defer alloc.free(bad_env);
         try std.testing.expectError(error.MalformedJson, validateTmetaEnvelope(alloc, bad_env, &d));
