@@ -1209,6 +1209,78 @@ pub const arenaAllocSpan = c_vb.arenaAllocSpan;
 pub const arenaSpanGet = c_vb.arenaSpanGet;
 pub const arenaSpanSet = c_vb.arenaSpanSet;
 
+pub export fn tsfg_engine_set_profiler_hooks(
+    handle: ?*anyopaque,
+    hooks: ?*const @import("../tsfg-profiler.zig").TsfgProfilerHooks,
+) callconv(.c) i32 {
+    const profiler = @import("../tsfg-profiler.zig");
+    const eng = unwrapEngine(handle) orelse return -1;
+    if (hooks) |h| {
+        if (h.struct_size != @sizeOf(profiler.TsfgProfilerHooks)) return -2;
+        eng.rt.trace.setHooks(h);
+    } else {
+        eng.rt.trace.setHooks(null);
+    }
+    return 0;
+}
+
+pub export fn tsfg_profiler_record_zone(
+    handle: ?*anyopaque,
+    category_z: ?[*:0]const u8,
+    name_z: ?[*:0]const u8,
+    duration_ns: u64,
+    extra_u64: u64,
+) callconv(.c) void {
+    const eng = unwrapEngine(handle) orelse return;
+    if (!eng.rt.trace.isActive()) return;
+    const cat = category_z orelse "custom";
+    const name_ptr = name_z orelse return;
+    const name = std.mem.span(name_ptr);
+    eng.rt.trace.recordZoneDurationNs(cat, name, duration_ns, extra_u64);
+}
+
+pub export fn tsfg_profiler_record_counter(
+    handle: ?*anyopaque,
+    name_z: ?[*:0]const u8,
+    value_i64: i64,
+) callconv(.c) void {
+    const eng = unwrapEngine(handle) orelse return;
+    if (!eng.rt.trace.isActive()) return;
+    const name_ptr = name_z orelse return;
+    eng.rt.trace.recordCounter(std.mem.span(name_ptr), value_i64);
+}
+
+pub export fn tsfg_profiler_frame_mark(
+    handle: ?*anyopaque,
+    frame_idx: u32,
+    frame_ns: u64,
+) callconv(.c) void {
+    const eng = unwrapEngine(handle) orelse return;
+    if (!eng.rt.trace.isActive()) return;
+    eng.rt.trace.recordFrameMark(frame_idx, frame_ns);
+}
+
+pub export fn tsfg_profiler_emit_compartment_counters(handle: ?*anyopaque) callconv(.c) void {
+    const eng = unwrapEngine(handle) orelse return;
+    if (!eng.rt.trace.isActive()) return;
+    const Compartment = @import("compartment.zig").Compartment;
+    var total_fuel_rem: i64 = 0;
+    var total_fuel_used: i64 = 0;
+    var total_heap_bytes: i64 = 0;
+    for (eng.compartments.items) |raw_ptr| {
+        const comp: *Compartment = @ptrCast(@alignCast(raw_ptr));
+        total_fuel_rem +|= @intCast(@min(comp.fuel_remaining, @as(u64, std.math.maxInt(i64))));
+        total_fuel_used +|= @intCast(@min(comp.total_fuel_used, @as(u64, std.math.maxInt(i64))));
+        if (comp.rt) |crt| {
+            total_heap_bytes +|= @intCast(@min(crt.gc.stats.live_bytes, @as(usize, std.math.maxInt(i64))));
+        }
+    }
+    eng.rt.trace.recordCounter("compartment.count", @intCast(eng.compartments.items.len));
+    eng.rt.trace.recordCounter("compartment.fuel_remaining", total_fuel_rem);
+    eng.rt.trace.recordCounter("compartment.fuel_used", total_fuel_used);
+    eng.rt.trace.recordCounter("compartment.heap_live_bytes", total_heap_bytes);
+}
+
 comptime {
     _ = loader_abi;
     _ = c_vb;

@@ -19,11 +19,75 @@ pub fn ticksToUs(delta_ticks: i64) u64 {
     return @intCast(@divTrunc(@as(i128, delta_ticks) * 1_000_000, freq));
 }
 
+pub fn ticksToNs(delta_ticks: i64) u64 {
+    if (delta_ticks <= 0) return 0;
+    const freq = ticksPerSecond();
+    return @intCast(@divTrunc(@as(i128, delta_ticks) * 1_000_000_000, freq));
+}
+
 pub const CAT_COMPILE: []const u8 = "compile";
 pub const CAT_EXEC: []const u8 = "exec";
 pub const CAT_GC: []const u8 = "gc";
 pub const CAT_ECS: []const u8 = "ecs";
 pub const CAT_GPU: []const u8 = "gpu";
+
+pub const TsfgProfilerZoneBeginFn = *const fn (
+    user_ctx: ?*anyopaque,
+    name: [*]const u8,
+    name_len: u32,
+    category: [*:0]const u8,
+    tid: u32,
+    extra_u64: u64,
+) callconv(.c) void;
+
+pub const TsfgProfilerZoneEndFn = *const fn (
+    user_ctx: ?*anyopaque,
+    name: [*]const u8,
+    name_len: u32,
+    tid: u32,
+    extra_u64: u64,
+) callconv(.c) void;
+
+pub const TsfgProfilerCounterFn = *const fn (
+    user_ctx: ?*anyopaque,
+    name: [*]const u8,
+    name_len: u32,
+    value_i64: i64,
+    tid: u32,
+) callconv(.c) void;
+
+pub const TsfgProfilerFrameMarkFn = *const fn (
+    user_ctx: ?*anyopaque,
+    frame_idx: u32,
+    frame_ns: u64,
+) callconv(.c) void;
+
+/// Optional host profiler hook table (Perfetto / Tracy). Zero overhead when unset.
+pub const TsfgProfilerHooks = extern struct {
+    struct_size: u32,
+    flags: u32 = 0,
+    user_ctx: ?*anyopaque = null,
+    on_zone_begin: ?TsfgProfilerZoneBeginFn = null,
+    on_zone_end: ?TsfgProfilerZoneEndFn = null,
+    on_counter: ?TsfgProfilerCounterFn = null,
+    on_frame_mark: ?TsfgProfilerFrameMarkFn = null,
+};
+
+comptime {
+    if (@sizeOf(usize) == 8) {
+        if (@sizeOf(TsfgProfilerHooks) != 48) {
+            @compileError("TsfgProfilerHooks must be exactly 48 bytes on 64-bit targets");
+        }
+        if (@offsetOf(TsfgProfilerHooks, "user_ctx") != 8 or
+            @offsetOf(TsfgProfilerHooks, "on_zone_begin") != 16 or
+            @offsetOf(TsfgProfilerHooks, "on_zone_end") != 24 or
+            @offsetOf(TsfgProfilerHooks, "on_counter") != 32 or
+            @offsetOf(TsfgProfilerHooks, "on_frame_mark") != 40)
+        {
+            @compileError("TsfgProfilerHooks field layout drift");
+        }
+    }
+}
 
 pub const TraceEvent = struct {
     category: []const u8,
@@ -33,7 +97,20 @@ pub const TraceEvent = struct {
     pid: u32,
     tid: u32,
     detail_i64: i64 = 0,
+    ph: u8 = 'X',
 };
+
+fn categoryToCStr(category: []const u8, buf: *[64]u8) [*:0]const u8 {
+    if (std.mem.eql(u8, category, "ecs")) return "ecs";
+    if (std.mem.eql(u8, category, "gc")) return "gc";
+    if (std.mem.eql(u8, category, "gpu")) return "gpu";
+    if (std.mem.eql(u8, category, "exec")) return "exec";
+    if (std.mem.eql(u8, category, "compile")) return "compile";
+    const n = @min(category.len, buf.len - 1);
+    if (n > 0) @memcpy(buf[0..n], category[0..n]);
+    buf[n] = 0;
+    return @ptrCast(buf);
+}
 
 fn appendJsonEscaped(out: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
     try out.append(allocator, '"');
@@ -56,6 +133,54 @@ fn appendJsonEscaped(out: *std.ArrayList(u8), allocator: std.mem.Allocator, s: [
     try out.append(allocator, '"');
 }
 
+fn writeJsonEscaped(writer: anytype, s: []const u8) !void {
+    try writer.writeByte('"');
+    for (s) |ch| {
+        switch (ch) {
+            '"' => try writer.writeAll("\\\""),
+            '\\' => try writer.writeAll("\\\\"),
+            '\n' => try writer.writeAll("\\n"),
+            '\r' => try writer.writeAll("\\r"),
+            '\t' => try writer.writeAll("\\t"),
+            else => {
+                if (ch < 0x20) {
+                    try writer.print("\\u{x:0>4}", .{ch});
+                } else {
+                    try writer.writeByte(ch);
+                }
+            },
+        }
+    }
+    try writer.writeByte('"');
+}
+
+/// Emit valid Chrome/Perfetto Trace Event Format JSON (`{"displayTimeUnit":"ns","traceEvents":[...]}`).
+pub fn writePerfettoJson(writer: anytype, events: []const TraceEvent) !void {
+    try writer.writeAll("{\"displayTimeUnit\":\"ns\",\"traceEvents\":[");
+    for (events, 0..) |ev, i| {
+        if (i > 0) try writer.writeByte(',');
+        try writer.writeAll("{\"cat\":");
+        try writeJsonEscaped(writer, ev.category);
+        try writer.writeAll(",\"name\":");
+        try writeJsonEscaped(writer, ev.name);
+        switch (ev.ph) {
+            'C' => try writer.print(
+                ",\"ph\":\"C\",\"ts\":{d},\"pid\":{d},\"tid\":{d},\"args\":{{\"value\":{d}}}}}",
+                .{ ev.ts_us, ev.pid, ev.tid, ev.detail_i64 },
+            ),
+            'i' => try writer.print(
+                ",\"ph\":\"i\",\"s\":\"g\",\"ts\":{d},\"pid\":{d},\"tid\":{d},\"args\":{{\"frame\":{d}}}}}",
+                .{ ev.ts_us, ev.pid, ev.tid, ev.detail_i64 },
+            ),
+            else => try writer.print(
+                ",\"ph\":\"X\",\"ts\":{d},\"dur\":{d},\"pid\":{d},\"tid\":{d},\"args\":{{\"detail\":{d}}}}}",
+                .{ ev.ts_us, ev.dur_us, ev.pid, ev.tid, ev.detail_i64 },
+            ),
+        }
+    }
+    try writer.writeAll("]}");
+}
+
 const SpinLock = struct {
     state: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     fn lock(self: *SpinLock) void {
@@ -75,6 +200,8 @@ pub const TraceRecorder = struct {
     max_events: usize = 4096,
     lock: SpinLock = .{},
     events: std.ArrayList(TraceEvent) = .empty,
+    hooks_storage: TsfgProfilerHooks = .{ .struct_size = @sizeOf(TsfgProfilerHooks) },
+    hooks_ptr: std.atomic.Value(?*const TsfgProfilerHooks) = std.atomic.Value(?*const TsfgProfilerHooks).init(null),
 
     pub fn init(allocator: std.mem.Allocator, enabled: bool) TraceRecorder {
         return .{
@@ -85,7 +212,29 @@ pub const TraceRecorder = struct {
     }
 
     pub fn deinit(self: *TraceRecorder) void {
+        self.hooks_ptr.store(null, .release);
         self.events.deinit(self.allocator);
+    }
+
+    pub inline fn hasHooks(self: *const TraceRecorder) bool {
+        return self.hooks_ptr.load(.monotonic) != null;
+    }
+
+    pub inline fn isActive(self: *const TraceRecorder) bool {
+        return self.enabled or (self.hooks_ptr.load(.monotonic) != null);
+    }
+
+    pub fn setHooks(self: *TraceRecorder, hooks_opt: ?*const TsfgProfilerHooks) void {
+        self.lock.lock();
+        defer self.lock.unlock();
+        if (hooks_opt) |h| {
+            self.hooks_ptr.store(null, .release);
+            self.hooks_storage = h.*;
+            self.hooks_ptr.store(&self.hooks_storage, .release);
+        } else {
+            self.hooks_ptr.store(null, .release);
+            self.hooks_storage = .{ .struct_size = @sizeOf(TsfgProfilerHooks) };
+        }
     }
 
     pub fn setEnabled(self: *TraceRecorder, enabled: bool) void {
@@ -98,14 +247,111 @@ pub const TraceRecorder = struct {
     }
 
     pub fn beginScope(self: *const TraceRecorder) i64 {
-        if (!self.enabled) return 0;
+        if (!self.enabled and self.hooks_ptr.load(.monotonic) == null) return 0;
         return nowTicks();
     }
 
     pub fn endScope(self: *TraceRecorder, start_ticks: i64, category: []const u8, name: []const u8, detail_i64: i64) void {
+        const hp = self.hooks_ptr.load(.acquire);
+        if (!self.enabled and hp == null) return;
+        if (hp) |hooks| {
+            const tid = platform.currentThreadId();
+            const extra: u64 = if (detail_i64 > 0) @intCast(detail_i64) else 0;
+            if (hooks.on_zone_begin) |cb| {
+                var cat_buf: [64]u8 = undefined;
+                cb(hooks.user_ctx, name.ptr, @intCast(name.len), categoryToCStr(category, &cat_buf), tid, extra);
+            }
+            if (hooks.on_zone_end) |cb| {
+                cb(hooks.user_ctx, name.ptr, @intCast(name.len), tid, extra);
+            }
+        }
         if (!self.enabled or start_ticks == 0) return;
         const end_ticks = nowTicks();
         self.recordTicks(start_ticks, end_ticks, category, name, detail_i64);
+    }
+
+    pub fn beginZone(self: *TraceRecorder, category: [*:0]const u8, name: []const u8, extra_u64: u64) i64 {
+        const hp = self.hooks_ptr.load(.acquire);
+        if (!self.enabled and hp == null) return 0;
+        if (hp) |hooks| {
+            if (hooks.on_zone_begin) |cb| {
+                cb(hooks.user_ctx, name.ptr, @intCast(name.len), category, platform.currentThreadId(), extra_u64);
+            }
+        }
+        return nowTicks();
+    }
+
+    pub fn endZone(self: *TraceRecorder, start_ticks: i64, category: []const u8, name: []const u8, extra_u64: u64) void {
+        const hp = self.hooks_ptr.load(.acquire);
+        if (!self.enabled and hp == null) return;
+        if (hp) |hooks| {
+            if (hooks.on_zone_end) |cb| {
+                cb(hooks.user_ctx, name.ptr, @intCast(name.len), platform.currentThreadId(), extra_u64);
+            }
+        }
+        if (!self.enabled or start_ticks == 0) return;
+        const end_ticks = nowTicks();
+        const detail: i64 = @intCast(@min(extra_u64, @as(u64, std.math.maxInt(i64))));
+        self.recordTicks(start_ticks, end_ticks, category, name, detail);
+    }
+
+    pub fn recordZoneDurationNs(self: *TraceRecorder, category: [*:0]const u8, name: []const u8, duration_ns: u64, extra_u64: u64) void {
+        const hp = self.hooks_ptr.load(.acquire);
+        if (!self.enabled and hp == null) return;
+        const tid = platform.currentThreadId();
+        if (hp) |hooks| {
+            if (hooks.on_zone_begin) |cb| cb(hooks.user_ctx, name.ptr, @intCast(name.len), category, tid, extra_u64);
+            if (hooks.on_zone_end) |cb| cb(hooks.user_ctx, name.ptr, @intCast(name.len), tid, extra_u64);
+        }
+        if (!self.enabled) return;
+        const ts_us = ticksToUs(nowTicks() - self.origin_ticks);
+        const detail: i64 = @intCast(@min(extra_u64, @as(u64, std.math.maxInt(i64))));
+        self.recordDurationUs(std.mem.span(category), name, ts_us, duration_ns / 1000, detail);
+    }
+
+    pub fn recordCounter(self: *TraceRecorder, name: []const u8, value_i64: i64) void {
+        const hp = self.hooks_ptr.load(.acquire);
+        if (!self.enabled and hp == null) return;
+        const tid = platform.currentThreadId();
+        if (hp) |hooks| {
+            if (hooks.on_counter) |cb| cb(hooks.user_ctx, name.ptr, @intCast(name.len), value_i64, tid);
+        }
+        if (!self.enabled) return;
+        self.lock.lock();
+        defer self.lock.unlock();
+        if (self.events.items.len >= self.max_events) return;
+        self.events.append(self.allocator, .{
+            .category = "counter",
+            .name = name,
+            .ts_us = ticksToUs(nowTicks() - self.origin_ticks),
+            .dur_us = 0,
+            .pid = platform.currentProcessId(),
+            .tid = tid,
+            .detail_i64 = value_i64,
+            .ph = 'C',
+        }) catch {};
+    }
+
+    pub fn recordFrameMark(self: *TraceRecorder, frame_idx: u32, frame_ns: u64) void {
+        const hp = self.hooks_ptr.load(.acquire);
+        if (!self.enabled and hp == null) return;
+        if (hp) |hooks| {
+            if (hooks.on_frame_mark) |cb| cb(hooks.user_ctx, frame_idx, frame_ns);
+        }
+        if (!self.enabled) return;
+        self.lock.lock();
+        defer self.lock.unlock();
+        if (self.events.items.len >= self.max_events) return;
+        self.events.append(self.allocator, .{
+            .category = "frame",
+            .name = "frame_mark",
+            .ts_us = frame_ns / 1000,
+            .dur_us = 0,
+            .pid = platform.currentProcessId(),
+            .tid = platform.currentThreadId(),
+            .detail_i64 = @intCast(frame_idx),
+            .ph = 'i',
+        }) catch {};
     }
 
     pub fn recordTicks(self: *TraceRecorder, start_ticks: i64, end_ticks: i64, category: []const u8, name: []const u8, detail_i64: i64) void {

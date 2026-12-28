@@ -8,6 +8,7 @@ const std = @import("std");
 const legacy = @import("legacy-world.zig");
 const storage = @import("archetype-storage.zig");
 const query_filters = @import("query-filters.zig");
+const profiler = @import("../tsfg-profiler.zig");
 
 const EcsError = legacy.EcsError;
 const DynamicEcsWorld = storage.DynamicEcsWorld;
@@ -399,17 +400,62 @@ pub fn buildStageSchedule(
     };
 }
 
+fn stageZoneName(stage: Stage) []const u8 {
+    return switch (stage) {
+        .PreUpdate => "ecs.stage.PreUpdate",
+        .FixedUpdate => "ecs.stage.FixedUpdate",
+        .Update => "ecs.stage.Update",
+        .PostUpdate => "ecs.stage.PostUpdate",
+        .ExportRender => "ecs.stage.ExportRender",
+    };
+}
+
+fn systemMatchingRowCount(world: *const DynamicEcsWorld, sys: *const StageSystemDesc) u64 {
+    if (sys.accesses.len == 0) return @intCast(world.live_count);
+    var req_mask: u64 = 0;
+    for (sys.accesses) |acc| {
+        if (acc.comp_id < 64) req_mask |= DynamicEcsWorld.maskFor(acc.comp_id);
+    }
+    var rows: u64 = 0;
+    for (world.archetypes.items) |*arch| {
+        if ((arch.mask & req_mask) != req_mask) continue;
+        for (arch.chunks.items) |chunk| rows += @intCast(chunk.len);
+    }
+    return rows;
+}
+
 /// Execute all scheduled systems strictly in `PreUpdate -> FixedUpdate -> Update -> PostUpdate -> ExportRender` order.
 pub fn executeStagePipeline(
     world: *DynamicEcsWorld,
     resources: *ResourceStore,
     schedule: *const StageSchedule,
 ) EcsError!usize {
+    return executeStagePipelineProfiled(world, resources, schedule, null);
+}
+
+/// Profiled variant of `executeStagePipeline` emitting `"ecs"` stage and `@system` zones
+/// (passing matching entity row count in `extra_u64`). Zero overhead when `recorder == null` or inactive.
+pub fn executeStagePipelineProfiled(
+    world: *DynamicEcsWorld,
+    resources: *ResourceStore,
+    schedule: *const StageSchedule,
+    recorder: ?*profiler.TraceRecorder,
+) EcsError!usize {
+    const active_rec: ?*profiler.TraceRecorder = if (recorder) |r| (if (r.isActive()) r else null) else null;
     var executed: usize = 0;
     for (0..STAGE_COUNT) |si| {
-        for (schedule.ordered_per_stage[si]) |sys_idx| {
+        const order = schedule.ordered_per_stage[si];
+        if (order.len == 0) continue;
+        const stage_enum: Stage = @enumFromInt(si);
+        const stage_name = stageZoneName(stage_enum);
+        const stage_t0 = if (active_rec) |r| r.beginZone("ecs", stage_name, @intCast(order.len)) else 0;
+        defer if (active_rec) |r| r.endZone(stage_t0, "ecs", stage_name, @intCast(order.len));
+        for (order) |sys_idx| {
             const sys = &schedule.systems[sys_idx];
             if (sys.run_fn) |rf| {
+                const rows = if (active_rec != null) systemMatchingRowCount(world, sys) else 0;
+                const sys_t0 = if (active_rec) |r| r.beginZone("ecs", sys.name, rows) else 0;
+                defer if (active_rec) |r| r.endZone(sys_t0, "ecs", sys.name, rows);
                 try rf(sys.user_data, world, resources);
                 executed += 1;
             }

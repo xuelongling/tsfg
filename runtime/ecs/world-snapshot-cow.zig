@@ -218,19 +218,19 @@ pub const PagedEntityDirectory = struct {
 // ============================================================================
 // Canonical 64-bit Deterministic World State Hash (`worldStateHash`)
 // ============================================================================
-const StateHasher64 = struct {
+pub const StateHasher64 = struct {
     // Deterministic 64-bit streaming mixer (Wyhash/FNV-1a inspired, endian-independent, zero lib deps).
     state: u64 = 0x9E37_79B9_7F4A_7C15,
     total_len: u64 = 0,
 
-    inline fn mix64(x_in: u64) u64 {
+    pub inline fn mix64(x_in: u64) u64 {
         var x = x_in;
         x = (x ^ (x >> 30)) *% 0xBF58_476D_1CE4_E5B9;
         x = (x ^ (x >> 27)) *% 0x94D0_49BB_1331_11EB;
         return x ^ (x >> 31);
     }
 
-    inline fn updateBytes(self: *StateHasher64, bytes: []const u8) void {
+    pub inline fn updateBytes(self: *StateHasher64, bytes: []const u8) void {
         self.total_len +%= bytes.len;
         var i: usize = 0;
         while (i + 8 <= bytes.len) : (i += 8) {
@@ -248,27 +248,27 @@ const StateHasher64 = struct {
         }
     }
 
-    inline fn updateU32(self: *StateHasher64, v: u32) void {
+    pub inline fn updateU32(self: *StateHasher64, v: u32) void {
         self.total_len +%= 4;
         self.state = mix64(self.state ^ (@as(u64, v) +% 0x517C_C1B7_2722_0A95));
     }
 
-    inline fn updateU64(self: *StateHasher64, v: u64) void {
+    pub inline fn updateU64(self: *StateHasher64, v: u64) void {
         self.total_len +%= 8;
         self.state = mix64(self.state ^ v);
     }
 
-    inline fn finish(self: *const StateHasher64) u64 {
+    pub inline fn finish(self: *const StateHasher64) u64 {
         return mix64(self.state ^ self.total_len);
     }
 };
 
-inline fn canonicalizeF32Bits(bits: u32) u32 {
+pub inline fn canonicalizeF32Bits(bits: u32) u32 {
     if ((bits & 0x7F80_0000) == 0x7F80_0000 and (bits & 0x007F_FFFF) != 0) return CANONICAL_QNAN_F32;
     return bits;
 }
 
-inline fn canonicalizeF64Bits(bits: u64) u64 {
+pub inline fn canonicalizeF64Bits(bits: u64) u64 {
     if ((bits & 0x7FF0_0000_0000_0000) == 0x7FF0_0000_0000_0000 and (bits & 0x000F_FFFF_FFFF_FFFF) != 0) {
         return CANONICAL_QNAN_F64;
     }
