@@ -8,6 +8,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { ensureWin32PinLauncher } from "./shims/pin-cpu.mjs";
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(THIS_DIR, "../..");
@@ -38,6 +39,63 @@ export const TARGET_CATALOG = [
   { id: "cpp-o2-v2", group: "G3", required: true, label: "C++20 clang++ -O2 -march=x86-64-v2" },
   { id: "cpp-o3-native", group: "G3", required: true, label: "C++20 clang++ -O3 -march=native" },
 ];
+
+export const TARGET_GROUPS = {
+  all: TARGET_CATALOG.map((t) => t.id),
+  vm: ["tsfg-vm-norm", "tsfg-vm-unfused", "tsfg-vm-pgo", "tsfg-vm-nofuel", "tsfg-vm-fast", "tsfg-vm-stencil"],
+  "vm-core": ["tsfg-vm-norm", "tsfg-vm-fast", "tsfg-vm-stencil"],
+  aot: ["tsfg-aot-v2", "tsfg-aot-avx2", "tsfg-aot-avx2-fastmath"],
+  cpp: ["cpp-o2-v2", "cpp-o3-native"],
+  js: ["quickjs", "v8-jitless", "v8-jit", "ts-v8-jit", "jsc-jit"],
+  lua: ["luajit-interp", "luajit-jit"],
+  ext: [
+    "quickjs", "v8-jitless", "luajit-interp", "v8-jit", "ts-v8-jit",
+    "jsc-jit", "luajit-jit", "cpp-o2-v2", "cpp-o3-native",
+  ],
+};
+TARGET_GROUPS["non-vm"] = [...TARGET_GROUPS.aot, ...TARGET_GROUPS.ext];
+TARGET_GROUPS["non-aot"] = [...TARGET_GROUPS.vm, ...TARGET_GROUPS.ext];
+
+const CATALOG_ORDER = new Map(TARGET_CATALOG.map((t, idx) => [t.id, idx]));
+
+export function expandTargetSelection(spec) {
+  if (!spec || typeof spec !== "string" || !spec.trim()) {
+    return [...TARGET_GROUPS.all];
+  }
+  const tokens = spec.split(",").map((s) => s.trim()).filter(Boolean);
+  const includes = [];
+  const excludes = [];
+  for (const tok of tokens) {
+    if (tok.startsWith("-") && tok.length > 1) excludes.push(tok.slice(1));
+    else includes.push(tok);
+  }
+  const selected = new Set();
+  const baseIncludes = includes.length > 0 ? includes : (excludes.length > 0 ? ["all"] : []);
+  for (const tok of baseIncludes) {
+    const group = TARGET_GROUPS[tok];
+    if (group) {
+      for (const id of group) selected.add(id);
+    } else {
+      selected.add(tok);
+    }
+  }
+  for (const tok of excludes) {
+    const group = TARGET_GROUPS[tok];
+    if (group) {
+      for (const id of group) selected.delete(id);
+    } else {
+      selected.delete(tok);
+    }
+  }
+  const known = [];
+  const unknown = [];
+  for (const id of selected) {
+    if (CATALOG_ORDER.has(id)) known.push(id);
+    else unknown.push(id);
+  }
+  known.sort((a, b) => CATALOG_ORDER.get(a) - CATALOG_ORDER.get(b));
+  return [...known, ...unknown];
+}
 
 function runCapture(cmd, args, extraEnv = null, input = undefined) {
   if (!cmd) return { ok: false, stdout: "", stderr: "", status: -1 };
@@ -130,9 +188,11 @@ function readCpuInfo() {
     governor = "unavailable";
   }
   let glibc = "unknown";
-  const ldd = runCapture("ldd", ["--version"]);
-  if (ldd.ok && ldd.stdout) {
-    glibc = ldd.stdout.split(/\r?\n/)[0].trim();
+  if (process.platform !== "win32") {
+    const ldd = runCapture("ldd", ["--version"]);
+    if (ldd.ok && ldd.stdout) {
+      glibc = ldd.stdout.split(/\r?\n/)[0].trim();
+    }
   }
   return {
     arch: os.arch(),
@@ -156,6 +216,22 @@ export function probeEnvironment(options = {}) {
   const manifestPath = options.envPath || process.env.TSFG_BENCH_ENV || DEFAULT_ENV_MANIFEST;
   const manifest = readJsonSafe(manifestPath);
   const scratch = DEFAULT_SCRATCH_TOOLS;
+  const targetSet = options.onlyTargets
+    ? new Set(Array.isArray(options.onlyTargets) ? options.onlyTargets : options.onlyTargets)
+    : null;
+  const wantAny = (ids) => !targetSet || targetSet.size === 0 || ids.some((id) => targetSet.has(id));
+  const needTsfgVm = wantAny(TARGET_GROUPS.vm);
+  const needTsfgAot = wantAny(TARGET_GROUPS.aot);
+  const needAvx2Probe = wantAny(["tsfg-aot-avx2", "tsfg-aot-avx2-fastmath"]);
+  const needTsfgc = needTsfgVm || needTsfgAot;
+  const needQjs = wantAny(["quickjs"]);
+  const needNode = wantAny(["v8-jit", "ts-v8-jit", "v8-jitless"]);
+  const needNodeJitless = wantAny(["v8-jitless"]);
+  const needTsc = wantAny(TARGET_GROUPS.js);
+  const needLuajit = wantAny(TARGET_GROUPS.lua);
+  const needLuajitInterp = wantAny(["luajit-interp"]);
+  const needBun = wantAny(["jsc-jit"]);
+  const needClangVer = wantAny(TARGET_GROUPS.cpp);
 
   const tsfgSdkRoot = firstExisting([
     pickManifestPath(manifest, ["tsfgSdkRoot", "tsfg.sdkRoot", "paths.tsfgSdkRoot", "tools.tsfgSdk.root", "sdk.root"]),
@@ -272,8 +348,11 @@ export function probeEnvironment(options = {}) {
     pickManifestPath(manifest, ["coreIrRebuild.outputSharedLib", "tsfgCoreIrLib", "tsfg.coreIrLib"]),
   ]);
 
-  const tasksetBin = whichExe("taskset");
-  const perfBin = whichExe("perf");
+  const tasksetBin = process.platform === "win32" ? null : whichExe("taskset");
+  const perfBin = process.platform === "win32" ? null : whichExe("perf");
+  const winPinLauncher = process.platform === "win32"
+    ? ensureWin32PinLauncher({ zig: zigBin, clangxx: clangxxBin })
+    : null;
 
   // Environment variables needed when spawning tsfgc / tsfg-vm
   const tsfgEnv = {};
@@ -300,8 +379,8 @@ export function probeEnvironment(options = {}) {
     }
   }
 
-  // Probe versions & feature capabilities
-  const tsfgcVerRaw = tsfgcBin ? firstLine(runCapture(tsfgcBin, ["version"], tsfgEnv).stdout) : "";
+  // Probe versions & feature capabilities (skipping probes for unselected target groups)
+  const tsfgcVerRaw = (needTsfgc && tsfgcBin) ? firstLine(runCapture(tsfgcBin, ["version"], tsfgEnv).stdout) : "";
   let tsfgcVer = tsfgcVerRaw;
   if (tsfgcVerRaw.startsWith("{")) {
     try {
@@ -311,26 +390,34 @@ export function probeEnvironment(options = {}) {
       tsfgcVer = tsfgcVerRaw;
     }
   }
-  const vmHelp = tsfgVmSafeBin ? runCapture(tsfgVmSafeBin, ["--help"], tsfgEnv) : { stdout: "", stderr: "" };
+  const vmProbeBin = tsfgVmSafeBin || tsfgVmFastBin;
+  const vmHelp = (needTsfgVm && vmProbeBin) ? runCapture(vmProbeBin, ["--help"], tsfgEnv) : { stdout: "", stderr: "" };
   const vmHelpText = `${vmHelp.stdout}\n${vmHelp.stderr}`;
   const vmSupportsNoFuel = /--no-fuel/.test(vmHelpText);
   const vmSupportsStencil = /--stencil/.test(vmHelpText);
   const vmSupportsPinCpu = /--pin-cpu/.test(vmHelpText);
 
-  const nodeVer = nodeBin ? firstLine(runCapture(nodeBin, ["--version"]).stdout) : "";
-  const nodeJitlessOk = nodeBin ? runCapture(nodeBin, ["--jitless", "-e", "process.exit(0)"]).ok : false;
-  const tscVer = tscBin ? firstLine(runCapture(tscBin, ["--version"]).stdout) : "";
-  const qjsVer = qjsBin
+  const isCurrentNode = nodeBin && path.resolve(nodeBin) === path.resolve(process.execPath);
+  const nodeVer = (needNode && nodeBin)
+    ? (isCurrentNode ? process.version : firstLine(runCapture(nodeBin, ["--version"]).stdout))
+    : "";
+  const nodeJitlessOk = (needNodeJitless && nodeBin)
+    ? runCapture(nodeBin, ["--jitless", "-e", "process.exit(0)"]).ok
+    : false;
+  const tscVer = (needTsc && tscBin) ? firstLine(runCapture(tscBin, ["--version"]).stdout) : "";
+  const qjsVer = (needQjs && qjsBin)
     ? firstLine(runCapture(qjsBin, ["--std", "-e", "print('QuickJS')"]).stdout) || "QuickJS"
     : "";
-  const luajitVer = luajitBin ? firstLine(runCapture(luajitBin, ["-v"]).stdout) : "";
-  const luajitInterpOk = luajitBin ? runCapture(luajitBin, ["-joff", "-e", "os.exit(0)"]).ok : false;
-  const bunVer = bunBin ? firstLine(runCapture(bunBin, ["--version"]).stdout) : "";
-  const clangVer = clangxxBin ? firstLine(runCapture(clangxxBin, ["--version"]).stdout) : "";
-  const zigVer = zigBin ? firstLine(runCapture(zigBin, ["version"]).stdout) : "";
+  const luajitVer = (needLuajit && luajitBin) ? firstLine(runCapture(luajitBin, ["-v"]).stdout) : "";
+  const luajitInterpOk = (needLuajitInterp && luajitBin)
+    ? runCapture(luajitBin, ["-joff", "-e", "os.exit(0)"]).ok
+    : false;
+  const bunVer = (needBun && bunBin) ? firstLine(runCapture(bunBin, ["--version"]).stdout) : "";
+  const clangVer = (needClangVer && clangxxBin) ? firstLine(runCapture(clangxxBin, ["--version"]).stdout) : "";
+  const zigVer = (!targetSet && zigBin) ? firstLine(runCapture(zigBin, ["version"]).stdout) : "";
 
   const host = readCpuInfo();
-  if (host.cpuFlags.length === 0 && clangxxBin) {
+  if (host.cpuFlags.length === 0 && clangxxBin && needAvx2Probe) {
     const macroProbe = runCapture(clangxxBin, ["-dM", "-E", "-march=native", "-x", "c", "-"], null, "");
     if (macroProbe.ok && macroProbe.stdout) {
       const macroMap = [
@@ -475,6 +562,7 @@ export function probeEnvironment(options = {}) {
       bun: bunBin,
       clangxx: clangxxBin,
       taskset: tasksetBin,
+      winPinLauncher,
       perf: perfBin,
     },
     tsfgEnv,
@@ -484,6 +572,7 @@ export function probeEnvironment(options = {}) {
       vmSupportsPinCpu,
       hasAvx2,
       hasTaskset: Boolean(tasksetBin),
+      hasPinCpu: Boolean(tasksetBin || winPinLauncher),
       hasPerf: Boolean(perfBin),
     },
     targets,

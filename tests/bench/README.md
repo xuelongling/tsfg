@@ -10,10 +10,11 @@ Authoritative, reproducible dual-baseline benchmark infrastructure comparing **`
 
 ## Directory Layout
 
-- `tests/bench/env-probe.mjs` — Probes host CPU/OS/glibc and all 17 runtime targets (reads `<workspace>/.scratch/bench-env.json` or `TSFG_BENCH_ENV`, with automatic fallback discovery, `TSFG_CORE_IR_LIB` and `TSFG_LOCKED_ZIG` propagation, and automatic `tsfg-vm --no-fuel` capability detection).
-- `tests/bench/run-cross-bench.mjs` — Orchestrator running all suites across all available runtimes, supporting `--include-native-extra` (appends 100k ECS SoA, 7-mode C11 Host-ABI, and 3D `vec3d-trs-skinning` suites), adaptive slow-workload budgets (`--max-sample-ms`), explicit `TIMEOUT` classification (`--timeout-ms` / `--allow-timeouts`), sequential batch merging (`--merge`), strict cross-runtime checksum equality (`CHECKSUM_MISMATCH` fails closed with exit 3), raw JSON output, and dual independent Markdown tables.
+- `tests/bench/env-probe.mjs` — Probes host CPU/OS/glibc and all 18 runtime targets (reads `<workspace>/.scratch/bench-env.json` or `TSFG_BENCH_ENV`, with automatic fallback discovery, `TSFG_CORE_IR_LIB` and `TSFG_LOCKED_ZIG` propagation, automatic `tsfg-vm --no-fuel`/`--stencil`/`--pin-cpu` capability detection, target-group aliases `vm`/`vm-core`/`aot`/`cpp`/`js`/`lua`/`ext`/`non-vm`/`non-aot` via `expandTargetSelection`, and scoped probing when `--targets` narrows the active set).
+- `tests/bench/run-cross-bench.mjs` — Orchestrator running Phase 1 unpinned multi-core compilation followed by Phase 2 CPU-locked (`--cpu-lock`, stale dead-PID recovery) single-core pinned measurement, supporting `--include-native-extra` (appends 100k ECS SoA, 7-mode C11 Host-ABI, and 3D `vec3d-trs-skinning` suites), `--reuse-build` sidecar artifact caching (`.benchmeta.json`), `--targets` group aliases and exclusions (e.g. `vm,-tsfg-vm-pgo`), `--baseline-cache <report.json[,...]>`, target-column deep `--merge` (with cross-runtime Checksum re-verification), adaptive slow-workload budgets (`--max-sample-ms`), explicit `TIMEOUT` classification (`--timeout-ms` / `--allow-timeouts`), raw JSON output, and dual independent Markdown tables.
 - `tests/bench/check-regression.mjs` — Compares historical `--baseline` vs `--candidate` reports for 100% checksum identity and statistically non-overlapping 95% CI speedups/regressions, and enforces `--assert-idiomatic-le-orig` (`--orig` vs `--idiomatic`, `--idiomatic-tolerance-pct`) so idiomatic `tsfg` features (`@value`, `StringView`, `ScratchSpan`, `Vec2f..Mat4f`, typed `Map`/`Set`) never regress against JS-compatible `suites/`.
-- `tests/bench/shims/` — Language-specific timing harnesses and `ts-compat.ts` same-source compatibility prelude:
+- `tests/bench/shims/` — Language-specific timing harnesses, CPU affinity helpers, and `ts-compat.ts` same-source compatibility prelude:
+  - `pin-cpu-win32.c` + `pin-cpu.mjs` — Cross-platform per-process CPU affinity launcher (`CREATE_SUSPENDED` + `SetProcessAffinityMask` + kill-on-close Job Object on Windows; `taskset -c` on Linux) plus automatic parent affinity restoration (`--unpin-pid`) when an outer shell narrowed `node.exe` to a single core.
   - `ts-compat.ts` — Prepended by the harness when compiling `.ts` suites with standard `tsc`; never imported directly by `.ts` suites.
   - `harness-tsfg.mjs` — Adapter for `tsfg-vm-norm`, `tsfg-vm-unfused`, `tsfg-vm-pgo`, `tsfg-vm-nofuel`, `tsfg-vm-fast` (`ReleaseFast` + `--no-fuel`), `tsfg-vm-stencil` (opt-in `W^X` Tier-0.5 `--stencil`), `tsfg-aot-v2`, `tsfg-aot-avx2`, and `tsfg-aot-avx2-fastmath` (automatic function-level `@fast_math` comparison column; allows expected FP-contraction checksum divergence while still checking exit code and traps).
   - `harness-node.mjs` — High-precision `hrtime.bigint` runner for Node.js (`v8-jit`, `ts-v8-jit`, `v8-jitless`) and Bun (`jsc-jit`).
@@ -46,19 +47,27 @@ Authoritative, reproducible dual-baseline benchmark infrastructure comparing **`
 ## CLI Usage
 
 ```bash
-# 1. Probe hardware & 17-target runtime matrix (checks tsfg-vm --no-fuel & TSFG_LOCKED_ZIG)
+# 1. Probe hardware & 18-target runtime matrix (checks tsfg-vm --no-fuel, --stencil, --pin-cpu & TSFG_LOCKED_ZIG)
 node tests/bench/env-probe.mjs --strict
 
-# 2. Run full cross-language dual-baseline suite (all 22 benchmarks + native-extra specialty suites)
-taskset -c 0 node tests/bench/run-cross-bench.mjs --suites-dir tests/bench/suites-tsfg --include-native-extra --repeats 2 --warmup 2 --iters 9 --min-ms 120 --max-sample-ms 2500 --pin-cpu 0 --clean --out-dir out/bench/idiomatic
+# 2. Capture external engine baseline once (pass --pin-cpu 0 directly; NEVER wrap node in taskset or ProcessorAffinity=1)
+node tests/bench/run-cross-bench.mjs --suites-dir tests/bench/suites-tsfg --targets ext --repeats 3 --warmup 2 --iters 9 --min-ms 120 --max-sample-ms 2500 --pin-cpu 0 --allow-timeouts --out-dir out/bench/ext-cache
 
-# 3. Run a filtered subset including @fast_math comparison column
+# 3. Run VM-only changes (multi-core compile, CPU-0 locked measurement) and deep-merge with cached external baselines
+node tests/bench/run-cross-bench.mjs --suites-dir tests/bench/suites-tsfg --targets vm --baseline-cache out/bench/ext-cache/baseline-report.json --repeats 3 --warmup 2 --iters 9 --min-ms 120 --max-sample-ms 2500 --pin-cpu 0 --reuse-build --out-dir out/bench/idiomatic
+
+# 4. Track-local tuning subset (fast iteration with --reuse-build and vm-core target group)
 node tests/bench/run-cross-bench.mjs \
   --suites-dir tests/bench/suites-tsfg --filter awfy-cd,awfy-json,awfy-mandelbrot,game-aabb-raycast \
-  --targets tsfg-vm-norm,tsfg-vm-pgo,tsfg-vm-fast,tsfg-aot-v2,tsfg-aot-avx2,tsfg-aot-avx2-fastmath,cpp-o2-v2 \
-  --pin-cpu 0
+  --targets vm-core,tsfg-aot-v2,tsfg-aot-avx2,tsfg-aot-avx2-fastmath,cpp-o2-v2 \
+  --repeats 3 --min-ms 80 --reuse-build --pin-cpu 0
 
-# 4. Anti-feature-regression gate (asserts 22/22 idiomatic benchmarks never regress vs JS-compatible suites)
+# 5. Deep-merge disjoint target-column reports manually (re-verifies cross-runtime checksums)
+node tests/bench/run-cross-bench.mjs \
+  --merge out/bench/vm/baseline-report.json,out/bench/ext-cache/baseline-report.json \
+  --out-dir out/bench/merged
+
+# 6. Anti-feature-regression gate (asserts 22/22 idiomatic benchmarks never regress vs JS-compatible suites)
 node tests/bench/check-regression.mjs \
   --orig out/bench/orig/baseline-report.json \
   --idiomatic out/bench/idiomatic/baseline-report.json \
@@ -66,7 +75,7 @@ node tests/bench/check-regression.mjs \
   --assert-idiomatic-le-orig \
   --idiomatic-tolerance-pct 10
 
-# 5. Historical baseline vs candidate regression gate
+# 7. Historical baseline vs candidate regression gate
 node tests/bench/check-regression.mjs \
   --baseline out/bench/orig/baseline-report.json \
   --candidate out/bench/idiomatic/baseline-report.json \

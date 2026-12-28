@@ -8,11 +8,13 @@
 
 import { spawnSync } from "node:child_process";
 import {
-  copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync,
+  closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { probeEnvironment, REPO_ROOT, TARGET_CATALOG } from "./env-probe.mjs";
+import { expandTargetSelection, probeEnvironment, REPO_ROOT, TARGET_CATALOG } from "./env-probe.mjs";
+import { unpinCurrentProcess, wrapPinnedCommand } from "./shims/pin-cpu.mjs";
 import {
   compileTsfgAotTarget, compileTsfgBytecode, compileTsfgPgoArtifact,
   runTsfgAotTarget, runTsfgVmTarget,
@@ -66,13 +68,16 @@ const REPORT_CATEGORIES = [
   { label: "**GeoMean (Overall)**", pred: (b) => !b.isVariant },
 ];
 
+const CATALOG_ORDER = new Map(TARGET_CATALOG.map((t, idx) => [t.id, idx]));
+
 function parseCli(argv) {
   const opts = {
-    suite: "all", suitesDir: SUITES_DIR, filter: "", targets: "", merge: "",
+    suite: "all", suitesDir: SUITES_DIR, filter: "", targets: "", merge: "", baselineCache: "",
     repeats: 3, warmup: 3, iters: 15, minMs: 200, maxSampleMs: 25000, timeoutMs: 120000,
-    innerOverride: null, pinCpu: "", perfStat: false, envPath: "",
+    innerOverride: null, pinCpu: "", cpuLock: "", noCpuLock: false, lockWaitMs: 1800000,
+    perfStat: false, envPath: "",
     outDir: path.join(REPO_ROOT, "out", "bench"), jsonOut: "", mdOut: "",
-    clean: false, strictTargets: false, allowTimeouts: false, includeNativeExtra: false,
+    clean: false, reuseBuild: false, strictTargets: false, allowTimeouts: false, includeNativeExtra: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -81,6 +86,7 @@ function parseCli(argv) {
     else if (a === "--filter" && i + 1 < argv.length) opts.filter = argv[++i];
     else if (a === "--targets" && i + 1 < argv.length) opts.targets = argv[++i];
     else if (a === "--merge" && i + 1 < argv.length) opts.merge = argv[++i];
+    else if (a === "--baseline-cache" && i + 1 < argv.length) opts.baselineCache = argv[++i];
     else if (a === "--repeats" && i + 1 < argv.length) opts.repeats = Number.parseInt(argv[++i], 10);
     else if (a === "--warmup" && i + 1 < argv.length) opts.warmup = Number.parseInt(argv[++i], 10);
     else if (a === "--iters" && i + 1 < argv.length) opts.iters = Number.parseInt(argv[++i], 10);
@@ -89,21 +95,26 @@ function parseCli(argv) {
     else if (a === "--timeout-ms" && i + 1 < argv.length) opts.timeoutMs = Number.parseInt(argv[++i], 10);
     else if (a === "--inner" && i + 1 < argv.length) opts.innerOverride = Number.parseInt(argv[++i], 10);
     else if (a === "--pin-cpu" && i + 1 < argv.length) opts.pinCpu = argv[++i];
+    else if (a === "--cpu-lock" && i + 1 < argv.length) opts.cpuLock = path.resolve(argv[++i]);
+    else if (a === "--no-cpu-lock") opts.noCpuLock = true;
+    else if (a === "--lock-wait-ms" && i + 1 < argv.length) opts.lockWaitMs = Number.parseInt(argv[++i], 10);
     else if (a === "--perf-stat") opts.perfStat = true;
     else if (a === "--env" && i + 1 < argv.length) opts.envPath = argv[++i];
     else if (a === "--out-dir" && i + 1 < argv.length) opts.outDir = path.resolve(argv[++i]);
     else if (a === "--json-out" && i + 1 < argv.length) opts.jsonOut = path.resolve(argv[++i]);
     else if (a === "--md-out" && i + 1 < argv.length) opts.mdOut = path.resolve(argv[++i]);
     else if (a === "--clean") opts.clean = true;
+    else if (a === "--reuse-build") opts.reuseBuild = true;
     else if (a === "--strict-targets") opts.strictTargets = true;
     else if (a === "--allow-timeouts") opts.allowTimeouts = true;
     else if (a === "--include-native-extra") opts.includeNativeExtra = true;
     else if (a === "--help" || a === "-h") {
       process.stdout.write(
         "Usage: node tests/bench/run-cross-bench.mjs [--suite all|awfy|clbg|game] [--filter id1,id2]\n" +
-          "  [--targets t1,t2] [--merge a.json,b.json,...] [--repeats M] [--warmup W] [--iters N]\n" +
-          "  [--min-ms MS] [--max-sample-ms MS] [--timeout-ms MS] [--allow-timeouts] [--inner K]\n" +
-          "  [--pin-cpu core] [--perf-stat] [--env path] [--out-dir dir] [--suites-dir dir] [--clean]\n",
+          "  [--targets t1,t2|group|-excl] [--merge a.json,b.json,...] [--baseline-cache base.json[,...]]\n" +
+          "  [--repeats M] [--warmup W] [--iters N] [--min-ms MS] [--max-sample-ms MS] [--timeout-ms MS]\n" +
+          "  [--allow-timeouts] [--inner K] [--pin-cpu core] [--cpu-lock file | --no-cpu-lock] [--lock-wait-ms MS]\n" +
+          "  [--reuse-build] [--clean] [--perf-stat] [--env path] [--out-dir dir] [--suites-dir dir]\n",
       );
       process.exit(0);
     }
@@ -116,6 +127,7 @@ function parseCli(argv) {
   opts.minMs = Number.isFinite(opts.minMs) && opts.minMs >= 0 ? opts.minMs : 200;
   opts.maxSampleMs = Number.isFinite(opts.maxSampleMs) && opts.maxSampleMs >= 0 ? opts.maxSampleMs : 25000;
   opts.timeoutMs = Number.isFinite(opts.timeoutMs) && opts.timeoutMs >= 1000 ? opts.timeoutMs : 120000;
+  opts.lockWaitMs = Number.isFinite(opts.lockWaitMs) && opts.lockWaitMs >= 0 ? opts.lockWaitMs : 1800000;
   return opts;
 }
 
@@ -217,14 +229,9 @@ function parseLastJsonLine(stdout) {
 }
 
 function runSubprocess(cmd, args, opts = {}) {
-  let finalCmd = cmd;
-  let finalArgs = args;
-  if (opts.pinCpu && opts.envInfo?.capabilities.hasTaskset) {
-    finalCmd = opts.envInfo.tools.taskset;
-    finalArgs = ["-c", String(opts.pinCpu), cmd, ...args];
-  }
+  const pinned = wrapPinnedCommand(cmd, args, opts.pinCpu, opts.envInfo);
   const timeoutMs = opts.timeoutMs ?? 120000;
-  const res = spawnSync(finalCmd, finalArgs, {
+  const res = spawnSync(pinned.cmd, pinned.args, {
     encoding: "utf8",
     timeout: timeoutMs,
     maxBuffer: 32 * 1024 * 1024,
@@ -597,21 +604,23 @@ function renderTableII(report) {
 }
 
 function renderCombinedReport(report, table1Md, table2Md) {
-  const h = report.environment.host;
+  const h = report.environment?.host ?? {};
+  const flags = Array.isArray(h.cpuFlags) ? h.cpuFlags.join(", ") : "";
+  const targetMeta = report.environment?.targets ?? {};
   const header = [
     "<!-- SPDX-License-Identifier: MIT -->", "",
     "# `tsfg` Cross-Language Dual Baseline Benchmark Report", "",
     `- **Generated**: \`${report.generatedAt}\``,
-    `- **Host CPU**: \`${h.cpuModel}\` (${h.logicalCores} logical cores, flags: \`${h.cpuFlags.join(", ")}\`, governor: \`${h.scalingGovernor}\`)`,
-    `- **OS / glibc**: \`${h.platform} ${h.arch} ${h.kernel}\` / \`${h.glibc}\``,
+    `- **Host CPU**: \`${h.cpuModel ?? "unknown"}\` (${h.logicalCores ?? "?"} logical cores, flags: \`${flags}\`, governor: \`${h.scalingGovernor ?? "unknown"}\`)`,
+    `- **OS / glibc**: \`${h.platform ?? "unknown"} ${h.arch ?? "unknown"} ${h.kernel ?? "unknown"}\` / \`${h.glibc ?? "unknown"}\``,
     `- **Checksum Oracle**: **${report.allChecksumsMatch ? "PASS (100% identical across all runtimes)" : "FAIL (CHECKSUM_MISMATCH detected)"}**`,
     `- **Benchmarks Executed**: \`${report.benchmarks.length}\``, "",
     "## Tool Versions", "",
     "| Target | Group | Status | Version |",
     "| :--- | :---: | :---: | :--- |",
     ...TARGET_CATALOG.map((meta) => {
-      const t = report.environment.targets[meta.id];
-      return `| \`${meta.id}\` | ${meta.group} | ${t.available ? "OK" : "SKIP"} | \`${t.version}\` |`;
+      const t = targetMeta[meta.id];
+      return `| \`${meta.id}\` | ${meta.group} | ${t?.available ? "OK" : "SKIP"} | \`${t?.version ?? "unknown"}\` |`;
     }),
     "", "---", "",
   ];
@@ -619,35 +628,213 @@ function renderCombinedReport(report, table1Md, table2Md) {
   return `${header.join("\n")}\n${stripSpdx(table1Md)}\n---\n\n${stripSpdx(table2Md)}`;
 }
 
-function buildArtifactsForBench(envInfo, bench, activeTargets, buildDir) {
+function fileMtimeMs(filePath) {
+  if (!filePath || !existsSync(filePath)) return null;
+  try {
+    return statSync(filePath).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
+function tryLoadCachedArtifact(metaPath, requiredFiles, inputFiles) {
+  if (!existsSync(metaPath)) return null;
+  const outputMtimes = [fileMtimeMs(metaPath)];
+  for (const rf of requiredFiles) {
+    const mt = fileMtimeMs(rf);
+    if (mt === null) return null;
+    outputMtimes.push(mt);
+  }
+  const minOut = Math.min(...outputMtimes);
+  const inputMtimes = inputFiles.filter(Boolean).map(fileMtimeMs).filter((v) => v !== null);
+  const maxIn = inputMtimes.length > 0 ? Math.max(...inputMtimes) : 0;
+  if (!(minOut >= maxIn)) return null;
+  try {
+    return JSON.parse(readFileSync(metaPath, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function writeArtifactMeta(metaPath, artifact) {
+  try {
+    const serializable = {};
+    for (const [k, v] of Object.entries(artifact)) {
+      if (k === "tbcBytes") continue;
+      serializable[k] = v;
+    }
+    mkdirSync(path.dirname(metaPath), { recursive: true });
+    writeFileSync(metaPath, `${JSON.stringify(serializable)}\n`, "utf8");
+  } catch {
+    // non-fatal sidecar cache write
+  }
+}
+
+function buildArtifactsForBench(envInfo, bench, activeTargets, buildDir, reuseBuild = false) {
   const artifacts = {};
   const needTsfgVm = activeTargets.some((t) => t.startsWith("tsfg-vm-"));
   const needJs = activeTargets.some((t) => JS_TARGETS.has(t));
+  const tsfgDir = path.join(buildDir, "tsfg");
+  const exeExt = process.platform === "win32" ? ".exe" : "";
 
   if (needTsfgVm) {
-    try {
-      artifacts.tsfgBc = compileTsfgBytecode(envInfo, bench.tsPath, path.join(buildDir, "tsfg"), bench.id);
-    } catch (err) { artifacts.tsfgBcErr = String(err.message || err); }
-    if (activeTargets.includes("tsfg-vm-pgo") && artifacts.tsfgBc) {
+    const bcPath = path.join(tsfgDir, `${bench.id}.tbc`);
+    const bcMetaPath = `${bcPath}.benchmeta.json`;
+    const bcInputs = [bench.tsPath, envInfo.tools.tsfgc, envInfo.tools.tsfgVmSafe];
+    const cachedBc = reuseBuild ? tryLoadCachedArtifact(bcMetaPath, [bcPath], bcInputs) : null;
+    if (cachedBc && cachedBc.tbcPath) {
+      artifacts.tsfgBc = { ...cachedBc, tbcBytes: readFileSync(cachedBc.tbcPath) };
+    } else {
       try {
-        artifacts.tsfgPgo = compileTsfgPgoArtifact(envInfo, artifacts.tsfgBc, path.join(buildDir, "tsfg"), bench.id, bench.inner, bench.fuel);
-      } catch (err) { artifacts.tsfgPgoErr = String(err.message || err); }
+        artifacts.tsfgBc = compileTsfgBytecode(envInfo, bench.tsPath, tsfgDir, bench.id);
+        writeArtifactMeta(bcMetaPath, artifacts.tsfgBc);
+      } catch (err) { artifacts.tsfgBcErr = String(err.message || err); }
+    }
+    if (activeTargets.includes("tsfg-vm-pgo") && artifacts.tsfgBc) {
+      const pgoPath = path.join(tsfgDir, `${bench.id}.pgo.tbc`);
+      const pgoMetaPath = `${pgoPath}.benchmeta.json`;
+      const pgoInputs = [artifacts.tsfgBc.tbcPath, envInfo.tools.tsfgc, envInfo.tools.tsfgVmSafe];
+      const cachedPgo = reuseBuild ? tryLoadCachedArtifact(pgoMetaPath, [pgoPath], pgoInputs) : null;
+      if (cachedPgo && cachedPgo.tbcPath && cachedPgo.inner === bench.inner && cachedPgo.fuel === bench.fuel) {
+        artifacts.tsfgPgo = { ...cachedPgo, tbcBytes: readFileSync(cachedPgo.tbcPath) };
+      } else {
+        try {
+          artifacts.tsfgPgo = compileTsfgPgoArtifact(envInfo, artifacts.tsfgBc, tsfgDir, bench.id, bench.inner, bench.fuel);
+          writeArtifactMeta(pgoMetaPath, { ...artifacts.tsfgPgo, inner: bench.inner, fuel: bench.fuel });
+        } catch (err) { artifacts.tsfgPgoErr = String(err.message || err); }
+      }
     }
   }
   for (const aotTid of ["tsfg-aot-v2", "tsfg-aot-avx2", "tsfg-aot-avx2-fastmath"]) {
     if (!activeTargets.includes(aotTid)) continue;
-    try {
-      artifacts[aotTid] = compileTsfgAotTarget(envInfo, aotTid, bench.tsPath, path.join(buildDir, "tsfg"), bench.id);
-    } catch (err) { artifacts[`${aotTid}Err`] = String(err.message || err); }
+    const suffix = aotTid === "tsfg-aot-avx2-fastmath" ? "avx2-fastmath" : (aotTid === "tsfg-aot-avx2" ? "avx2" : "v2");
+    const aotExe = path.join(tsfgDir, `${bench.id}.${suffix}.aot${exeExt}`);
+    const aotMetaPath = `${aotExe}.benchmeta.json`;
+    const aotInputs = [bench.tsPath, envInfo.tools.tsfgc, envInfo.tools.tsfgRuntimeLib, envInfo.tools.tsfgCoreIrLib];
+    const cachedAot = reuseBuild ? tryLoadCachedArtifact(aotMetaPath, [aotExe], aotInputs) : null;
+    if (cachedAot && cachedAot.exePath) {
+      artifacts[aotTid] = cachedAot;
+    } else {
+      try {
+        artifacts[aotTid] = compileTsfgAotTarget(envInfo, aotTid, bench.tsPath, tsfgDir, bench.id);
+        writeArtifactMeta(aotMetaPath, artifacts[aotTid]);
+      } catch (err) { artifacts[`${aotTid}Err`] = String(err.message || err); }
+    }
   }
   if (needJs) {
-    try { artifacts.js = compileTsToMjs(envInfo, bench, buildDir); } catch (err) { artifacts.jsErr = String(err.message || err); }
+    const jsPath = path.join(buildDir, "js-out", `${bench.id}.mjs`);
+    const jsMetaPath = `${jsPath}.benchmeta.json`;
+    const jsInputs = [bench.tsPath, TS_COMPAT_PATH, envInfo.tools.tsc];
+    const cachedJs = reuseBuild ? tryLoadCachedArtifact(jsMetaPath, [jsPath], jsInputs) : null;
+    if (cachedJs && cachedJs.mjsPath) {
+      artifacts.js = cachedJs;
+    } else {
+      try {
+        artifacts.js = compileTsToMjs(envInfo, bench, buildDir);
+        writeArtifactMeta(jsMetaPath, artifacts.js);
+      } catch (err) { artifacts.jsErr = String(err.message || err); }
+    }
   }
   for (const cppTid of CPP_TARGETS) {
     if (!activeTargets.includes(cppTid) || !bench.cppPath) continue;
-    try { artifacts[cppTid] = compileCppBinary(envInfo, bench, cppTid, buildDir); } catch (err) { artifacts[`${cppTid}Err`] = String(err.message || err); }
+    const isO3 = cppTid === "cpp-o3-native";
+    const cppExe = path.join(buildDir, "cpp", `${bench.id}.${isO3 ? "o3" : "o2"}${exeExt}`);
+    const cppMetaPath = `${cppExe}.benchmeta.json`;
+    const cppInputs = [bench.cppPath, path.join(SHIMS_DIR, "harness-cpp.hpp"), envInfo.tools.clangxx];
+    const cachedCpp = reuseBuild ? tryLoadCachedArtifact(cppMetaPath, [cppExe], cppInputs) : null;
+    if (cachedCpp && cachedCpp.exePath) {
+      artifacts[cppTid] = cachedCpp;
+    } else {
+      try {
+        artifacts[cppTid] = compileCppBinary(envInfo, bench, cppTid, buildDir);
+        writeArtifactMeta(cppMetaPath, artifacts[cppTid]);
+      } catch (err) { artifacts[`${cppTid}Err`] = String(err.message || err); }
+    }
   }
   return artifacts;
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+export async function withCpuLock(lockPath, waitMs, metadata, fn) {
+  if (!lockPath) return fn();
+  const resolved = path.resolve(lockPath);
+  mkdirSync(path.dirname(resolved), { recursive: true });
+  const deadline = Date.now() + Math.max(0, waitMs ?? 1800000);
+  let loggedWait = false;
+  let acquired = false;
+
+  while (!acquired) {
+    try {
+      const fd = openSync(resolved, "wx");
+      try {
+        const payload = `${JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), ...(metadata ?? {}) })}\n`;
+        writeFileSync(fd, payload, "utf8");
+      } finally {
+        closeSync(fd);
+      }
+      acquired = true;
+    } catch (err) {
+      if (err?.code !== "EEXIST") throw err;
+      let holder = null;
+      try {
+        holder = JSON.parse(readFileSync(resolved, "utf8"));
+      } catch {
+        if (!existsSync(resolved)) continue;
+      }
+      if (Number.isInteger(holder?.pid) && !isPidAlive(holder.pid)) {
+        try {
+          rmSync(resolved, { force: true });
+        } catch {
+          // another waiter may have removed it
+        }
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for CPU lock '${resolved}' held by PID ${holder?.pid ?? "unknown"}`);
+      }
+      if (!loggedWait) {
+        process.stderr.write(`[cpu-lock] Waiting for '${resolved}' (holder PID=${holder?.pid ?? "unknown"})...\n`);
+        loggedWait = true;
+      }
+      sleepSync(200);
+    }
+  }
+
+  const releaseLock = () => {
+    try {
+      if (!existsSync(resolved)) return;
+      const cur = JSON.parse(readFileSync(resolved, "utf8"));
+      if (!Number.isInteger(cur?.pid) || cur.pid === process.pid) {
+        rmSync(resolved, { force: true });
+      }
+    } catch {
+      // ignore if concurrently cleaned up
+    }
+  };
+  const onSigInt = () => { releaseLock(); process.exit(130); };
+  const onSigTerm = () => { releaseLock(); process.exit(143); };
+  process.once("SIGINT", onSigInt);
+  process.once("SIGTERM", onSigTerm);
+  try {
+    return await fn();
+  } finally {
+    process.removeListener("SIGINT", onSigInt);
+    process.removeListener("SIGTERM", onSigTerm);
+    releaseLock();
+  }
 }
 
 function getArtifactError(tid, bench, artifacts) {
@@ -704,44 +891,84 @@ function emitReportOutputs(report, opts) {
   }
 }
 
-function runMergeReports(opts) {
-  const inputPaths = opts.merge.split(",").map((s) => s.trim()).filter(Boolean).map((p) => path.resolve(p));
-  if (inputPaths.length === 0) {
-    process.stderr.write("run-cross-bench --merge: at least one JSON file path is required\n");
-    process.exit(2);
+function orderTargetsCanonical(ids) {
+  const known = [];
+  const unknown = [];
+  for (const id of ids) {
+    if (CATALOG_ORDER.has(id)) known.push(id);
+    else unknown.push(id);
   }
+  known.sort((a, b) => CATALOG_ORDER.get(a) - CATALOG_ORDER.get(b));
+  return [...known, ...unknown];
+}
+
+export function mergeBenchmarkReports(reports, options = {}) {
+  const restrictSet = options.restrictToBenchmarkIds ? new Set(options.restrictToBenchmarkIds) : null;
+  const expectedChecksums = options.expectedChecksums ?? null;
   const byId = new Map();
   const activeSet = new Set();
-  let baseEnv = null;
+  const mergedEnvTargets = {};
+  let baseHost = null;
+  let baseCaps = null;
   let baseConfig = null;
 
-  for (const fp of inputPaths) {
-    if (!existsSync(fp)) {
-      process.stderr.write(`run-cross-bench --merge: input file not found '${fp}'\n`);
-      process.exit(2);
+  for (const parsed of reports) {
+    if (!parsed || typeof parsed !== "object") continue;
+    if (parsed.environment?.host) baseHost = parsed.environment.host;
+    if (parsed.environment?.capabilities) baseCaps = parsed.environment.capabilities;
+    for (const [tid, meta] of Object.entries(parsed.environment?.targets ?? {})) {
+      if (!mergedEnvTargets[tid] || meta?.available === true || !mergedEnvTargets[tid]?.available) {
+        mergedEnvTargets[tid] = meta;
+      }
     }
-    const parsed = JSON.parse(readFileSync(fp, "utf8"));
-    if (!baseEnv && parsed.environment) baseEnv = parsed.environment;
-    if (!baseConfig && parsed.config) baseConfig = parsed.config;
+    if (parsed.config) baseConfig = parsed.config;
     for (const tid of parsed.config?.activeTargets ?? []) activeSet.add(tid);
     for (const b of parsed.benchmarks ?? []) {
-      if (b && typeof b.id === "string") byId.set(b.id, b);
+      if (!b || typeof b.id !== "string") continue;
+      if (restrictSet && !restrictSet.has(b.id)) continue;
+      const prev = byId.get(b.id);
+      const mergedResults = { ...(prev?.results ?? {}), ...(b.results ?? {}) };
+      for (const tid of Object.keys(mergedResults)) activeSet.add(tid);
+      const mergedPerf = { ...(prev?.perfCounters ?? {}), ...(b.perfCounters ?? {}) };
+      const expected = (expectedChecksums && expectedChecksums.has(b.id))
+        ? expectedChecksums.get(b.id)
+        : (prev?.canonicalChecksum ?? b.canonicalChecksum ?? null);
+      const entry = {
+        ...(prev ?? {}),
+        ...b,
+        canonicalChecksum: expected,
+        results: mergedResults,
+      };
+      if (Object.keys(mergedPerf).length > 0) entry.perfCounters = mergedPerf;
+      else delete entry.perfCounters;
+      byId.set(b.id, entry);
     }
   }
 
-  const mergedBenchmarks = Array.from(byId.values());
+  const activeTargets = orderTargetsCanonical(activeSet);
+  const mergedBenchmarks = [];
   let allChecksumsMatch = true;
   let anyFailure = false;
   let anyTimeout = false;
-  for (const b of mergedBenchmarks) {
-    if (b.checksumStatus !== "OK") allChecksumsMatch = false;
-    for (const r of Object.values(b.results ?? {})) {
+
+  for (const entry of byId.values()) {
+    const oracle = verifyChecksums(entry.id, entry.canonicalChecksum ?? null, activeTargets, entry.results);
+    if (oracle.checksumStatus !== "OK") allChecksumsMatch = false;
+    for (const r of Object.values(entry.results ?? {})) {
       if (r?.status === "error") anyFailure = true;
       if (r?.status === "timeout") anyTimeout = true;
     }
+    mergedBenchmarks.push({ ...entry, ...oracle });
   }
 
-  const report = {
+  const resolvedEnv = (baseHost || baseCaps || Object.keys(mergedEnvTargets).length > 0)
+    ? { host: baseHost ?? {}, capabilities: baseCaps ?? {}, targets: mergedEnvTargets }
+    : (() => {
+      const e = probeEnvironment({ envPath: options.envPath || undefined });
+      return { host: e.host, capabilities: e.capabilities, targets: e.targets };
+    })();
+
+  return {
     schemaVersion: "1",
     generatedAt: new Date().toISOString(),
     allChecksumsMatch,
@@ -749,18 +976,42 @@ function runMergeReports(opts) {
     anyTimeout,
     config: {
       ...(baseConfig ?? {}),
-      suite: "merged",
-      filter: "",
-      activeTargets: Array.from(activeSet),
-      mergedInputs: inputPaths.map((p) => path.basename(p)),
-      allowTimeouts: opts.allowTimeouts,
+      suite: options.suite ?? baseConfig?.suite ?? "merged",
+      filter: options.filter ?? "",
+      activeTargets,
+      ...(options.mergedInputs ? { mergedInputs: options.mergedInputs } : {}),
+      allowTimeouts: Boolean(options.allowTimeouts ?? baseConfig?.allowTimeouts),
     },
-    environment: baseEnv ?? (() => {
-      const e = probeEnvironment({ envPath: opts.envPath || undefined });
-      return { host: e.host, capabilities: e.capabilities, targets: e.targets };
-    })(),
+    environment: resolvedEnv,
     benchmarks: mergedBenchmarks,
   };
+}
+
+function loadReportFiles(csvPaths, flagName) {
+  const inputPaths = csvPaths.split(",").map((s) => s.trim()).filter(Boolean).map((p) => path.resolve(p));
+  if (inputPaths.length === 0) {
+    process.stderr.write(`run-cross-bench ${flagName}: at least one JSON file path is required\n`);
+    process.exit(2);
+  }
+  const reports = [];
+  for (const fp of inputPaths) {
+    if (!existsSync(fp)) {
+      process.stderr.write(`run-cross-bench ${flagName}: input file not found '${fp}'\n`);
+      process.exit(2);
+    }
+    reports.push(JSON.parse(readFileSync(fp, "utf8")));
+  }
+  return { inputPaths, reports };
+}
+
+function runMergeReports(opts) {
+  const { inputPaths, reports } = loadReportFiles(opts.merge, "--merge");
+  const report = mergeBenchmarkReports(reports, {
+    suite: "merged",
+    mergedInputs: inputPaths.map((p) => path.basename(p)),
+    allowTimeouts: opts.allowTimeouts,
+    envPath: opts.envPath,
+  });
   emitReportOutputs(report, opts);
 }
 
@@ -770,13 +1021,22 @@ async function main() {
     runMergeReports(opts);
     return;
   }
-  const envInfo = probeEnvironment({ envPath: opts.envPath || undefined });
+  const requested = opts.targets ? expandTargetSelection(opts.targets) : TARGET_CATALOG.map((t) => t.id);
+  const probeOpts = { envPath: opts.envPath || undefined };
+  if (!opts.strictTargets && opts.targets) probeOpts.onlyTargets = requested;
+  const envInfo = probeEnvironment(probeOpts);
+
+  const unpinRes = unpinCurrentProcess(envInfo);
+  if (unpinRes?.restored) {
+    process.stderr.write(
+      `[pin-cpu] Restored full multi-core affinity (${unpinRes.prevMask} -> ${unpinRes.newMask}) for compilation; timed runs remain pinned to --pin-cpu ${opts.pinCpu || "none"}.\n`,
+    );
+  }
 
   if (opts.strictTargets && envInfo.missingRequired.length > 0) {
     process.stderr.write(`Missing required benchmark targets: ${envInfo.missingRequired.join(", ")}\n`);
     process.exit(2);
   }
-  const requested = opts.targets ? opts.targets.split(",").map((s) => s.trim()).filter(Boolean) : TARGET_CATALOG.map((t) => t.id);
   const activeTargets = requested.filter((tid) => envInfo.targets[tid]?.available);
   if (activeTargets.length === 0) {
     process.stderr.write("No available benchmark targets matched selection.\n");
@@ -791,107 +1051,128 @@ async function main() {
   const buildDir = path.join(opts.outDir, "build");
   if (opts.clean && existsSync(buildDir)) rmSync(buildDir, { recursive: true, force: true });
   mkdirSync(buildDir, { recursive: true });
+  const reuseBuild = opts.reuseBuild && !opts.clean;
 
+  // Phase 1: Unpinned multi-core artifact compilation
+  const artifactsByBench = benchmarks.map((bench) => {
+    process.stderr.write(`[build] ${bench.id} (targets=${activeTargets.join(",")})\n`);
+    return buildArtifactsForBench(envInfo, bench, activeTargets, buildDir, reuseBuild);
+  });
+
+  // Phase 2: Exclusive CPU-locked, single-core pinned measurement
+  const lockPath = opts.noCpuLock
+    ? ""
+    : (opts.cpuLock || (opts.pinCpu
+      ? path.join(os.tmpdir(), `tsfg-bench-cpu-${String(opts.pinCpu).replace(/[^a-zA-Z0-9_-]/g, "_")}.lock`)
+      : ""));
   const benchReports = [];
   let allChecksumsMatch = true;
   let anyFailure = false;
   let anyTimeout = false;
 
-  for (const bench of benchmarks) {
-    process.stderr.write(`\n[bench] ${bench.id} (suite=${bench.suite}, inner=${bench.inner})\n`);
-    const artifacts = buildArtifactsForBench(envInfo, bench, activeTargets, buildDir);
-    const results = {};
+  await withCpuLock(
+    lockPath,
+    opts.lockWaitMs,
+    { pinCpu: opts.pinCpu || null, targets: activeTargets, benches: benchmarks.length },
+    async () => {
+      for (let bi = 0; bi < benchmarks.length; bi++) {
+        const bench = benchmarks[bi];
+        const artifacts = artifactsByBench[bi];
+        process.stderr.write(`\n[bench] ${bench.id} (suite=${bench.suite}, inner=${bench.inner})\n`);
+        const results = {};
 
-    for (const tid of activeTargets) {
-      const check = getArtifactError(tid, bench, artifacts);
-      if (check?.skip) { results[tid] = { status: "skipped", reason: check.skip }; continue; }
-      if (check?.err) { results[tid] = { status: "error", error: check.err }; anyFailure = true; continue; }
-      try {
-        const runs = [];
-        for (let rep = 0; rep < opts.repeats; rep++) {
-          runs.push(executeTargetSingleRepeat(envInfo, bench, tid, artifacts, opts));
-        }
-        results[tid] = aggregateRepeats(tid, runs);
-        process.stderr.write(`  ${tid.padEnd(16)} median=${fmtMs(results[tid].medianMs).padStart(8)} ms  checksum=${results[tid].checksum}\n`);
-      } catch (err) {
-        if (err && err.code === "ETIMEDOUT") {
-          results[tid] = { status: "timeout", error: String(err.message || err) };
-          anyTimeout = true;
-          process.stderr.write(`  ${tid.padEnd(16)} TIMEOUT: ${results[tid].error}\n`);
-        } else {
-          results[tid] = { status: "error", error: String(err.message || err) };
-          anyFailure = true;
-          process.stderr.write(`  ${tid.padEnd(16)} ERROR: ${results[tid].error}\n`);
-        }
-      }
-    }
-
-    let perfCounters = undefined;
-    if (opts.perfStat) {
-      perfCounters = {};
-      if (artifacts.tsfgBc && results["tsfg-vm-norm"]?.status === "ok") {
-        const vmArgs = ["--bench", String(artifacts.tsfgBc.fnIdx), "3", "--warmup", "1", "--fuel", String(bench.fuel), "--args", String(bench.inner)];
-        if (artifacts.tsfgBc.initFns.length > 0) vmArgs.push("--init-fns", artifacts.tsfgBc.initFns.join(","));
-        const c = runPerfStatOptional(envInfo, envInfo.tools.tsfgVmSafe, vmArgs, artifacts.tsfgBc.tbcBytes);
-        if (c) perfCounters["tsfg-vm-norm"] = c;
-      }
-      if (artifacts["tsfg-aot-v2"] && results["tsfg-aot-v2"]?.status === "ok") {
-        const c = runPerfStatOptional(envInfo, artifacts["tsfg-aot-v2"].exePath, [
-          "--entry", "main", "--args", String(bench.inner), "--fuel", String(bench.fuel), "--bench-iters", "5", "--bench-warmup", "1",
-        ]);
-        if (c) perfCounters["tsfg-aot-v2"] = c;
-      }
-    }
-
-    const oracle = verifyChecksums(bench.id, bench.expectedChecksum, activeTargets, results);
-    if (oracle.checksumStatus !== "OK") allChecksumsMatch = false;
-
-    benchReports.push({
-      id: bench.id, suite: bench.suite, category: bench.category, inner: bench.inner, fuel: bench.fuel,
-      isVariant: false, ...oracle, results,
-      ...(perfCounters && Object.keys(perfCounters).length > 0 ? { perfCounters } : {}),
-    });
-
-    // Optional JS TypedArray SoA comparative variant (e.g. game-ecs-boids-typed.js)
-    if (bench.typedJsPath) {
-      const jsActive = activeTargets.filter((t) => JS_TARGETS.has(t) && t !== "ts-v8-jit");
-      if (jsActive.length > 0) {
-        const varId = `${bench.id}-typed`;
-        process.stderr.write(`\n[bench-variant] ${varId} (inner=${bench.inner})\n`);
-        const varMjs = path.join(buildDir, "js-out", `${varId}.mjs`);
-        mkdirSync(path.dirname(varMjs), { recursive: true });
-        copyFileSync(bench.typedJsPath, varMjs);
-        const varArtifacts = { js: { mjsPath: varMjs, tscCompileMs: 0 } };
-        const varResults = {};
-        for (const tid of jsActive) {
+        for (const tid of activeTargets) {
+          const check = getArtifactError(tid, bench, artifacts);
+          if (check?.skip) { results[tid] = { status: "skipped", reason: check.skip }; continue; }
+          if (check?.err) { results[tid] = { status: "error", error: check.err }; anyFailure = true; continue; }
           try {
             const runs = [];
             for (let rep = 0; rep < opts.repeats; rep++) {
-              runs.push(executeTargetSingleRepeat(envInfo, bench, tid, varArtifacts, opts));
+              runs.push(executeTargetSingleRepeat(envInfo, bench, tid, artifacts, opts));
             }
-            varResults[tid] = aggregateRepeats(tid, runs);
-            process.stderr.write(`  ${tid.padEnd(16)} median=${fmtMs(varResults[tid].medianMs).padStart(8)} ms  checksum=${varResults[tid].checksum}\n`);
+            results[tid] = aggregateRepeats(tid, runs);
+            process.stderr.write(`  ${tid.padEnd(16)} median=${fmtMs(results[tid].medianMs).padStart(8)} ms  checksum=${results[tid].checksum}\n`);
           } catch (err) {
             if (err && err.code === "ETIMEDOUT") {
-              varResults[tid] = { status: "timeout", error: String(err.message || err) };
+              results[tid] = { status: "timeout", error: String(err.message || err) };
               anyTimeout = true;
+              process.stderr.write(`  ${tid.padEnd(16)} TIMEOUT: ${results[tid].error}\n`);
             } else {
-              varResults[tid] = { status: "error", error: String(err.message || err) };
+              results[tid] = { status: "error", error: String(err.message || err) };
               anyFailure = true;
+              process.stderr.write(`  ${tid.padEnd(16)} ERROR: ${results[tid].error}\n`);
             }
           }
         }
-        const varOracle = verifyChecksums(varId, oracle.canonicalChecksum, jsActive, varResults);
-        if (varOracle.checksumStatus !== "OK") allChecksumsMatch = false;
-        benchReports.push({
-          id: varId, suite: bench.suite, category: bench.category, inner: bench.inner, fuel: bench.fuel,
-          isVariant: true, ...varOracle, results: varResults,
-        });
-      }
-    }
-  }
 
-  const report = {
+        let perfCounters = undefined;
+        if (opts.perfStat) {
+          perfCounters = {};
+          if (artifacts.tsfgBc && results["tsfg-vm-norm"]?.status === "ok") {
+            const vmArgs = ["--bench", String(artifacts.tsfgBc.fnIdx), "3", "--warmup", "1", "--fuel", String(bench.fuel), "--args", String(bench.inner)];
+            if (artifacts.tsfgBc.initFns.length > 0) vmArgs.push("--init-fns", artifacts.tsfgBc.initFns.join(","));
+            const c = runPerfStatOptional(envInfo, envInfo.tools.tsfgVmSafe, vmArgs, artifacts.tsfgBc.tbcBytes);
+            if (c) perfCounters["tsfg-vm-norm"] = c;
+          }
+          if (artifacts["tsfg-aot-v2"] && results["tsfg-aot-v2"]?.status === "ok") {
+            const c = runPerfStatOptional(envInfo, artifacts["tsfg-aot-v2"].exePath, [
+              "--entry", "main", "--args", String(bench.inner), "--fuel", String(bench.fuel), "--bench-iters", "5", "--bench-warmup", "1",
+            ]);
+            if (c) perfCounters["tsfg-aot-v2"] = c;
+          }
+        }
+
+        const oracle = verifyChecksums(bench.id, bench.expectedChecksum, activeTargets, results);
+        if (oracle.checksumStatus !== "OK") allChecksumsMatch = false;
+
+        benchReports.push({
+          id: bench.id, suite: bench.suite, category: bench.category, inner: bench.inner, fuel: bench.fuel,
+          isVariant: false, ...oracle, results,
+          ...(perfCounters && Object.keys(perfCounters).length > 0 ? { perfCounters } : {}),
+        });
+
+        // Optional JS TypedArray SoA comparative variant (e.g. game-ecs-boids-typed.js)
+        if (bench.typedJsPath) {
+          const jsActive = activeTargets.filter((t) => JS_TARGETS.has(t) && t !== "ts-v8-jit");
+          if (jsActive.length > 0) {
+            const varId = `${bench.id}-typed`;
+            process.stderr.write(`\n[bench-variant] ${varId} (inner=${bench.inner})\n`);
+            const varMjs = path.join(buildDir, "js-out", `${varId}.mjs`);
+            mkdirSync(path.dirname(varMjs), { recursive: true });
+            copyFileSync(bench.typedJsPath, varMjs);
+            const varArtifacts = { js: { mjsPath: varMjs, tscCompileMs: 0 } };
+            const varResults = {};
+            for (const tid of jsActive) {
+              try {
+                const runs = [];
+                for (let rep = 0; rep < opts.repeats; rep++) {
+                  runs.push(executeTargetSingleRepeat(envInfo, bench, tid, varArtifacts, opts));
+                }
+                varResults[tid] = aggregateRepeats(tid, runs);
+                process.stderr.write(`  ${tid.padEnd(16)} median=${fmtMs(varResults[tid].medianMs).padStart(8)} ms  checksum=${varResults[tid].checksum}\n`);
+              } catch (err) {
+                if (err && err.code === "ETIMEDOUT") {
+                  varResults[tid] = { status: "timeout", error: String(err.message || err) };
+                  anyTimeout = true;
+                } else {
+                  varResults[tid] = { status: "error", error: String(err.message || err) };
+                  anyFailure = true;
+                }
+              }
+            }
+            const varOracle = verifyChecksums(varId, oracle.canonicalChecksum, jsActive, varResults);
+            if (varOracle.checksumStatus !== "OK") allChecksumsMatch = false;
+            benchReports.push({
+              id: varId, suite: bench.suite, category: bench.category, inner: bench.inner, fuel: bench.fuel,
+              isVariant: true, ...varOracle, results: varResults,
+            });
+          }
+        }
+      }
+    },
+  );
+
+  const freshReport = {
     schemaVersion: "1", generatedAt: new Date().toISOString(), allChecksumsMatch, anyFailure, anyTimeout,
     config: {
       suite: opts.suite, filter: opts.filter, activeTargets, repeats: opts.repeats,
@@ -902,10 +1183,34 @@ async function main() {
     benchmarks: benchReports,
   };
 
-  emitReportOutputs(report, opts);
+  let finalReport = freshReport;
+  if (opts.baselineCache) {
+    const { inputPaths, reports: cachedReports } = loadReportFiles(opts.baselineCache, "--baseline-cache");
+    const expectedChecksums = new Map(
+      benchmarks.filter((b) => b.expectedChecksum !== null).map((b) => [b.id, b.expectedChecksum]),
+    );
+    finalReport = mergeBenchmarkReports([...cachedReports, freshReport], {
+      restrictToBenchmarkIds: benchReports.map((b) => b.id),
+      expectedChecksums,
+      suite: opts.suite,
+      filter: opts.filter,
+      mergedInputs: [...inputPaths.map((p) => path.basename(p)), "fresh"],
+      allowTimeouts: opts.allowTimeouts,
+      envPath: opts.envPath,
+    });
+  }
+
+  emitReportOutputs(finalReport, opts);
 }
 
-main().catch((err) => {
-  process.stderr.write(`run-cross-bench fatal error: ${err?.stack || err}\n`);
-  process.exit(2);
-});
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+}
+
+if (isMainModule()) {
+  main().catch((err) => {
+    process.stderr.write(`run-cross-bench fatal error: ${err?.stack || err}\n`);
+    process.exit(2);
+  });
+}

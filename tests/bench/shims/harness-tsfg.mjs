@@ -13,6 +13,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { probeEnvironment } from "./../env-probe.mjs";
+import { unpinCurrentProcess, wrapPinnedCommand } from "./pin-cpu.mjs";
 
 const MAX_FUEL_PROXY = 100000000000;
 
@@ -36,15 +37,7 @@ function parseLastJsonLine(stdout) {
 }
 
 function wrapPinCpu(cmd, args, pinCpu, envInfo, forwardFlag = false) {
-  if (pinCpu !== undefined && pinCpu !== null && pinCpu !== "") {
-    if (envInfo.capabilities.hasTaskset) {
-      return { cmd: envInfo.tools.taskset, args: ["-c", String(pinCpu), cmd, ...args] };
-    }
-    if (forwardFlag && envInfo.capabilities.vmSupportsPinCpu) {
-      return { cmd, args: [...args, "--pin-cpu", String(pinCpu)] };
-    }
-  }
-  return { cmd, args };
+  return wrapPinnedCommand(cmd, args, pinCpu, envInfo, { preferNativeVmFlag: forwardFlag });
 }
 
 function makeTimeoutError(msg) {
@@ -511,6 +504,7 @@ if (isMainModule()) {
   let minMs = 200;
   let maxSampleMs = 25000;
   let timeoutMs = 120000;
+  let pinCpu = "";
   let outDir = path.resolve("out/bench/build");
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--target" && i + 1 < argv.length) target = argv[++i];
@@ -521,25 +515,27 @@ if (isMainModule()) {
     else if (argv[i] === "--min-ms" && i + 1 < argv.length) minMs = Number.parseFloat(argv[++i]);
     else if (argv[i] === "--max-sample-ms" && i + 1 < argv.length) maxSampleMs = Number.parseFloat(argv[++i]);
     else if (argv[i] === "--timeout-ms" && i + 1 < argv.length) timeoutMs = Number.parseInt(argv[++i], 10);
+    else if (argv[i] === "--pin-cpu" && i + 1 < argv.length) pinCpu = argv[++i];
     else if (argv[i] === "--build-dir" && i + 1 < argv.length) outDir = path.resolve(argv[++i]);
     else if (!argv[i].startsWith("--") && !tsFile) tsFile = path.resolve(argv[i]);
   }
   if (!tsFile) {
-    process.stderr.write("Usage: node harness-tsfg.mjs <file.ts> --target <id> --warmup W --iters N --inner K\n");
+    process.stderr.write("Usage: node harness-tsfg.mjs <file.ts> --target <id> --warmup W --iters N --inner K [--pin-cpu core]\n");
     process.exit(2);
   }
-  const envInfo = probeEnvironment();
+  const envInfo = probeEnvironment({ onlyTargets: [target] });
+  unpinCurrentProcess(envInfo);
   const id = path.basename(tsFile, ".ts");
   let res;
   if (target.startsWith("tsfg-aot")) {
     const art = compileTsfgAotTarget(envInfo, target, tsFile, outDir, id);
-    res = runTsfgAotTarget(envInfo, target, art, { warmup, iters, inner, fuel, minMs, maxSampleMs, timeoutMs });
+    res = runTsfgAotTarget(envInfo, target, art, { warmup, iters, inner, fuel, minMs, maxSampleMs, timeoutMs, pinCpu });
   } else {
     let art = compileTsfgBytecode(envInfo, tsFile, outDir, id);
     if (target === "tsfg-vm-pgo") {
       art = compileTsfgPgoArtifact(envInfo, art, outDir, id, inner, fuel);
     }
-    res = runTsfgVmTarget(envInfo, target, art, { warmup, iters, inner, fuel, minMs, maxSampleMs, timeoutMs });
+    res = runTsfgVmTarget(envInfo, target, art, { warmup, iters, inner, fuel, minMs, maxSampleMs, timeoutMs, pinCpu });
   }
   process.stdout.write(`${JSON.stringify(res)}\n`);
 }
