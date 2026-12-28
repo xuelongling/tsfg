@@ -4,6 +4,7 @@
 const std = @import("std");
 const rt = @import("tsfg_runtime");
 const ju = @import("../json-util.zig");
+pub const tt = @import("time-travel.zig");
 
 pub fn opName(raw_op: u8) []const u8 {
     if (std.enums.fromInt(rt.bytecode.Op, raw_op)) |e| {
@@ -179,20 +180,39 @@ pub const DapVariable = struct {
     }
 };
 
-/// Live In-Process Zig VM Debugging Session backed by `runtime/vm` `DebugHook`.
-/// Captures a complete unfused trace of pauses directly from the real Zig VM interpreter,
-/// allowing deterministic `continue`, `next` (stepOver), `stepIn`, `stepOut`, `stackTrace`,
-/// `scopes`, `variables` (including registers & GC handles), `evaluate`, and `disassemble`.
+pub const SessionOptions = struct {
+    world_seed: u64 = 0,
+    ring_capacity: usize = tt.DEFAULT_RING_CAPACITY,
+    max_events: usize = 4096,
+    ecs_hook: ?tt.EcsSnapshotHook = null,
+    replay_inputs: []const tt.InputEvent = &.{},
+    ecs_base_snapshot: ?[]const u8 = null,
+};
+
+/// Live In-Process Zig VM Debugging Session backed by `runtime/vm` `DebugHook` and a
+/// time-travel snapshot ring (`TimeTravelRecorder`) supporting `stepBack`, `reverseContinue`,
+/// `scrubFrame`, Edit-and-Replay, and `"TSFGREP1"` `.treplay` Flight Recorder export/load.
 pub const VmDebugSession = struct {
     allocator: std.mem.Allocator,
     source_path: []u8,
     source_text: []u8,
     entry_name: []u8,
+    tbc_bytes: []u8,
+    init_fn_indices: []usize,
+    raw_args: [][]u8,
+    fuel_limit: u64,
+    world_seed: u64,
     mod: rt.bytecode.VerifiedModule,
     runtime: *rt.core_rt.R06Runtime,
     events: std.ArrayList(rt.vm.DebugPauseEvent) = .empty,
     outcome: rt.vm.ExecutionOutcome = .{ .status = .ok },
+    recorder: tt.TimeTravelRecorder,
+    shadow_globals: []tt.GlobalSnapshot,
+    shadow_fuel_consumed: u64 = 0,
+    next_record_cursor: usize = 0,
+    ecs_base_snapshot: ?[]u8 = null,
     cursor: usize = 0,
+    current_frame: u32 = 0,
     paused: bool = false,
     terminated: bool = false,
     breakpoint_lines: std.ArrayList(u32) = .empty,
@@ -207,6 +227,32 @@ pub const VmDebugSession = struct {
         entry_fn_idx: usize,
         raw_args: []const []const u8,
         fuel: u64,
+    ) !VmDebugSession {
+        return initFromBytecodeEx(
+            allocator,
+            source_path,
+            source_text,
+            entry_name,
+            tbc_bytes,
+            init_fn_indices,
+            entry_fn_idx,
+            raw_args,
+            fuel,
+            .{},
+        );
+    }
+
+    pub fn initFromBytecodeEx(
+        allocator: std.mem.Allocator,
+        source_path: []const u8,
+        source_text: []const u8,
+        entry_name: []const u8,
+        tbc_bytes: []const u8,
+        init_fn_indices: []const usize,
+        entry_fn_idx: usize,
+        raw_args: []const []const u8,
+        fuel: u64,
+        opts: SessionOptions,
     ) !VmDebugSession {
         var mod = try rt.bytecode.verifyAndPredecode(allocator, tbc_bytes, null);
         errdefer mod.deinit();
@@ -230,7 +276,7 @@ pub const VmDebugSession = struct {
 
         var dbg_hook = rt.vm.DebugHook{
             .step_all = true,
-            .max_events = 4096,
+            .max_events = std.math.clamp(opts.max_events, 1, 65536),
         };
         errdefer dbg_hook.deinit(allocator);
 
@@ -260,28 +306,192 @@ pub const VmDebugSession = struct {
         errdefer allocator.free(st_copy);
         const en_copy = try allocator.dupe(u8, entry_name);
         errdefer allocator.free(en_copy);
+        const tbc_copy = try allocator.dupe(u8, tbc_bytes);
+        errdefer allocator.free(tbc_copy);
+        const inits_copy: []usize = if (init_fn_indices.len > 0) try allocator.dupe(usize, init_fn_indices) else @constCast(&[_]usize{});
+        errdefer if (inits_copy.len > 0) allocator.free(inits_copy);
+        const args_copy = try cloneStringSliceAlloc(allocator, raw_args);
+        errdefer freeStringSlice(allocator, args_copy);
+        const ecs_copy: ?[]u8 = if (opts.ecs_base_snapshot) |eb|
+            (if (eb.len > 0) try allocator.dupe(u8, eb) else null)
+        else
+            null;
+        errdefer if (ecs_copy) |ec| allocator.free(ec);
 
-        return .{
+        const shadow_globals: []tt.GlobalSnapshot = if (mod.global_count > 0) blk: {
+            const gs = try allocator.alloc(tt.GlobalSnapshot, mod.global_count);
+            @memset(gs, .{});
+            break :blk gs;
+        } else @constCast(&[_]tt.GlobalSnapshot{});
+        errdefer if (shadow_globals.len > 0) allocator.free(shadow_globals);
+
+        var recorder = try tt.TimeTravelRecorder.init(allocator, opts.ring_capacity, opts.world_seed);
+        errdefer recorder.deinit();
+        recorder.setEcsHook(opts.ecs_hook);
+        for (opts.replay_inputs) |ev| {
+            try recorder.recordInputEvent(ev.frame, ev.kind, ev.key_or_id, ev.data);
+        }
+
+        var sess = VmDebugSession{
             .allocator = allocator,
             .source_path = sp_copy,
             .source_text = st_copy,
             .entry_name = en_copy,
+            .tbc_bytes = tbc_copy,
+            .init_fn_indices = inits_copy,
+            .raw_args = args_copy,
+            .fuel_limit = fuel,
+            .world_seed = opts.world_seed,
             .mod = mod,
             .runtime = runtime,
             .events = dbg_hook.events,
             .outcome = exec_out,
+            .recorder = recorder,
+            .shadow_globals = shadow_globals,
+            .ecs_base_snapshot = ecs_copy,
         };
+        if (sess.events.items.len > 0) {
+            try sess.advanceRecorderTo(0);
+        }
+        return sess;
+    }
+
+    pub fn initFromDecodedTReplay(
+        allocator: std.mem.Allocator,
+        decoded: *const tt.DecodedTReplay,
+        entry_fn_idx: usize,
+        ring_capacity_override: ?usize,
+    ) !VmDebugSession {
+        if (!decoded.base.is_dap_vm or decoded.base.tbc_bytes.len == 0) {
+            return error.ReplayMissingBytecode;
+        }
+        var init_indices: std.ArrayList(usize) = .empty;
+        defer init_indices.deinit(allocator);
+        for (decoded.base.init_fn_indices) |ii| try init_indices.append(allocator, ii);
+
+        const raw_args = try allocator.alloc([]const u8, decoded.base.raw_args.len);
+        defer allocator.free(raw_args);
+        for (decoded.base.raw_args, 0..) |a, i| raw_args[i] = a;
+
+        const target_ring = ring_capacity_override orelse std.math.clamp(
+            @max(@as(usize, decoded.header.frame_count), tt.MIN_DEFAULT_RING_CAPACITY),
+            1,
+            tt.MAX_RING_CAPACITY,
+        );
+        const max_ev = @max(@as(usize, 4096), @as(usize, decoded.header.start_frame) + @as(usize, decoded.header.frame_count) + 1);
+        var sess = try initFromBytecodeEx(
+            allocator,
+            decoded.base.source_path,
+            decoded.base.source_text,
+            decoded.base.entry_name,
+            decoded.base.tbc_bytes,
+            init_indices.items,
+            entry_fn_idx,
+            raw_args,
+            decoded.base.fuel_limit,
+            .{
+                .world_seed = decoded.header.world_seed,
+                .ring_capacity = target_ring,
+                .max_events = max_ev,
+                .replay_inputs = decoded.events,
+                .ecs_base_snapshot = if (decoded.base.ecs_snapshot_bytes.len > 0) decoded.base.ecs_snapshot_bytes else null,
+            },
+        );
+        errdefer sess.deinit();
+
+        if (decoded.header.frame_count > 0 and sess.events.items.len > 0) {
+            const target_end_excl = @min(
+                @as(usize, decoded.header.start_frame) + @as(usize, decoded.header.frame_count),
+                sess.events.items.len,
+            );
+            if (target_end_excl > 0) {
+                try sess.advanceRecorderTo(target_end_excl - 1);
+            }
+            for (decoded.digests) |dig| {
+                if (sess.recorder.frameHash(dig.frame)) |actual_hash| {
+                    if (actual_hash != dig.hash) return error.ReplayHashMismatch;
+                }
+            }
+            const restore_target = std.math.clamp(
+                decoded.header.start_frame,
+                sess.recorder.startFrame(),
+                sess.recorder.endFrame(),
+            );
+            _ = try sess.scrubFrame(restore_target);
+        }
+        return sess;
     }
 
     pub fn deinit(self: *VmDebugSession) void {
         self.events.deinit(self.allocator);
         self.breakpoint_lines.deinit(self.allocator);
+        self.recorder.deinit();
+        if (self.shadow_globals.len > 0) self.allocator.free(self.shadow_globals);
+        if (self.ecs_base_snapshot) |ec| self.allocator.free(ec);
         self.runtime.destroy();
         self.mod.deinit();
         self.allocator.free(self.source_path);
         self.allocator.free(self.source_text);
         self.allocator.free(self.entry_name);
+        self.allocator.free(self.tbc_bytes);
+        if (self.init_fn_indices.len > 0) self.allocator.free(self.init_fn_indices);
+        freeStringSlice(self.allocator, self.raw_args);
         self.* = undefined;
+    }
+
+    pub fn advanceRecorderTo(self: *VmDebugSession, target_cursor: usize) !void {
+        if (self.events.items.len == 0) return;
+        const clamped = @min(target_cursor, self.events.items.len - 1);
+        while (self.next_record_cursor <= clamped) {
+            const idx = self.next_record_cursor;
+            const ev = self.events.items[idx];
+            const lc = offsetToLineCol(self.source_text, ev.source_start);
+            const ecs_bytes: ?[]const u8 = if (self.recorder.ecs_hook == null) self.ecs_base_snapshot else null;
+            _ = try self.recorder.recordFrame(.{
+                .event_cursor = @intCast(idx),
+                .fn_idx = ev.fn_idx,
+                .pc = ev.pc,
+                .source_start = ev.source_start,
+                .source_end = ev.source_end,
+                .line = lc.line,
+                .col = lc.col,
+                .call_depth = ev.call_depth,
+                .call_stack_len = ev.call_stack_len,
+                .call_stack = ev.call_stack,
+                .local_count = ev.local_count,
+                .locals = ev.locals,
+                .fuel_consumed = self.shadow_fuel_consumed,
+                .world_seed = self.world_seed,
+                .globals = self.shadow_globals,
+                .ecs_bytes = ecs_bytes,
+            });
+            // Advance deterministic shadow fuel and global state for the next step.
+            if (ev.fn_idx < self.mod.functions.len) {
+                const f = self.mod.functions[ev.fn_idx];
+                if (ev.pc < f.unfused_ops.len) {
+                    const ins = f.unfused_ops[ev.pc];
+                    if (ins.op == @intFromEnum(rt.bytecode.Op.fuel)) {
+                        self.shadow_fuel_consumed += 1;
+                    } else if (ins.op == @intFromEnum(rt.bytecode.Op.global_set)) {
+                        if (ins.imm32 >= 0) {
+                            const slot: usize = @intCast(ins.imm32);
+                            if (slot < self.shadow_globals.len) {
+                                for (0..ev.local_count) |li| {
+                                    if (ev.locals[li].reg == ins.a) {
+                                        self.shadow_globals[slot] = .{
+                                            .tag = ev.locals[li].tag,
+                                            .payload = ev.locals[li].payload,
+                                        };
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            self.next_record_cursor += 1;
+        }
     }
 
     pub fn setBreakpoints(self: *VmDebugSession, lines: []const u32) !void {
@@ -291,14 +501,17 @@ pub const VmDebugSession = struct {
 
     pub fn start(self: *VmDebugSession, stop_on_entry: bool) StepOutcome {
         self.cursor = 0;
+        self.current_frame = 0;
         if (self.events.items.len == 0) {
             self.paused = false;
             self.terminated = true;
             return self.terminatedOutcome();
         }
+        self.advanceRecorderTo(0) catch {};
         if (stop_on_entry) {
             self.paused = true;
             self.terminated = false;
+            _ = self.recorder.restoreFrame(0) catch {};
             return .{ .stopped = true, .reason = "entry" };
         }
         return self.continueFrom(0);
@@ -324,9 +537,17 @@ pub const VmDebugSession = struct {
         while (i < self.events.items.len) : (i += 1) {
             if (self.matchesBreakpoint(self.events.items[i])) {
                 self.cursor = i;
+                self.current_frame = @intCast(i);
+                self.advanceRecorderTo(i) catch {};
+                _ = self.recorder.restoreFrame(@intCast(i)) catch {};
                 self.paused = true;
                 return .{ .stopped = true, .reason = "breakpoint" };
             }
+        }
+        if (self.events.items.len > 0) {
+            self.advanceRecorderTo(self.events.items.len - 1) catch {};
+            self.cursor = self.events.items.len - 1;
+            self.current_frame = @intCast(self.cursor);
         }
         self.paused = false;
         self.terminated = true;
@@ -335,11 +556,19 @@ pub const VmDebugSession = struct {
 
     pub fn stepIn(self: *VmDebugSession) StepOutcome {
         if (self.terminated or self.cursor + 1 >= self.events.items.len) {
+            if (self.events.items.len > 0) {
+                self.advanceRecorderTo(self.events.items.len - 1) catch {};
+                self.cursor = self.events.items.len - 1;
+                self.current_frame = @intCast(self.cursor);
+            }
             self.paused = false;
             self.terminated = true;
             return self.terminatedOutcome();
         }
         self.cursor += 1;
+        self.current_frame = @intCast(self.cursor);
+        self.advanceRecorderTo(self.cursor) catch {};
+        _ = self.recorder.restoreFrame(self.current_frame) catch {};
         self.paused = true;
         return .{ .stopped = true, .reason = "step" };
     }
@@ -359,16 +588,27 @@ pub const VmDebugSession = struct {
             const same_line_visit = (ev.fn_idx == cur.fn_idx and ev.call_depth == cur.call_depth and ev_line == cur_line);
             if (!same_line_visit and self.matchesBreakpoint(ev)) {
                 self.cursor = i;
+                self.current_frame = @intCast(i);
+                self.advanceRecorderTo(i) catch {};
+                _ = self.recorder.restoreFrame(self.current_frame) catch {};
                 self.paused = true;
                 return .{ .stopped = true, .reason = "breakpoint" };
             }
             if (ev.call_depth <= cur.call_depth) {
                 if (ev.call_depth < cur.call_depth or ev_line != cur_line or ev.fn_idx != cur.fn_idx) {
                     self.cursor = i;
+                    self.current_frame = @intCast(i);
+                    self.advanceRecorderTo(i) catch {};
+                    _ = self.recorder.restoreFrame(self.current_frame) catch {};
                     self.paused = true;
                     return .{ .stopped = true, .reason = "step" };
                 }
             }
+        }
+        if (self.events.items.len > 0) {
+            self.advanceRecorderTo(self.events.items.len - 1) catch {};
+            self.cursor = self.events.items.len - 1;
+            self.current_frame = @intCast(self.cursor);
         }
         self.paused = false;
         self.terminated = true;
@@ -387,18 +627,119 @@ pub const VmDebugSession = struct {
             const ev = self.events.items[i];
             if (self.matchesBreakpoint(ev)) {
                 self.cursor = i;
+                self.current_frame = @intCast(i);
+                self.advanceRecorderTo(i) catch {};
+                _ = self.recorder.restoreFrame(self.current_frame) catch {};
                 self.paused = true;
                 return .{ .stopped = true, .reason = "breakpoint" };
             }
             if (ev.call_depth < cur_depth) {
                 self.cursor = i;
+                self.current_frame = @intCast(i);
+                self.advanceRecorderTo(i) catch {};
+                _ = self.recorder.restoreFrame(self.current_frame) catch {};
                 self.paused = true;
                 return .{ .stopped = true, .reason = "step" };
             }
         }
+        if (self.events.items.len > 0) {
+            self.advanceRecorderTo(self.events.items.len - 1) catch {};
+            self.cursor = self.events.items.len - 1;
+            self.current_frame = @intCast(self.cursor);
+        }
         self.paused = false;
         self.terminated = true;
         return self.terminatedOutcome();
+    }
+
+    pub fn stepBack(self: *VmDebugSession) StepOutcome {
+        if (self.recorder.isEmpty()) return self.terminatedOutcome();
+        if (self.terminated) {
+            const last = self.recorder.endFrame();
+            if (self.recorder.restoreFrame(last)) |rf| {
+                self.cursor = rf.event_cursor;
+                self.current_frame = rf.frame;
+                self.paused = true;
+                self.terminated = false;
+                return .{ .stopped = true, .reason = "step" };
+            } else |_| return self.terminatedOutcome();
+        }
+        if (self.recorder.stepBack() catch null) |rf| {
+            self.cursor = rf.event_cursor;
+            self.current_frame = rf.frame;
+            self.paused = true;
+            self.terminated = false;
+            return .{ .stopped = true, .reason = "step" };
+        }
+        const ring_start = self.recorder.startFrame();
+        if (self.recorder.restoreFrame(ring_start)) |rf| {
+            self.cursor = rf.event_cursor;
+            self.current_frame = rf.frame;
+            self.paused = true;
+            self.terminated = false;
+            return .{ .stopped = true, .reason = "entry" };
+        } else |_| return self.terminatedOutcome();
+    }
+
+    pub fn reverseContinue(self: *VmDebugSession) StepOutcome {
+        if (self.recorder.isEmpty()) return self.terminatedOutcome();
+        if (self.terminated) {
+            const last = self.recorder.endFrame();
+            if (self.recorder.restoreFrame(last)) |rf| {
+                self.cursor = rf.event_cursor;
+                self.current_frame = rf.frame;
+                self.paused = true;
+                self.terminated = false;
+                const lc = rf.line;
+                for (self.breakpoint_lines.items) |bp| {
+                    if (lc == bp) return .{ .stopped = true, .reason = "breakpoint" };
+                }
+            } else |_| return self.terminatedOutcome();
+        }
+        if (self.recorder.reverseContinue(self.breakpoint_lines.items) catch null) |rf| {
+            self.cursor = rf.event_cursor;
+            self.current_frame = rf.frame;
+            self.paused = true;
+            self.terminated = false;
+            return .{ .stopped = true, .reason = "breakpoint" };
+        }
+        const ring_start = self.recorder.startFrame();
+        if (self.recorder.restoreFrame(ring_start)) |rf| {
+            self.cursor = rf.event_cursor;
+            self.current_frame = rf.frame;
+            self.paused = true;
+            self.terminated = false;
+            return .{ .stopped = true, .reason = "entry" };
+        } else |_| return self.terminatedOutcome();
+    }
+
+    pub fn scrubFrame(self: *VmDebugSession, target_frame: u32) !tt.RestoredFrame {
+        const rf = try self.recorder.restoreFrame(target_frame);
+        self.cursor = rf.event_cursor;
+        self.current_frame = rf.frame;
+        self.paused = true;
+        self.terminated = false;
+        return rf;
+    }
+
+    pub fn exportTReplay(self: *const VmDebugSession, io: std.Io, path: []const u8) !usize {
+        const raw_args = try self.allocator.alloc([]const u8, self.raw_args.len);
+        defer self.allocator.free(raw_args);
+        for (self.raw_args, 0..) |a, i| raw_args[i] = a;
+        return self.recorder.exportTReplay(io, path, .{
+            .source_path = self.source_path,
+            .source_text = self.source_text,
+            .entry_name = self.entry_name,
+            .tbc_bytes = self.tbc_bytes,
+            .init_fn_indices = self.init_fn_indices,
+            .raw_args = raw_args,
+            .fuel_limit = self.fuel_limit,
+        });
+    }
+
+    pub fn currentSnapshot(self: *const VmDebugSession) ?tt.RestoredFrame {
+        if (!self.paused) return null;
+        return self.recorder.peekFrame(self.current_frame);
     }
 
     fn matchesBreakpoint(self: *const VmDebugSession, ev: rt.vm.DebugPauseEvent) bool {
@@ -509,6 +850,38 @@ pub const VmDebugSession = struct {
                 .value = try allocator.print("{d}", .{ev.pc}),
                 .type_name = "u32",
             });
+            try list.append(allocator, .{
+                .name = try allocator.dupe(u8, "timeTravel.frame"),
+                .value = try allocator.print("{d}", .{self.current_frame}),
+                .type_name = "u32",
+            });
+            try list.append(allocator, .{
+                .name = try allocator.dupe(u8, "timeTravel.startFrame"),
+                .value = try allocator.print("{d}", .{self.recorder.startFrame()}),
+                .type_name = "u32",
+            });
+            try list.append(allocator, .{
+                .name = try allocator.dupe(u8, "timeTravel.endFrame"),
+                .value = try allocator.print("{d}", .{self.recorder.endFrame()}),
+                .type_name = "u32",
+            });
+            if (self.currentSnapshot()) |snap| {
+                try list.append(allocator, .{
+                    .name = try allocator.dupe(u8, "timeTravel.fuelConsumed"),
+                    .value = try allocator.print("{d}", .{snap.fuel_consumed}),
+                    .type_name = "u64",
+                });
+                try list.append(allocator, .{
+                    .name = try allocator.dupe(u8, "timeTravel.hash"),
+                    .value = try allocator.print("0x{x:0>16}", .{snap.hash}),
+                    .type_name = "u64",
+                });
+                try list.append(allocator, .{
+                    .name = try allocator.dupe(u8, "timeTravel.worldSeed"),
+                    .value = try allocator.print("{d}", .{snap.world_seed}),
+                    .type_name = "u64",
+                });
+            }
         }
         return list.toOwnedSlice(allocator);
     }
@@ -537,12 +910,45 @@ pub const VmDebugSession = struct {
         if (std.mem.eql(u8, trimmed, "$fnIdx")) {
             return .{ .result = try allocator.print("{d}", .{ev.fn_idx}), .type_name = "u32" };
         }
+        if (std.mem.eql(u8, trimmed, "$frame")) {
+            return .{ .result = try allocator.print("{d}", .{self.current_frame}), .type_name = "u32" };
+        }
+        if (std.mem.eql(u8, trimmed, "$seed")) {
+            return .{ .result = try allocator.print("{d}", .{self.world_seed}), .type_name = "u64" };
+        }
+        if (std.mem.eql(u8, trimmed, "$fuel")) {
+            const fc = if (self.currentSnapshot()) |s| s.fuel_consumed else 0;
+            return .{ .result = try allocator.print("{d}", .{fc}), .type_name = "u64" };
+        }
+        if (std.mem.eql(u8, trimmed, "$hash")) {
+            const h = if (self.currentSnapshot()) |s| s.hash else 0;
+            return .{ .result = try allocator.print("0x{x:0>16}", .{h}), .type_name = "u64" };
+        }
         if (std.fmt.parseInt(i64, trimmed, 10)) |iv| {
             return .{ .result = try allocator.print("{d}", .{iv}), .type_name = "i64" };
         } else |_| {}
         return error.UnknownExpression;
     }
 };
+
+fn cloneStringSliceAlloc(allocator: std.mem.Allocator, src: []const []const u8) ![][]u8 {
+    if (src.len == 0) return &.{};
+    const out = try allocator.alloc([]u8, src.len);
+    var filled: usize = 0;
+    errdefer {
+        for (0..filled) |i| allocator.free(out[i]);
+        allocator.free(out);
+    }
+    while (filled < src.len) : (filled += 1) {
+        out[filled] = try allocator.dupe(u8, src[filled]);
+    }
+    return out;
+}
+
+fn freeStringSlice(allocator: std.mem.Allocator, slice: [][]u8) void {
+    for (slice) |s| allocator.free(s);
+    if (slice.len > 0) allocator.free(slice);
+}
 
 fn formatLocalSnapshotAlloc(allocator: std.mem.Allocator, loc: rt.vm.DebugLocalSnapshot) ![]u8 {
     return switch (loc.tag) {
