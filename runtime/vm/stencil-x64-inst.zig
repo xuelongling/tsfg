@@ -17,6 +17,7 @@ const interp = @import("interpreter.zig");
 const dispatch_fast = @import("dispatch-fast.zig");
 const sx = @import("stencil-x64.zig");
 const oop_mod = @import("stencil-x64-oop.zig");
+const alloc_mod = @import("stencil-x64-alloc.zig");
 const loop_emit = @import("stencil-x64-loop-emit.zig");
 
 const VmInstance = interp.VmInstance;
@@ -618,119 +619,12 @@ pub fn stencilEmitInst(
             return true;
         },
         regtypes.OP_SCRATCH_GET_SS => {
-            try cb.emitScratchLookup(alloc, ins.a, pc, bs, bc_cost);
-            if (ins.imm32 == 0) {
-                cb.loadU8z(R_RAX, R_TAGS, @intCast(ins.b));
-                cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.i32));
-                const ok_i = cb.jccRel32(CC_E);
-                cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.u32));
-                try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .cold_pure);
-                cb.patchRel32Here(ok_i);
-            }
-            cb.loadR32(R_R9, R_VALS, db);
-            cb.cmpR32Mem(R_R9, R_R10, OFF_SCE_VIEW_LEN);
-            try cb.emitColdJcc(alloc, CC_AE, pc, bs, bc_cost, .cold_pure);
-            cb.loadU8z(R_RAX, R_R10, OFF_SCE_VIEW_KIND);
-            cb.loadR64(R_R10, R_R10, OFF_SCE_VIEW_PTR);
-            // 4B: I32(6), U32(7), F32(8)
-            cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_I32);
-            const is_4b_a = cb.jccRel32(CC_E);
-            cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_U32);
-            const is_4b_b = cb.jccRel32(CC_E);
-            cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_F32);
-            const is_4b_c = cb.jccRel32(CC_E);
-            // 8B: F64(13), I64(9), U64(10)
-            cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_F64);
-            const is_8b_a = cb.jccRel32(CC_E);
-            cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_I64);
-            const is_8b_b = cb.jccRel32(CC_E);
-            cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_U64);
-            const is_8b_c = cb.jccRel32(CC_E);
-            // 1B: U8(2), BOOL(0)
-            cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_U8);
-            const is_u8 = cb.jccRel32(CC_E);
-            cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_BOOL);
-            try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .cold_pure);
-            // BOOL
-            cb.loadIdxU8z(R_R9, R_R10, R_R9);
-            cb.xorR32R32(R_RAX, R_RAX);
-            cb.testR32R32(R_R9, R_R9);
-            cb.setccR8(0x95, R_RAX);
-            cb.storeR64(R_VALS, ddst, R_RAX);
-            const end_bool = cb.jmpRel32();
-            cb.patchRel32Here(is_u8);
-            cb.loadIdxU8z(R_RAX, R_R10, R_R9);
-            cb.storeR64(R_VALS, ddst, R_RAX);
-            const end_u8 = cb.jmpRel32();
-            cb.patchRel32Here(is_8b_a);
-            cb.patchRel32Here(is_8b_b);
-            cb.patchRel32Here(is_8b_c);
-            cb.loadIdxR64(R_RAX, R_R10, R_R9);
-            cb.storeR64(R_VALS, ddst, R_RAX);
-            const end_8b = cb.jmpRel32();
-            cb.patchRel32Here(is_4b_a);
-            cb.patchRel32Here(is_4b_b);
-            cb.patchRel32Here(is_4b_c);
-            cb.loadIdxR32(R_RAX, R_R10, R_R9);
-            cb.storeR64(R_VALS, ddst, R_RAX);
-            cb.patchRel32Here(end_bool);
-            cb.patchRel32Here(end_u8);
-            cb.patchRel32Here(end_8b);
+            try alloc_mod.emitScratchGetSs(cb, alloc, ins, pc, bs, bc_cost);
             return false;
         },
         regtypes.OP_SCRATCH_SET_SS => {
-            try cb.emitScratchLookup(alloc, ins.a, pc, bs, bc_cost);
-            cb.cmpMem8Imm8(R_R10, OFF_SCE_VIEW_MUT, 0);
-            try cb.emitColdJcc(alloc, CC_E, pc, bs, bc_cost, .cold_pure);
-            cb.loadR32(R_R9, R_VALS, db);
-            cb.cmpR32Mem(R_R9, R_R10, OFF_SCE_VIEW_LEN);
-            try cb.emitColdJcc(alloc, CC_AE, pc, bs, bc_cost, .cold_pure);
-            cb.loadU8z(R_RAX, R_R10, OFF_SCE_VIEW_KIND);
-            cb.loadR64(R_R10, R_R10, OFF_SCE_VIEW_PTR);
-            const vt_b: u8 = @intCast(ins.imm32);
-            if (vt_b == @intFromEnum(ValTag.i32) or vt_b == @intFromEnum(ValTag.u32)) {
-                cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_I32);
-                const k4a = cb.jccRel32(CC_E);
-                cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_U32);
-                const k4b = cb.jccRel32(CC_E);
-                cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_U8);
-                const k1a = cb.jccRel32(CC_E);
-                cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_I8);
-                try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .cold_pure);
-                cb.patchRel32Here(k1a);
-                cb.loadR32(R_RAX, R_VALS, ddst);
-                cb.storeIdxU8(R_R10, R_R9, R_RAX);
-                const k_end = cb.jmpRel32();
-                cb.patchRel32Here(k4a);
-                cb.patchRel32Here(k4b);
-                cb.loadR32(R_RAX, R_VALS, ddst);
-                cb.storeIdxR32(R_R10, R_R9, R_RAX);
-                cb.patchRel32Here(k_end);
-                return false;
-            } else if (vt_b == @intFromEnum(ValTag.f32)) {
-                cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_F32);
-                try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .cold_pure);
-                cb.loadR32(R_RAX, R_VALS, ddst);
-                cb.canonF32EaxToMem(R_R10, R_R9);
-                return false;
-            } else if (vt_b == @intFromEnum(ValTag.f64)) {
-                cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_F64);
-                try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .cold_pure);
-                cb.loadR64(R_RAX, R_VALS, ddst);
-                cb.canonF64RaxToMem(R_R10, R_R9);
-                return false;
-            } else if (vt_b == @intFromEnum(ValTag.bool)) {
-                cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_BOOL);
-                try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .cold_pure);
-                cb.loadR64(R_R11, R_VALS, ddst);
-                cb.xorR32R32(R_RAX, R_RAX);
-                cb.testR64R64(R_R11, R_R11);
-                cb.setccR8(0x95, R_RAX);
-                cb.storeIdxU8(R_R10, R_R9, R_RAX);
-                return false;
-            }
-            try cb.emitColdJmp(alloc, pc, bs, bc_cost, .cold_pure);
-            return true;
+            try alloc_mod.emitScratchSetSs(cb, alloc, ins, pc, bs, bc_cost);
+            return false;
         },
         regtypes.OP_SUPER_ADD_I32_IMM_SS, @intFromEnum(Op.super_add_i32_imm), @intFromEnum(Op.super_inc_local_i32) => {
             const s16 = func.predecoded.fused_stream[pc];
@@ -1081,18 +975,7 @@ pub fn stencilEmitInst(
             return true;
         },
         @intFromEnum(Op.array_len) => {
-            cb.cmpMem8Imm8(R_TAGS, @intCast(ins.a), @intFromEnum(ValTag.array));
-            try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .dispatch_bridge);
-            cb.loadR64(R_R10, R_VALS, da);
-            cb.testR64R64(R_R10, R_R10);
-            try cb.emitColdJcc(alloc, CC_E, pc, bs, bc_cost, .dispatch_bridge);
-            cb.testMem64Imm32(R_R10, OFF_OBJ_ID + 4, 0x8000_0000);
-            try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .dispatch_bridge);
-            cb.cmpMem8Imm8(R_R10, OFF_OBJ_KIND, @intFromEnum(gc_mod.ObjectKind.array_backing));
-            try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .dispatch_bridge);
-            cb.loadR32(R_RAX, R_R10, OFF_OBJ_AUX_U32);
-            cb.storeR64(R_VALS, ddst, R_RAX);
-            cb.storeImm8(R_TAGS, @intCast(ins.dst), @intFromEnum(ValTag.u32));
+            try alloc_mod.emitArrayLen(cb, alloc, ins, pc, bs, bc_cost);
             return false;
         },
         regtypes.OP_MACRO_ARITH_I32_SS => {
@@ -1301,99 +1184,7 @@ pub fn stencilEmitInst(
             return true;
         },
         @intFromEnum(Op.scratch_span_get) => {
-            const s16 = func.predecoded.fused_stream[pc];
-            const const_idx = (s16.extra & super_mod.SCRATCH_GET_EXTRA_CONST_IDX) != 0;
-            const static_dst = (s16.extra & 1) != 0;
-            if ((s16.extra & super_mod.SCRATCH_GET_EXTRA_FUSED_IDX) != 0) {
-                try cb.emitColdJmp(alloc, pc, bs, bc_cost, .cold_pure);
-                return true;
-            }
-            try cb.emitScratchLookup(alloc, @intCast(s16.a), pc, bs, bc_cost);
-            if (const_idx) {
-                if (s16.imm32 < 0) {
-                    try cb.emitColdJmp(alloc, pc, bs, bc_cost, .cold_pure);
-                    return true;
-                }
-                cb.movImm32z(R_R9, @bitCast(s16.imm32));
-            } else {
-                const idx_is_static_int = s16.b >= func.param_count and
-                    s16.b < func.predecoded.entry_tags.len and
-                    func.predecoded.is_static_scalar.isSet(s16.b) and
-                    (func.predecoded.entry_tags[s16.b] == .i32 or func.predecoded.entry_tags[s16.b] == .u32);
-                if (!idx_is_static_int) {
-                    cb.loadU8z(R_RAX, R_TAGS, @intCast(s16.b));
-                    cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.i32));
-                    const oi = cb.jccRel32(CC_E);
-                    cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.u32));
-                    try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .cold_pure);
-                    cb.patchRel32Here(oi);
-                }
-                cb.loadR32(R_R9, R_VALS, @as(i32, s16.b) * 8);
-            }
-            cb.cmpR32Mem(R_R9, R_R10, OFF_SCE_VIEW_LEN);
-            try cb.emitColdJcc(alloc, CC_AE, pc, bs, bc_cost, .cold_pure);
-            cb.loadU8z(R_RAX, R_R10, OFF_SCE_VIEW_KIND);
-            cb.loadR64(R_R10, R_R10, OFF_SCE_VIEW_PTR);
-            const sdst: i32 = @as(i32, s16.dst) * 8;
-            cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_F64);
-            const k_f64 = cb.jccRel32(CC_E);
-            cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_I32);
-            const k_i32 = cb.jccRel32(CC_E);
-            cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_U32);
-            const k_u32 = cb.jccRel32(CC_E);
-            cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_F32);
-            const k_f32 = cb.jccRel32(CC_E);
-            cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_U8);
-            const k_u8 = cb.jccRel32(CC_E);
-            cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_I8);
-            const k_i8 = cb.jccRel32(CC_E);
-            cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_BOOL);
-            const k_bool = cb.jccRel32(CC_E);
-            try cb.emitColdJmp(alloc, pc, bs, bc_cost, .cold_pure);
-            cb.patchRel32Here(k_bool);
-            cb.loadIdxU8z(R_R9, R_R10, R_R9);
-            cb.xorR32R32(R_RAX, R_RAX);
-            cb.testR32R32(R_R9, R_R9);
-            cb.setccR8(0x95, R_RAX);
-            cb.storeR64(R_VALS, sdst, R_RAX);
-            if (!static_dst) cb.storeImm8(R_TAGS, @intCast(s16.dst), @intFromEnum(ValTag.bool));
-            const ke_bool = cb.jmpRel32();
-            cb.patchRel32Here(k_i8);
-            cb.loadIdxI8Scale(R_RAX, R_R10, R_R9, 0);
-            cb.storeR64(R_VALS, sdst, R_RAX);
-            if (!static_dst) cb.storeImm8(R_TAGS, @intCast(s16.dst), @intFromEnum(ValTag.i32));
-            const ke_i8 = cb.jmpRel32();
-            cb.patchRel32Here(k_u8);
-            cb.loadIdxU8z(R_RAX, R_R10, R_R9);
-            cb.storeR64(R_VALS, sdst, R_RAX);
-            if (!static_dst) cb.storeImm8(R_TAGS, @intCast(s16.dst), @intFromEnum(ValTag.u32));
-            const ke_u8 = cb.jmpRel32();
-            cb.patchRel32Here(k_f64);
-            cb.loadIdxR64(R_RAX, R_R10, R_R9);
-            cb.storeR64(R_VALS, sdst, R_RAX);
-            if (!static_dst) cb.storeImm8(R_TAGS, @intCast(s16.dst), @intFromEnum(ValTag.f64));
-            const ke_f64 = cb.jmpRel32();
-            cb.patchRel32Here(k_i32);
-            cb.loadIdxR32(R_RAX, R_R10, R_R9);
-            cb.storeR64(R_VALS, sdst, R_RAX);
-            if (!static_dst) cb.storeImm8(R_TAGS, @intCast(s16.dst), @intFromEnum(ValTag.i32));
-            const ke_i32 = cb.jmpRel32();
-            cb.patchRel32Here(k_u32);
-            cb.loadIdxR32(R_RAX, R_R10, R_R9);
-            cb.storeR64(R_VALS, sdst, R_RAX);
-            if (!static_dst) cb.storeImm8(R_TAGS, @intCast(s16.dst), @intFromEnum(ValTag.u32));
-            const ke_u32 = cb.jmpRel32();
-            cb.patchRel32Here(k_f32);
-            cb.loadIdxR32(R_RAX, R_R10, R_R9);
-            cb.storeR64(R_VALS, sdst, R_RAX);
-            if (!static_dst) cb.storeImm8(R_TAGS, @intCast(s16.dst), @intFromEnum(ValTag.f32));
-            cb.patchRel32Here(ke_bool);
-            cb.patchRel32Here(ke_i8);
-            cb.patchRel32Here(ke_u8);
-            cb.patchRel32Here(ke_f64);
-            cb.patchRel32Here(ke_i32);
-            cb.patchRel32Here(ke_u32);
-            return false;
+            return try alloc_mod.emitScratchSpanGet(cb, alloc, func, pc, bs, bc_cost, bcache);
         },
         @intFromEnum(Op.const_f32) => {
             cb.movImm32z(R_RAX, @bitCast(ins.imm32));
@@ -1543,19 +1334,19 @@ pub fn stencilEmitInst(
             cb.loadU8z(R_R11, R_TAGS, @intCast(ins.b));
             cb.cmpR32R32(R_R10, R_R11);
             const tag_ne = cb.jccRel32(CC_NE);
-            // undefined(0), null(1)
-            cb.aluR32Imm(7, R_R10, @intFromEnum(ValTag.@"null"));
-            const eq_const = cb.jccRel32(CC_BE);
-            // f64(4)
-            cb.aluR32Imm(7, R_R10, @intFromEnum(ValTag.f64));
-            const is_f64 = cb.jccRel32(CC_E);
-            // bool(2), i32(3), u32(11)
-            cb.aluR32Imm(7, R_R10, @intFromEnum(ValTag.bool));
-            const is_i32_a = cb.jccRel32(CC_E);
+            // Fast order: u32(11), i32(3), bool(2), undefined(0)/null(1), f64(4)
+            cb.aluR32Imm(7, R_R10, @intFromEnum(ValTag.u32));
+            const is_i32_u = cb.jccRel32(CC_E);
             cb.aluR32Imm(7, R_R10, @intFromEnum(ValTag.i32));
             const is_i32_b = cb.jccRel32(CC_E);
-            cb.aluR32Imm(7, R_R10, @intFromEnum(ValTag.u32));
-            try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .dispatch_bridge);
+            cb.aluR32Imm(7, R_R10, @intFromEnum(ValTag.bool));
+            const is_i32_a = cb.jccRel32(CC_E);
+            cb.aluR32Imm(7, R_R10, @intFromEnum(ValTag.@"null"));
+            const eq_const = cb.jccRel32(CC_BE);
+            cb.aluR32Imm(7, R_R10, @intFromEnum(ValTag.f64));
+            const is_f64 = cb.jccRel32(CC_E);
+            try cb.emitColdJmp(alloc, pc, bs, bc_cost, .dispatch_bridge);
+            cb.patchRel32Here(is_i32_u);
             cb.patchRel32Here(is_i32_a);
             cb.patchRel32Here(is_i32_b);
             cb.loadR32(R_R9, R_VALS, da);
@@ -1582,241 +1373,7 @@ pub fn stencilEmitInst(
             return false;
         },
         @intFromEnum(Op.scratch_span_set) => {
-            const s16 = func.predecoded.fused_stream[pc];
-            const is_imm = s16.extra == super_mod.SCRATCH_SET_EXTRA_IMM_INT;
-            const is_copy = s16.extra == super_mod.SCRATCH_SET_EXTRA_COPY_SPAN;
-            if (!is_imm and !is_copy and s16.extra != 0 and s16.extra != super_mod.SCRATCH_SET_EXTRA_FUSED_IDX) {
-                try cb.emitColdJmp(alloc, pc, bs, bc_cost, .cold_pure);
-                return true;
-            }
-            if (is_copy) {
-                const src_span_reg: u8 = @intCast(s16.dst);
-                const src_idx_reg: u16 = @intCast(s16.imm32);
-                try cb.emitScratchLookup(alloc, src_span_reg, pc, bs, bc_cost);
-                cb.loadU8z(R_RAX, R_TAGS, @intCast(src_idx_reg));
-                cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.i32));
-                const osi = cb.jccRel32(CC_E);
-                cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.u32));
-                try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .cold_pure);
-                cb.patchRel32Here(osi);
-                cb.loadR32(R_R9, R_VALS, @as(i32, src_idx_reg) * 8);
-                cb.cmpR32Mem(R_R9, R_R10, OFF_SCE_VIEW_LEN);
-                try cb.emitColdJcc(alloc, CC_AE, pc, bs, bc_cost, .cold_pure);
-                cb.loadU8z(R_RAX, R_R10, OFF_SCE_VIEW_KIND);
-                // Save src elem_kind in %xmm1
-                cb.b(0x66);
-                cb.b(0x0F);
-                cb.b(0x6E);
-                cb.b(0xC8); // movd %eax, %xmm1
-                cb.loadR64(R_R10, R_R10, OFF_SCE_VIEW_PTR);
-                // Load src element into %xmm0 (4B / 8B / 1B)
-                cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_I32);
-                const s4a = cb.jccRel32(CC_E);
-                cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_U32);
-                const s4b = cb.jccRel32(CC_E);
-                cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_F32);
-                const s4c = cb.jccRel32(CC_E);
-                cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_F64);
-                const s8a = cb.jccRel32(CC_E);
-                cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_I64);
-                const s8b = cb.jccRel32(CC_E);
-                cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_U64);
-                const s8c = cb.jccRel32(CC_E);
-                cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_U8);
-                const s1a = cb.jccRel32(CC_E);
-                cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_I8);
-                const s1b = cb.jccRel32(CC_E);
-                cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_BOOL);
-                try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .cold_pure);
-                cb.patchRel32Here(s1a);
-                cb.patchRel32Here(s1b);
-                cb.loadIdxU8z(R_RAX, R_R10, R_R9);
-                cb.b(0x66);
-                cb.b(0x0F);
-                cb.b(0x6E);
-                cb.b(0xC0); // movd %eax, %xmm0
-                const sld1 = cb.jmpRel32();
-                cb.patchRel32Here(s8a);
-                cb.patchRel32Here(s8b);
-                cb.patchRel32Here(s8c);
-                cb.loadIdxR64(R_RAX, R_R10, R_R9);
-                cb.b(0x66);
-                cb.b(0x48);
-                cb.b(0x0F);
-                cb.b(0x6E);
-                cb.b(0xC0); // movq %rax, %xmm0
-                const sld8 = cb.jmpRel32();
-                cb.patchRel32Here(s4a);
-                cb.patchRel32Here(s4b);
-                cb.patchRel32Here(s4c);
-                cb.loadIdxR32(R_RAX, R_R10, R_R9);
-                cb.b(0x66);
-                cb.b(0x0F);
-                cb.b(0x6E);
-                cb.b(0xC0); // movd %eax, %xmm0
-                cb.patchRel32Here(sld1);
-                cb.patchRel32Here(sld8);
-                // Lookup dst span and verify mutability, bounds, and matching elem_kind
-                try cb.emitScratchLookup(alloc, @intCast(s16.a), pc, bs, bc_cost);
-                cb.cmpMem8Imm8(R_R10, OFF_SCE_VIEW_MUT, 0);
-                try cb.emitColdJcc(alloc, CC_E, pc, bs, bc_cost, .cold_pure);
-                cb.loadU8z(R_RAX, R_TAGS, @intCast(s16.b));
-                cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.i32));
-                const odi = cb.jccRel32(CC_E);
-                cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.u32));
-                try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .cold_pure);
-                cb.patchRel32Here(odi);
-                cb.loadR32(R_R9, R_VALS, @as(i32, s16.b) * 8);
-                cb.cmpR32Mem(R_R9, R_R10, OFF_SCE_VIEW_LEN);
-                try cb.emitColdJcc(alloc, CC_AE, pc, bs, bc_cost, .cold_pure);
-                cb.loadU8z(R_RAX, R_R10, OFF_SCE_VIEW_KIND);
-                cb.b(0x66);
-                cb.b(0x41);
-                cb.b(0x0F);
-                cb.b(0x7E);
-                cb.b(0xCB); // movd %xmm1, %r11d
-                cb.cmpR32R32(R_RAX, R_R11);
-                try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .cold_pure);
-                cb.loadR64(R_R10, R_R10, OFF_SCE_VIEW_PTR);
-                cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_I32);
-                const d4a = cb.jccRel32(CC_E);
-                cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_U32);
-                const d4b = cb.jccRel32(CC_E);
-                cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_F32);
-                const d4c = cb.jccRel32(CC_E);
-                cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_F64);
-                const d8a = cb.jccRel32(CC_E);
-                cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_I64);
-                const d8b = cb.jccRel32(CC_E);
-                cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_U64);
-                const d8c = cb.jccRel32(CC_E);
-                // 1B store
-                cb.b(0x66);
-                cb.b(0x0F);
-                cb.b(0x7E);
-                cb.b(0xC0); // movd %xmm0, %eax
-                cb.storeIdxU8(R_R10, R_R9, R_RAX);
-                const dce1 = cb.jmpRel32();
-                cb.patchRel32Here(d8a);
-                cb.patchRel32Here(d8b);
-                cb.patchRel32Here(d8c);
-                cb.b(0x66);
-                cb.b(0x48);
-                cb.b(0x0F);
-                cb.b(0x7E);
-                cb.b(0xC0); // movq %xmm0, %rax
-                cb.storeIdxR64(R_R10, R_R9, R_RAX);
-                const dce8 = cb.jmpRel32();
-                cb.patchRel32Here(d4a);
-                cb.patchRel32Here(d4b);
-                cb.patchRel32Here(d4c);
-                cb.b(0x66);
-                cb.b(0x0F);
-                cb.b(0x7E);
-                cb.b(0xC0); // movd %xmm0, %eax
-                cb.storeIdxR32(R_R10, R_R9, R_RAX);
-                cb.patchRel32Here(dce1);
-                cb.patchRel32Here(dce8);
-                return false;
-            }
-            try cb.emitScratchLookup(alloc, @intCast(s16.a), pc, bs, bc_cost);
-            cb.cmpMem8Imm8(R_R10, OFF_SCE_VIEW_MUT, 0);
-            try cb.emitColdJcc(alloc, CC_E, pc, bs, bc_cost, .cold_pure);
-            // Index tag must be i32 or u32 (skip check when static scalar proves it).
-            const set_idx_static_int = s16.b >= func.param_count and
-                s16.b < func.predecoded.entry_tags.len and
-                func.predecoded.is_static_scalar.isSet(s16.b) and
-                (func.predecoded.entry_tags[s16.b] == .i32 or func.predecoded.entry_tags[s16.b] == .u32);
-            if (!set_idx_static_int) {
-                cb.loadU8z(R_RAX, R_TAGS, @intCast(s16.b));
-                cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.i32));
-                const oi = cb.jccRel32(CC_E);
-                cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.u32));
-                try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .cold_pure);
-                cb.patchRel32Here(oi);
-            }
-            cb.loadR32(R_R9, R_VALS, @as(i32, s16.b) * 8);
-            cb.cmpR32Mem(R_R9, R_R10, OFF_SCE_VIEW_LEN);
-            try cb.emitColdJcc(alloc, CC_AE, pc, bs, bc_cost, .cold_pure);
-            cb.loadU8z(R_RAX, R_R10, OFF_SCE_VIEW_KIND);
-            cb.loadR64(R_R10, R_R10, OFF_SCE_VIEW_PTR);
-            if (is_imm) {
-                cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_I32);
-                const k4a = cb.jccRel32(CC_E);
-                cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_U32);
-                const k4b = cb.jccRel32(CC_E);
-                cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_U8);
-                const k1a = cb.jccRel32(CC_E);
-                cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_I8);
-                try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .cold_pure);
-                cb.patchRel32Here(k1a);
-                cb.movImm32z(R_RAX, @bitCast(s16.imm32));
-                cb.storeIdxU8(R_R10, R_R9, R_RAX);
-                const k_end = cb.jmpRel32();
-                cb.patchRel32Here(k4a);
-                cb.patchRel32Here(k4b);
-                cb.movImm32z(R_RAX, @bitCast(s16.imm32));
-                cb.storeIdxR32(R_R10, R_R9, R_RAX);
-                cb.patchRel32Here(k_end);
-                return false;
-            }
-            const sdst: i32 = @as(i32, s16.dst) * 8;
-            // I32 / U32
-            cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_I32);
-            const k4a = cb.jccRel32(CC_E);
-            cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_U32);
-            const k4b = cb.jccRel32(CC_E);
-            // F64
-            cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_F64);
-            const k8f = cb.jccRel32(CC_E);
-            // F32
-            cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_F32);
-            const k4f = cb.jccRel32(CC_E);
-            // U8 / I8
-            cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_U8);
-            const k1a = cb.jccRel32(CC_E);
-            cb.aluR32Imm(7, R_RAX, values.SCRATCH_ELEM_I8);
-            try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .cold_pure);
-            // 1B int
-            cb.patchRel32Here(k1a);
-            cb.loadU8z(R_RAX, R_TAGS, @intCast(s16.dst));
-            cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.i32));
-            const ti1 = cb.jccRel32(CC_E);
-            cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.u32));
-            try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .cold_pure);
-            cb.patchRel32Here(ti1);
-            cb.loadR32(R_RAX, R_VALS, sdst);
-            cb.storeIdxU8(R_R10, R_R9, R_RAX);
-            const ke1 = cb.jmpRel32();
-            // 4B int
-            cb.patchRel32Here(k4a);
-            cb.patchRel32Here(k4b);
-            cb.loadU8z(R_RAX, R_TAGS, @intCast(s16.dst));
-            cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.i32));
-            const ti4 = cb.jccRel32(CC_E);
-            cb.aluR32Imm(7, R_RAX, @intFromEnum(ValTag.u32));
-            try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .cold_pure);
-            cb.patchRel32Here(ti4);
-            cb.loadR32(R_RAX, R_VALS, sdst);
-            cb.storeIdxR32(R_R10, R_R9, R_RAX);
-            const ke4 = cb.jmpRel32();
-            // F32 (+qNaN canon)
-            cb.patchRel32Here(k4f);
-            cb.cmpMem8Imm8(R_TAGS, @intCast(s16.dst), @intFromEnum(ValTag.f32));
-            try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .cold_pure);
-            cb.loadR32(R_RAX, R_VALS, sdst);
-            cb.canonF32EaxToMem(R_R10, R_R9);
-            const ke4f = cb.jmpRel32();
-            // F64 (+qNaN canon)
-            cb.patchRel32Here(k8f);
-            cb.cmpMem8Imm8(R_TAGS, @intCast(s16.dst), @intFromEnum(ValTag.f64));
-            try cb.emitColdJcc(alloc, CC_NE, pc, bs, bc_cost, .cold_pure);
-            cb.loadR64(R_RAX, R_VALS, sdst);
-            cb.canonF64RaxToMem(R_R10, R_R9);
-            cb.patchRel32Here(ke1);
-            cb.patchRel32Here(ke4);
-            cb.patchRel32Here(ke4f);
-            return false;
+            return try alloc_mod.emitScratchSpanSet(cb, alloc, func, pc, bs, bc_cost);
         },
         @intFromEnum(Op.str_len) => {
             cb.cmpMem8Imm8(R_TAGS, @intCast(ins.a), @intFromEnum(ValTag.string));

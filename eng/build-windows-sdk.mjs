@@ -91,6 +91,7 @@ const REQUIRED_RUNTIME_VM_SOURCES = [
   'runtime/vm/stencil-x64-buf.zig',
   'runtime/vm/stencil-x64-inst.zig',
   'runtime/vm/stencil-x64-oop.zig',
+  'runtime/vm/stencil-x64-alloc.zig',
   'runtime/vm/stencil-x64-loop-plan.zig',
   'runtime/vm/stencil-x64-loop-emit.zig',
   'runtime/vm/stencil-x64-loop-ops.zig',
