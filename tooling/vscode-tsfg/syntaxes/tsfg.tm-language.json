@@ -18,7 +18,7 @@
   "repository": {
     "tsfg-decorators": {
       "name": "meta.decorator.tsfg",
-      "match": "(@)(no_alloc|no_gc|no_host_io|must_use|system|component|tsfgComponent|gpu_kernel|value|tsfgValue|abi)\\b",
+      "match": "(@)(no_alloc|no_gc|no_host_io|must_use|system|component|tsfgComponent|stage|coroutine|gpu_kernel|value|tsfgValue|abi)\\b",
       "captures": {
         "1": {
           "name": "punctuation.decorator.tsfg"
@@ -34,7 +34,7 @@
     },
     "tsfg-value-views": {
       "name": "support.type.builtin.tsfg",
-      "match": "\\b(Span|ReadSpan|ScratchSpan|ReadScratchSpan|ScratchArena|StringView|Handle|Query|Read|Write|With|Without|Changed|CommandBuffer|StorageBuffer|StorageReadBuffer|UniformBuffer|WorkgroupShared|ByteReader|ByteWriter)\\b"
+      "match": "\\b(Span|ReadSpan|ScratchSpan|ReadScratchSpan|ScratchArena|StringView|Handle|Query|Read|Write|Lookup|Accumulate|With|Without|Changed|CommandBuffer|StorageBuffer|StorageReadBuffer|UniformBuffer|WorkgroupShared|ByteReader|ByteWriter)\\b"
     },
     "tsfg-intrinsics": {
       "name": "support.function.builtin.tsfg",

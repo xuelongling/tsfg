@@ -20,6 +20,7 @@
     "onCommand:tsfg.restartLanguageServer",
     "onCommand:tsfg.inspectBytecode",
     "onCommand:tsfg.inspectTmeta",
+    "onCommand:tsfg.showStageTopology",
     "onCommand:tsfg.openTweakPanel",
     "onCommand:tsfg.startHotReload",
     "onCommand:tsfg.stopHotReload",
@@ -40,6 +41,10 @@
       {
         "command": "tsfg.inspectTmeta",
         "title": "tsfg: Inspect .tmeta Component & Query Layout"
+      },
+      {
+        "command": "tsfg.showStageTopology",
+        "title": "tsfg: Show @stage Wave Topology"
       },
       {
         "command": "tsfg.openTweakPanel",
@@ -74,6 +79,11 @@
         "when": "editorLangId == typescript"
       },
       {
+        "command": "tsfg.showStageTopology",
+        "key": "ctrl+alt+w",
+        "when": "editorLangId == typescript"
+      },
+      {
         "command": "tsfg.openTweakPanel",
         "key": "ctrl+alt+t"
       },
@@ -92,6 +102,11 @@
         },
         {
           "command": "tsfg.inspectTmeta",
+          "when": "editorLangId == typescript",
+          "group": "navigation"
+        },
+        {
+          "command": "tsfg.showStageTopology",
           "when": "editorLangId == typescript",
           "group": "navigation"
         },
@@ -138,6 +153,16 @@
           "type": "boolean",
           "default": true,
           "description": "Display inferred effect summaries and hot-reload compatibility CodeLens above functions"
+        },
+        "tsfg.lsp.enableInlayHints": {
+          "type": "boolean",
+          "default": true,
+          "description": "Display real-time DOD layout metrics (byte size, alignment, padding, cacheline rows, SoA columns) as inlay hints"
+        },
+        "tsfg.lsp.enableQuickFixes": {
+          "type": "boolean",
+          "default": true,
+          "description": "Offer field-reorder QuickFixes when implicit struct/component padding exceeds 8 bytes"
         },
         "tsfg.lsp.maxReconnectAttempts": {
           "type": "integer",
