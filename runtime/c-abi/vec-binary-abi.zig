@@ -20,6 +20,7 @@ const TRAP_SPAN_EXPIRED = c_eng.TRAP_SPAN_EXPIRED;
 const TRAP_SPAN_READONLY = c_eng.TRAP_SPAN_READONLY;
 const TRAP_OOM = c_eng.TRAP_OOM;
 const TRAP_INVALID_HANDLE = c_eng.TRAP_INVALID_HANDLE;
+const TRAP_INVALID_UTF8 = c_eng.TRAP_INVALID_UTF8;
 
 fn mapRuntimeErrToTrap(err: anyerror) i32 {
     return switch (err) {
@@ -27,6 +28,7 @@ fn mapRuntimeErrToTrap(err: anyerror) i32 {
         error.IndexOutOfBounds => TRAP_BOUNDS,
         error.SpanExpired => TRAP_SPAN_EXPIRED,
         error.SpanReadOnly => TRAP_SPAN_READONLY,
+        error.InvalidUtf8 => TRAP_INVALID_UTF8,
         else => TRAP_INVALID_HANDLE,
     };
 }

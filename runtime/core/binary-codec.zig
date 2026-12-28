@@ -65,6 +65,15 @@ pub const SCRATCH_WRITE_OP_U64_LE: u32 = 3;
 pub const SCRATCH_WRITE_OP_F32_LE: u32 = 4;
 pub const SCRATCH_WRITE_OP_F64_LE: u32 = 5;
 pub const SCRATCH_WRITE_OP_UTF8: u32 = 6;
+pub const SCRATCH_WRITE_OP_FMT_I64: u32 = 7;
+pub const SCRATCH_WRITE_OP_FMT_U64: u32 = 8;
+pub const SCRATCH_WRITE_OP_FMT_F64: u32 = 9;
+pub const SCRATCH_WRITE_OP_FMT_F32: u32 = 10;
+pub const SCRATCH_WRITE_OP_FMT_FX32: u32 = 11;
+pub const SCRATCH_WRITE_OP_FMT_FX64: u32 = 12;
+pub const SCRATCH_WRITE_OP_FMT_BOOL: u32 = 13;
+pub const SCRATCH_WRITE_OP_FMT_STR_VIEW: u32 = 14;
+pub const SCRATCH_WRITE_OP_SET_LEN_FREEZE: u32 = 15;
 
 pub const BackingKind = enum(u8) {
     empty = 0,
@@ -690,6 +699,185 @@ pub fn evalScratchWriteOp(
                 _ = string_ops.stringCopyUtf8Lossy(str_obj, raw.ptr + offset, byte_len);
             }
             return byte_len;
+        },
+        SCRATCH_WRITE_OP_FMT_I64 => {
+            const iv: i64 = switch (val.tag) {
+                values.TAG_I32 => val.asI32(),
+                values.TAG_U32 => @intCast(val.asU32()),
+                values.TAG_I64 => @bitCast(val.payload),
+                values.TAG_U64 => @bitCast(val.payload),
+                else => return error.InvalidHandle,
+            };
+            var tmp: [32]u8 = undefined;
+            const txt = std.fmt.bufPrint(&tmp, "{d}", .{iv}) catch return error.IndexOutOfBounds;
+            const n: u32 = @intCast(txt.len);
+            const end = std.math.add(u32, offset, n) catch return error.IndexOutOfBounds;
+            if (end > total_len) return error.IndexOutOfBounds;
+            @memcpy(raw[offset..end], txt);
+            return end;
+        },
+        SCRATCH_WRITE_OP_FMT_U64 => {
+            const uv: u64 = switch (val.tag) {
+                values.TAG_U32 => val.asU32(),
+                values.TAG_I32 => @as(u32, @bitCast(val.asI32())),
+                values.TAG_U64, values.TAG_I64 => val.payload,
+                else => return error.InvalidHandle,
+            };
+            var tmp: [32]u8 = undefined;
+            const txt = std.fmt.bufPrint(&tmp, "{d}", .{uv}) catch return error.IndexOutOfBounds;
+            const n: u32 = @intCast(txt.len);
+            const end = std.math.add(u32, offset, n) catch return error.IndexOutOfBounds;
+            if (end > total_len) return error.IndexOutOfBounds;
+            @memcpy(raw[offset..end], txt);
+            return end;
+        },
+        SCRATCH_WRITE_OP_FMT_F64 => {
+            const fv: f64 = switch (val.tag) {
+                values.TAG_F64 => @bitCast(val.payload),
+                values.TAG_F32 => @floatCast(val.asF32()),
+                else => return error.InvalidHandle,
+            };
+            var tmp: [64]u8 = undefined;
+            const txt: []const u8 = if (std.math.isNan(fv))
+                "NaN"
+            else if (std.math.isPositiveInf(fv))
+                "Infinity"
+            else if (std.math.isNegativeInf(fv))
+                "-Infinity"
+            else if (fv == 0.0)
+                "0"
+            else
+                std.fmt.bufPrint(&tmp, "{d}", .{fv}) catch return error.IndexOutOfBounds;
+            const n: u32 = @intCast(txt.len);
+            const end = std.math.add(u32, offset, n) catch return error.IndexOutOfBounds;
+            if (end > total_len) return error.IndexOutOfBounds;
+            @memcpy(raw[offset..end], txt);
+            return end;
+        },
+        SCRATCH_WRITE_OP_FMT_F32 => {
+            const fv: f32 = switch (val.tag) {
+                values.TAG_F32 => val.asF32(),
+                values.TAG_F64 => @floatCast(@as(f64, @bitCast(val.payload))),
+                else => return error.InvalidHandle,
+            };
+            var tmp: [64]u8 = undefined;
+            const txt: []const u8 = if (std.math.isNan(fv))
+                "NaN"
+            else if (std.math.isPositiveInf(fv))
+                "Infinity"
+            else if (std.math.isNegativeInf(fv))
+                "-Infinity"
+            else if (fv == 0.0)
+                "0"
+            else
+                std.fmt.bufPrint(&tmp, "{d}", .{fv}) catch return error.IndexOutOfBounds;
+            const n: u32 = @intCast(txt.len);
+            const end = std.math.add(u32, offset, n) catch return error.IndexOutOfBounds;
+            if (end > total_len) return error.IndexOutOfBounds;
+            @memcpy(raw[offset..end], txt);
+            return end;
+        },
+        SCRATCH_WRITE_OP_FMT_FX32 => {
+            const q: i32 = switch (val.tag) {
+                values.TAG_I32, values.TAG_U32, values.TAG_I64, values.TAG_U64 => @bitCast(@as(u32, @truncate(val.payload))),
+                else => return error.InvalidHandle,
+            };
+            const neg = q < 0;
+            const mag: u64 = if (neg) @intCast(-@as(i64, q)) else @intCast(q);
+            var ip: u64 = mag >> 16;
+            const rem: u64 = mag & 0xFFFF;
+            var frac: u64 = (rem * 100_000 + 32_768) >> 16;
+            if (frac >= 100_000) {
+                ip += 1;
+                frac -= 100_000;
+            }
+            var tmp: [32]u8 = undefined;
+            const txt = if (frac == 0)
+                std.fmt.bufPrint(&tmp, "{s}{d}", .{ if (neg and ip != 0) "-" else "", ip }) catch return error.IndexOutOfBounds
+            else blk: {
+                var frac_buf: [5]u8 = undefined;
+                _ = std.fmt.bufPrint(&frac_buf, "{d:0>5}", .{frac}) catch return error.IndexOutOfBounds;
+                var flen: usize = 5;
+                while (flen > 0 and frac_buf[flen - 1] == '0') flen -= 1;
+                break :blk std.fmt.bufPrint(&tmp, "{s}{d}.{s}", .{ if (neg) "-" else "", ip, frac_buf[0..flen] }) catch return error.IndexOutOfBounds;
+            };
+            const n: u32 = @intCast(txt.len);
+            const end = std.math.add(u32, offset, n) catch return error.IndexOutOfBounds;
+            if (end > total_len) return error.IndexOutOfBounds;
+            @memcpy(raw[offset..end], txt);
+            return end;
+        },
+        SCRATCH_WRITE_OP_FMT_FX64 => {
+            const q: i64 = switch (val.tag) {
+                values.TAG_I64, values.TAG_U64 => @bitCast(val.payload),
+                values.TAG_I32 => val.asI32(),
+                values.TAG_U32 => val.asU32(),
+                else => return error.InvalidHandle,
+            };
+            const neg = q < 0;
+            const mag: u64 = if (neg) 0 -% @as(u64, @bitCast(q)) else @bitCast(q);
+            var ip: u64 = mag >> 32;
+            const rem: u128 = mag & 0xFFFF_FFFF;
+            var frac: u64 = @intCast((rem * 1_000_000 + (@as(u128, 1) << 31)) >> 32);
+            if (frac >= 1_000_000) {
+                ip += 1;
+                frac -= 1_000_000;
+            }
+            var tmp: [40]u8 = undefined;
+            const txt = if (frac == 0)
+                std.fmt.bufPrint(&tmp, "{s}{d}", .{ if (neg and ip != 0) "-" else "", ip }) catch return error.IndexOutOfBounds
+            else blk: {
+                var frac_buf: [6]u8 = undefined;
+                _ = std.fmt.bufPrint(&frac_buf, "{d:0>6}", .{frac}) catch return error.IndexOutOfBounds;
+                var flen: usize = 6;
+                while (flen > 0 and frac_buf[flen - 1] == '0') flen -= 1;
+                break :blk std.fmt.bufPrint(&tmp, "{s}{d}.{s}", .{ if (neg) "-" else "", ip, frac_buf[0..flen] }) catch return error.IndexOutOfBounds;
+            };
+            const n: u32 = @intCast(txt.len);
+            const end = std.math.add(u32, offset, n) catch return error.IndexOutOfBounds;
+            if (end > total_len) return error.IndexOutOfBounds;
+            @memcpy(raw[offset..end], txt);
+            return end;
+        },
+        SCRATCH_WRITE_OP_FMT_BOOL => {
+            if (val.tag != values.TAG_BOOL) return error.InvalidHandle;
+            const txt: []const u8 = if (val.payload != 0) "true" else "false";
+            const n: u32 = @intCast(txt.len);
+            const end = std.math.add(u32, offset, n) catch return error.IndexOutOfBounds;
+            if (end > total_len) return error.IndexOutOfBounds;
+            @memcpy(raw[offset..end], txt);
+            return end;
+        },
+        SCRATCH_WRITE_OP_FMT_STR_VIEW => {
+            const src_bytes: []const u8 = switch (val.tag) {
+                values.TAG_SCRATCH_SPAN => blk: {
+                    if (val.payload == span_h) return error.InvalidHandle;
+                    const sm = try arena.validateScratchHandle(val.payload);
+                    if (sm.elem_kind != values.SCRATCH_ELEM_U8) return error.InvalidHandle;
+                    const ss: usize = sm.byte_offset;
+                    break :blk arena.buf[ss .. ss + @as(usize, sm.byte_len)];
+                },
+                values.TAG_STRING => blk: {
+                    const str_obj = val.asGcPtr() orelse return error.InvalidHandle;
+                    const sv = try string_ops.stringToStrictView(str_obj);
+                    break :blk sv.ptr[0..sv.len];
+                },
+                else => return error.InvalidHandle,
+            };
+            if (src_bytes.len > std.math.maxInt(u32)) return error.IndexOutOfBounds;
+            const n: u32 = @intCast(src_bytes.len);
+            const end = std.math.add(u32, offset, n) catch return error.IndexOutOfBounds;
+            if (end > total_len) return error.IndexOutOfBounds;
+            if (n > 0) @memcpy(raw[offset..end], src_bytes);
+            return end;
+        },
+        SCRATCH_WRITE_OP_SET_LEN_FREEZE => {
+            if (offset > total_len) return error.IndexOutOfBounds;
+            const slot_idx: u32 = @truncate(span_h);
+            arena.slots[slot_idx].len = offset;
+            arena.slots[slot_idx].byte_len = offset;
+            arena.slots[slot_idx].is_mut = 0;
+            return offset;
         },
         else => return error.InvalidHandle,
     }

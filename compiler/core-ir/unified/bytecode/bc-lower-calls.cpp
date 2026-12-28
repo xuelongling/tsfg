@@ -374,9 +374,20 @@ uint16_t compileCallExpr(FnCompiler &fc, const HirExpr *e, uint16_t dst, const H
   uint16_t argBase = fc.allocContig(argc);
   uint16_t pos = 0;
   if (hasRecv) fc.compileExpr(e->receiver.get(), argBase + pos++);
-  for (const auto &a : e->args) {
+  const llvm::StringRef targetRef(e->target);
+  const bool isP4Method = targetRef.starts_with("p4:m_");
+  const bool isP4BsBin = isP4Method && (targetRef.ends_with("_union_with") ||
+                                        targetRef.ends_with("_intersect_with") ||
+                                        targetRef.ends_with("_difference_with"));
+  for (size_t ai = 0; ai < e->args.size(); ++ai) {
+    const auto &a = e->args[ai];
     uint16_t v = fc.compileExpr(a.get());
-    fc.emitValueCloneIfNeeded(argBase + pos++, v, a ? a->type : "", a.get(), sp);
+    if ((isP4Method && ai == 0) || (isP4BsBin && ai == 1)) {
+      if (argBase + pos != v) fc.emit(OP_MOV, argBase + pos, v, 0, 0, sp);
+      ++pos;
+    } else {
+      fc.emitValueCloneIfNeeded(argBase + pos++, v, a ? a->type : "", a.get(), sp);
+    }
   }
   uint8_t callOp = (fc.mc.isV3 && fc.mc.opts.useHotCalls && e->kind == "call") ? OP_CALL_HOT : OP_CALL_DIRECT;
   fc.emit(callOp, dst, argBase, argc, static_cast<int32_t>(fit->second), sp);

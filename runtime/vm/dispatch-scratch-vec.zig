@@ -212,7 +212,7 @@ pub fn evalWideVecOpDirect(
             tags[dst] = .mat4f;
             return true;
         },
-        vec_math.VEC_OP_ADD, vec_math.VEC_OP_SUB, vec_math.VEC_OP_MUL => {
+        vec_math.VEC_OP_ADD, vec_math.VEC_OP_SUB, vec_math.VEC_OP_MUL, vec_math.VEC_OP_DIV, vec_math.VEC_OP_MIN, vec_math.VEC_OP_MAX => {
             if (b < 2) return false;
             const exp_t: types.ValTag = if (kind == vec_math.VEC_KIND_VEC3F) .vec3f else if (kind == vec_math.VEC_KIND_VEC4F) .vec4f else return false;
             const va = loadVec4Direct(frame_vregs, vlen, all_vregs, store, vals, tags, a, exp_t) orelse return false;
@@ -220,7 +220,10 @@ pub fn evalWideVecOpDirect(
             const vr = switch (base_op) {
                 vec_math.VEC_OP_ADD => if (exp_t == .vec3f) vec_math.v3AddArr(va, vb) else vec_math.v4AddArr(va, vb),
                 vec_math.VEC_OP_SUB => if (exp_t == .vec3f) vec_math.v3SubArr(va, vb) else vec_math.v4SubArr(va, vb),
-                else => if (exp_t == .vec3f) vec_math.v3MulArr(va, vb) else vec_math.v4MulArr(va, vb),
+                vec_math.VEC_OP_MUL => if (exp_t == .vec3f) vec_math.v3MulArr(va, vb) else vec_math.v4MulArr(va, vb),
+                vec_math.VEC_OP_DIV => if (exp_t == .vec3f) vec_math.v3DivArr(va, vb) else vec_math.v4DivArr(va, vb),
+                vec_math.VEC_OP_MIN => if (exp_t == .vec3f) vec_math.v3MinArr(va, vb) else vec_math.v4MinArr(va, vb),
+                else => if (exp_t == .vec3f) vec_math.v3MaxArr(va, vb) else vec_math.v4MaxArr(va, vb),
             };
             return writeVec1(all_vregs, vlen, vreg_base, vreg_map, vals, tags, dst, exp_t, vr);
         },
@@ -323,6 +326,24 @@ pub fn evalWideVecOpDirect(
             const v = loadVec4Direct(frame_vregs, vlen, all_vregs, store, vals, tags, a + 1, .vec4f) orelse return false;
             return writeVec1(all_vregs, vlen, vreg_base, vreg_map, vals, tags, dst, .vec4f, vec_math.mat4TransformVec4Arr(&m, v));
         },
+        vec_math.VEC_OP_MAT4_TRANSFORM_POINT3 => {
+            if (b < 2) return false;
+            const m = loadMat4Direct(vlen, all_vregs, store, vals, tags, a) orelse return false;
+            const p = loadVec4Direct(frame_vregs, vlen, all_vregs, store, vals, tags, a + 1, .vec3f) orelse return false;
+            return writeVec1(all_vregs, vlen, vreg_base, vreg_map, vals, tags, dst, .vec3f, vec_math.mat4TransformPoint3Arr(&m, p));
+        },
+        vec_math.VEC_OP_QUAT_NORMALIZE => {
+            if (b < 1) return false;
+            const q = loadVec4Direct(frame_vregs, vlen, all_vregs, store, vals, tags, a, .quatf) orelse return false;
+            return writeVec1(all_vregs, vlen, vreg_base, vreg_map, vals, tags, dst, .quatf, vec_math.quatNormalizeArr(q));
+        },
+        vec_math.VEC_OP_QUAT_LERP => {
+            if (b < 3) return false;
+            const qa = loadVec4Direct(frame_vregs, vlen, all_vregs, store, vals, tags, a, .quatf) orelse return false;
+            const qb = loadVec4Direct(frame_vregs, vlen, all_vregs, store, vals, tags, a + 1, .quatf) orelse return false;
+            const t = readArgF32Inline(vals, tags, a + 2) orelse return false;
+            return writeVec1(all_vregs, vlen, vreg_base, vreg_map, vals, tags, dst, .quatf, vec_math.quatLerpArr(qa, qb, t));
+        },
         else => return false,
     }
 }
@@ -374,6 +395,7 @@ fn trapFromRuntimeErr(self: *VmInstance, err: anyerror, rule: []const u8, tctx: 
         error.IndexOutOfBounds => self.trapAt(tctx, 0, 1, "r01-t-bounds", rule),
         error.SpanExpired => self.trapAt(tctx, 0, 1, "r01-t-span-expired", rule),
         error.SpanReadOnly => self.trapAt(tctx, 0, 1, "r01-t-span-readonly", rule),
+        error.InvalidUtf8 => self.trapAt(tctx, 0, 1, "r01-t-invalid-utf8", rule),
         else => self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", rule),
     }
     return .{ .ret = TypedVal.undef() };

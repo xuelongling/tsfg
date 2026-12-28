@@ -7,6 +7,7 @@
 #include "unified/coro-verify.h"
 #include "unified/ecs-v3-lower.h"
 #include "unified/hir-opt-sroa.h"
+#include "unified/p4-value-containers.h"
 #include "unified/rollback-verify.h"
 #include "unified/schema-codec-lower.h"
 #include "unified/value-types-lower.h"
@@ -484,11 +485,40 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
     }
   }
 
+  // 2a-p4-pre. Wave P4-2 `arena.format(fmt, ...args) -> StringView` & `using` guards
+  // (runs before fixed-point normalization so `fx32`/`fx64` formatting preserves exact tag).
+  if (emitMode != "abi" && emitMode != "spirv" && programHasP4Ergonomics(prog)) {
+    if (!lowerP4ArenaFormatAndGuards(prog, verifyDiags)) {
+      for (const auto &d : verifyDiags) {
+        llvm::errs() << "[" << d.code << "] " << d.message;
+        if (!d.span.file.empty()) {
+          llvm::errs() << " (" << d.span.file << ":" << d.span.startLine << ":" << d.span.startCol << ")";
+        }
+        llvm::errs() << '\n';
+      }
+      return 3;
+    }
+  }
+
   // 2a-math. Lower deterministic math, fixed-point (`fx32`/`fx64`/`Vec2fx`/`Vec3fx`), and PRNG builtins.
   bool usedDetMathFixedPrng = false;
   if (emitMode != "abi" && emitMode != "spirv" && programHasDetMathFixedPrng(prog)) {
     usedDetMathFixedPrng = true;
     if (!lowerDetMathFixedPrngInProgram(prog, verifyDiags)) {
+      for (const auto &d : verifyDiags) {
+        llvm::errs() << "[" << d.code << "] " << d.message;
+        if (!d.span.file.empty()) {
+          llvm::errs() << " (" << d.span.file << ":" << d.span.startLine << ":" << d.span.startCol << ")";
+        }
+        llvm::errs() << '\n';
+      }
+      return 3;
+    }
+  }
+
+  // 2a-p4-containers. Wave P4-2 zero-GC value-plane containers (`SmallVec`, `FixedMap`, `FixedSet`, `BitSet`).
+  if (emitMode != "abi" && emitMode != "spirv" && programHasP4Ergonomics(prog)) {
+    if (!lowerP4ValueContainers(prog, verifyDiags)) {
       for (const auto &d : verifyDiags) {
         llvm::errs() << "[" << d.code << "] " << d.message;
         if (!d.span.file.empty()) {

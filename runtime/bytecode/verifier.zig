@@ -635,7 +635,7 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
                     const raw_op: u32 = @bitCast(ins.imm32);
                     const base_op = raw_op & 0xFF;
                     const vec_kind = (raw_op >> 8) & 0xFF;
-                    if (base_op > 24 or vec_kind > 4) return error.InvalidOpcode;
+                    if (base_op > 30 or vec_kind > 4) return error.InvalidOpcode;
                 },
                 .vec_field_get => {
                     if (ins.dst >= reg_count or ins.a >= reg_count) return error.InvalidRegister;
@@ -654,7 +654,7 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
                 .scratch_write => {
                     if (ins.dst >= reg_count) return error.InvalidRegister;
                     if (ins.b != 3 or @as(u32, ins.a) + 3 > reg_count) return error.InvalidRegister;
-                    if (ins.imm32 < 0 or ins.imm32 > 6) return error.InvalidOpcode;
+                    if (ins.imm32 < 0 or ins.imm32 > 15) return error.InvalidOpcode;
                 },
                 .guard_fn_id => {
                     if (ins.dst >= op_count) return error.InvalidJumpTarget;

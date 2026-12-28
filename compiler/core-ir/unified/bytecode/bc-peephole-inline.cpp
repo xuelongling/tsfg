@@ -1217,12 +1217,21 @@ static std::vector<uint16_t> emitInlinedArgs(FnCompiler &fc, const HirExpr *e,
   const uint16_t argSlotOff = static_cast<uint16_t>(thisOff > 0 || e->kind == "method_call" || e->kind == "new" ? 1 : 0);
   std::vector<uint16_t> evalArgRegs;
   evalArgRegs.reserve(userArgc);
+  const llvm::StringRef targetRef(e->target);
+  const bool isP4Method = targetRef.starts_with("p4:m_");
+  const bool isP4BsBin = isP4Method && (targetRef.ends_with("_union_with") ||
+                                        targetRef.ends_with("_intersect_with") ||
+                                        targetRef.ends_with("_difference_with"));
   for (uint16_t i = 0; i < userArgc; ++i) {
     const auto &cp = calleeFn.params[thisOff + i];
     uint16_t target = needGuard ? static_cast<uint16_t>(argBase + argSlotOff + i)
                                 : fc.allocTypedReg(cp.type);
     uint16_t v = fc.compileExpr(e->args[i].get());
-    fc.emitValueCloneIfNeeded(target, v, e->args[i] ? e->args[i]->type : "", e->args[i].get(), callSpan);
+    if ((isP4Method && i == 0) || (isP4BsBin && i == 1)) {
+      if (target != v) fc.emit(OP_MOV, target, v, 0, 0, callSpan);
+    } else {
+      fc.emitValueCloneIfNeeded(target, v, e->args[i] ? e->args[i]->type : "", e->args[i].get(), callSpan);
+    }
     evalArgRegs.push_back(target);
   }
   return evalArgRegs;

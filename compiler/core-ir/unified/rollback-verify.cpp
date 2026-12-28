@@ -56,6 +56,7 @@ bool isDetMathFixedPrngOp(llvm::StringRef op) {
          op == "fx64FromI64" || op == "fx64ToI64" ||
          op == "fx64FromRaw" || op == "fx64ToRaw" ||
          op == "fxMul" || op == "fxDiv" || op == "fxSqrt" ||
+         op == "fx64Mul" || op == "fx64Div" || op == "fx64Sqrt" ||
          op == "fxSin" || op == "fxCos" ||
          op == "vec2fx" || op == "vec3fx" ||
          op == "pcg32Seed" || op == "xoroshiro128PlusSeed";
@@ -795,6 +796,205 @@ struct P1ARewriter {
     return id;
   }
 
+  std::string ensureFx64Mul(const HirSpan &sp) {
+    const std::string id = "p4:fx64_mul";
+    if (!createdHelpers.insert(id).second) return id;
+    HirFunction hf;
+    hf.id = id; hf.name = "__tsfg_fx64_mul"; hf.kind = "function";
+    hf.returnType = "i64"; hf.span = sp;
+    hf.params.push_back({"a", "i64", false, false, -1, nullptr});
+    hf.params.push_back({"b", "i64", false, false, -1, nullptr});
+    // Exact signed 128-bit product shifted right by 32 using 32-bit limbs (matches `fixed-point.zig:fx64Mul`).
+    auto u64Neg = [&](std::unique_ptr<HirExpr> x) {
+      return mkBin("-", "u64", mkU64(0, sp), std::move(x), sp);
+    };
+    hf.body.push_back(mkVar("negA", "bool", false, mkBin("<", "bool", mkLocal("a", "i64", sp), mkI64(0, sp), sp), sp));
+    hf.body.push_back(mkVar("negB", "bool", false, mkBin("<", "bool", mkLocal("b", "i64", sp), mkI64(0, sp), sp), sp));
+    hf.body.push_back(mkVar("neg", "bool", false, mkBin("!==", "bool", mkLocal("negA", "bool", sp), mkLocal("negB", "bool", sp), sp), sp));
+    auto uaT = std::make_unique<HirExpr>(); uaT->kind = "ternary"; uaT->type = "u64"; uaT->span = sp;
+    uaT->cond = mkLocal("negA", "bool", sp);
+    uaT->thenExpr = u64Neg(mkConv("u64", "wrap", mkLocal("a", "i64", sp), sp));
+    uaT->elseExpr = mkConv("u64", "wrap", mkLocal("a", "i64", sp), sp);
+    hf.body.push_back(mkVar("ua", "u64", false, std::move(uaT), sp));
+    auto ubT = std::make_unique<HirExpr>(); ubT->kind = "ternary"; ubT->type = "u64"; ubT->span = sp;
+    ubT->cond = mkLocal("negB", "bool", sp);
+    ubT->thenExpr = u64Neg(mkConv("u64", "wrap", mkLocal("b", "i64", sp), sp));
+    ubT->elseExpr = mkConv("u64", "wrap", mkLocal("b", "i64", sp), sp);
+    hf.body.push_back(mkVar("ub", "u64", false, std::move(ubT), sp));
+    hf.body.push_back(mkVar("a0", "u64", false, mkBin("&", "u64", mkLocal("ua", "u64", sp), mkU64(0xFFFFFFFFULL, sp), sp), sp));
+    hf.body.push_back(mkVar("a1", "u64", false, mkBin(">>>", "u64", mkLocal("ua", "u64", sp), mkU64(32, sp), sp), sp));
+    hf.body.push_back(mkVar("b0", "u64", false, mkBin("&", "u64", mkLocal("ub", "u64", sp), mkU64(0xFFFFFFFFULL, sp), sp), sp));
+    hf.body.push_back(mkVar("b1", "u64", false, mkBin(">>>", "u64", mkLocal("ub", "u64", sp), mkU64(32, sp), sp), sp));
+    hf.body.push_back(mkVar("p00", "u64", false, mkBin("*", "u64", mkLocal("a0", "u64", sp), mkLocal("b0", "u64", sp), sp), sp));
+    hf.body.push_back(mkVar("p01", "u64", false, mkBin("*", "u64", mkLocal("a0", "u64", sp), mkLocal("b1", "u64", sp), sp), sp));
+    hf.body.push_back(mkVar("p10", "u64", false, mkBin("*", "u64", mkLocal("a1", "u64", sp), mkLocal("b0", "u64", sp), sp), sp));
+    hf.body.push_back(mkVar("p11", "u64", false, mkBin("*", "u64", mkLocal("a1", "u64", sp), mkLocal("b1", "u64", sp), sp), sp));
+    // Two's complement 128-bit negate `(hi, lo)` if `neg` before arithmetic `>> 32`.
+    hf.body.push_back(mkVar("mid", "u64", false,
+                            mkBin("+", "u64",
+                                  mkBin("+", "u64",
+                                        mkBin(">>>", "u64", mkLocal("p00", "u64", sp), mkU64(32, sp), sp),
+                                        mkBin("&", "u64", mkLocal("p01", "u64", sp), mkU64(0xFFFFFFFFULL, sp), sp), sp),
+                                  mkBin("&", "u64", mkLocal("p10", "u64", sp), mkU64(0xFFFFFFFFULL, sp), sp), sp), sp));
+    hf.body.push_back(mkVar("lo", "u64", true,
+                            mkBin("|", "u64",
+                                  mkBin("&", "u64", mkLocal("p00", "u64", sp), mkU64(0xFFFFFFFFULL, sp), sp),
+                                  mkBin("<<", "u64", mkLocal("mid", "u64", sp), mkU64(32, sp), sp), sp), sp));
+    hf.body.push_back(mkVar("hi", "u64", true,
+                            mkBin("+", "u64",
+                                  mkBin("+", "u64",
+                                        mkBin("+", "u64", mkLocal("p11", "u64", sp),
+                                              mkBin(">>>", "u64", mkLocal("p01", "u64", sp), mkU64(32, sp), sp), sp),
+                                        mkBin(">>>", "u64", mkLocal("p10", "u64", sp), mkU64(32, sp), sp), sp),
+                                  mkBin(">>>", "u64", mkLocal("mid", "u64", sp), mkU64(32, sp), sp), sp), sp));
+    std::vector<HirStmt> negBody;
+    negBody.push_back(mkVar("invLo", "u64", false, mkBin("^", "u64", mkLocal("lo", "u64", sp), mkU64(0xFFFFFFFFFFFFFFFFULL, sp), sp), sp));
+    negBody.push_back(mkVar("invHi", "u64", false, mkBin("^", "u64", mkLocal("hi", "u64", sp), mkU64(0xFFFFFFFFFFFFFFFFULL, sp), sp), sp));
+    negBody.push_back(mkExprStmt(mkAssignLocal("lo", "u64", mkBin("+", "u64", mkLocal("invLo", "u64", sp), mkU64(1, sp), sp), sp), sp));
+    auto carryT = std::make_unique<HirExpr>(); carryT->kind = "ternary"; carryT->type = "u64"; carryT->span = sp;
+    carryT->cond = mkBin("===", "bool", mkLocal("lo", "u64", sp), mkU64(0, sp), sp);
+    carryT->thenExpr = mkU64(1, sp);
+    carryT->elseExpr = mkU64(0, sp);
+    negBody.push_back(mkExprStmt(mkAssignLocal("hi", "u64", mkBin("+", "u64", mkLocal("invHi", "u64", sp), std::move(carryT), sp), sp), sp));
+    hf.body.push_back(mkIf(mkLocal("neg", "bool", sp), std::move(negBody), {}, sp));
+    auto out = mkBin("|", "u64",
+                     mkBin(">>>", "u64", mkLocal("lo", "u64", sp), mkU64(32, sp), sp),
+                     mkBin("<<", "u64", mkLocal("hi", "u64", sp), mkU64(32, sp), sp), sp);
+    hf.body.push_back(mkRet(mkConv("i64", "wrap", std::move(out), sp), sp));
+    helpers.push_back(std::move(hf));
+    return id;
+  }
+
+  std::string ensureFx64Div(const HirSpan &sp) {
+    const std::string id = "p4:fx64_div";
+    if (!createdHelpers.insert(id).second) return id;
+    HirFunction hf;
+    hf.id = id; hf.name = "__tsfg_fx64_div"; hf.kind = "function";
+    hf.returnType = "i64"; hf.span = sp;
+    hf.params.push_back({"a", "i64", false, false, -1, nullptr});
+    hf.params.push_back({"b", "i64", false, false, -1, nullptr});
+    // Trigger exact `r01-t-div-zero` when b === 0 (mirrors `fx32Div`).
+    hf.body.push_back(mkVar("zeroChk", "i64", false, mkBin("/", "i64", mkI64(0, sp), mkLocal("b", "i64", sp), sp), sp));
+    (void)hf.body.back();
+    auto u64Neg = [&](std::unique_ptr<HirExpr> x) {
+      return mkBin("-", "u64", mkU64(0, sp), std::move(x), sp);
+    };
+    hf.body.push_back(mkVar("negA", "bool", false, mkBin("<", "bool", mkLocal("a", "i64", sp), mkI64(0, sp), sp), sp));
+    hf.body.push_back(mkVar("negB", "bool", false, mkBin("<", "bool", mkLocal("b", "i64", sp), mkI64(0, sp), sp), sp));
+    hf.body.push_back(mkVar("neg", "bool", false, mkBin("!==", "bool", mkLocal("negA", "bool", sp), mkLocal("negB", "bool", sp), sp), sp));
+    auto uaT = std::make_unique<HirExpr>(); uaT->kind = "ternary"; uaT->type = "u64"; uaT->span = sp;
+    uaT->cond = mkLocal("negA", "bool", sp);
+    uaT->thenExpr = u64Neg(mkConv("u64", "wrap", mkLocal("a", "i64", sp), sp));
+    uaT->elseExpr = mkConv("u64", "wrap", mkLocal("a", "i64", sp), sp);
+    hf.body.push_back(mkVar("ua", "u64", false, std::move(uaT), sp));
+    auto ubT = std::make_unique<HirExpr>(); ubT->kind = "ternary"; ubT->type = "u64"; ubT->span = sp;
+    ubT->cond = mkLocal("negB", "bool", sp);
+    ubT->thenExpr = u64Neg(mkConv("u64", "wrap", mkLocal("b", "i64", sp), sp));
+    ubT->elseExpr = mkConv("u64", "wrap", mkLocal("b", "i64", sp), sp);
+    hf.body.push_back(mkVar("ub", "u64", false, std::move(ubT), sp));
+    // Exact binary long division of `((ua << 32) / ub)` truncated to low 64 bits (matches `@divTrunc(i128(a)<<32, i128(b))`).
+    hf.body.push_back(mkVar("nHi", "u64", true, mkBin(">>>", "u64", mkLocal("ua", "u64", sp), mkU64(32, sp), sp), sp));
+    hf.body.push_back(mkVar("nLo", "u64", true, mkBin("<<", "u64", mkLocal("ua", "u64", sp), mkU64(32, sp), sp), sp));
+    hf.body.push_back(mkVar("rem", "u64", true, mkU64(0, sp), sp));
+    hf.body.push_back(mkVar("quo", "u64", true, mkU64(0, sp), sp));
+    hf.body.push_back(mkVar("bit", "i32", true, mkI32(95, sp), sp));
+    std::vector<HirStmt> loopBody;
+    auto nbT = std::make_unique<HirExpr>(); nbT->kind = "ternary"; nbT->type = "u64"; nbT->span = sp;
+    nbT->cond = mkBin(">=", "bool", mkLocal("bit", "i32", sp), mkI32(64, sp), sp);
+    nbT->thenExpr = mkBin("&", "u64", mkBin(">>>", "u64", mkLocal("nHi", "u64", sp), mkConv("u64", "wrap", mkBin("-", "i32", mkLocal("bit", "i32", sp), mkI32(64, sp), sp), sp), sp), mkU64(1, sp), sp);
+    nbT->elseExpr = mkBin("&", "u64", mkBin(">>>", "u64", mkLocal("nLo", "u64", sp), mkConv("u64", "wrap", mkLocal("bit", "i32", sp), sp), sp), mkU64(1, sp), sp);
+    loopBody.push_back(mkVar("inBit", "u64", false, std::move(nbT), sp));
+    loopBody.push_back(mkVar("rCarry", "bool", false, mkBin("===", "bool", mkBin(">>>", "u64", mkLocal("rem", "u64", sp), mkU64(63, sp), sp), mkU64(1, sp), sp), sp));
+    loopBody.push_back(mkExprStmt(mkAssignLocal("rem", "u64", mkBin("|", "u64", mkBin("<<", "u64", mkLocal("rem", "u64", sp), mkU64(1, sp), sp), mkLocal("inBit", "u64", sp), sp), sp), sp));
+    loopBody.push_back(mkExprStmt(mkAssignLocal("quo", "u64", mkBin("<<", "u64", mkLocal("quo", "u64", sp), mkU64(1, sp), sp), sp), sp));
+    std::vector<HirStmt> subB;
+    subB.push_back(mkExprStmt(mkAssignLocal("rem", "u64", mkBin("-", "u64", mkLocal("rem", "u64", sp), mkLocal("ub", "u64", sp), sp), sp), sp));
+    subB.push_back(mkExprStmt(mkAssignLocal("quo", "u64", mkBin("|", "u64", mkLocal("quo", "u64", sp), mkU64(1, sp), sp), sp), sp));
+    loopBody.push_back(mkIf(mkBin("||", "bool", mkLocal("rCarry", "bool", sp),
+                                  mkBin(">=", "bool", mkLocal("rem", "u64", sp), mkLocal("ub", "u64", sp), sp), sp),
+                            std::move(subB), {}, sp));
+    loopBody.push_back(mkExprStmt(mkAssignLocal("bit", "i32", mkBin("-", "i32", mkLocal("bit", "i32", sp), mkI32(1, sp), sp), sp), sp));
+    hf.body.push_back(mkWhile(mkBin(">=", "bool", mkLocal("bit", "i32", sp), mkI32(0, sp), sp), std::move(loopBody), sp));
+    auto resT = std::make_unique<HirExpr>(); resT->kind = "ternary"; resT->type = "u64"; resT->span = sp;
+    resT->cond = mkLocal("neg", "bool", sp);
+    resT->thenExpr = u64Neg(mkLocal("quo", "u64", sp));
+    resT->elseExpr = mkLocal("quo", "u64", sp);
+    hf.body.push_back(mkRet(mkConv("i64", "wrap", std::move(resT), sp), sp));
+    helpers.push_back(std::move(hf));
+    return id;
+  }
+
+  std::string ensureFx64Sqrt(const HirSpan &sp) {
+    const std::string id = "p4:fx64_sqrt";
+    if (!createdHelpers.insert(id).second) return id;
+    HirFunction hf;
+    hf.id = id; hf.name = "__tsfg_fx64_sqrt"; hf.kind = "function";
+    hf.returnType = "i64"; hf.span = sp;
+    hf.params.push_back({"v", "i64", false, false, -1, nullptr});
+    hf.body.push_back(mkIf(mkBin("<=", "bool", mkLocal("v", "i64", sp), mkI64(0, sp), sp),
+                           stmts1(mkRet(mkI64(0, sp), sp)), {}, sp));
+    // Exact integer floor sqrt of `u128(v) << 32` using `(nHi, nLo)` 128-bit pair.
+    hf.body.push_back(mkVar("uv", "u64", false, mkConv("u64", "wrap", mkLocal("v", "i64", sp), sp), sp));
+    hf.body.push_back(mkVar("nHi", "u64", true, mkBin(">>>", "u64", mkLocal("uv", "u64", sp), mkU64(32, sp), sp), sp));
+    hf.body.push_back(mkVar("nLo", "u64", true, mkBin("<<", "u64", mkLocal("uv", "u64", sp), mkU64(32, sp), sp), sp));
+    hf.body.push_back(mkVar("rHi", "u64", true, mkU64(0, sp), sp));
+    hf.body.push_back(mkVar("rLo", "u64", true, mkU64(0, sp), sp));
+    hf.body.push_back(mkVar("bHi", "u64", true, mkU64(1ULL << 30, sp), sp));
+    hf.body.push_back(mkVar("bLo", "u64", true, mkU64(0, sp), sp));
+    std::vector<HirStmt> shiftLoop;
+    shiftLoop.push_back(mkVar("loCarry", "u64", false, mkBin("<<", "u64", mkBin("&", "u64", mkLocal("bHi", "u64", sp), mkU64(3, sp), sp), mkU64(62, sp), sp), sp));
+    shiftLoop.push_back(mkExprStmt(mkAssignLocal("bHi", "u64", mkBin(">>>", "u64", mkLocal("bHi", "u64", sp), mkU64(2, sp), sp), sp), sp));
+    shiftLoop.push_back(mkExprStmt(mkAssignLocal("bLo", "u64", mkBin("|", "u64", mkBin(">>>", "u64", mkLocal("bLo", "u64", sp), mkU64(2, sp), sp), mkLocal("loCarry", "u64", sp), sp), sp), sp));
+    auto bGtN = mkBin("||", "bool",
+                      mkBin(">", "bool", mkLocal("bHi", "u64", sp), mkLocal("nHi", "u64", sp), sp),
+                      mkBin("&&", "bool", mkBin("===", "bool", mkLocal("bHi", "u64", sp), mkLocal("nHi", "u64", sp), sp),
+                            mkBin(">", "bool", mkLocal("bLo", "u64", sp), mkLocal("nLo", "u64", sp), sp), sp), sp);
+    hf.body.push_back(mkWhile(std::move(bGtN), std::move(shiftLoop), sp));
+    std::vector<HirStmt> sqLoop;
+    sqLoop.push_back(mkVar("tLo", "u64", false, mkBin("+", "u64", mkLocal("rLo", "u64", sp), mkLocal("bLo", "u64", sp), sp), sp));
+    auto tCarryT = std::make_unique<HirExpr>(); tCarryT->kind = "ternary"; tCarryT->type = "u64"; tCarryT->span = sp;
+    tCarryT->cond = mkBin("<", "bool", mkLocal("tLo", "u64", sp), mkLocal("rLo", "u64", sp), sp);
+    tCarryT->thenExpr = mkU64(1, sp);
+    tCarryT->elseExpr = mkU64(0, sp);
+    sqLoop.push_back(mkVar("tHi", "u64", false, mkBin("+", "u64", mkBin("+", "u64", mkLocal("rHi", "u64", sp), mkLocal("bHi", "u64", sp), sp), std::move(tCarryT), sp), sp));
+    auto nGeT = mkBin("||", "bool",
+                      mkBin(">", "bool", mkLocal("nHi", "u64", sp), mkLocal("tHi", "u64", sp), sp),
+                      mkBin("&&", "bool", mkBin("===", "bool", mkLocal("nHi", "u64", sp), mkLocal("tHi", "u64", sp), sp),
+                            mkBin(">=", "bool", mkLocal("nLo", "u64", sp), mkLocal("tLo", "u64", sp), sp), sp), sp);
+    auto rShiftExprs = [&](std::vector<HirStmt> &dst) {
+      dst.push_back(mkVar("rLoCarry", "u64", false, mkBin("<<", "u64", mkBin("&", "u64", mkLocal("rHi", "u64", sp), mkU64(1, sp), sp), mkU64(63, sp), sp), sp));
+      dst.push_back(mkExprStmt(mkAssignLocal("rHi", "u64", mkBin(">>>", "u64", mkLocal("rHi", "u64", sp), mkU64(1, sp), sp), sp), sp));
+      dst.push_back(mkExprStmt(mkAssignLocal("rLo", "u64", mkBin("|", "u64", mkBin(">>>", "u64", mkLocal("rLo", "u64", sp), mkU64(1, sp), sp), mkLocal("rLoCarry", "u64", sp), sp), sp), sp));
+    };
+    std::vector<HirStmt> sqThen;
+    auto brwT = std::make_unique<HirExpr>(); brwT->kind = "ternary"; brwT->type = "u64"; brwT->span = sp;
+    brwT->cond = mkBin("<", "bool", mkLocal("nLo", "u64", sp), mkLocal("tLo", "u64", sp), sp);
+    brwT->thenExpr = mkU64(1, sp);
+    brwT->elseExpr = mkU64(0, sp);
+    sqThen.push_back(mkVar("borrow", "u64", false, std::move(brwT), sp));
+    sqThen.push_back(mkExprStmt(mkAssignLocal("nLo", "u64", mkBin("-", "u64", mkLocal("nLo", "u64", sp), mkLocal("tLo", "u64", sp), sp), sp), sp));
+    sqThen.push_back(mkExprStmt(mkAssignLocal("nHi", "u64", mkBin("-", "u64", mkBin("-", "u64", mkLocal("nHi", "u64", sp), mkLocal("tHi", "u64", sp), sp), mkLocal("borrow", "u64", sp), sp), sp), sp));
+    rShiftExprs(sqThen);
+    sqThen.push_back(mkVar("nrLo", "u64", false, mkBin("+", "u64", mkLocal("rLo", "u64", sp), mkLocal("bLo", "u64", sp), sp), sp));
+    auto aCarryT = std::make_unique<HirExpr>(); aCarryT->kind = "ternary"; aCarryT->type = "u64"; aCarryT->span = sp;
+    aCarryT->cond = mkBin("<", "bool", mkLocal("nrLo", "u64", sp), mkLocal("rLo", "u64", sp), sp);
+    aCarryT->thenExpr = mkU64(1, sp);
+    aCarryT->elseExpr = mkU64(0, sp);
+    sqThen.push_back(mkExprStmt(mkAssignLocal("rHi", "u64", mkBin("+", "u64", mkBin("+", "u64", mkLocal("rHi", "u64", sp), mkLocal("bHi", "u64", sp), sp), std::move(aCarryT), sp), sp), sp));
+    sqThen.push_back(mkExprStmt(mkAssignLocal("rLo", "u64", mkLocal("nrLo", "u64", sp), sp), sp));
+    std::vector<HirStmt> sqElse;
+    rShiftExprs(sqElse);
+    sqLoop.push_back(mkIf(std::move(nGeT), std::move(sqThen), std::move(sqElse), sp));
+    sqLoop.push_back(mkVar("loCarry", "u64", false, mkBin("<<", "u64", mkBin("&", "u64", mkLocal("bHi", "u64", sp), mkU64(3, sp), sp), mkU64(62, sp), sp), sp));
+    sqLoop.push_back(mkExprStmt(mkAssignLocal("bHi", "u64", mkBin(">>>", "u64", mkLocal("bHi", "u64", sp), mkU64(2, sp), sp), sp), sp));
+    sqLoop.push_back(mkExprStmt(mkAssignLocal("bLo", "u64", mkBin("|", "u64", mkBin(">>>", "u64", mkLocal("bLo", "u64", sp), mkU64(2, sp), sp), mkLocal("loCarry", "u64", sp), sp), sp), sp));
+    auto bNz = mkBin("!==", "bool", mkBin("|", "u64", mkLocal("bHi", "u64", sp), mkLocal("bLo", "u64", sp), sp), mkU64(0, sp), sp);
+    hf.body.push_back(mkWhile(std::move(bNz), std::move(sqLoop), sp));
+    hf.body.push_back(mkRet(mkConv("i64", "wrap", mkLocal("rLo", "u64", sp), sp), sp));
+    helpers.push_back(std::move(hf));
+    return id;
+  }
+
   std::string ensureFx32Trig(bool wantCos, const HirSpan &sp) {
     const std::string id = wantCos ? "p1a:fx32_cos" : "p1a:fx32_sin";
     if (!createdHelpers.insert(id).second) return id;
@@ -1374,6 +1574,18 @@ struct P1ARewriter {
     if (op == "fxSqrt") {
       std::string id = ensureFx32Sqrt(sp);
       return mkCall(id, "__tsfg_fx32_sqrt", "i32", exprs1(arg(0, "i32")), sp);
+    }
+    if (op == "fx64Mul") {
+      std::string id = ensureFx64Mul(sp);
+      return mkCall(id, "__tsfg_fx64_mul", "i64", exprs2(arg(0, "i64"), arg(1, "i64")), sp);
+    }
+    if (op == "fx64Div") {
+      std::string id = ensureFx64Div(sp);
+      return mkCall(id, "__tsfg_fx64_div", "i64", exprs2(arg(0, "i64"), arg(1, "i64")), sp);
+    }
+    if (op == "fx64Sqrt") {
+      std::string id = ensureFx64Sqrt(sp);
+      return mkCall(id, "__tsfg_fx64_sqrt", "i64", exprs1(arg(0, "i64")), sp);
     }
     if (op == "fxSin") {
       std::string id = ensureFx32Trig(false, sp);
