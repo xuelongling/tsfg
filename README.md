@@ -14,9 +14,9 @@
 
 - **Bit-Exact `VM === AOT` Determinism**: One C++20/MLIR/LLVM Core IR lowers `.ts` modules to both predecoded bytecode (`.tbc`) and zero-FMA native/Wasm AOT (`x86-64-v2`/`AVX2`, `ARMv8.0-A`+`NEON`, `Wasm32 SIMD128`) with canonical `+qNaN` normalization and 0-ULP deterministic math.
 - **Desktop, Mobile (App Store Safe), and Web/Minigames**: Ships standalone Binary SDKs for Desktop (`Windows x64`, `Linux x64/ARM64`), a 9-target cross-platform runtime matrix, Apple `TsfgRuntime.xcframework` (zero JIT, zero `dlopen` on iOS), Android 16 KB page-aligned artifacts, and `wasm32-web` packages for browsers and WeChat/Douyin Minigames.
-- **Live Hot-Reload & Signed `.tpak` Live-Patching**: Develop with three-phase `FunctionCell` live hot-reload (`old native -> VM -> new native`) and `.tweak.json` ECS parameter tuning; ship multi-module static AOT `.o`, `@interpreted` mixed-tier fallback, and Ed25519-signed `.tpak` quiescent frame-end live patching with atomic rollback.
+- **Live Hot-Reload & Signed `.tpak` Live-Patching**: Develop with three-phase `FunctionCell` live hot-reload (`old native -> VM -> new native`) and `.tweak.json` ECS parameter tuning; ship multi-module static AOT `.o`, `@interpreted` mixed-tier fallback, `--hybrid-aot` `fnSemanticHash` unboxed bridge (`25.1 ns`), and Ed25519-signed `.tpak` quiescent frame-end live patching with atomic rollback.
 - **Zero-GC Value Plane, Native ECS & GPU Compute**: Fixed-layout `@value` structs, borrow-checked `Span<T>`, epoch-guarded `withScratch` frame arenas, compile-time `@no_alloc`/`@no_gc`/`@no_host_io` effect gates, built-in SoA/AoS `@component`/`@system` ECS, and `@gpu_kernel` SPIR-V compute.
-- **Embeddable Pure-Zig C-ABI Runtime**: Link `tsfg_runtime` statically or dynamically via [`include/tsfg_runtime.h`](include/tsfg_runtime.h) (ABI v1, 209 exported `tsfg_*` symbols) from C, C++, Zig, CMake, or Swift/ObjC with custom host allocator delegation and fuel/memory quotas.
+- **Embeddable Pure-Zig 3-Plane VM & C-ABI Runtime**: Three-plane `vals[] + tags[] + 16B vregs[]` interpreter with zero-JIT `64-Row Tile-SIMD 2.0`, `SimNode`-style macro-fusion (AOT-class HPC compute with `0` `PROT_EXEC`), opt-in two-phase `W^X` `--stencil` Tier-0.5 emitter, and C-ABI v1 ([`include/tsfg_runtime.h`](include/tsfg_runtime.h), 209 exported `tsfg_*` symbols) with custom host allocator delegation and fuel/memory quotas.
 
 > `tsfg` is a statically compiled language and runtime, not a JavaScript engine. It rejects `.js`, `any`, `eval`, dynamic prototype mutation, and implicit boxing at compile time.
 
@@ -41,19 +41,24 @@ See [Web Platform Guide](docs/tsfg-web-platform.md) and [ARM64, macOS & Mobile P
 
 ## Benchmarks
 
-Cross-language dual-baseline suite (**22 deterministic workloads**: full 14-benchmark **AreWeFastYet** + 3 **CLBG** + 5 **Game Compute / Host-ABI**, plus **100k-entity `@component + @system` ECS SoA** and **7-mode C11 Host-ABI**, 100% bit-exact checksum & 0-ULP SHA-256 parity on single-core `Intel Xeon Platinum 8481C`, `taskset -c 0`):
+Cross-language dual-baseline suite on single-core `AMD EPYC 9754` (Windows x64, `--pin-cpu 0`, `Zig 0.17.1` / `LLVM 22.1.8`, **pure `.tbc` `TSFGR05B 3.1.0`** — zero `.tmeta` / zero `--hybrid-*` — `suites-tsfg`: **23 deterministic workloads** covering full 14-benchmark **AreWeFastYet** + 3 **CLBG** + 5 **Game Compute / Host-ABI** + **3D `Vec3f/Quatf/Mat4f` TRS Skinning**, plus **100k-entity × 60-frame `@component + @system` ECS SoA** and **cross-tier unboxed ping-pong**, exact checksum & `22/22` 4-mode `fuel`/`instructions` parity):
 
-| Suite / Metric | `tsfg-vm` (Safe / Fast) | `QuickJS` (`-O2`) | `V8 --jitless` | `LuaJIT -joff` | `tsfg-aot` (Best) | `LuaJIT 2.1 JIT` | `clang++ -O2` |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Game Suite (5, GeoMean)** | 15.45 / **13.46–15.34 ms** | 57.16 ms | 60.10 ms | 44.51 ms | **1.907 ms** (`1.91x` faster than LuaJIT JIT) | 3.644 ms | 0.645 ms |
-| **AWFY Micro (9, GeoMean)** | 13.19 / **11.43–12.71 ms** | 20.63 ms | 18.34 ms | 9.60 ms | **1.827 ms** (`1.08x` faster than LuaJIT JIT) | 1.981 ms | 0.461 ms |
-| **AWFY Macro (5, GeoMean)** | 17.21 / **14.53–15.84 ms** | 22.43 ms | 15.93 ms | 11.64 ms | **2.951 ms** (`1.42x` faster than LuaJIT JIT) | 4.202 ms | 0.560 ms |
-| **CLBG Suite (3, GeoMean)** | 19.87 / **16.95–18.94 ms** | 32.49 ms | 27.27 ms | 10.53 ms | **2.967–3.546 ms** | 2.421 ms | 1.244 ms |
-| **Overall 22-Bench GeoMean** | **13.79–15.36** / **13.22–14.73 ms** (`22/22` over QJS) | 28.20 ms | 24.55 ms | 13.64 ms | **2.252 ms** (`1.22x` faster than LuaJIT JIT) | 2.739 ms | 0.595 ms |
-| **100k ECS SoA × 60 Frames** | **28.29–34.55 ms** (`23.7x–29.0x` over QJS) | 820.41 ms | 885.53 ms | 135.97 ms | **7.499 ms** strict (0-ULP) / **6.563 ms** `@fast_math` | 8.530 ms | 1.835 ms |
-| **C11 Host-ABI (50k calls + 8 KiB)** | **6.63 ms** (`bindgen`) | 10.33 ms (C-API) | — | — | **1.066–1.138 ms** (`eval_i32` / `bindgen`, ~21 ns/call) | — | 0.102 ms (`cpp-virt`) |
+| Suite / Metric | `tsfg-vm-fast` (`0` `PROT_EXEC`) | `tsfg-vm-stencil` (Opt-in `W^X`) | `tsfg-aot-avx2` (Strict 0-FMA) | `QuickJS` | `V8 --jitless` | `LuaJIT -joff` | `LuaJIT JIT` | `V8 JIT` | `clang++ -O2` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Game Suite (4 / 5, GeoMean)** | 3.561 / **3.475 ms** | 2.107 / **2.053 ms** | 1.289 / **0.837 ms** | 214.47 / 89.49 ms | 121.98 / 50.49 ms | 69.75 ms | 4.058 ms | 3.386 / 1.451 ms | 1.217 / 0.752 ms |
+| **CLBG Suite (3, GeoMean)** | **2.893 ms** | **1.500 ms** | **1.137 ms** | 76.44 ms | 39.57 ms | 13.72 ms | 3.109 ms | 3.223 ms | 2.035 ms |
+| **AWFY Micro (9, GeoMean)** | **3.556 ms** | **1.231 ms** | **0.487 ms** | 42.23 ms | 23.99 ms | 12.35 ms | 2.317 ms | 1.363 ms | 0.609 ms |
+| **AWFY Macro (5, GeoMean)** | **20.557 ms** | **8.068 ms** | **1.228 ms** | 245.59 ms | 92.45 ms | 14.54 ms | 4.549 ms | 10.514 ms | 1.261 ms |
+| **Overall 22-Bench GeoMean (`GM22`)** | **5.054 ms** (`3.59x` vs `lj-interp`) | **2.143 ms** (beats `V8`/`LuaJIT` JIT) | **0.738 ms** (`0.830x` `clang++`) | 80.23 ms (20) | 40.51 ms (20) | 18.13 ms (21) | 3.157 ms (21) | 2.608 ms (20) | 0.889 ms |
+| **HPC-9 Data-Parallel Kernels** | **1.728 ms** (`0.997x` `aot-v2`, `1.065x` `clang++`) | **1.486 ms** (`0.960x` `aot-avx2`) | **1.548 ms** | — | — | 51.61 ms | 4.827 ms | — | 1.623 ms |
+| **HPC-11 (+ `vec3d` + `100k ECS`)** | **2.109 ms** (`1.100x` `aot-v2`) | **1.786 ms** (`1.050x` `aot-avx2`) | **1.701 ms** | — | — | — | — | — | — |
+| **100k ECS SoA × 60 Frames (`auto`)** | **5.693 ms** (`vcol_*`, 0-ULP) | **5.693 ms** | **3.905 ms** (`aotV2` 5.051) | — | — | — | — | — | — |
+| **3D TRS Skinning (65,536 joints)** | **4.705 ms** (`vecStoreAllocs=0`) | **2.948 ms** | **1.730 ms** (`aotV2` 1.811) | — | — | — | — | — | — |
+| **Cross-Tier Ping-Pong (100k calls)** | **`25.127 ns`/call** (`13.6 ns` bridge, `0` boxings, `95%/5%` `1.0674x`) | — | `11.504 ns` direct | — | — | — | — | — | — |
 
-- Full 22-workload matrix, 6-round (`R0` -> `R5`) architectural evolution, 0-ULP vs opt-in `@fast_math` AVX2 FMA breakdown, and C11 Host-ABI 7-mode results: **[`docs/benchmarks.md`](docs/benchmarks.md)**
+- On **pure data-parallel & numerical game compute (`HPC-9` / `HPC-11`)**, zero-JIT **`tsfg-vm-fast`** (`0` `PROT_EXEC`, iOS/Console/Minigame safe) matches `tsfg-aot-v2` (`1.734 / 1.918 ms`) and `clang++ -O2` (`1.623 ms`) via `64-Row Tile-SIMD 2.0`, `SimNode`-style macro-fusion, `16B vregs[]`, and `vcol_*` dual-ISA kernels (`awfy-sieve 0.097`, `awfy-nbody 11.502`, `awfy-mandelbrot 23.527`, `game-aabb-raycast 1.022`, `game-packet-codec 0.412 ms`).
+- Across **pointer-chasing OOP/graph workloads** (`awfy-havlak`, `awfy-richards`, `awfy-deltablue`, `awfy-towers`, `game-grid-astar`), opt-in single-pass `--stencil` (`1.476 ms` warm 23-module compile) closes the full 22-workload GeoMean to **`2.143 ms`** (faster than `V8 JIT` `2.608 ms` and `LuaJIT JIT` `3.157 ms`), and `tsfg-aot-avx2` reaches **`0.738 ms`** (`0.830x` of `clang++ -O2`). On JS-compatible `suites/`, `tsfg-vm-stencil` reaches **`4.863 ms`** (`2.66x` over `vm-fast 12.929 ms`).
+- Full 23-workload matrix, `HPC-9`/`HPC-11` breakdown, historical R0–R15 Linux `Xeon Platinum 8481C` baselines (including 7-mode C11 Host-ABI `bindgen` `0.996 ms`), and Round 11 17-target verification: **[`docs/benchmarks.md`](docs/benchmarks.md)**
 - Harness, workload sources (`suites/`, `suites-tsfg/`, `suites-ablation/`, `native-extra/`) & local reproduction: **[`tests/bench/README.md`](tests/bench/README.md)**
 ---
 
@@ -121,7 +126,7 @@ tsfgc aot examples/flagship-swarm-sim/src/main.ts --entry runSwarmSimulation --a
 TSFGHIR2 Binary HIR
   │
   ▼  libtsfg_core_ir (C++20 / MLIR / LLVM 22 unified backend)
-  ├──► Verified .tbc + .tmeta / .tpak ──► Zig Predecoded VM (all 9 targets)
+  ├──► Verified .tbc + .tmeta / .tpak ──► 3-Plane Zig VM (Tile-SIMD 2.0 + Macro-Fusion + opt-in W^X --stencil)
   ├──► MLIR -> LLVM (-O2, zero-FMA)   ──► x86-64 / ARM64 / Wasm32 (exe, dll/so/dylib, static-obj, wasm)
   └──► SPIR-V Compute v2              ──► Vulkan 1.3 / Lavapipe GPU Backend
                                                 │

@@ -15,18 +15,19 @@ Authoritative, reproducible dual-baseline benchmark infrastructure comparing **`
 - `tests/bench/check-regression.mjs` — Compares historical `--baseline` vs `--candidate` reports for 100% checksum identity and statistically non-overlapping 95% CI speedups/regressions, and enforces `--assert-idiomatic-le-orig` (`--orig` vs `--idiomatic`, `--idiomatic-tolerance-pct`) so idiomatic `tsfg` features (`@value`, `StringView`, `ScratchSpan`, `Vec2f..Mat4f`, typed `Map`/`Set`) never regress against JS-compatible `suites/`.
 - `tests/bench/shims/` — Language-specific timing harnesses and `ts-compat.ts` same-source compatibility prelude:
   - `ts-compat.ts` — Prepended by the harness when compiling `.ts` suites with standard `tsc`; never imported directly by `.ts` suites.
-  - `harness-tsfg.mjs` — Adapter for `tsfg-vm-norm`, `tsfg-vm-unfused`, `tsfg-vm-pgo`, `tsfg-vm-nofuel`, `tsfg-vm-fast` (`ReleaseFast` + `--no-fuel`), `tsfg-aot-v2`, `tsfg-aot-avx2`, and `tsfg-aot-avx2-fastmath` (automatic function-level `@fast_math` comparison column; allows expected FP-contraction checksum divergence while still checking exit code and traps).
+  - `harness-tsfg.mjs` — Adapter for `tsfg-vm-norm`, `tsfg-vm-unfused`, `tsfg-vm-pgo`, `tsfg-vm-nofuel`, `tsfg-vm-fast` (`ReleaseFast` + `--no-fuel`), `tsfg-vm-stencil` (opt-in `W^X` Tier-0.5 `--stencil`), `tsfg-aot-v2`, `tsfg-aot-avx2`, and `tsfg-aot-avx2-fastmath` (automatic function-level `@fast_math` comparison column; allows expected FP-contraction checksum divergence while still checking exit code and traps).
   - `harness-node.mjs` — High-precision `hrtime.bigint` runner for Node.js (`v8-jit`, `ts-v8-jit`, `v8-jitless`) and Bun (`jsc-jit`).
   - `harness-qjs.js` — QuickJS ES-module runner (`qjs --std -m`).
   - `harness-luajit.lua` — LuaJIT FFI `CLOCK_MONOTONIC` runner (`luajit` and `luajit -joff`).
   - `harness-cpp.hpp` — Header-only C++20 `steady_clock` runner (`TSFG_BENCH_MAIN(fn)`).
 - `tests/bench/suites/{awfy,clbg,game}/` — 22 JS-intersection same-source cross-language workloads (AWFY 14 + CLBG 3 + Game 5, plus comparative `game-ecs-boids-typed.js` and C11 `game-host-c-abi.c`).
-- `tests/bench/suites-tsfg/{awfy,clbg,game}/` — Complete 22/22 `tsfg`-idiomatic workloads exercising `withScratch` / `ScratchSpan<T>`, `Vec2f` SIMD math, immutable `@value` structs, typed reference/scalar `Map<K,V>` & `Set<K>`, `ByteWriter`/`ByteReader`, and `StringView` with identical deterministic checksums.
+- `tests/bench/suites-tsfg/{awfy,clbg,game}/` — Complete 22/22 `tsfg`-idiomatic workloads (plus 23rd `vec3d-trs-skinning` under `native-extra/`) exercising `withScratch` / `ScratchSpan<T>`, `Vec2f..Mat4f` SIMD math, immutable `@value` structs, typed reference/scalar `Map<K,V>` & `Set<K>`, `ByteWriter`/`ByteReader`, and `StringView` with identical deterministic checksums.
 - `tests/bench/suites-ablation/{awfy,game}/` — Packed scalar array (`f64[]` / `f32[]`) SoA ablation workloads (`awfy-nbody`, `game-aabb-raycast`).
 - `tests/bench/native-extra/` — Native specialty suites and latest verified JSON summaries:
   - `systems.ts` + `s10_harness.zig` + `ecs_s10_results.json` — 100,000-entity × 60-frame `@component + @system` ECS SoA benchmark (0-ULP strict IEEE-754 SHA-256 verification and opt-in `@fast_math` AVX2 FMA benchmark).
   - `host_all.c` + `host_bindgen.h` + `host_abi_results.json` — 7-mode C11 Host-ABI interop benchmark (`cpp-virt`, `tsfg_module_call`, `tsfgc bindgen --exports`, and `tsfg_module_eval_i32` across VM `.tbc` and hot-loaded AOT `.so`).
-  - `vec3d-trs-skinning.ts` + `vec3d_trs_ref.cpp` + `vec3d_trs_results.json` — 64-step × 1,024-joint (65,536 joint transforms) 3D `Vec3f` + `Quatf` + `Mat4f` hierarchy TRS skinning benchmark verifying native LLVM `<4 x float>` SIMD lowering (`chk = 1023377803`, `gcAllocs = 0`).
+  - `vec3d-trs-skinning.ts` + `vec3d_trs_ref.cpp` + `vec3d_trs_results.json` — 64-step × 1,024-joint (65,536 joint transforms) 3D `Vec3f` + `Quatf` + `Mat4f` hierarchy TRS skinning benchmark verifying native LLVM `<4 x float>` SIMD lowering and VM `vregs[]` / macro-fusion (`chk = 1023377803`, `gcAllocs = 0`, `vecStoreAllocs = 0`).
+  - `ecs-fragmented-sub32` & `cross-tier-vec-pingpong` — Sub-32 archetype `Tile-SIMD` integration guardrail and 100k-call unboxed `VM <-> AOT` `fnSemanticHash` bridge microbenchmark (`25.127 ns`/call, `0` boxings, `95%/5%` hybrid ratio).
 
 ## Benchmark File Contract
 
