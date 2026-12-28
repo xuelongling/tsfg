@@ -82,13 +82,63 @@ struct TargetEmitter {
     std::string hlslHandleVar;
     std::string mslPtrVar;
   };
-  std::map<std::string, BindlessAliasInfo> bindlessLocalAliases;
+  std::vector<std::map<std::string, BindlessAliasInfo>> aliasScopes{1};
   std::map<std::string, std::string> sharedLocalToName;
   std::map<std::string, std::string> sharedElemTypes;
   std::map<std::string, uint32_t> bindlessBaseIndex;
   std::map<std::string, uint32_t> megaBufBaseTypeOffset;
   std::map<std::string, std::string> megaBufVarByType;
   std::string error;
+
+  const BindlessAliasInfo *lookupAlias(const std::string &nm) const {
+    for (size_t i = aliasScopes.size(); i-- > 0;) {
+      auto it = aliasScopes[i].find(nm);
+      if (it != aliasScopes[i].end()) return it->second.binding ? &it->second : nullptr;
+    }
+    return nullptr;
+  }
+
+  BindlessAliasInfo *findAliasEntryMut(const std::string &nm) {
+    for (size_t i = aliasScopes.size(); i-- > 0;) {
+      auto it = aliasScopes[i].find(nm);
+      if (it != aliasScopes[i].end()) return it->second.binding ? &it->second : nullptr;
+    }
+    return nullptr;
+  }
+
+  std::string emitBindlessAliasElemExpr(const BindlessAliasInfo &ai, const std::string &idx) const {
+    if (lang == GpuTargetLang::Wgsl) {
+      auto mit = megaBufVarByType.find(ai.binding->elementType);
+      std::string megaVar = (mit != megaBufVarByType.end()) ? mit->second : "tsfg_mega";
+      return megaVar + "[" + ai.wgslPageVar + " + (" + idx + ")]";
+    }
+    if (lang == GpuTargetLang::Hlsl) {
+      return ai.hlslHandleVar + "[" + idx + "]";
+    }
+    return ai.mslPtrVar + "[" + idx + "]";
+  }
+
+  std::string emitBindlessHandleElemExpr(const HirExpr &handleExpr, const std::string &idx) {
+    if (handleExpr.kind == "elem_get" && handleExpr.receiver && handleExpr.receiver->kind == "local") {
+      auto bit = bindingsByName.find(handleExpr.receiver->name);
+      if (bit != bindingsByName.end() && bit->second->kind == "bindless_buffer_array") {
+        const auto &b = *bit->second;
+        std::string slotIdx = emitExpr(!handleExpr.args.empty() ? handleExpr.args[0].get() : handleExpr.right.get());
+        if (lang == GpuTargetLang::Msl) {
+          return "tsfg_args." + b.name + "[" + slotIdx + "][" + idx + "]";
+        }
+        if (lang == GpuTargetLang::Wgsl) {
+          std::string megaVar = megaBufVarByType[b.elementType];
+          uint32_t tblOff = megaBufBaseTypeOffset[b.name];
+          std::string pageIdx = (tblOff == 0) ? slotIdx : (std::to_string(tblOff) + "u + (" + slotIdx + ")");
+          return megaVar + "[tsfg_page_table[" + pageIdx + "] + (" + idx + ")]";
+        }
+        std::string res = emitHlslBindlessResourceExpr(b, slotIdx, isBindlessAccessDivergent(&handleExpr));
+        return res + "[" + idx + "]";
+      }
+    }
+    return "";
+  }
 
   void emitIndent() {
     for (int i = 0; i < indent; ++i) out << "  ";
@@ -219,26 +269,38 @@ struct TargetEmitter {
 
   std::string emitAtomic(const HirExpr &e) {
     if (!e.receiver || e.args.size() < 2) return "0";
-    std::string targetName = e.receiver->name;
     std::string idx = emitExpr(e.args[0].get());
     std::string val = emitExpr(e.args[1].get());
     std::string desired = (e.args.size() >= 3) ? emitExpr(e.args[2].get()) : "";
-    auto sit = sharedLocalToName.find(targetName);
-    std::string arrRef = (sit != sharedLocalToName.end())
-                             ? ("tsfg_wg_" + sit->second)
-                             : (bindingsByName.count(targetName)
-                                    ? emitBindingExpr(*bindingsByName[targetName])
-                                    : targetName);
+    std::string elemRef;
+    if (e.receiver->kind == "elem_get") {
+      elemRef = emitBindlessHandleElemExpr(*e.receiver, idx);
+    }
+    if (elemRef.empty() && e.receiver->kind == "local") {
+      std::string targetName = e.receiver->name;
+      if (const BindlessAliasInfo *ai = lookupAlias(targetName)) {
+        elemRef = emitBindlessAliasElemExpr(*ai, idx);
+      } else {
+        auto sit = sharedLocalToName.find(targetName);
+        std::string arrRef = (sit != sharedLocalToName.end())
+                                 ? ("tsfg_wg_" + sit->second)
+                                 : (bindingsByName.count(targetName)
+                                        ? emitBindingExpr(*bindingsByName[targetName])
+                                        : targetName);
+        elemRef = arrRef + "[" + idx + "]";
+      }
+    }
+    if (elemRef.empty()) return "0";
     if (lang == GpuTargetLang::Wgsl) {
-      if (e.op == "gpuAtomicAdd") return "atomicAdd(&" + arrRef + "[" + idx + "], " + val + ")";
-      if (e.op == "gpuAtomicSub") return "atomicSub(&" + arrRef + "[" + idx + "], " + val + ")";
-      if (e.op == "gpuAtomicMin") return "atomicMin(&" + arrRef + "[" + idx + "], " + val + ")";
-      if (e.op == "gpuAtomicMax") return "atomicMax(&" + arrRef + "[" + idx + "], " + val + ")";
-      if (e.op == "gpuAtomicAnd") return "atomicAnd(&" + arrRef + "[" + idx + "], " + val + ")";
-      if (e.op == "gpuAtomicOr") return "atomicOr(&" + arrRef + "[" + idx + "], " + val + ")";
-      if (e.op == "gpuAtomicXor") return "atomicXor(&" + arrRef + "[" + idx + "], " + val + ")";
-      if (e.op == "gpuAtomicExchange") return "atomicExchange(&" + arrRef + "[" + idx + "], " + val + ")";
-      return "atomicCompareExchangeWeak(&" + arrRef + "[" + idx + "], " + val + ", " + desired + ").old_value";
+      if (e.op == "gpuAtomicAdd") return "atomicAdd(&" + elemRef + ", " + val + ")";
+      if (e.op == "gpuAtomicSub") return "atomicSub(&" + elemRef + ", " + val + ")";
+      if (e.op == "gpuAtomicMin") return "atomicMin(&" + elemRef + ", " + val + ")";
+      if (e.op == "gpuAtomicMax") return "atomicMax(&" + elemRef + ", " + val + ")";
+      if (e.op == "gpuAtomicAnd") return "atomicAnd(&" + elemRef + ", " + val + ")";
+      if (e.op == "gpuAtomicOr") return "atomicOr(&" + elemRef + ", " + val + ")";
+      if (e.op == "gpuAtomicXor") return "atomicXor(&" + elemRef + ", " + val + ")";
+      if (e.op == "gpuAtomicExchange") return "atomicExchange(&" + elemRef + ", " + val + ")";
+      return "atomicCompareExchangeWeak(&" + elemRef + ", " + val + ", " + desired + ").old_value";
     }
     if (lang == GpuTargetLang::Msl) {
       std::string fnName = "atomic_fetch_add_explicit";
@@ -249,22 +311,22 @@ struct TargetEmitter {
       else if (e.op == "gpuAtomicOr") fnName = "atomic_fetch_or_explicit";
       else if (e.op == "gpuAtomicXor") fnName = "atomic_fetch_xor_explicit";
       else if (e.op == "gpuAtomicExchange") fnName = "atomic_exchange_explicit";
-      return fnName + "(&" + arrRef + "[" + idx + "], " + val + ", memory_order_relaxed)";
+      return fnName + "(&" + elemRef + ", " + val + ", memory_order_relaxed)";
     }
     // HLSL SM 6.6
     std::string tmp = "_tsfg_atom_" + std::to_string(tempCounter++);
     for (int i = 0; i < indent; ++i) stmtPrelude << "  ";
     stmtPrelude << mapTypeForTarget(e.type, lang) << " " << tmp << " = 0;\n";
     for (int i = 0; i < indent; ++i) stmtPrelude << "  ";
-    if (e.op == "gpuAtomicAdd") stmtPrelude << "InterlockedAdd(" << arrRef << "[" << idx << "], " << val << ", " << tmp << ");\n";
-    else if (e.op == "gpuAtomicSub") stmtPrelude << "InterlockedAdd(" << arrRef << "[" << idx << "], -(" << val << "), " << tmp << ");\n";
-    else if (e.op == "gpuAtomicMin") stmtPrelude << "InterlockedMin(" << arrRef << "[" << idx << "], " << val << ", " << tmp << ");\n";
-    else if (e.op == "gpuAtomicMax") stmtPrelude << "InterlockedMax(" << arrRef << "[" << idx << "], " << val << ", " << tmp << ");\n";
-    else if (e.op == "gpuAtomicAnd") stmtPrelude << "InterlockedAnd(" << arrRef << "[" << idx << "], " << val << ", " << tmp << ");\n";
-    else if (e.op == "gpuAtomicOr") stmtPrelude << "InterlockedOr(" << arrRef << "[" << idx << "], " << val << ", " << tmp << ");\n";
-    else if (e.op == "gpuAtomicXor") stmtPrelude << "InterlockedXor(" << arrRef << "[" << idx << "], " << val << ", " << tmp << ");\n";
-    else if (e.op == "gpuAtomicExchange") stmtPrelude << "InterlockedExchange(" << arrRef << "[" << idx << "], " << val << ", " << tmp << ");\n";
-    else stmtPrelude << "InterlockedCompareExchange(" << arrRef << "[" << idx << "], " << val << ", " << desired << ", " << tmp << ");\n";
+    if (e.op == "gpuAtomicAdd") stmtPrelude << "InterlockedAdd(" << elemRef << ", " << val << ", " << tmp << ");\n";
+    else if (e.op == "gpuAtomicSub") stmtPrelude << "InterlockedAdd(" << elemRef << ", -(" << val << "), " << tmp << ");\n";
+    else if (e.op == "gpuAtomicMin") stmtPrelude << "InterlockedMin(" << elemRef << ", " << val << ", " << tmp << ");\n";
+    else if (e.op == "gpuAtomicMax") stmtPrelude << "InterlockedMax(" << elemRef << ", " << val << ", " << tmp << ");\n";
+    else if (e.op == "gpuAtomicAnd") stmtPrelude << "InterlockedAnd(" << elemRef << ", " << val << ", " << tmp << ");\n";
+    else if (e.op == "gpuAtomicOr") stmtPrelude << "InterlockedOr(" << elemRef << ", " << val << ", " << tmp << ");\n";
+    else if (e.op == "gpuAtomicXor") stmtPrelude << "InterlockedXor(" << elemRef << ", " << val << ", " << tmp << ");\n";
+    else if (e.op == "gpuAtomicExchange") stmtPrelude << "InterlockedExchange(" << elemRef << ", " << val << ", " << tmp << ");\n";
+    else stmtPrelude << "InterlockedCompareExchange(" << elemRef << ", " << val << ", " << desired << ", " << tmp << ");\n";
     return tmp;
   }
 
@@ -404,16 +466,8 @@ struct TargetEmitter {
         std::string idx = emitExpr(!e->args.empty() ? e->args[0].get() : e->right.get());
         auto sit = sharedLocalToName.find(e->receiver->name);
         if (sit != sharedLocalToName.end()) return "tsfg_wg_" + sit->second + "[" + idx + "]";
-        auto ait = bindlessLocalAliases.find(e->receiver->name);
-        if (ait != bindlessLocalAliases.end() && ait->second.binding) {
-          if (lang == GpuTargetLang::Wgsl) {
-            std::string megaVar = megaBufVarByType[ait->second.binding->elementType];
-            return megaVar + "[" + ait->second.wgslPageVar + " + (" + idx + ")]";
-          }
-          if (lang == GpuTargetLang::Hlsl) {
-            return ait->second.hlslHandleVar + "[" + idx + "]";
-          }
-          return ait->second.mslPtrVar + "[" + idx + "]";
+        if (const BindlessAliasInfo *ai = lookupAlias(e->receiver->name)) {
+          return emitBindlessAliasElemExpr(*ai, idx);
         }
         auto bit = bindingsByName.find(e->receiver->name);
         if (bit != bindingsByName.end()) {
@@ -445,16 +499,8 @@ struct TargetEmitter {
         std::string op = e->op.empty() ? "=" : e->op;
         auto sit = sharedLocalToName.find(e->receiver->name);
         if (sit != sharedLocalToName.end()) return "tsfg_wg_" + sit->second + "[" + idx + "] " + op + " " + rhs;
-        auto ait = bindlessLocalAliases.find(e->receiver->name);
-        if (ait != bindlessLocalAliases.end() && ait->second.binding) {
-          if (lang == GpuTargetLang::Wgsl) {
-            std::string megaVar = megaBufVarByType[ait->second.binding->elementType];
-            return megaVar + "[" + ait->second.wgslPageVar + " + (" + idx + ")] " + op + " " + rhs;
-          }
-          if (lang == GpuTargetLang::Hlsl) {
-            return ait->second.hlslHandleVar + "[" + idx + "] " + op + " " + rhs;
-          }
-          return ait->second.mslPtrVar + "[" + idx + "] " + op + " " + rhs;
+        if (const BindlessAliasInfo *ai = lookupAlias(e->receiver->name)) {
+          return emitBindlessAliasElemExpr(*ai, idx) + " " + op + " " + rhs;
         }
         auto bit = bindingsByName.find(e->receiver->name);
         if (bit != bindingsByName.end()) return emitBindingExpr(*bit->second) + "[" + idx + "] " + op + " " + rhs;
@@ -512,22 +558,108 @@ struct TargetEmitter {
     return "0";
   }
 
-  void flushStmtPrelude() {
+  void emitPreLines(const std::string &pre, int extraIndent) {
+    if (pre.empty()) return;
+    if (extraIndent <= 0) {
+      out << pre;
+      return;
+    }
+    std::string pad(static_cast<size_t>(extraIndent) * 2u, ' ');
+    size_t pos = 0;
+    while (pos < pre.size()) {
+      size_t nl = pre.find('\n', pos);
+      if (nl == std::string::npos) {
+        out << pad << pre.substr(pos);
+        break;
+      }
+      out << pad << pre.substr(pos, nl - pos + 1);
+      pos = nl + 1;
+    }
+  }
+
+  std::string drainStmtPrelude() {
     std::string pre = stmtPrelude.str();
     if (!pre.empty()) {
-      out << pre;
       stmtPrelude.str("");
       stmtPrelude.clear();
     }
+    return pre;
+  }
+
+  void flushStmtPrelude() {
+    std::string pre = drainStmtPrelude();
+    if (!pre.empty()) out << pre;
+  }
+
+  bool tryEmitBindlessAliasAssign(const HirExpr &assignExpr) {
+    if (assignExpr.kind != "assign" || !assignExpr.left || assignExpr.left->kind != "local" || !assignExpr.right) {
+      return false;
+    }
+    BindlessAliasInfo *dst = findAliasEntryMut(assignExpr.left->name);
+    if (!dst) return false;
+    if (assignExpr.right->kind == "local") {
+      const BindlessAliasInfo *src = lookupAlias(assignExpr.right->name);
+      if (!src) return false;
+      emitIndent();
+      if (lang == GpuTargetLang::Wgsl) out << dst->wgslPageVar << " = " << src->wgslPageVar << ";\n";
+      else if (lang == GpuTargetLang::Hlsl) out << dst->hlslHandleVar << " = " << src->hlslHandleVar << ";\n";
+      else out << dst->mslPtrVar << " = " << src->mslPtrVar << ";\n";
+      dst->binding = src->binding;
+      return true;
+    }
+    if (assignExpr.right->kind == "elem_get" && assignExpr.right->receiver &&
+        assignExpr.right->receiver->kind == "local") {
+      auto bit = bindingsByName.find(assignExpr.right->receiver->name);
+      if (bit == bindingsByName.end() || bit->second->kind != "bindless_buffer_array") return false;
+      const auto &b = *bit->second;
+      std::string slotIdx = emitExpr(!assignExpr.right->args.empty() ? assignExpr.right->args[0].get()
+                                                                     : assignExpr.right->right.get());
+      flushStmtPrelude();
+      if (lang == GpuTargetLang::Wgsl) {
+        uint32_t tblOff = megaBufBaseTypeOffset[b.name];
+        std::string pageIdx = (tblOff == 0) ? slotIdx : (std::to_string(tblOff) + "u + (" + slotIdx + ")");
+        emitIndent();
+        out << dst->wgslPageVar << " = tsfg_page_table[" << pageIdx << "];\n";
+      } else if (lang == GpuTargetLang::Hlsl) {
+        std::string resVar = emitHlslBindlessResourceExpr(b, slotIdx, isBindlessAccessDivergent(assignExpr.right.get()));
+        flushStmtPrelude();
+        emitIndent();
+        out << dst->hlslHandleVar << " = " << resVar << ";\n";
+      } else {
+        emitIndent();
+        out << dst->mslPtrVar << " = tsfg_args." << b.name << "[" << slotIdx << "];\n";
+      }
+      dst->binding = &b;
+      return true;
+    }
+    return false;
   }
 
   void emitStmt(const HirStmt &s) {
     if (s.kind == "var") {
       if (s.expr && s.expr->kind == "gpu_shared") return;
       if (s.expr && s.expr->kind == "local") {
-        auto ait = bindlessLocalAliases.find(s.expr->name);
-        if (ait != bindlessLocalAliases.end()) {
-          bindlessLocalAliases[s.name] = ait->second;
+        if (const BindlessAliasInfo *src = lookupAlias(s.expr->name)) {
+          if (lang == GpuTargetLang::Wgsl) {
+            std::string pageVar = "_tsfg_page_" + std::to_string(tempCounter++);
+            emitIndent();
+            out << (s.mutableVar ? "var " : "let ") << pageVar << ": u32 = " << src->wgslPageVar << ";\n";
+            aliasScopes.back()[s.name] = {src->binding, pageVar, "", ""};
+          } else if (lang == GpuTargetLang::Hlsl) {
+            std::string resVar = "_tsfg_res_" + std::to_string(tempCounter++);
+            std::string bufType = (src->binding->access == "readonly")
+                                      ? ("StructuredBuffer<" + mapTy(src->binding->elementType) + ">")
+                                      : ("RWStructuredBuffer<" + mapTy(src->binding->elementType) + ">");
+            emitIndent();
+            out << bufType << " " << resVar << " = " << src->hlslHandleVar << ";\n";
+            aliasScopes.back()[s.name] = {src->binding, "", resVar, ""};
+          } else {
+            std::string ptrVar = "_tsfg_buf_" + std::to_string(tempCounter++);
+            emitIndent();
+            out << "device " << (src->binding->access == "readonly" ? "const " : "")
+                << mapTy(src->binding->elementType) << "* " << ptrVar << " = " << src->mslPtrVar << ";\n";
+            aliasScopes.back()[s.name] = {src->binding, "", "", ptrVar};
+          }
           return;
         }
       }
@@ -542,14 +674,14 @@ struct TargetEmitter {
             std::string pageVar = "_tsfg_page_" + std::to_string(tempCounter++);
             flushStmtPrelude();
             emitIndent();
-            out << "let " << pageVar << ": u32 = tsfg_page_table[" << pageIdx << "];\n";
-            bindlessLocalAliases[s.name] = {&b, pageVar, "", ""};
+            out << (s.mutableVar ? "var " : "let ") << pageVar << ": u32 = tsfg_page_table[" << pageIdx << "];\n";
+            aliasScopes.back()[s.name] = {&b, pageVar, "", ""};
             return;
           }
           if (lang == GpuTargetLang::Hlsl) {
             std::string resVar = emitHlslBindlessResourceExpr(b, slotIdx, isBindlessAccessDivergent(s.expr.get()));
             flushStmtPrelude();
-            bindlessLocalAliases[s.name] = {&b, "", resVar, ""};
+            aliasScopes.back()[s.name] = {&b, "", resVar, ""};
             return;
           }
           std::string ptrVar = "_tsfg_buf_" + std::to_string(tempCounter++);
@@ -558,10 +690,11 @@ struct TargetEmitter {
           out << "device " << (b.access == "readonly" ? "const " : "")
               << mapTy(b.elementType) << "* " << ptrVar << " = tsfg_args."
               << b.name << "[" << slotIdx << "];\n";
-          bindlessLocalAliases[s.name] = {&b, "", "", ptrVar};
+          aliasScopes.back()[s.name] = {&b, "", "", ptrVar};
           return;
         }
       }
+      aliasScopes.back()[s.name] = {}; // shadow any outer bindless alias
       std::string init = s.expr ? emitExpr(s.expr.get()) : "0";
       flushStmtPrelude();
       emitIndent();
@@ -575,6 +708,7 @@ struct TargetEmitter {
     }
     if (s.kind == "expr") {
       if (!s.expr) return;
+      if (tryEmitBindlessAliasAssign(*s.expr)) return;
       std::string ex = emitExpr(s.expr.get());
       flushStmtPrelude();
       if (s.expr->kind == "gpu_atomic" && lang == GpuTargetLang::Hlsl) return;
@@ -593,7 +727,9 @@ struct TargetEmitter {
       return;
     }
     if (s.kind == "block" || s.kind == "labeled") {
+      aliasScopes.emplace_back();
       for (const auto &st : s.body) emitStmt(st);
+      aliasScopes.pop_back();
       return;
     }
     if (s.kind == "if") {
@@ -602,13 +738,17 @@ struct TargetEmitter {
       emitIndent();
       out << "if (" << condStr << ") {\n";
       indent++;
+      aliasScopes.emplace_back();
       for (const auto &st : s.thenStmts) emitStmt(st);
+      aliasScopes.pop_back();
       indent--;
       if (!s.elseStmts.empty()) {
         emitIndent();
         out << "} else {\n";
         indent++;
+        aliasScopes.emplace_back();
         for (const auto &st : s.elseStmts) emitStmt(st);
+        aliasScopes.pop_back();
         indent--;
       }
       emitIndent();
@@ -616,34 +756,115 @@ struct TargetEmitter {
       return;
     }
     if (s.kind == "while") {
-      emitIndent();
-      out << "while (" << emitExpr(s.cond.get()) << ") {\n";
+      aliasScopes.emplace_back();
       indent++;
-      for (const auto &st : s.body) emitStmt(st);
+      std::string condStr = emitExpr(s.cond.get());
+      std::string condPre = drainStmtPrelude();
       indent--;
-      emitIndent();
-      out << "}\n";
+      if (condPre.empty()) {
+        emitIndent();
+        out << "while (" << condStr << ") {\n";
+        indent++;
+        for (const auto &st : s.body) emitStmt(st);
+        indent--;
+        emitIndent();
+        out << "}\n";
+      } else {
+        emitIndent();
+        out << "while (true) {\n";
+        indent++;
+        out << condPre;
+        emitIndent();
+        out << "if (!(" << condStr << ")) break;\n";
+        for (const auto &st : s.body) emitStmt(st);
+        indent--;
+        emitIndent();
+        out << "}\n";
+      }
+      aliasScopes.pop_back();
       return;
     }
     if (s.kind == "for") {
-      emitIndent();
+      aliasScopes.emplace_back();
       std::string initStr;
+      std::string initPre;
       if (s.init && s.init->kind == "var") {
         std::string rhs = s.init->expr ? emitExpr(s.init->expr.get()) : "0";
+        initPre = drainStmtPrelude();
         if (lang == GpuTargetLang::Wgsl) {
           initStr = "var " + s.init->name + ": " + mapTypeForTarget(s.init->type, lang) + " = " + rhs;
         } else {
           initStr = mapTypeForTarget(s.init->type, lang) + " " + s.init->name + " = " + rhs;
         }
+      } else if (s.init && s.init->kind == "expr" && s.init->expr) {
+        initStr = emitExpr(s.init->expr.get());
+        initPre = drainStmtPrelude();
       }
       std::string condStr = s.cond ? emitExpr(s.cond.get()) : "true";
+      std::string condPre = drainStmtPrelude();
       std::string updStr = s.update ? emitExpr(s.update.get()) : "";
-      out << "for (" << initStr << "; " << condStr << "; " << updStr << ") {\n";
-      indent++;
-      for (const auto &st : s.body) emitStmt(st);
-      indent--;
-      emitIndent();
-      out << "}\n";
+      std::string updPre = drainStmtPrelude();
+      if (initPre.empty() && condPre.empty() && updPre.empty()) {
+        emitIndent();
+        out << "for (" << initStr << "; " << condStr << "; " << updStr << ") {\n";
+        indent++;
+        for (const auto &st : s.body) emitStmt(st);
+        indent--;
+        emitIndent();
+        out << "}\n";
+      } else {
+        emitIndent();
+        out << "{\n";
+        indent++;
+        emitPreLines(initPre, 1);
+        if (!initStr.empty()) {
+          emitIndent();
+          out << initStr << ";\n";
+        }
+        if (condPre.empty() && updPre.empty()) {
+          emitIndent();
+          out << "for (; " << condStr << "; " << updStr << ") {\n";
+          indent++;
+          for (const auto &st : s.body) emitStmt(st);
+          indent--;
+          emitIndent();
+          out << "}\n";
+        } else {
+          std::string firstVar = "_tsfg_first_" + std::to_string(tempCounter++);
+          emitIndent();
+          if (lang == GpuTargetLang::Wgsl) out << "var " << firstVar << ": bool = true;\n";
+          else out << "bool " << firstVar << " = true;\n";
+          emitIndent();
+          out << "while (true) {\n";
+          indent++;
+          if (!updStr.empty() || !updPre.empty()) {
+            emitIndent();
+            out << "if (!" << firstVar << ") {\n";
+            indent++;
+            emitPreLines(updPre, 3);
+            if (!updStr.empty()) {
+              emitIndent();
+              out << updStr << ";\n";
+            }
+            indent--;
+            emitIndent();
+            out << "}\n";
+          }
+          emitIndent();
+          out << firstVar << " = false;\n";
+          emitPreLines(condPre, 2);
+          emitIndent();
+          out << "if (!(" << condStr << ")) break;\n";
+          for (const auto &st : s.body) emitStmt(st);
+          indent--;
+          emitIndent();
+          out << "}\n";
+        }
+        indent--;
+        emitIndent();
+        out << "}\n";
+      }
+      aliasScopes.pop_back();
     }
   }
 

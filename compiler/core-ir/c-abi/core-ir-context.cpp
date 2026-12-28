@@ -29,7 +29,8 @@ std::string normalizeTriple(const char *raw) {
 void parseEmitFilterDirectives(const char *raw,
                                std::vector<std::string> &emitOnlyOut,
                                std::vector<std::string> &vmPkgPrefixesOut,
-                               std::set<std::string> &vmConcreteFnsOut) {
+                               std::set<std::string> &vmConcreteFnsOut,
+                               std::string &gpuTargetsCsvOut) {
   if (!raw || raw[0] == '\0') return;
   llvm::StringRef rem(raw);
   while (!rem.empty()) {
@@ -42,6 +43,12 @@ void parseEmitFilterDirectives(const char *raw,
       } else if (tok.starts_with("@vm-fn:")) {
         llvm::StringRef entry = tok.drop_front(7).trim();
         if (!entry.empty()) vmConcreteFnsOut.insert(entry.str());
+      } else if (tok.starts_with("@gpu-targets:")) {
+        llvm::StringRef gt = tok.drop_front(13).trim();
+        if (!gt.empty()) {
+          if (!gpuTargetsCsvOut.empty()) gpuTargetsCsvOut.push_back(',');
+          gpuTargetsCsvOut += gt.str();
+        }
       } else {
         emitOnlyOut.push_back(tok.str());
       }
@@ -148,11 +155,13 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
   std::vector<std::string> emitOnly;
   std::vector<std::string> vmTierPrefixes;
   std::set<std::string> vmTierConcreteFns;
-  parseEmitFilterDirectives(opts.emit_only_fn_ids, emitOnly, vmTierPrefixes, vmTierConcreteFns);
+  std::string gpuTargetsCsv;
+  parseEmitFilterDirectives(opts.emit_only_fn_ids, emitOnly, vmTierPrefixes, vmTierConcreteFns, gpuTargetsCsv);
+  if (gpuTargetsCsv.empty()) gpuTargetsCsv = "spirv";
 
   // Run coroutine / ECS v3 / Wave 2 value-type & schema-codec passes on a mutable copy
   // (mirroring unified-pipeline.cpp), and run Tier-4 `HirValueSroaAndFlatArrayPass` only on non-P0/P1 modules.
-  const bool allowClsInline = !useHotCalls && (optLevel >= 2 || !wantAotObj);
+  const bool allowClsInline = (!useHotCalls && optLevel >= 2);
   HirProgram optProg = cloneHirProgram(prog);
   auto joinDiags = [](const std::vector<HirDiagnostic> &ds, const char *fallback) -> std::string {
     std::string msg;
@@ -274,7 +283,11 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
   if (wantBytecode || wantTmeta || wantAotObj || wantAotEntry) {
     computeAllFnSemanticHashes(optProg);
   }
-  if (coroInfo.empty()) {
+  HirProgram gpuProg;
+  if (wantSpirv) {
+    gpuProg = cloneHirProgram(optProg);
+  }
+  if ((wantBytecode || wantTmeta || wantAotObj || wantAotEntry) && coroInfo.empty()) {
     HirSroaOptOptions sroaOpts;
     sroaOpts.allowClassMethodInlining = allowClsInline;
     sroaOpts.allowGlobalLoopHoisting = true;
@@ -371,10 +384,14 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
         kernelName = opts.entry_export_name;
       }
       GpuTargetSelection gpuSel;
-      gpuSel.spirv = true;
+      std::string tgtErr;
+      if (!parseGpuTargetsCsv(gpuTargetsCsv, gpuSel, tgtErr)) {
+        outRes.errorUtf8 = std::move(tgtErr);
+        return TSFG_CORE_IR_ERR_INVALID_ARG;
+      }
       SpirvEmitResult spvRes;
       std::string spvErr;
-      if (!emitUnifiedGpuTargetsWithContext(prog, kernelName, gpuSel, mctx, spvRes, spvErr)) {
+      if (!emitUnifiedGpuTargetsWithContext(gpuProg, kernelName, gpuSel, mctx, spvRes, spvErr)) {
         outRes.errorUtf8 = std::move(spvErr);
         return TSFG_CORE_IR_ERR_EMIT;
       }

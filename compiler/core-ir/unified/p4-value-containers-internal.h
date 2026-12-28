@@ -492,7 +492,9 @@ struct P4Lowerer {
   void rewriteBlock(std::vector<HirStmt> &stmts, bool allowScratch, bool inTry,
                     std::map<std::string, ScratchLocal> &activeScratch,
                     std::vector<std::string> &fnMarks,
-                    std::vector<std::string> &loopMarks,
+                    std::vector<std::string> &breakMarks,
+                    std::vector<std::string> &continueMarks,
+                    std::vector<std::string> &throwMarks,
                     std::vector<std::pair<std::string, bool>> &markOrder);
 };
 

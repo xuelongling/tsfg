@@ -64,9 +64,30 @@ struct SpirvKernelBuilder {
   std::map<std::string, SpirvBindingInfo> bindingsByName;
   std::vector<spv::GlobalVariableOp> allModuleGlobals;
   std::map<std::string, SpirvLocal> locals;
-  std::map<std::string, std::pair<std::string, mlir::Value>> bindlessAliases;
+  struct SpirvBindlessAlias {
+    std::string bindingName;
+    mlir::Value slotPtr;
+  };
+  std::map<const HirStmt *, mlir::Value> aliasSlotVarByDecl;
+  std::vector<std::map<std::string, SpirvBindlessAlias>> aliasScopes{1};
   std::vector<std::pair<mlir::Block *, mlir::Block *>> loopBlocks; // {continueBlk, mergeBlk}
   std::string error;
+
+  const SpirvBindlessAlias *lookupBindlessAlias(const std::string &nm) const {
+    for (size_t i = aliasScopes.size(); i-- > 0;) {
+      auto it = aliasScopes[i].find(nm);
+      if (it != aliasScopes[i].end()) return it->second.slotPtr ? &it->second : nullptr;
+    }
+    return nullptr;
+  }
+
+  SpirvBindlessAlias *findBindlessAliasMut(const std::string &nm) {
+    for (size_t i = aliasScopes.size(); i-- > 0;) {
+      auto it = aliasScopes[i].find(nm);
+      if (it != aliasScopes[i].end()) return it->second.slotPtr ? &it->second : nullptr;
+    }
+    return nullptr;
+  }
 
   SpirvKernelBuilder(const HirProgram &p, const HirFunction &f, const HirGpuKernel &k,
                      const GpuKernelV3Analysis &a, mlir::MLIRContext &c)
@@ -109,18 +130,23 @@ struct SpirvKernelBuilder {
   // Hoist all local variable declarations to function entry block (SPIR-V spec requirement!).
   // `WorkgroupShared<T>` locals bind directly to module-scope `StorageClass::Workgroup` globals.
   void collectLocalVarStmt(const HirStmt &s) {
-    if (s.kind == "var" && !s.name.empty() && !locals.count(s.name)) {
-      if (isWorkgroupSharedType(s.type) || sharedVars.isSharedLocal(s.name) ||
-          (s.expr && s.expr->kind == "gpu_shared") ||
-          llvm::StringRef(s.type).starts_with("StorageBuffer<") ||
+    if (s.kind == "var" && !s.name.empty()) {
+      if (llvm::StringRef(s.type).starts_with("StorageBuffer<") ||
           llvm::StringRef(s.type).starts_with("StorageReadBuffer<")) {
-        // Bound via `sharedVars` or `bindlessAliases`, not a Function-scope variable.
-      } else {
-        mlir::Type lt = mapLocalType(s.type);
-        if (lt) {
-          auto ptrTy = spv::PointerType::get(lt, spv::StorageClass::Function);
-          auto varOp = spv::VariableOp::create(b, loc, ptrTy, spv::StorageClass::Function, mlir::Value{});
-          locals[s.name] = {varOp.getResult(), lt, s.type};
+        auto ptrTy = spv::PointerType::get(i32Ty, spv::StorageClass::Function);
+        auto varOp = spv::VariableOp::create(b, loc, ptrTy, spv::StorageClass::Function, mlir::Value{});
+        aliasSlotVarByDecl[&s] = varOp.getResult();
+      } else if (!locals.count(s.name)) {
+        if (isWorkgroupSharedType(s.type) || sharedVars.isSharedLocal(s.name) ||
+            (s.expr && s.expr->kind == "gpu_shared")) {
+          // Bound via `sharedVars`, not a Function-scope variable.
+        } else {
+          mlir::Type lt = mapLocalType(s.type);
+          if (lt) {
+            auto ptrTy = spv::PointerType::get(lt, spv::StorageClass::Function);
+            auto varOp = spv::VariableOp::create(b, loc, ptrTy, spv::StorageClass::Function, mlir::Value{});
+            locals[s.name] = {varOp.getResult(), lt, s.type};
+          }
         }
       }
     }
@@ -432,8 +458,8 @@ struct SpirvKernelBuilder {
           .getResult();
     }
     if (e->kind == "gpu_atomic") {
-      if (!e->receiver || e->receiver->kind != "local") {
-        error = "[r11-gpu-atomic-type] gpuAtomic receiver must be a StorageBuffer or WorkgroupShared local";
+      if (!e->receiver) {
+        error = "[r11-gpu-atomic-type] gpuAtomic receiver must be a StorageBuffer, BindlessBuffers slot, or WorkgroupShared local";
         return nullptr;
       }
       const size_t wantArgs = (e->op == "gpuAtomicCompareExchange") ? 3u : 2u;
@@ -457,22 +483,47 @@ struct SpirvKernelBuilder {
       mlir::Value elemPtr;
       bool isShared = false;
       std::string elemTsfg;
-      if (const auto *si = sharedVars.findByLocal(e->receiver->name)) {
-        elemPtr = sharedVars.emitElemPtr(*si, idx, b, loc);
-        isShared = true;
-        elemTsfg = si->tsfgElemType;
-      } else {
-        auto bit = bindingsByName.find(e->receiver->name);
-        if (bit == bindingsByName.end() || !bit->second.isBuffer) {
-          error = "[r11-gpu-atomic-type] unresolved atomic buffer '" + e->receiver->name + "'";
+      if (e->receiver->kind == "elem_get" && e->receiver->receiver && e->receiver->receiver->kind == "local") {
+        auto bit = bindingsByName.find(e->receiver->receiver->name);
+        if (bit == bindingsByName.end() || !bit->second.isBindless || bit->second.isBindlessTex) {
+          error = "[r11-gpu-atomic-type] unresolved bindless atomic target '" + e->receiver->receiver->name + "'";
           return nullptr;
         }
-        if (bit->second.addressSpace == "storage_readonly") {
-          error = "[r11-gpu-atomic-type] cannot run atomic op on StorageReadBuffer '" + bit->first + "'";
-          return nullptr;
-        }
-        elemPtr = emitBufferElemPtr(bit->second, idx);
+        mlir::Value slotIdx =
+            lowerExpr(!e->receiver->args.empty() ? e->receiver->args[0].get() : e->receiver->right.get());
+        if (!slotIdx) return nullptr;
+        elemPtr = emitBindlessBufferElemPtr(bit->second, slotIdx, idx);
         elemTsfg = bit->second.tsfgElemType;
+      } else if (e->receiver->kind == "local") {
+        if (const SpirvBindlessAlias *al = lookupBindlessAlias(e->receiver->name)) {
+          auto bit = bindingsByName.find(al->bindingName);
+          if (bit == bindingsByName.end()) {
+            error = "[r11-gpu-atomic-type] unresolved bindless alias binding '" + al->bindingName + "'";
+            return nullptr;
+          }
+          mlir::Value slotVal = spv::LoadOp::create(b, loc, al->slotPtr).getResult();
+          elemPtr = emitBindlessBufferElemPtr(bit->second, slotVal, idx);
+          elemTsfg = bit->second.tsfgElemType;
+        } else if (const auto *si = sharedVars.findByLocal(e->receiver->name)) {
+          elemPtr = sharedVars.emitElemPtr(*si, idx, b, loc);
+          isShared = true;
+          elemTsfg = si->tsfgElemType;
+        } else {
+          auto bit = bindingsByName.find(e->receiver->name);
+          if (bit == bindingsByName.end() || !bit->second.isBuffer) {
+            error = "[r11-gpu-atomic-type] unresolved atomic buffer '" + e->receiver->name + "'";
+            return nullptr;
+          }
+          if (bit->second.addressSpace == "storage_readonly") {
+            error = "[r11-gpu-atomic-type] cannot run atomic op on StorageReadBuffer '" + bit->first + "'";
+            return nullptr;
+          }
+          elemPtr = emitBufferElemPtr(bit->second, idx);
+          elemTsfg = bit->second.tsfgElemType;
+        }
+      } else {
+        error = "[r11-gpu-atomic-type] gpuAtomic receiver must be a StorageBuffer, BindlessBuffers slot, or WorkgroupShared local";
+        return nullptr;
       }
       return emitSpirvAtomicOp(e->op, elemTsfg, elemPtr, isShared, valArgs, b, loc, error);
     }
@@ -596,13 +647,13 @@ struct SpirvKernelBuilder {
         }
       }
       if (e->receiver && e->receiver->kind == "local") {
-        auto ait = bindlessAliases.find(e->receiver->name);
-        if (ait != bindlessAliases.end()) {
-          auto bit = bindingsByName.find(ait->second.first);
+        if (const SpirvBindlessAlias *al = lookupBindlessAlias(e->receiver->name)) {
+          auto bit = bindingsByName.find(al->bindingName);
           if (bit != bindingsByName.end()) {
             mlir::Value elemIdx = lowerExpr(!e->args.empty() ? e->args[0].get() : e->right.get());
             if (!elemIdx) return nullptr;
-            auto elemPtr = emitBindlessBufferElemPtr(bit->second, ait->second.second, elemIdx);
+            mlir::Value slotVal = spv::LoadOp::create(b, loc, al->slotPtr).getResult();
+            auto elemPtr = emitBindlessBufferElemPtr(bit->second, slotVal, elemIdx);
             return spv::LoadOp::create(b, loc, elemPtr).getResult();
           }
         }
@@ -663,15 +714,15 @@ struct SpirvKernelBuilder {
         }
       }
       if (e->receiver && e->receiver->kind == "local") {
-        auto ait = bindlessAliases.find(e->receiver->name);
-        if (ait != bindlessAliases.end()) {
-          auto bit = bindingsByName.find(ait->second.first);
+        if (const SpirvBindlessAlias *al = lookupBindlessAlias(e->receiver->name)) {
+          auto bit = bindingsByName.find(al->bindingName);
           if (bit != bindingsByName.end()) {
             mlir::Value elemIdx = lowerExpr(!e->args.empty() ? e->args[0].get() : e->left.get());
             const HirExpr *rhsNode = (e->args.size() >= 2) ? e->args[1].get() : e->right.get();
             mlir::Value rhs = lowerExpr(rhsNode);
             if (!elemIdx || !rhs) return nullptr;
-            auto elemPtr = emitBindlessBufferElemPtr(bit->second, ait->second.second, elemIdx);
+            mlir::Value slotVal = spv::LoadOp::create(b, loc, al->slotPtr).getResult();
+            auto elemPtr = emitBindlessBufferElemPtr(bit->second, slotVal, elemIdx);
             if (!e->op.empty() && e->op != "=") {
               std::string binOp = e->op.substr(0, e->op.size() - 1);
               mlir::Value oldVal = spv::LoadOp::create(b, loc, elemPtr).getResult();
@@ -800,6 +851,33 @@ struct SpirvKernelBuilder {
       return spv::SelectOp::create(b, loc, c, tv, ev).getResult();
     }
     if (e->kind == "assign") {
+      if (e->left && e->left->kind == "local") {
+        if (SpirvBindlessAlias *dst = findBindlessAliasMut(e->left->name)) {
+          if (e->right && e->right->kind == "local") {
+            if (const SpirvBindlessAlias *src = lookupBindlessAlias(e->right->name)) {
+              mlir::Value sv = spv::LoadOp::create(b, loc, src->slotPtr).getResult();
+              spv::StoreOp::create(b, loc, dst->slotPtr, sv);
+              dst->bindingName = src->bindingName;
+              return sv;
+            }
+          }
+          if (e->right && e->right->kind == "elem_get" && e->right->receiver &&
+              e->right->receiver->kind == "local") {
+            auto bit = bindingsByName.find(e->right->receiver->name);
+            if (bit != bindingsByName.end() && bit->second.isBindless && !bit->second.isBindlessTex) {
+              mlir::Value slotVal = lowerExpr(!e->right->args.empty() ? e->right->args[0].get()
+                                                                      : e->right->right.get());
+              if (!slotVal) return nullptr;
+              slotVal = coerceValue(slotVal, "u32", "u32");
+              spv::StoreOp::create(b, loc, dst->slotPtr, slotVal);
+              dst->bindingName = bit->first;
+              return slotVal;
+            }
+          }
+          error = "[unified-spirv-assign] invalid bindless alias assignment to '" + e->left->name + "'";
+          return nullptr;
+        }
+      }
       if (!e->left || e->left->kind != "local" || !locals.count(e->left->name)) {
         error = "[unified-spirv-assign] GPU assignment target must be a local variable";
         return nullptr;
@@ -886,22 +964,29 @@ struct SpirvKernelBuilder {
     if (blockTerminated(b.getInsertionBlock())) return;
 
     if (s.kind == "var") {
-      if (s.expr && s.expr->kind == "local") {
-        auto ait = bindlessAliases.find(s.expr->name);
-        if (ait != bindlessAliases.end()) {
-          bindlessAliases[s.name] = ait->second;
-          return;
+      auto svIt = aliasSlotVarByDecl.find(&s);
+      if (svIt != aliasSlotVarByDecl.end()) {
+        if (s.expr && s.expr->kind == "local") {
+          if (const SpirvBindlessAlias *src = lookupBindlessAlias(s.expr->name)) {
+            mlir::Value sv = spv::LoadOp::create(b, loc, src->slotPtr).getResult();
+            spv::StoreOp::create(b, loc, svIt->second, sv);
+            aliasScopes.back()[s.name] = {src->bindingName, svIt->second};
+            return;
+          }
+        }
+        if (s.expr && s.expr->kind == "elem_get" && s.expr->receiver && s.expr->receiver->kind == "local") {
+          auto bit = bindingsByName.find(s.expr->receiver->name);
+          if (bit != bindingsByName.end() && bit->second.isBindless && !bit->second.isBindlessTex) {
+            mlir::Value slotVal = lowerExpr(!s.expr->args.empty() ? s.expr->args[0].get() : s.expr->right.get());
+            if (!slotVal) return;
+            slotVal = coerceValue(slotVal, "u32", "u32");
+            spv::StoreOp::create(b, loc, svIt->second, slotVal);
+            aliasScopes.back()[s.name] = {bit->first, svIt->second};
+            return;
+          }
         }
       }
-      if (s.expr && s.expr->kind == "elem_get" && s.expr->receiver && s.expr->receiver->kind == "local") {
-        auto bit = bindingsByName.find(s.expr->receiver->name);
-        if (bit != bindingsByName.end() && bit->second.isBindless && !bit->second.isBindlessTex) {
-          mlir::Value slotVal = lowerExpr(!s.expr->args.empty() ? s.expr->args[0].get() : s.expr->right.get());
-          if (!slotVal) return;
-          bindlessAliases[s.name] = {bit->first, slotVal};
-          return;
-        }
-      }
+      aliasScopes.back()[s.name] = {}; // shadow any outer bindless alias
       auto lit = locals.find(s.name);
       if (lit != locals.end() && s.expr) {
         mlir::Value val = lowerExpr(s.expr.get());
@@ -916,7 +1001,9 @@ struct SpirvKernelBuilder {
       return;
     }
     if (s.kind == "block" || s.kind == "labeled") {
+      aliasScopes.emplace_back();
       lowerStmts(s.body);
+      aliasScopes.pop_back();
       return;
     }
     if (s.kind == "return") {
@@ -954,13 +1041,17 @@ struct SpirvKernelBuilder {
                                            elseBlk ? elseBlk : afterIfBlk, mlir::ValueRange{});
 
         b.setInsertionPointToStart(thenBlk);
+        aliasScopes.emplace_back();
         lowerStmts(s.thenStmts);
+        aliasScopes.pop_back();
         if (!error.empty()) return;
         if (!blockTerminated(b.getInsertionBlock())) spv::BranchOp::create(b, loc, afterIfBlk);
 
         if (elseBlk) {
           b.setInsertionPointToStart(elseBlk);
+          aliasScopes.emplace_back();
           lowerStmts(s.elseStmts);
+          aliasScopes.pop_back();
           if (!error.empty()) return;
           if (!blockTerminated(b.getInsertionBlock())) spv::BranchOp::create(b, loc, afterIfBlk);
         }
@@ -991,12 +1082,16 @@ struct SpirvKernelBuilder {
                                          elseBlk ? elseBlk : mergeBlk, mlir::ValueRange{});
 
       b.setInsertionPointToStart(thenBlk);
+      aliasScopes.emplace_back();
       lowerStmts(s.thenStmts);
+      aliasScopes.pop_back();
       if (!blockTerminated(b.getInsertionBlock())) spv::BranchOp::create(b, loc, mergeBlk);
 
       if (elseBlk) {
         b.setInsertionPointToStart(elseBlk);
+        aliasScopes.emplace_back();
         lowerStmts(s.elseStmts);
+        aliasScopes.pop_back();
         if (!blockTerminated(b.getInsertionBlock())) spv::BranchOp::create(b, loc, mergeBlk);
       }
 
@@ -1004,6 +1099,7 @@ struct SpirvKernelBuilder {
       return;
     }
     if (s.kind == "while" || s.kind == "for") {
+      aliasScopes.emplace_back();
       if (s.kind == "for" && s.init) lowerStmt(*s.init);
       auto loopOp = spv::LoopOp::create(b, loc, spv::LoopControl::None);
       loopOp.addEntryAndMergeBlock(b);
@@ -1022,7 +1118,7 @@ struct SpirvKernelBuilder {
       b.setInsertionPointToStart(headerBlk);
       if (s.cond) {
         mlir::Value cond = lowerExpr(s.cond.get());
-        if (!cond) return;
+        if (!cond) { aliasScopes.pop_back(); return; }
         cond = coerceValue(cond, s.cond->type, "bool");
         spv::BranchConditionalOp::create(b, loc, cond, bodyBlk, mlir::ValueRange{},
                                            mergeBlk, mlir::ValueRange{});
@@ -1041,6 +1137,7 @@ struct SpirvKernelBuilder {
       if (!blockTerminated(b.getInsertionBlock())) spv::BranchOp::create(b, loc, headerBlk);
 
       b.setInsertionPointAfter(loopOp);
+      aliasScopes.pop_back();
       return;
     }
     error = "[unified-spirv-stmt] unsupported GPU statement kind '" + s.kind + "'";
