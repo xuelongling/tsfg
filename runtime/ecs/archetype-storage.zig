@@ -475,6 +475,13 @@ pub const CowDetachHook = struct {
     on_structure_write: *const fn (ctx: *anyopaque, world: *DynamicEcsWorld, arch_idx: usize, touch_free_list: bool) EcsError!void,
 };
 
+pub const SpatialCowHook = struct {
+    ctx: *anyopaque,
+    capture_fn: *const fn (ctx: *anyopaque) EcsError!?*anyopaque,
+    restore_fn: *const fn (ctx: *anyopaque, snap: *anyopaque) void,
+    release_fn: *const fn (ctx: *anyopaque, snap: *anyopaque) void,
+};
+
 pub const DynamicEcsWorld = struct {
     allocator: std.mem.Allocator,
     schemas: std.ArrayList(ComponentSchema) = .empty,
@@ -488,6 +495,7 @@ pub const DynamicEcsWorld = struct {
     schema_epoch: u64 = 0,
     cow_epoch: u64 = 0,
     cow_hook: ?CowDetachHook = null,
+    spatial_cow_hook: ?SpatialCowHook = null,
 
     pub inline fn notifyColWrite(self: *DynamicEcsWorld, chunk: *DynamicChunk, col_idx: usize) EcsError!void {
         if (self.cow_epoch == 0 or chunk.columns[col_idx].cow_epoch == self.cow_epoch) return;

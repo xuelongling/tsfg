@@ -231,7 +231,11 @@ void verifyExpr(const HirExpr *e, std::vector<HirDiagnostic> &diags) {
     // Passing ScratchSpan<T> / ReadScratchSpan<T> into synchronous `declare function` host calls
     // is non-escaping (matching frontend `scratch_escape.go`), while returning a scratch/byte view
     // or passing the lexical ScratchArena token directly remains forbidden.
-    if (isScratchNonEscaping(e->type)) {
+    const bool isBuiltinSpatialScratchQuery =
+        e->target == "extern:__tsfg_p4_g2_query_radius" ||
+        e->target == "extern:__tsfg_p4_g3_query_radius" ||
+        e->target == "extern:__tsfg_p4_bvh_raycast";
+    if (!isBuiltinSpatialScratchQuery && isScratchNonEscaping(e->type)) {
       pushDiag(diags, "r03-scratch-escape", "r01-scratch",
                "extern host function '" + (e->name.empty() ? e->target : e->name) +
                    "' cannot return non-escaping scratch or byte view type '" + e->type + "'",

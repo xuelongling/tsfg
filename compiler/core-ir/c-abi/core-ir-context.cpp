@@ -6,6 +6,7 @@
 #include "unified/coro-lower.h"
 #include "unified/coro-verify.h"
 #include "unified/ecs-v3-lower.h"
+#include "unified/ecs-v4-accumulate.h"
 #include "unified/hir-opt-sroa.h"
 #include "unified/p4-value-containers.h"
 #include "unified/rollback-verify.h"
@@ -173,6 +174,14 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
       return TSFG_CORE_IR_ERR_VERIFY;
     }
   }
+  EcsV4AccumulateInfo ecsV4AccInfo;
+  if (programHasEcsV4Accumulate(optProg)) {
+    std::vector<HirDiagnostic> accDiags;
+    if (!verifyAndLowerEcsV4Accumulate(optProg, ecsV4AccInfo, accDiags)) {
+      outRes.errorUtf8 = joinDiags(accDiags, "[tsfg-ecs-v4] Accumulate<C> verification failed");
+      return TSFG_CORE_IR_ERR_VERIFY;
+    }
+  }
   if (programHasRollbackSafe(optProg)) {
     std::vector<HirDiagnostic> rbDiags;
     if (!verifyRollbackSafety(optProg, effects, rbDiags)) {
@@ -284,6 +293,7 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
     bcOpts.useHotCalls = useHotCalls;
     bcOpts.coroInfo = coroInfo.empty() ? nullptr : &coroInfo;
     bcOpts.ecsV3Info = ecsV3Info.empty() ? nullptr : &ecsV3Info;
+    bcOpts.ecsV4AccInfo = ecsV4AccInfo.empty() ? nullptr : &ecsV4AccInfo;
     bcOpts.valueTypesInfo = valueTypesInfo.empty() ? nullptr : &valueTypesInfo;
     if (opts.module_id && opts.module_id[0] != '\0') {
       bcOpts.moduleIdOverride = opts.module_id;

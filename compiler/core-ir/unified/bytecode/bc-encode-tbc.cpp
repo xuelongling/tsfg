@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "bc-builder.h"
+#include "../ecs-v4-accumulate.h"
 #include "coro-liveness.h"
 #include "ecs-v3-lower.h"
 #include "value-types-lower.h"
@@ -1144,6 +1145,9 @@ bool emitUnifiedBytecodeImpl(const HirProgram &prog, const VerifiedEffects &effe
   }
   if (opts.ecsV3Info && !opts.ecsV3Info->empty()) {
     tmetaObj["ecsSchedule"] = buildEcsV3ScheduleJson(*opts.ecsV3Info);
+  }
+  if (opts.ecsV4AccInfo && !opts.ecsV4AccInfo->empty()) {
+    tmetaObj["accumulateQueries"] = buildAccumulateQueriesJson(*opts.ecsV4AccInfo);
   }
   if (opts.valueTypesInfo && !opts.valueTypesInfo->empty()) {
     tmetaObj["valueTypes"] = buildValueTypesJson(*opts.valueTypesInfo);

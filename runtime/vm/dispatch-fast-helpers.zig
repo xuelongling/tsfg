@@ -17,6 +17,7 @@ const dispatch_simd = @import("dispatch-simd.zig");
 const dispatch_fast = @import("dispatch-fast.zig");
 const dispatch_objects = @import("dispatch-objects.zig");
 const dispatch_scratch_vec = @import("dispatch-scratch-vec.zig");
+const spatial_builtins = @import("../ecs/spatial-builtins.zig");
 const types = @import("types.zig");
 const interp = @import("interpreter.zig");
 
@@ -4578,7 +4579,44 @@ pub noinline fn execCallHostInLoopCold(
     };
 
     var handled = false;
-    if (self.host_fn_hook) |hook| {
+    if (name_u16.len >= spatial_builtins.BuiltinPrefix.len) {
+        if (self.rt.ecs_p4_destroy_fn == null) {
+            self.rt.ecs_p4_destroy_fn = &spatial_builtins.destroyOpaqueState;
+        }
+        var stack_buf: [16]TypedVal = undefined;
+        var mat = tmp_fctx.frame.materializeTypedArgs(s16.a, s16.b, &stack_buf, self.rt.allocator) catch {
+            self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
+            self.call_stack_len = fstate.entry_cs_len;
+            call_frames_mod.unwindAllInLoopFrames(self, fstate.entry_cf_sp, fstate.entry_cs_len, fstate.cur_frame_idx, fstate.scalars, fstate.tags, fstate.cur_reg_count, fstate.cur_pure);
+            return .{ .exit = TypedVal.undef() };
+        };
+        defer mat.deinit(self.rt.allocator);
+        var abuf: [16]rt_mod.TsfgVal = undefined;
+        const n_args = @min(mat.slice.len, abuf.len);
+        for (0..n_args) |i| {
+            abuf[i] = .{
+                .tag = @intFromEnum(mat.slice[i].tag),
+                .payload = if (mat.slice[i].tag.isManagedRef()) @intFromPtr(mat.slice[i].obj_ptr) else mat.slice[i].payload,
+            };
+        }
+        switch (spatial_builtins.tryCallBuiltinU16(self.rt, name_u16, abuf[0..n_args])) {
+            .not_matched => {},
+            .ok => |v| {
+                handled = true;
+                self.storeCallResult(fstate.cur_func, &tmp_fctx, s16.dst, .{
+                    .tag = @enumFromInt(v.tag),
+                    .payload = v.payload,
+                    .obj_ptr = v.asGcPtr(),
+                });
+            },
+            .err => |code| {
+                handled = true;
+                self.trapAt(tctx, 0, 1, if (code == 12) "r01-t-oom" else "r01-t-invalid-handle", "r05-host-call");
+            },
+        }
+    }
+    if (!handled) {
+        if (self.host_fn_hook) |hook| {
         var stack_buf: [16]TypedVal = undefined;
         var mat = tmp_fctx.frame.materializeTypedArgs(s16.a, s16.b, &stack_buf, self.rt.allocator) catch {
             self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
@@ -4598,6 +4636,7 @@ pub noinline fn execCallHostInLoopCold(
                     self.storeCallResult(fstate.cur_func, &tmp_fctx, s16.dst, rv);
                 }
             }
+        }
         }
     }
     if (!handled and !self.failed and !self.exc_active) {

@@ -7,6 +7,7 @@ const pool_mod = @import("work-stealing-pool.zig");
 const isa_dispatch = @import("isa-dispatch.zig");
 const query_filters = @import("query-filters.zig");
 const command_buffer = @import("command-buffer.zig");
+const acc_channel = @import("accumulate-channel.zig");
 const job_disp = @import("job-dispatcher.zig");
 
 const EcsError = legacy.EcsError;
@@ -19,6 +20,8 @@ const PersistentThreadPool = pool_mod.PersistentThreadPool;
 const QueryFilter = query_filters.QueryFilter;
 const WaveCommandQueue = command_buffer.WaveCommandQueue;
 const ChunkCommandRecorder = command_buffer.ChunkCommandRecorder;
+const WaveAccumulateQueue = acc_channel.WaveAccumulateQueue;
+const ChunkAccumulateRecorder = acc_channel.ChunkAccumulateRecorder;
 pub const JobBackend = job_disp.JobBackend;
 
 // ============================================================================
@@ -175,6 +178,8 @@ pub const ChunkKernelCtx = struct {
     chunk_id: u64 = 0,
     cmds: ?*ChunkCommandRecorder = null,
     wave_cmd_queue: ?*WaveCommandQueue = null,
+    accum: ?*ChunkAccumulateRecorder = null,
+    wave_acc_queue: ?*WaveAccumulateQueue = null,
 };
 
 pub const ChunkCallbackFn = *const fn (*const ChunkKernelCtx, ?*anyopaque) EcsError!BatchExecOutcome;
@@ -223,7 +228,9 @@ pub const SystemDesc = struct {
     with_components: []const u32 = &.{},
     without_components: []const u32 = &.{},
     changed_components: []const u32 = &.{},
+    accumulate_components: []const u32 = &.{},
     uses_command_buffer: bool = false,
+    uses_accumulate: bool = false,
     initial_last_seen_tick: u64 = 0,
     explicit_system_idx: ?u32 = null,
 };
@@ -243,6 +250,7 @@ pub const SystemSchedule = struct {
     waves: [][]usize,
     conflicts: []SystemConflictEdge,
     has_command_buffers: bool = false,
+    has_accumulate: bool = false,
 
     pub fn deinit(self: *SystemSchedule) void {
         for (self.waves) |w| self.allocator.free(w);
@@ -308,8 +316,12 @@ pub fn buildConflictGraphSchedule(allocator: std.mem.Allocator, systems: []const
     defer allocator.free(read_masks);
     const write_masks = allocator.alloc(u64, n) catch return error.OutOfMemory;
     defer allocator.free(write_masks);
+    const acc_masks = allocator.alloc(u64, n) catch return error.OutOfMemory;
+    defer allocator.free(acc_masks);
+    @memset(acc_masks, 0);
 
     var any_cmd_buf = false;
+    var any_acc = false;
     for (systems, 0..) |sys, si| {
         const built = try QueryFilter.fromSystemSpec(
             sys.accesses,
@@ -317,15 +329,19 @@ pub fn buildConflictGraphSchedule(allocator: std.mem.Allocator, systems: []const
             sys.without_components,
             sys.changed_components,
         );
-        if (sys.accesses.len == 0 and built.filter.required_mask == 0 and built.filter.excluded_mask == 0) {
+        const acc_m = try QueryFilter.buildMask(sys.accumulate_components);
+        if ((acc_m & built.write_mask) != 0) return error.BorrowConflict;
+        if (sys.accesses.len == 0 and built.filter.required_mask == 0 and built.filter.excluded_mask == 0 and acc_m == 0) {
             return error.InvalidSystemKernel;
         }
         read_masks[si] = built.read_mask;
         write_masks[si] = built.write_mask;
+        acc_masks[si] = acc_m;
         filters[si] = built.filter;
         req_masks[si] = built.filter.required_mask;
         last_seen_ticks[si] = sys.initial_last_seen_tick;
         if (sys.uses_command_buffer) any_cmd_buf = true;
+        if (sys.uses_accumulate or sys.accumulate_components.len > 0) any_acc = true;
     }
 
     var conflicts_list: std.ArrayList(SystemConflictEdge) = .empty;
@@ -338,7 +354,7 @@ pub fn buildConflictGraphSchedule(allocator: std.mem.Allocator, systems: []const
     var max_wave: usize = 0;
     for (0..n) |i| {
         for (i + 1..n) |j| {
-            const shared = QueryFilter.conflictComponents(
+            var shared = QueryFilter.conflictComponents(
                 read_masks[i],
                 write_masks[i],
                 filters[i],
@@ -346,6 +362,10 @@ pub fn buildConflictGraphSchedule(allocator: std.mem.Allocator, systems: []const
                 write_masks[j],
                 filters[j],
             );
+            // Accumulate<C> is conflict-free with another Accumulate<C> across parallel waves,
+            // and only inserts a wave barrier against direct Read/Write/Changed on C.
+            shared |= (acc_masks[i] & (read_masks[j] | write_masks[j] | filters[j].changed_mask)) |
+                (acc_masks[j] & (read_masks[i] | write_masks[i] | filters[i].changed_mask));
             if (shared != 0) {
                 var c: u32 = 0;
                 while (c < 64) : (c += 1) {
@@ -396,6 +416,7 @@ pub fn buildConflictGraphSchedule(allocator: std.mem.Allocator, systems: []const
         .waves = waves,
         .conflicts = conflicts,
         .has_command_buffers = any_cmd_buf,
+        .has_accumulate = any_acc,
     };
 }
 
@@ -755,6 +776,7 @@ fn executeSystemOnChunk(
     chunk: *DynamicChunk,
     wave_tick: u64,
     cmd_queue: ?*WaveCommandQueue,
+    acc_queue: ?*WaveAccumulateQueue,
 ) EcsError!BatchExecOutcome {
     // Acquire atomic Read/Write column locks in canonical ascending comp_id order to eliminate deadlock!
     const acc_len = sys.accesses.len;
@@ -814,6 +836,15 @@ fn executeSystemOnChunk(
         break :blk null;
     } else null;
 
+    var acc_recorder: ChunkAccumulateRecorder = undefined;
+    const acc_ptr: ?*ChunkAccumulateRecorder = if (acc_queue) |aq| blk: {
+        if (sys.uses_accumulate or sys.accumulate_components.len > 0) {
+            acc_recorder = aq.recorderForCurrentWorker(effective_sys_idx, chunk.chunk_id);
+            break :blk &acc_recorder;
+        }
+        break :blk null;
+    } else null;
+
     const ctx = ChunkKernelCtx{
         .chunk = chunk,
         .bound_columns = bound_cols[0..acc_len],
@@ -824,6 +855,8 @@ fn executeSystemOnChunk(
         .chunk_id = chunk.chunk_id,
         .cmds = cmds_ptr,
         .wave_cmd_queue = if (sys.uses_command_buffer) cmd_queue else null,
+        .accum = acc_ptr,
+        .wave_acc_queue = if (sys.uses_accumulate or sys.accumulate_components.len > 0) acc_queue else null,
     };
 
     const outcome: BatchExecOutcome = switch (sys.kernel) {
@@ -925,6 +958,13 @@ pub fn executeScheduleWithBackend(
     defer if (owned_cmd_queue) |*cq| cq.deinit();
     const cmd_queue_ptr: ?*WaveCommandQueue = if (owned_cmd_queue) |*cq| cq else null;
 
+    var owned_acc_queue: ?WaveAccumulateQueue = if (schedule.has_accumulate)
+        try WaveAccumulateQueue.init(world.allocator, backend.workerSlots())
+    else
+        null;
+    defer if (owned_acc_queue) |*aq| aq.deinit();
+    const acc_queue_ptr: ?*WaveAccumulateQueue = if (owned_acc_queue) |*aq| aq else null;
+
     for (schedule.waves) |wave| {
         var tasks: std.ArrayList(TaskItem) = .empty;
         defer tasks.deinit(world.allocator);
@@ -988,7 +1028,7 @@ pub fn executeScheduleWithBackend(
                     }
                 }
                 arena.reset();
-                const outcome = try executeSystemOnChunk(it.sys_idx, &schedule.systems[it.sys_idx], it.chunk, wave_tick, cmd_queue_ptr);
+                const outcome = try executeSystemOnChunk(it.sys_idx, &schedule.systems[it.sys_idx], it.chunk, wave_tick, cmd_queue_ptr, acc_queue_ptr);
                 outcomes[ti] = outcome;
                 total_stats.chunks_processed += 1;
                 total_stats.tasks_completed += 1;
@@ -1011,12 +1051,13 @@ pub fn executeScheduleWithBackend(
                 outcomes: []BatchExecOutcome,
                 wave_tick: u64,
                 cmd_queue: ?*WaveCommandQueue,
+                acc_queue: ?*WaveAccumulateQueue,
                 wave_aborted: *std.atomic.Value(bool),
                 executed_chunks: *std.atomic.Value(usize),
                 fn run(c: @This(), idx: usize) !void {
                     if (c.wave_aborted.load(.acquire)) return;
                     const it = c.items[idx];
-                    const outcome = try executeSystemOnChunk(it.sys_idx, &c.systems[it.sys_idx], it.chunk, c.wave_tick, c.cmd_queue);
+                    const outcome = try executeSystemOnChunk(it.sys_idx, &c.systems[it.sys_idx], it.chunk, c.wave_tick, c.cmd_queue, c.acc_queue);
                     c.outcomes[idx] = outcome;
                     _ = c.executed_chunks.fetchAdd(1, .acq_rel);
                     if (outcome.trapped) {
@@ -1034,6 +1075,7 @@ pub fn executeScheduleWithBackend(
                     .outcomes = outcomes,
                     .wave_tick = wave_tick,
                     .cmd_queue = cmd_queue_ptr,
+                    .acc_queue = acc_queue_ptr,
                     .wave_aborted = &wave_aborted,
                     .executed_chunks = &executed_chunks,
                 },
@@ -1063,7 +1105,12 @@ pub fn executeScheduleWithBackend(
         backend.resetAllArenas();
         if (total_stats.trapped or total_stats.cancelled) {
             if (cmd_queue_ptr) |cq| cq.reset();
+            if (acc_queue_ptr) |aq| aq.reset();
             break;
+        }
+        // Merge deterministic Accumulate<C> delta queues at the Wave barrier before advancing ticks / CommandBuffers.
+        if (acc_queue_ptr) |aq| {
+            _ = try aq.mergeDeterministic(world, if (wave_has_writes) wave_tick else null, 0);
         }
         // Advance each completed wave system's last-seen tick BEFORE wave-barrier CommandBuffer replay
         // so structural mutations from this wave become visible to downstream waves / next frame.

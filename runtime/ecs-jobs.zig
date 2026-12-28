@@ -22,6 +22,10 @@ pub const prefab_loader = @import("ecs/prefab-loader.zig");
 pub const world_snapshot_cow = @import("ecs/world-snapshot-cow.zig");
 pub const replay_recorder = @import("ecs/replay-recorder.zig");
 pub const net_delta_codec = @import("ecs/net-delta-codec.zig");
+pub const accumulate_channel = @import("ecs/accumulate-channel.zig");
+pub const spatial_grid = @import("ecs/spatial-grid.zig");
+pub const static_bvh = @import("ecs/static-bvh.zig");
+pub const spatial_builtins = @import("ecs/spatial-builtins.zig");
 
 // Core types & legacy fixed-schema ECS world
 pub const EcsError = legacy_world.EcsError;
@@ -257,6 +261,10 @@ test {
     _ = @import("ecs/world-snapshot-cow.zig");
     _ = @import("ecs/replay-recorder.zig");
     _ = @import("ecs/net-delta-codec.zig");
+    _ = @import("ecs/accumulate-channel.zig");
+    _ = @import("ecs/spatial-grid.zig");
+    _ = @import("ecs/static-bvh.zig");
+    _ = @import("ecs/spatial-builtins.zig");
     _ = @import("ecs/tests.zig");
     _ = @import("ecs/tests-e5.zig");
 }

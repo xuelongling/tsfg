@@ -23,7 +23,7 @@ void addEcsV3Diag(std::vector<HirDiagnostic> &diags, llvm::StringRef code,
 bool isEcsV3AccessKind(llvm::StringRef acc) {
   return acc == "lookup_read" || acc == "lookup_write" ||
          acc == "event_reader" || acc == "event_writer" ||
-         acc == "res" || acc == "res_mut";
+         acc == "res" || acc == "res_mut" || acc == "accumulate";
 }
 
 bool parseStageName(llvm::StringRef raw, uint32_t &indexOut, std::string &canonOut) {

@@ -6,6 +6,7 @@
 #include "unified/coro-lower.h"
 #include "unified/coro-verify.h"
 #include "unified/ecs-v3-lower.h"
+#include "unified/ecs-v4-accumulate.h"
 #include "unified/hir-opt-sroa.h"
 #include "unified/p4-value-containers.h"
 #include "unified/rollback-verify.h"
@@ -471,6 +472,21 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
     }
   }
 
+  // 2a-ecs-v4. Wave P4-4 `Accumulate<C>` verification, canonical `.tmeta 1.6.0` extraction, and lowering.
+  EcsV4AccumulateInfo ecsV4AccInfo;
+  if (programHasEcsV4Accumulate(prog)) {
+    if (!verifyAndLowerEcsV4Accumulate(prog, ecsV4AccInfo, verifyDiags)) {
+      for (const auto &d : verifyDiags) {
+        llvm::errs() << "[" << d.code << "] " << d.message;
+        if (!d.span.file.empty()) {
+          llvm::errs() << " (" << d.span.file << ":" << d.span.startLine << ":" << d.span.startCol << ")";
+        }
+        llvm::errs() << '\n';
+      }
+      return 3;
+    }
+  }
+
   // 2a-rollback. Transitive `r10-rollback-global-mutation` check on `@rollback_safe` functions/systems.
   if (programHasRollbackSafe(prog)) {
     if (!verifyRollbackSafety(prog, effects, verifyDiags)) {
@@ -650,6 +666,7 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
     bcOpts.staticSchemaHashOverride = staticSchemaHashOverride;
     bcOpts.coroInfo = coroInfo.empty() ? nullptr : &coroInfo;
     bcOpts.ecsV3Info = ecsV3Info.empty() ? nullptr : &ecsV3Info;
+    bcOpts.ecsV4AccInfo = ecsV4AccInfo.empty() ? nullptr : &ecsV4AccInfo;
     bcOpts.valueTypesInfo = valueTypesInfo.empty() ? nullptr : &valueTypesInfo;
 
     BytecodeEmitResult bcRes;
@@ -735,6 +752,7 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
       bcOpts.staticSchemaHashOverride = staticSchemaHashOverride;
     bcOpts.coroInfo = coroInfo.empty() ? nullptr : &coroInfo;
     bcOpts.ecsV3Info = ecsV3Info.empty() ? nullptr : &ecsV3Info;
+    bcOpts.ecsV4AccInfo = ecsV4AccInfo.empty() ? nullptr : &ecsV4AccInfo;
     bcOpts.valueTypesInfo = valueTypesInfo.empty() ? nullptr : &valueTypesInfo;
       BytecodeEmitResult bcRes;
       std::string bcErr;
@@ -791,6 +809,7 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
       bcOpts.staticSchemaHashOverride = staticSchemaHashOverride;
     bcOpts.coroInfo = coroInfo.empty() ? nullptr : &coroInfo;
     bcOpts.ecsV3Info = ecsV3Info.empty() ? nullptr : &ecsV3Info;
+    bcOpts.ecsV4AccInfo = ecsV4AccInfo.empty() ? nullptr : &ecsV4AccInfo;
     bcOpts.valueTypesInfo = valueTypesInfo.empty() ? nullptr : &valueTypesInfo;
       BytecodeEmitResult bcRes;
       std::string bcErr;

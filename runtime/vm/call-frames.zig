@@ -15,6 +15,7 @@ const predecode = @import("predecode.zig");
 const reg_file_mod = @import("reg-file.zig");
 const dispatch_fast = @import("dispatch-fast.zig");
 const dispatch_fast_helpers = @import("dispatch-fast-helpers.zig");
+const spatial_builtins = @import("../ecs/spatial-builtins.zig");
 const types = @import("types.zig");
 const interp = @import("interpreter.zig");
 
@@ -597,6 +598,40 @@ pub fn execCallHostSlow(
     const name_u16 = active_mod.const_pool_str[str_idx];
     self.phys_ops = tctx.blk_base_phys + blk_cost;
     self.cur_pc = func.predecoded.origPcAt(use_fused, cur_pc, 0);
+    if (name_u16.len >= spatial_builtins.BuiltinPrefix.len) {
+        if (self.rt.ecs_p4_destroy_fn == null) {
+            self.rt.ecs_p4_destroy_fn = &spatial_builtins.destroyOpaqueState;
+        }
+        var stack_buf: [16]TypedVal = undefined;
+        var mat = frame.materializeTypedArgs(ins.a, ins.b, &stack_buf, self.rt.allocator) catch {
+            self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
+            return .{ .ret = TypedVal.undef() };
+        };
+        defer mat.deinit(self.rt.allocator);
+        var abuf: [16]rt_mod.TsfgVal = undefined;
+        const n_args = @min(mat.slice.len, abuf.len);
+        for (0..n_args) |i| {
+            abuf[i] = .{
+                .tag = @intFromEnum(mat.slice[i].tag),
+                .payload = if (mat.slice[i].tag.isManagedRef()) @intFromPtr(mat.slice[i].obj_ptr) else mat.slice[i].payload,
+            };
+        }
+        switch (spatial_builtins.tryCallBuiltinU16(self.rt, name_u16, abuf[0..n_args])) {
+            .not_matched => {},
+            .ok => |v| {
+                self.storeCallResult(func, fctx, ins.dst, .{
+                    .tag = @enumFromInt(v.tag),
+                    .payload = v.payload,
+                    .obj_ptr = v.asGcPtr(),
+                });
+                return .{ .call_continue = cur_pc + 1 };
+            },
+            .err => |code| {
+                self.trapAt(tctx, 0, 1, if (code == 12) "r01-t-oom" else "r01-t-invalid-handle", "r05-host-call");
+                return .{ .ret = TypedVal.undef() };
+            },
+        }
+    }
     if (self.host_fn_hook) |hook| {
         var stack_buf: [16]TypedVal = undefined;
         var mat = frame.materializeTypedArgs(ins.a, ins.b, &stack_buf, self.rt.allocator) catch {

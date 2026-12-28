@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "coro-lower.h"
+#include "coro-combinators.h"
 #include "coro-lower-calls.h"
 #include "coro-lower-cfg.h"
 #include "coro-verify.h"
@@ -425,6 +426,28 @@ struct CoroLowerState {
     if (isVal && cfg.hasDelegate) {
       attachFormBInlineSubframes(cfg, ftd, subFieldMapByState);
     }
+    std::map<uint16_t, CombinatorSlotLayout> combLayoutsByState;
+    if (isVal) {
+      for (const auto &blk : cfg.blocks) {
+        if (blk.term == CoroTermKind::Suspend && !blk.combinatorKind.empty()) {
+          CombinatorSlotLayout cl;
+          attachCombinatorInlineSlots(blk.stateId, blk.combinatorKind, blk.combinatorSubFnIds,
+                                      formBTemplates, prog, ftd, cl);
+          for (auto &spm : lv.suspendPoints) {
+            if (spm.stateId == blk.stateId) {
+              for (const auto &rs : cl.reflectionSlots) spm.liveSlots.push_back(rs);
+              std::sort(spm.liveSlots.begin(), spm.liveSlots.end(),
+                        [](const CoroLiveSlotMeta &a, const CoroLiveSlotMeta &b) {
+                          if (a.slotOffset != b.slotOffset) return a.slotOffset < b.slotOffset;
+                          return a.name < b.name;
+                        });
+              break;
+            }
+          }
+          combLayoutsByState[blk.stateId] = std::move(cl);
+        }
+      }
+    }
 
     // Record `.tmeta 1.4.0` reflection metadata.
     CoroReflectionMeta meta;
@@ -648,7 +671,10 @@ struct CoroLowerState {
       cancelIf.cond = mkBin("===", "bool", mkLocal(actionParam, "u32", blk.span),
                             mkU32(kCoroActionCancel, blk.span), blk.span);
       cancelIf.span = blk.span;
-      if (blk.isDelegate && !blk.subCoroFnId.empty()) {
+      if (isVal && !blk.combinatorKind.empty() && combLayoutsByState.count(blk.stateId)) {
+        emitCombinatorCancel(blk, formBTemplates, combLayoutsByState.at(blk.stateId),
+                             frameParam, frameTypeName, cancelIf.thenStmts);
+      } else if (blk.isDelegate && !blk.subCoroFnId.empty()) {
         if (!isVal) {
           int32_t dfIdx = findDelegateFieldIdx(blk.stateId);
           auto sit = info.stepFnIdByCoroFnId.find(blk.subCoroFnId);
@@ -696,6 +722,15 @@ struct CoroLowerState {
           "state", kCoroFieldState, "u16", mkU32(kCoroStateCancelled, blk.span), blk.span));
       cancelIf.thenStmts.push_back(mkReturn(rT == "void" ? mkBool(true, blk.span) : mkDefaultVal(rT, blk.span), blk.span));
       ck.body.push_back(std::move(cancelIf));
+
+      // Resume path for Form B structured concurrency combinators (`yield* all/race`).
+      if (isVal && !blk.combinatorKind.empty() && combLayoutsByState.count(blk.stateId)) {
+        emitCombinatorResume(blk, formBTemplates, combLayoutsByState.at(blk.stateId), lv,
+                             frameParam, frameTypeName, inputParam, inputTy,
+                             rT, (rT == "void"), blkLabel(blk.resumeBlock), ck.body);
+        disp.cases.push_back(std::move(ck));
+        continue;
+      }
 
       // Resume path for `yield*` delegates (both Form A and Form B!).
       if (blk.isDelegate && !blk.subCoroFnId.empty()) {
@@ -858,7 +893,12 @@ struct CoroLowerState {
       case CoroTermKind::Suspend: {
         rewritePersistentVarsInExpr(blk.waitExpr, lv.varToFieldIndex, frameTypeName, cfg.varTypes, frameParam);
         bool didDelegate = false;
-        if (blk.isDelegate && !blk.subCoroFnId.empty()) {
+        if (isVal && !blk.combinatorKind.empty() && combLayoutsByState.count(blk.stateId)) {
+          didDelegate = true;
+          emitCombinatorInitialEntry(blk, formBTemplates, combLayoutsByState.at(blk.stateId),
+                                     prog, lv, frameParam, frameTypeName, inputTy,
+                                     blkLabel(blk.resumeBlock), innerBody);
+        } else if (blk.isDelegate && !blk.subCoroFnId.empty()) {
           if (!isVal) {
             int32_t dfIdx = findDelegateFieldIdx(blk.stateId);
             auto sit = info.stepFnIdByCoroFnId.find(blk.subCoroFnId);
@@ -1235,10 +1275,18 @@ bool lowerCoroutinesInProgram(HirProgram &prog, VerifiedEffects &effects,
     if (!visitedB.insert(fn.id).second) return;
     std::function<void(const HirExpr *)> scanE = [&](const HirExpr *e) {
       if (!e) return;
-      if (e->kind == "yield" && e->delegate && e->left && e->left->kind == "call" &&
-          formBSet.count(e->left->target)) {
-        auto it = prog.fnIndexById.find(e->left->target);
-        if (it != prog.fnIndexById.end()) topoB(it->second);
+      if (e->kind == "yield" && e->delegate && e->left && e->left->kind == "call") {
+        if (e->left->target == "builtin:coro_all" || e->left->target == "builtin:coro_race") {
+          for (const auto &a : e->left->args) {
+            if (a && a->kind == "call" && formBSet.count(a->target)) {
+              auto it = prog.fnIndexById.find(a->target);
+              if (it != prog.fnIndexById.end()) topoB(it->second);
+            }
+          }
+        } else if (formBSet.count(e->left->target)) {
+          auto it = prog.fnIndexById.find(e->left->target);
+          if (it != prog.fnIndexById.end()) topoB(it->second);
+        }
       }
       scanE(e->left.get()); scanE(e->right.get()); scanE(e->cond.get());
       scanE(e->thenExpr.get()); scanE(e->elseExpr.get()); scanE(e->receiver.get());
