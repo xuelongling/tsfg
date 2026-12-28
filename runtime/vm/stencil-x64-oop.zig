@@ -1467,10 +1467,6 @@ pub fn emitOopOrHeapInst(
             try cb.emitColdJmp(alloc, pc, bs, bc_cost, .dispatch_bridge);
             return true;
         },
-        @intFromEnum(Op.call_indirect) => {
-            try alloc_mod.emitRasClosureCall(cb, alloc, mod, epoch, hook_info, fn_idx, func, ins.a, @as(u16, ins.a) + 1, ins.b, ins.dst, pc, bs, bc_cost);
-            return true;
-        },
         regtypes.OP_WARM_PURE_SIDECAR => {
             const s16 = func.predecoded.fused_stream[pc];
             const sa: i32 = @as(i32, s16.a) * 8; const sb: i32 = @as(i32, s16.b) * 8; const sdst: i32 = @as(i32, s16.dst) * 8;
@@ -1748,6 +1744,14 @@ pub fn emitOopOrHeapInst(
                 },
                 @intFromEnum(Op.new_obj) => {
                     return try emitNewObjInline(cb, alloc, mod, fn_idx, func, s16, pc, bs, bc_cost);
+                },
+                @intFromEnum(Op.call_indirect) => {
+                    if (s16.a > 255) {
+                        try cb.emitColdJmp(alloc, pc, bs, bc_cost, .dispatch_bridge);
+                        return true;
+                    }
+                    try alloc_mod.emitRasClosureCall(cb, alloc, mod, epoch, hook_info, fn_idx, func, @intCast(s16.a), s16.a + 1, s16.b, s16.dst, pc, bs, bc_cost);
+                    return true;
                 },
                 else => {
                     try cb.emitColdJmp(alloc, pc, bs, bc_cost, .dispatch_bridge);
