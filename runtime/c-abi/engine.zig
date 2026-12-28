@@ -359,6 +359,7 @@ pub const TsfgEngine = struct {
             .compute_backend = null,
         };
         eng.rt.log_engine_handle = eng;
+        eng.rt.ecs_p4_destroy_fn = &ecs.spatial_builtins.destroyOpaqueState;
         eng.hot.setEngineHandle(eng);
         eng.hot.setHostApi(&rt_facade.HOST_API_TABLE);
         eng.hot.setAotCurDepthPtr(&eng.aot.cur_depth);
@@ -1036,6 +1037,25 @@ fn vmEngineHostFnHook(ctx: *anyopaque, vm_inst: *vm.VmInstance, name_u16: []cons
         break :blk owned;
     };
 
+    switch (ecs.spatial_builtins.tryCallBuiltinU16(eng.rt, name_u16, blk_args: {
+        var abuf: [16]core_rt.TsfgVal = undefined;
+        const n = @min(args.len, abuf.len);
+        for (0..n) |i| {
+            abuf[i] = .{
+                .tag = @intFromEnum(args[i].tag),
+                .payload = if (args[i].tag.isManagedRef()) @intFromPtr(args[i].obj_ptr) else args[i].payload,
+            };
+        }
+        break :blk_args abuf[0..n];
+    })) {
+        .not_matched => {},
+        .ok => |v| return .{ .handled = true, .value = vm.TypedVal{
+            .tag = @enumFromInt(v.tag),
+            .payload = v.payload,
+            .obj_ptr = v.asGcPtr(),
+        } },
+        .err => |code| return .{ .handled = true, .trapped = true, .trap_code = if (code == 12) "r01-t-oom" else "r01-t-invalid-handle" },
+    }
     const fn_ptr = eng.host_native_fns.get(name_utf8) orelse {
         return .{ .handled = true, .trapped = true, .trap_code = "r01-t-invalid-handle" };
     };
@@ -1091,7 +1111,24 @@ pub fn callHostFn(handle: ?*anyopaque, name_ptr: ?[*]const u8, name_len: usize, 
         eng.aot.setTrap(TRAP_INVALID_HANDLE);
         return TRAP_INVALID_HANDLE;
     }
-    const fn_ptr = eng.host_native_fns.get(np[0..name_len]) orelse {
+    const name_slice = np[0..name_len];
+    if (name_slice.len >= ecs.spatial_builtins.BuiltinPrefix.len and
+        std.mem.startsWith(u8, name_slice, ecs.spatial_builtins.BuiltinPrefix))
+    {
+        const arg_slice: []const TsfgVal = if (args_ptr != null and argc > 0) args_ptr.?[0..argc] else &.{};
+        switch (ecs.spatial_builtins.tryCallBuiltin(eng.rt, name_slice, arg_slice)) {
+            .not_matched => {},
+            .ok => |v| {
+                if (out_val) |dst| dst.* = v;
+                return 0;
+            },
+            .err => |code| {
+                eng.aot.setTrap(code);
+                return code;
+            },
+        }
+    }
+    const fn_ptr = eng.host_native_fns.get(name_slice) orelse {
         eng.aot.setTrap(TRAP_INVALID_HANDLE);
         return TRAP_INVALID_HANDLE;
     };

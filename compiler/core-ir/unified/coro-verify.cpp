@@ -144,7 +144,14 @@ bool stmtUsesCoroApi(const HirStmt &s, const HirProgram &prog) {
 void collectDelegateTargets(const HirExpr *e, std::vector<std::pair<std::string, HirSpan>> &out) {
   if (!e) return;
   if (e->kind == "yield" && e->delegate && e->left) {
-    if (e->left->kind == "call" && !e->left->target.empty()) {
+    if (e->left->kind == "call" &&
+        (e->left->target == "builtin:coro_all" || e->left->target == "builtin:coro_race")) {
+      for (const auto &a : e->left->args) {
+        if (a && a->kind == "call" && !a->target.empty()) {
+          out.push_back({a->target, e->span});
+        }
+      }
+    } else if (e->left->kind == "call" && !e->left->target.empty()) {
       out.push_back({e->left->target, e->span});
     } else if (e->left->kind == "method_call" && !e->left->target.empty()) {
       out.push_back({e->left->target, e->span});
@@ -344,9 +351,9 @@ struct CoroBodyChecker {
 
   void checkValueCoroForbidden(const HirStmt &s) {
     if (!isValCoro) return;
-    if (s.kind == "try" || s.kind == "throw") {
+    if (s.kind == "throw" || (s.kind == "try" && (s.hasCatch || s.finallyBody.empty()))) {
       addCoroDiag(diags, "r03-coro-value-ref-slot", "r03-coro-value", "semantic",
-                  "@coroutine @component '" + fn.name + "' forbids try/catch/finally/throw", s.span);
+                  "@coroutine @component '" + fn.name + "' forbids try/catch/throw (only pure-scalar try/finally cleanup is permitted)", s.span);
     }
     if (s.freshEnv || s.captured || s.envSlot >= 0) {
       addCoroDiag(diags, "r03-coro-value-ref-slot", "r03-coro-value", "semantic",
@@ -367,7 +374,25 @@ struct CoroBodyChecker {
                     ex->span);
       }
       if (ex->kind == "yield" && ex->delegate && ex->left && ex->left->kind == "call") {
-        if (const auto *callee = prog.findFunction(ex->left->target)) {
+        if (ex->left->target == "builtin:coro_all" || ex->left->target == "builtin:coro_race") {
+          if (ex->left->args.empty()) {
+            addCoroDiag(diags, "r03-coro-combinator-empty", "r03-coro-value", "semantic",
+                        ex->left->target + " requires at least one @coroutine @component branch", ex->span);
+          }
+          for (const auto &br : ex->left->args) {
+            if (!br || br->kind != "call") {
+              addCoroDiag(diags, "r03-coro-combinator-branch", "r03-coro-value", "semantic",
+                          "all/race branches inside @coroutine @component must be direct Form B coroutine calls", ex->span);
+              continue;
+            }
+            const auto *callee = prog.findFunction(br->target);
+            if (!callee || !isCoroutineFn(*callee) || !isValueCoroutineFn(*callee)) {
+              addCoroDiag(diags, "r03-coro-value-ref-slot", "r03-coro-value", "semantic",
+                          "@coroutine @component '" + fn.name + "' all/race branch must target a @coroutine @component function",
+                          ex->span);
+            }
+          }
+        } else if (const auto *callee = prog.findFunction(ex->left->target)) {
           if (isCoroutineFn(*callee) && !isValueCoroutineFn(*callee)) {
             addCoroDiag(diags, "r03-coro-value-ref-slot", "r03-coro-value", "semantic",
                         "@coroutine @component '" + fn.name + "' cannot yield* delegate to managed coroutine '" +

@@ -835,9 +835,9 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
     auto fit = mb.fnIdxById.find(e->target);
     if (fit == mb.fnIdxById.end()) {
       if (e->kind == "call" && llvm::StringRef(e->target).starts_with("extern:")) {
-        std::string hostName = e->name;
+        llvm::StringRef t(e->target);
+        std::string hostName = t.starts_with("extern:__tsfg_p4_") ? t.drop_front(7).str() : e->name;
         if (hostName.empty()) {
-          llvm::StringRef t(e->target);
           size_t colon = t.rfind(':');
           if (colon != llvm::StringRef::npos && colon + 1 < t.size()) {
             hostName = t.drop_front(colon + 1).str();

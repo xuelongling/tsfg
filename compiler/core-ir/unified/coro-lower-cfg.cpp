@@ -927,7 +927,19 @@ struct CoroCfgBuilder {
       b.stateId = stateId;
       b.isDelegate = isDel;
       if (isDel && s.expr && s.expr->kind == "call" && !s.expr->target.empty()) {
-        b.subCoroFnId = s.expr->target;
+        if (s.expr->target == "builtin:coro_all" || s.expr->target == "builtin:coro_race") {
+          b.combinatorKind = (s.expr->target == "builtin:coro_all") ? "all" : "race";
+          for (auto &arg : s.expr->args) {
+            if (arg && arg->kind == "call" && !arg->target.empty()) {
+              b.combinatorSubFnIds.push_back(arg->target);
+            }
+            b.combinatorCallExprs.push_back(std::move(arg));
+          }
+          tok = (b.combinatorKind == "all") ? "yieldStarAll" : "yieldStarRace";
+          anchor = blockPath + ":" + tok + ":" + std::to_string(++anchorCounters[blockPath + ":" + tok]);
+        } else {
+          b.subCoroFnId = s.expr->target;
+        }
       }
       b.waitExpr = std::move(s.expr);
       b.resumeVar = s.name;

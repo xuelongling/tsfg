@@ -176,6 +176,9 @@ struct CoroCfgBlock {
   std::unique_ptr<HirExpr> waitExpr;
   std::string subCoroFnId;
   std::string subSlotVar;
+  std::string combinatorKind; // "all" | "race" (Form B structured concurrency)
+  std::vector<std::string> combinatorSubFnIds;
+  std::vector<std::unique_ptr<HirExpr>> combinatorCallExprs;
   std::string resumeVar;
   std::string resumeVarType;
   uint32_t resumeBlock = 0;

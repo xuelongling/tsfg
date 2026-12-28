@@ -129,7 +129,8 @@ void scanExprEffects(const HirExpr *e, const HirProgram &prog, std::set<std::str
   } else if (e->kind == "seq" && e->op.rfind("console.", 0) == 0) {
     effs.insert("host_call");
     effs.insert("host_io");
-  } else if (e->kind == "call" && e->target.rfind("extern:", 0) == 0) {
+  } else if (e->kind == "call" && e->target.rfind("extern:", 0) == 0 &&
+             e->target.rfind("extern:__tsfg_p4_", 0) != 0) {
     effs.insert("host_call");
     effs.insert("host_io");
   } else if (e->kind == "arr_op" && isStructurallyMutatingArrOp(e->op)) {
@@ -582,7 +583,8 @@ bool verifyUnifiedHir(const HirProgram &prog, VerifiedEffects &outEffects,
       auto &callerEff = outEffects.transitiveEffectsByFn[fn.id];
       bool &callerMut = outEffects.mutatesArrayStructByFn[fn.id];
       for (const auto &calleeId : fn.directCalls) {
-        if (calleeId.rfind("extern:", 0) == 0) {
+        if (calleeId.rfind("extern:", 0) == 0 &&
+            calleeId.rfind("extern:__tsfg_p4_", 0) != 0) {
           if (callerEff.insert("host_call").second) changed = true;
           if (callerEff.insert("host_io").second) changed = true;
         }

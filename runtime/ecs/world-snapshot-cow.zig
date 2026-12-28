@@ -396,12 +396,27 @@ const SnapshotSlot = struct {
     prev_arch_count: usize = 0,
     free_indices_saved: bool = false,
     free_indices_snap: ?[]u32 = null,
+    spatial_snap: ?*anyopaque = null,
+    spatial_hook_ctx: ?*anyopaque = null,
+    spatial_release_fn: ?*const fn (*anyopaque, *anyopaque) void = null,
     col_undos: std.ArrayList(SavedColumnUndo) = .empty,
     chunk_undos: std.ArrayList(SavedChunkUndo) = .empty,
     dir_page_undos: std.ArrayList(SavedDirPageUndo) = .empty,
     arch_count_undos: std.ArrayList(SavedArchCountUndo) = .empty,
 
+    fn releaseSpatialSnap(self: *SnapshotSlot) void {
+        if (self.spatial_snap) |s| {
+            if (self.spatial_release_fn) |rel| {
+                if (self.spatial_hook_ctx) |ctx| rel(ctx, s);
+            }
+            self.spatial_snap = null;
+            self.spatial_hook_ctx = null;
+            self.spatial_release_fn = null;
+        }
+    }
+
     fn clearUndos(self: *SnapshotSlot, allocator: std.mem.Allocator) void {
+        self.releaseSpatialSnap();
         for (self.col_undos.items) |*u| u.deinit();
         self.col_undos.clearRetainingCapacity();
         self.chunk_undos.clearRetainingCapacity();
@@ -580,6 +595,14 @@ pub const SnapshotRing = struct {
         slot.schema_epoch = world.schema_epoch;
         slot.prev_arch_count = world.archetypes.items.len;
         slot.free_indices_saved = false;
+        slot.releaseSpatialSnap();
+        if (world.spatial_cow_hook) |sh| {
+            if (try sh.capture_fn(sh.ctx)) |sp| {
+                slot.spatial_snap = sp;
+                slot.spatial_hook_ctx = sh.ctx;
+                slot.spatial_release_fn = sh.release_fn;
+            }
+        }
 
         self.head_idx = next_idx;
         self.latest_tick = tick;
@@ -682,6 +705,11 @@ pub const SnapshotRing = struct {
 
         const target_slot = &self.slots[target_idx];
 
+        // Restore CoW spatial index snapshot (SpatialGrid2D/3D + StaticBVH) if captured at target_slot.
+        if (target_slot.spatial_snap) |sp| {
+            if (world.spatial_cow_hook) |sh| sh.restore_fn(sh.ctx, sp);
+        }
+
         // Restore global world counters from target snapshot.
         world.live_count = target_slot.live_count;
         world.records.items.len = target_slot.records_len;
@@ -692,7 +720,16 @@ pub const SnapshotRing = struct {
             world.free_indices.clearRetainingCapacity();
             world.free_indices.appendSlice(world.allocator, fs) catch return error.OutOfMemory;
         }
+        const saved_sp = target_slot.spatial_snap;
+        const saved_sp_ctx = target_slot.spatial_hook_ctx;
+        const saved_sp_rel = target_slot.spatial_release_fn;
+        target_slot.spatial_snap = null;
+        target_slot.spatial_hook_ctx = null;
+        target_slot.spatial_release_fn = null;
         target_slot.clearUndos(self.allocator);
+        target_slot.spatial_snap = saved_sp;
+        target_slot.spatial_hook_ctx = saved_sp_ctx;
+        target_slot.spatial_release_fn = saved_sp_rel;
 
         // Advance active_epoch & timeline_gen so subsequent writes re-log cleanly into target_slot (O(1)!).
         self.active_epoch +%= 1;

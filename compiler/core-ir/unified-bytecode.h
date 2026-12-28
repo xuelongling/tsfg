@@ -13,6 +13,7 @@ namespace tsfg::unified {
 
 struct CoroModuleInfo;
 struct EcsV3ModuleInfo;
+struct EcsV4AccumulateInfo;
 struct ValueTypesModuleInfo;
 
 struct BytecodeEmitOptions {
@@ -24,6 +25,7 @@ struct BytecodeEmitOptions {
   std::string staticSchemaHashOverride;
   const CoroModuleInfo *coroInfo = nullptr;
   const EcsV3ModuleInfo *ecsV3Info = nullptr;
+  const EcsV4AccumulateInfo *ecsV4AccInfo = nullptr;
   const ValueTypesModuleInfo *valueTypesInfo = nullptr;
 };
 
