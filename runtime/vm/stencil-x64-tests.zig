@@ -1731,3 +1731,331 @@ test "Wave V10 (v10-cb): emitCallRetThunks(need_call=false) skips thunk_call_int
         try std.testing.expect(sf.patch_off + 8 <= cb.pos);
     }
 }
+
+test "Wave 3B (v10b): hotness-gated lazy compilation promotes deferred helper and stub on 2nd call" {
+    if (comptime !STENCIL_ENABLED_PLATFORM) return;
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 256);
+    defer rt.destroy();
+    const interp_mod = @import("interpreter.zig");
+    const vm_eval = @import("eval-bridge.zig");
+
+    // 14 functions total (> 12) and > 520 ops via padding nops in cold functions so Slab 0 defers non-loop fns.
+    const pad_n = 55;
+    var pad_ops: [pad_n + 2]bc.RawOpSpec = undefined;
+    pad_ops[0] = .{ .op = .fuel, .a = 1 };
+    for (1..pad_n + 1) |k| pad_ops[k] = .{ .op = .nop };
+    pad_ops[pad_n + 1] = .{ .op = .ret, .a = 0 };
+
+    // fn 0: main(x) -> calls helper(fn 1) twice + stub(fn 2) twice + loop(fn 3)
+    const main_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .call_direct, .dst = 1, .a = 0, .b = 1, .imm32 = 1 },
+        .{ .op = .call_direct, .dst = 2, .a = 1, .b = 1, .imm32 = 1 },
+        .{ .op = .call_direct, .dst = 3, .a = 0, .b = 0, .imm32 = 2 },
+        .{ .op = .call_direct, .dst = 4, .a = 0, .b = 0, .imm32 = 2 },
+        .{ .op = .call_direct, .dst = 5, .a = 2, .b = 1, .imm32 = 3 },
+        .{ .op = .add_i32, .dst = 6, .a = 5, .b = 3 },
+        .{ .op = .add_i32, .dst = 7, .a = 6, .b = 4 },
+        .{ .op = .ret, .a = 7 },
+    };
+    // fn 1: deferred non-loop helper (adds 5)
+    const helper_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, .{ .op = .const_i32, .dst = 1, .imm32 = 5 },
+        .{ .op = .add_i32, .dst = 2, .a = 0, .b = 1 }, .{ .op = .ret, .a = 2 },
+    };
+    // fn 2: trivial stub (<= 4 ops, returns const_i32 7) -> must NOT be permanently blocked!
+    const stub_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, .{ .op = .const_i32, .dst = 0, .imm32 = 7 }, .{ .op = .ret, .a = 0 },
+    };
+    // fn 3: loop fn (sums 0..n-1)
+    const loop_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, .{ .op = .const_i32, .dst = 1, .imm32 = 0 }, .{ .op = .const_i32, .dst = 2, .imm32 = 0 },
+        .{ .op = .const_i32, .dst = 3, .imm32 = 1 }, .{ .op = .fuel, .a = 2 },
+        .{ .op = .lt_i32, .dst = 4, .a = 1, .b = 0 }, .{ .op = .bool_not, .dst = 5, .a = 4 },
+        .{ .op = .cond_br, .a = 5, .imm32 = 11 }, .{ .op = .add_i32, .dst = 2, .a = 2, .b = 1 },
+        .{ .op = .add_i32, .dst = 1, .a = 1, .b = 3 }, .{ .op = .br, .imm32 = 4 }, .{ .op = .ret, .a = 2 },
+    };
+    var fids: [14][32]u8 = @splat(@splat(0));
+    var fspecs: [14]bc.RawFnSpec = undefined;
+    for (0..14) |i| fids[i][0] = @intCast(210 + i);
+    fspecs[0] = .{ .function_id = fids[0], .param_count = 1, .reg_count = 8, .ops = &main_ops };
+    fspecs[1] = .{ .function_id = fids[1], .param_count = 1, .reg_count = 3, .ops = &helper_ops };
+    fspecs[2] = .{ .function_id = fids[2], .param_count = 0, .reg_count = 1, .ops = &stub_ops };
+    fspecs[3] = .{ .function_id = fids[3], .param_count = 1, .reg_count = 6, .ops = &loop_ops };
+    for (4..14) |i| fspecs[i] = .{ .function_id = fids[i], .param_count = 1, .reg_count = 1, .ops = &pad_ops };
+
+    const bytes = try bc.encodeModule(alloc, .{
+        .module_id = @splat(0xFE), .abi_hash = @as([32]u8, @splat(0xF2)), .static_schema_hash = @as([32]u8, @splat(0xF3)),
+        .functions = &fspecs,
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xF2)));
+    defer mod.deinit();
+
+    const inst = try interp_mod.VmInstance.create(rt, &mod, &rt.capabilities, .{ .semantic_fuel = 500, .enable_stencil = true });
+    defer inst.destroy();
+    const arg = TypedVal.fromI32(2);
+    // Run 1: Slab 0 compiles only fn 0 (requested) + fn 3 (loop); fn 1 & fn 2 hit 2 calls -> promoted for Slab 1!
+    const r1 = inst.callFunction(fids[0], &.{arg}, .{ .semantic_fuel = 500, .enable_stencil = true }, null);
+    try std.testing.expectEqual(types.OutcomeStatus.ok, r1.status);
+    try std.testing.expectEqual(@as(i32, 80), r1.value.asI32()); // x=2 -> 12 -> sum(0..11)=66 + 7 + 7 = 80
+    try std.testing.expect(inst.stencil_cache.deferred_any);
+    try std.testing.expectEqual(@as(u32, 2), inst.stencil_cache.compiled_fns);
+    try std.testing.expect(inst.stencil_cache.needs_tier_up);
+    const init_ns = inst.stencil_cache.initial_compile_ns;
+    // Run 2: triggers quiescent tier-up into Slab 1 containing fn 0, 1, 2, 3 (cold pad fns 4..13 stay uncompiled!).
+    const r2 = inst.callFunction(fids[0], &.{arg}, .{ .semantic_fuel = 500, .enable_stencil = true }, null);
+    try std.testing.expectEqual(types.OutcomeStatus.ok, r2.status);
+    try std.testing.expectEqual(@as(i32, 80), r2.value.asI32());
+    try std.testing.expectEqual(@as(u32, 4), inst.stencil_cache.compiled_fns);
+    try std.testing.expect(inst.stencil_cache.cumulative_compile_ns >= init_ns);
+    try std.testing.expect(inst.stencil_cache.getPcFn(1, 0) != null);
+    try std.testing.expect(inst.stencil_cache.getPcFn(2, 0) != null);
+    try std.testing.expect(inst.stencil_cache.getPcFn(4, 0) == null);
+    // Direct ensureModulePcFn for deferred fn 5 promotes it immediately without waiting for 2nd call.
+    try std.testing.expect(inst.stencil_cache.ensureModulePcFn(alloc, &mod, inst.code_version_epoch, 5, 0, true) != null);
+    try std.testing.expectEqual(@as(u32, 5), inst.stencil_cache.compiled_fns);
+    try std.testing.expect(inst.stencil_cache.getPcFn(6, 0) == null);
+
+    const r_un = vm_eval.eval_bytecode(rt, &mod, fids[0], &.{arg}, &rt.capabilities, .{ .semantic_fuel = 500, .use_superinstructions = false, .enable_stencil = false });
+    try std.testing.expectEqual(r_un.fuel_consumed, r1.fuel_consumed);
+    try std.testing.expectEqual(r_un.fuel_consumed, r2.fuel_consumed);
+    const exact = r2.fuel_consumed;
+    const r_ok = vm_eval.eval_bytecode(rt, &mod, fids[0], &.{arg}, &rt.capabilities, .{ .semantic_fuel = exact, .use_superinstructions = true, .enable_stencil = true });
+    const r_tr = vm_eval.eval_bytecode(rt, &mod, fids[0], &.{arg}, &rt.capabilities, .{ .semantic_fuel = exact - 1, .use_superinstructions = true, .enable_stencil = true });
+    try std.testing.expectEqual(types.OutcomeStatus.ok, r_ok.status);
+    try std.testing.expectEqual(types.OutcomeStatus.trap, r_tr.status);
+    try std.testing.expectEqualStrings("r01-t-fuel", r_tr.code);
+}
+
+test "Wave 3B (v10b): fill-null packed_ref array_push bulk loop parity, grow fallback, and exactFuel" {
+    if (comptime !STENCIL_ENABLED_PLATFORM) return;
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 256);
+    defer rt.destroy();
+    const vm_eval = @import("eval-bridge.zig");
+
+    const ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, // 0
+        .{ .op = .array_new, .dst = 1, .a = 0, .b = 0, .imm32 = 12 }, // 1
+        .{ .op = .const_i32, .dst = 2, .imm32 = 0 }, // 2: i = 0
+        .{ .op = .fuel, .a = 2 }, // 3
+        .{ .op = .lt_i32, .dst = 3, .a = 2, .b = 0 }, // 4
+        .{ .op = .bool_not, .dst = 4, .a = 3 }, // 5
+        .{ .op = .cond_br, .a = 4, .imm32 = 11 }, // 6
+        .{ .op = .const_null, .dst = 5 }, // 7
+        .{ .op = .array_push, .dst = 6, .a = 1, .b = 5 }, // 8
+        .{ .op = .const_i32, .dst = 7, .imm32 = 1 }, // 9
+        .{ .op = .add_i32, .dst = 2, .a = 2, .b = 7 }, // 10
+        .{ .op = .br, .imm32 = 3 }, // 11 (Wait: fix cond_br target to 12!)
+        .{ .op = .array_len, .dst = 8, .a = 1 }, // 12
+        .{ .op = .ret, .a = 8 }, // 13
+    };
+    var ops_fixed = ops;
+    ops_fixed[6].imm32 = 12;
+    var fid: [32]u8 = @splat(0); fid[0] = 248;
+    const bytes = try bc.encodeModule(alloc, .{
+        .module_id = @splat(0xE1), .abi_hash = @as([32]u8, @splat(0xF2)), .static_schema_hash = @as([32]u8, @splat(0xF3)),
+        .functions = &.{.{ .function_id = fid, .param_count = 1, .reg_count = 9, .ops = &ops_fixed }},
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xF2)));
+    defer mod.deinit();
+
+    for ([_]i32{ 0, 1, 7, 10, 12 }) |n| {
+        const arg = TypedVal.fromI32(n);
+        const r_un = vm_eval.eval_bytecode(rt, &mod, fid, &.{arg}, &rt.capabilities, .{ .semantic_fuel = 1000, .use_superinstructions = false, .enable_stencil = false });
+        const r_st = vm_eval.eval_bytecode(rt, &mod, fid, &.{arg}, &rt.capabilities, .{ .semantic_fuel = 1000, .use_superinstructions = true, .enable_stencil = true });
+        try std.testing.expectEqual(types.OutcomeStatus.ok, r_un.status);
+        try std.testing.expectEqual(r_un.status, r_st.status);
+        try std.testing.expectEqual(@as(u32, @intCast(n)), r_st.value.asU32());
+        try std.testing.expectEqual(r_un.fuel_consumed, r_st.fuel_consumed);
+        const exact = r_st.fuel_consumed;
+        const r_ok = vm_eval.eval_bytecode(rt, &mod, fid, &.{arg}, &rt.capabilities, .{ .semantic_fuel = exact, .use_superinstructions = true, .enable_stencil = true });
+        const r_tr = vm_eval.eval_bytecode(rt, &mod, fid, &.{arg}, &rt.capabilities, .{ .semantic_fuel = exact - 1, .use_superinstructions = true, .enable_stencil = true });
+        try std.testing.expectEqual(types.OutcomeStatus.ok, r_ok.status);
+        try std.testing.expectEqual(types.OutcomeStatus.trap, r_tr.status);
+        try std.testing.expectEqualStrings("r01-t-fuel", r_tr.code);
+    }
+}
+
+test "Wave 3B (v10b): ras_step_shift=7 with 74-reg loop fn and excluded 150-reg non-loop wrapper" {
+    if (comptime !STENCIL_ENABLED_PLATFORM) return;
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 256);
+    defer rt.destroy();
+    const vm_eval = @import("eval-bridge.zig");
+
+    const wrap_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .call_direct, .dst = 1, .a = 0, .b = 1, .imm32 = 1 },
+        .{ .op = .ret, .a = 1 },
+    };
+    const rec_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, .{ .op = .const_i32, .dst = 1, .imm32 = 0 },
+        .{ .op = .le_i32, .dst = 2, .a = 0, .b = 1 }, .{ .op = .cond_br, .a = 2, .imm32 = 9 },
+        .{ .op = .const_i32, .dst = 3, .imm32 = 1 }, .{ .op = .sub_i32, .dst = 4, .a = 0, .b = 3 },
+        .{ .op = .call_direct, .dst = 5, .a = 4, .b = 1, .imm32 = 1 },
+        .{ .op = .add_i32, .dst = 6, .a = 5, .b = 0 }, .{ .op = .ret, .a = 6 },
+        .{ .op = .ret, .a = 1 },
+    };
+    var fid0: [32]u8 = @splat(0); var fid1: [32]u8 = @splat(0);
+    fid0[0] = 249; fid1[0] = 250;
+    const bytes = try bc.encodeModule(alloc, .{
+        .module_id = @splat(0xE2), .abi_hash = @as([32]u8, @splat(0xF2)), .static_schema_hash = @as([32]u8, @splat(0xF3)),
+        .functions = &.{
+            .{ .function_id = fid0, .param_count = 1, .reg_count = 150, .ops = &wrap_ops },
+            .{ .function_id = fid1, .param_count = 1, .reg_count = 74, .ops = &rec_ops },
+        },
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, @as([32]u8, @splat(0xF2)));
+    defer mod.deinit();
+
+    const arg = TypedVal.fromI32(10);
+    const r_un = vm_eval.eval_bytecode(rt, &mod, fid0, &.{arg}, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = false, .enable_stencil = false });
+    const r_st = vm_eval.eval_bytecode(rt, &mod, fid0, &.{arg}, &rt.capabilities, .{ .semantic_fuel = 100, .use_superinstructions = true, .enable_stencil = true });
+    try std.testing.expectEqual(types.OutcomeStatus.ok, r_un.status);
+    try std.testing.expectEqual(@as(i32, 55), r_st.value.asI32());
+    try std.testing.expectEqual(r_un.fuel_consumed, r_st.fuel_consumed);
+    const exact = r_st.fuel_consumed;
+    const r_ok = vm_eval.eval_bytecode(rt, &mod, fid0, &.{arg}, &rt.capabilities, .{ .semantic_fuel = exact, .use_superinstructions = true, .enable_stencil = true });
+    const r_tr = vm_eval.eval_bytecode(rt, &mod, fid0, &.{arg}, &rt.capabilities, .{ .semantic_fuel = exact - 1, .use_superinstructions = true, .enable_stencil = true });
+    try std.testing.expectEqual(types.OutcomeStatus.ok, r_ok.status);
+    try std.testing.expectEqual(types.OutcomeStatus.trap, r_tr.status);
+    try std.testing.expectEqualStrings("r01-t-fuel", r_tr.code);
+}
+
+test "Wave 3B (v10b): RAS fill-null phys_limit exit, cmp/not exit materialization, and deferred vtable getter bounds" {
+    if (comptime !STENCIL_ENABLED_PLATFORM) return;
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 512);
+    defer rt.destroy();
+    const vm_eval = @import("eval-bridge.zig");
+
+    // 1. Self-recursive RAS fn (depth 2) with top-tested fill-null loop reading cmp_dst, not_dst, and aliased cmp==not.
+    const ras_fn_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, // 0
+        .{ .op = .const_i32, .dst = 1, .imm32 = 0 }, // 1
+        .{ .op = .le_i32, .dst = 2, .a = 0, .b = 1 }, // 2
+        .{ .op = .cond_br, .a = 2, .imm32 = 17 }, // 3 -> base case
+        .{ .op = .const_i32, .dst = 3, .imm32 = 1 }, // 4
+        .{ .op = .sub_i32, .dst = 4, .a = 0, .b = 3 }, // 5
+        .{ .op = .call_direct, .dst = 5, .a = 4, .b = 1, .imm32 = 0 }, // 6
+        .{ .op = .array_new, .dst = 6, .a = 0, .b = 0, .imm32 = 12 }, // 7
+        .{ .op = .const_i32, .dst = 7, .imm32 = 0 }, // 8: i = 0
+        .{ .op = .const_i32, .dst = 8, .imm32 = 4 }, // 9: bound = 4
+        .{ .op = .fuel, .a = 2 }, // 10: hdr
+        .{ .op = .lt_i32, .dst = 9, .a = 7, .b = 8 }, // 11: cmp_dst = r9
+        .{ .op = .bool_not, .dst = 10, .a = 9 }, // 12: not_dst = r10
+        .{ .op = .cond_br, .a = 10, .imm32 = 18 }, // 13 -> exit
+        .{ .op = .const_null, .dst = 11 }, // 14
+        .{ .op = .array_push, .dst = 12, .a = 6, .b = 11 }, // 15
+        .{ .op = .add_i32, .dst = 7, .a = 7, .b = 3 }, // 16
+        .{ .op = .br, .imm32 = 10 }, // 17 (fixed below)
+        .{ .op = .cond_br, .a = 9, .imm32 = 22 }, // 18: if cmp_dst still true -> bad (-1)!
+        .{ .op = .cond_br, .a = 10, .imm32 = 20 }, // 19: if not_dst true -> good!
+        .{ .op = .const_i32, .dst = 13, .imm32 = 100 }, // 20 (fixed below)
+        .{ .op = .add_i32, .dst = 13, .a = 13, .b = 5 }, // 21
+        .{ .op = .ret, .a = 13 }, // 22
+        .{ .op = .const_i32, .dst = 14, .imm32 = -1 }, // 23
+        .{ .op = .ret, .a = 14 }, // 24
+    };
+    var rops = ras_fn_ops;
+    rops[3].imm32 = 25; rops[13].imm32 = 18; rops[17].imm32 = 10; rops[18].imm32 = 23; rops[19].imm32 = 21;
+    // Append base case returning 0 at pc 25
+    const rops_full = rops ++ [_]bc.RawOpSpec{ .{ .op = .const_i32, .dst = 15, .imm32 = 0 }, .{ .op = .ret, .a = 15 } };
+    // Fix pc 20/21/22: if not_dst false -> -1, else 100+rec
+    var rf = rops_full;
+    rf[19] = .{ .op = .cond_br, .a = 10, .imm32 = 20 };
+    rf[20] = .{ .op = .const_i32, .dst = 13, .imm32 = 100 };
+    var rf2: [28]bc.RawOpSpec = undefined;
+    @memcpy(rf2[0..19], rf[0..19]);
+    rf2[19] = .{ .op = .cond_br, .a = 10, .imm32 = 21 }; // true -> good
+    rf2[20] = .{ .op = .br, .imm32 = 24 }; // false -> bad
+    rf2[21] = .{ .op = .const_i32, .dst = 13, .imm32 = 100 };
+    rf2[22] = .{ .op = .add_i32, .dst = 13, .a = 13, .b = 5 };
+    rf2[23] = .{ .op = .ret, .a = 13 };
+    rf2[24] = .{ .op = .const_i32, .dst = 14, .imm32 = -1 };
+    rf2[25] = .{ .op = .ret, .a = 14 };
+    rf2[26] = .{ .op = .const_i32, .dst = 15, .imm32 = 0 };
+    rf2[27] = .{ .op = .ret, .a = 15 };
+    rf2[3].imm32 = 26; rf2[18].imm32 = 24;
+    // Aliased cmp_dst == not_dst (r9) test
+    const alias_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, .{ .op = .array_new, .dst = 1, .a = 0, .b = 0, .imm32 = 12 },
+        .{ .op = .const_i32, .dst = 2, .imm32 = 0 }, .{ .op = .const_i32, .dst = 3, .imm32 = 4 }, .{ .op = .const_i32, .dst = 4, .imm32 = 1 },
+        .{ .op = .fuel, .a = 2 }, .{ .op = .lt_i32, .dst = 9, .a = 2, .b = 3 }, .{ .op = .bool_not, .dst = 9, .a = 9 },
+        .{ .op = .cond_br, .a = 9, .imm32 = 13 }, .{ .op = .const_null, .dst = 5 }, .{ .op = .array_push, .dst = 6, .a = 1, .b = 5 },
+        .{ .op = .add_i32, .dst = 2, .a = 2, .b = 4 }, .{ .op = .br, .imm32 = 5 }, .{ .op = .ret, .a = 9 },
+    };
+    var fid_r: [32]u8 = @splat(0); fid_r[0] = 251;
+    var fid_a: [32]u8 = @splat(0); fid_a[0] = 252;
+    const b1 = try bc.encodeModule(alloc, .{
+        .module_id = @splat(0xE3), .abi_hash = @as([32]u8, @splat(0xF2)), .static_schema_hash = @as([32]u8, @splat(0xF3)),
+        .functions = &.{
+            .{ .function_id = fid_r, .param_count = 1, .reg_count = 16, .ops = &rf2 },
+            .{ .function_id = fid_a, .param_count = 0, .reg_count = 12, .ops = &alias_ops },
+        },
+    });
+    defer alloc.free(b1);
+    var m1 = try bc.verifyAndPredecode(alloc, b1, @as([32]u8, @splat(0xF2)));
+    defer m1.deinit();
+
+    const r_un = vm_eval.eval_bytecode(rt, &m1, fid_r, &.{TypedVal.fromI32(2)}, &rt.capabilities, .{ .semantic_fuel = 1000, .use_superinstructions = false, .enable_stencil = false });
+    const r_st = vm_eval.eval_bytecode(rt, &m1, fid_r, &.{TypedVal.fromI32(2)}, &rt.capabilities, .{ .semantic_fuel = 1000, .use_superinstructions = true, .enable_stencil = true });
+    try std.testing.expectEqual(@as(i32, 200), r_un.value.asI32());
+    try std.testing.expectEqual(@as(i32, 200), r_st.value.asI32());
+    try std.testing.expectEqual(r_un.fuel_consumed, r_st.fuel_consumed);
+    // Sweep tight physical_instructions around exact boundary to hit RAS loop-exit phys_limit deopt at depth >= 1!
+    const exact_p = r_st.instructions_executed;
+    const p_ok = vm_eval.eval_bytecode(rt, &m1, fid_r, &.{TypedVal.fromI32(2)}, &rt.capabilities, .{ .semantic_fuel = 1000, .physical_instructions = exact_p, .use_superinstructions = true, .enable_stencil = true });
+    try std.testing.expectEqual(types.OutcomeStatus.ok, p_ok.status);
+    try std.testing.expectEqual(@as(i32, 200), p_ok.value.asI32());
+    for (1..@min(@as(u64, 12), exact_p)) |delta| {
+        const p_un = vm_eval.eval_bytecode(rt, &m1, fid_r, &.{TypedVal.fromI32(2)}, &rt.capabilities, .{ .semantic_fuel = 1000, .physical_instructions = exact_p - delta, .use_superinstructions = false, .enable_stencil = false });
+        const p_tr = vm_eval.eval_bytecode(rt, &m1, fid_r, &.{TypedVal.fromI32(2)}, &rt.capabilities, .{ .semantic_fuel = 1000, .physical_instructions = exact_p - delta, .use_superinstructions = true, .enable_stencil = true });
+        try std.testing.expectEqual(types.OutcomeStatus.execution_abort, p_tr.status);
+        try std.testing.expectEqual(p_un.status, p_tr.status);
+        try std.testing.expectEqualStrings(p_un.code, p_tr.code);
+    }
+    const r_al = vm_eval.eval_bytecode(rt, &m1, fid_a, &.{}, &rt.capabilities, .{ .semantic_fuel = 1000, .use_superinstructions = true, .enable_stencil = true });
+    try std.testing.expectEqual(types.OutcomeStatus.ok, r_al.status);
+    try std.testing.expectEqual(types.ValTag.bool, r_al.value.tag);
+    try std.testing.expectEqual(@as(u64, 1), r_al.value.payload);
+
+    // 2. Large module (>12 fns, >520 ops): caller (reg_count=8, ras_step_shift=4) inlines deferred vtable getter (reg_count=32 > 16).
+    const getter_ops = [_]bc.RawOpSpec{ .{ .op = .fuel, .a = 1 }, .{ .op = .field_get, .dst = 1, .a = 0, .imm32 = 0 }, .{ .op = .ret, .a = 1 } };
+    const caller_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, .{ .op = .new_obj, .dst = 1, .imm32 = 701 },
+        .{ .op = .const_i32, .dst = 2, .imm32 = 77 }, .{ .op = .field_set, .dst = 2, .a = 1, .imm32 = 0 },
+        .{ .op = .const_i32, .dst = 3, .imm32 = 0 }, .{ .op = .const_i32, .dst = 4, .imm32 = 1 },
+        .{ .op = .const_i32, .dst = 5, .imm32 = 3 }, .{ .op = .const_i32, .dst = 6, .imm32 = 0 },
+        .{ .op = .fuel, .a = 2 }, .{ .op = .call_vtable, .dst = 7, .a = 1, .b = 1, .imm32 = 0 },
+        .{ .op = .add_i32, .dst = 6, .a = 6, .b = 7 }, .{ .op = .add_i32, .dst = 3, .a = 3, .b = 4 },
+        .{ .op = .lt_i32, .dst = 7, .a = 3, .b = 5 }, .{ .op = .cond_br, .a = 7, .imm32 = 8 }, .{ .op = .ret, .a = 6 },
+    };
+    var pad_ops: [60]bc.RawOpSpec = undefined;
+    pad_ops[0] = .{ .op = .fuel, .a = 1 };
+    for (1..59) |k| pad_ops[k] = .{ .op = .const_i32, .dst = 1, .imm32 = @intCast(k) };
+    pad_ops[59] = .{ .op = .ret, .a = 1 };
+    var fids_v: [14][32]u8 = undefined;
+    var fspecs_v: [14]bc.RawFnSpec = undefined;
+    for (0..14) |i| { fids_v[i] = @splat(0); fids_v[i][0] = @intCast(230 - i); }
+    fspecs_v[0] = .{ .function_id = fids_v[0], .param_count = 0, .reg_count = 8, .ops = &caller_ops };
+    fspecs_v[1] = .{ .function_id = fids_v[1], .param_count = 1, .reg_count = 32, .ops = &getter_ops };
+    for (2..14) |i| fspecs_v[i] = .{ .function_id = fids_v[i], .param_count = 0, .reg_count = 4, .ops = &pad_ops };
+    const vtbl_v = [_]u32{1};
+    const b2 = try bc.encodeModule(alloc, .{
+        .module_id = @splat(0xE4), .abi_hash = @as([32]u8, @splat(0xF2)), .static_schema_hash = @as([32]u8, @splat(0xF3)),
+        .type_table = &.{.{ .numeric_type_id = 701, .kind = .class, .scalar_fields = 1, .ref_fields = 0, .vtable_fn_indices = &vtbl_v }},
+        .functions = &fspecs_v,
+    });
+    defer alloc.free(b2);
+    var m2 = try bc.verifyAndPredecode(alloc, b2, @as([32]u8, @splat(0xF2)));
+    defer m2.deinit();
+    const rv = vm_eval.eval_bytecode(rt, &m2, fids_v[0], &.{}, &rt.capabilities, .{ .semantic_fuel = 1000, .use_superinstructions = true, .enable_stencil = true });
+    try std.testing.expectEqual(types.OutcomeStatus.ok, rv.status);
+    try std.testing.expectEqual(@as(i32, 231), rv.value.asI32());
+}

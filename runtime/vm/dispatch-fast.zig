@@ -975,6 +975,11 @@ fn execStateCallPush(ip_in: [*]const Inst8, vals_in: [*]u64, tags_in: [*]ValTag,
             @call(TAIL_MOD, sfn, .{ ip, c_vals, c_tags, fuel_rem, fs });
             return;
         }
+        if (comptime !IS_AARCH64_TARGET) {
+            if (self.stencil_cache.deferred_any and fs.callee_mod == self.mod and self.code_version_epoch == self.stencil_cache.compiled_epoch) {
+                self.stencil_cache.recordDeferredCall(fs.callee_idx);
+            }
+        }
     }
     @call(TAIL_MOD, DISPATCH_TABLE[ip[0].op], .{ ip, c_vals, c_tags, fuel_rem, fs });
 }
@@ -5379,6 +5384,9 @@ pub fn execFusedThreaded(
     {
         const can_free_now = (self.stencil_depth == 0 and self.call_frames.sp == 0);
         const entry_sfn = self.stencil_cache.ensureModulePcFn(self.rt.allocator, self.mod, self.code_version_epoch, entry_fn_idx, start_pc, can_free_now);
+        if (comptime !IS_AARCH64_TARGET) {
+            if (entry_sfn == null) self.stencil_cache.recordDeferredCall(entry_fn_idx);
+        }
         if (entry_sfn != null or self.stencil_cache.slabs.items.len > 0) {
             fstate_storage.prev_stencil_fs = self.active_stencil_fs;
             self.active_stencil_fs = &fstate_storage;

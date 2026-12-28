@@ -2091,7 +2091,7 @@ pub const StencilCodeBuf = struct {
         const et: []const u8 = @ptrCast(entry_tags);
         const copy_end: usize = @min(et.len, rcnt);
         const z_start: usize = @max(start, copy_end);
-        if (rcnt - start <= 48) {
+        if (rcnt - start <= 80) {
             var k: usize = start;
             while (k + 8 <= copy_end) : (k += 8) {
                 const q = std.mem.readInt(u64, et[k..][0..8], .little);

@@ -363,10 +363,8 @@ fn emitGcObjNurseryBumpCore(
         cb.movImm32z(R_R10, type_id);
         cb.storeR64(R_RAX, sx.OFF_OBJ_TYPE_ID, R_R10);
     }
+    comptime { if (@intFromEnum(gc_mod.Generation.young) != 0 or @intFromEnum(gc_mod.MarkColor.white) != 0 or @intFromEnum(gc_mod.AllocMode.nursery) != 0) @compileError("Expected zeroed nursery defaults"); }
     cb.storeImm8(R_RAX, sx.OFF_OBJ_KIND, @intFromEnum(obj_kind));
-    cb.storeImm8(R_RAX, sx.OFF_OBJ_GEN, @intFromEnum(gc_mod.Generation.young));
-    cb.storeImm8(R_RAX, sx.OFF_OBJ_COLOR, @intFromEnum(gc_mod.MarkColor.white));
-    cb.storeImm8(R_RAX, sx.OFF_OBJ_ALLOC_MODE, @intFromEnum(gc_mod.AllocMode.nursery));
     if (scalars_cap > 0) {
         cb.leaR64(R_R10, R_RAX, @intCast(hdr_size));
         cb.storeR64(R_RAX, sx.OFF_OBJ_SCALARS_PTR, R_R10);
@@ -1542,7 +1540,7 @@ pub fn tryEmitInlineGcObjCallee(
     cb.aluR64Imm(0, R_RAX, @as(i32, @intCast(caller_bc_cost)) + @as(i32, @intCast(best_cost)));
     cb.cmpR64Mem(R_RAX, R_FS, sx.OFF_FS_PHYS_LIMIT);
     try bail_jmps.append(alloc, cb.jccRel32(CC_A));
-    if (cb.ras_step_shift == 0) {
+    if (cb.ras_step_shift == 0 or callee_aligned > (@as(i32, 1) << @intCast(cb.ras_step_shift))) {
         cb.leaR64(R_R10, R_VALS, caller_aligned * 8);
         cb.loadR64(R_RAX, R_FS, sx.OFF_FS_VM);
         cb.loadR64(R_RCX_TMP, R_RAX, sx.OFF_VM_REG_SCALARS_LEN);
