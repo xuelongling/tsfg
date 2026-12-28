@@ -22,7 +22,7 @@ const DETACHED_BYTES = gc_mod.DETACHED_BYTES;
 
 pub const NURSERY_MIN_CHUNK_BYTES: usize = 4 * 1024;
 pub const NURSERY_INIT_CHUNK_BYTES: usize = 64 * 1024;
-pub const NURSERY_MAX_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+pub const NURSERY_MAX_CHUNK_BYTES: usize = 8 * 1024 * 1024;
 pub const NURSERY_MAX_OBJ_BYTES: usize = 16 * 1024;
 pub const MAX_SPARE_CHUNKS: usize = 2;
 
@@ -109,6 +109,7 @@ pub const NurseryArena = struct {
     cursor: usize = 0,
     cap: usize = 0,
     next_chunk_size: usize = NURSERY_INIT_CHUNK_BYTES,
+    max_chunk_bytes: usize = 2 * 1024 * 1024,
 
     pub fn deinit(self: *NurseryArena, allocator: std.mem.Allocator) void {
         for (self.active_chunks.items) |ch| ch.free(allocator);
@@ -148,14 +149,7 @@ pub const NurseryArena = struct {
                     self.spare_chunks.appendAssumeCapacity(ch);
                     return error.OutOfMemory;
                 };
-                if (ch.page_aligned_64k) {
-                    var num_pages = ch.buf.len / CHUNK_PAGE_BYTES;
-                    if (num_pages == 0) num_pages = 1;
-                    for (0..num_pages) |pi| {
-                        const ph: *ChunkPageHeader = @ptrCast(@alignCast(ch.buf.ptr + pi * CHUNK_PAGE_BYTES));
-                        ph.* = .{ .magic = CHUNK_PAGE_MAGIC, .chunk_bytes = ch.buf.len, .generation = 0, .arena_kind = 1 };
-                    }
-                }
+                // Page 0 header was stamped at chunk allocation and is never overwritten (`cursor >= CHUNK_HEADER_BYTES`).
                 self.cur_base = ch.buf.ptr;
                 self.cursor = hdr_sz + aligned_size;
                 self.cap = ch.buf.len;
@@ -163,8 +157,8 @@ pub const NurseryArena = struct {
             }
         }
 
-        // 2. Compute adaptive chunk size (4 KiB .. 2 MiB, clamped gracefully for small test heaps).
-        const heap_cap = @min(NURSERY_MAX_CHUNK_BYTES, @max(NURSERY_MIN_CHUNK_BYTES, max_heap_bytes));
+        // 2. Compute adaptive chunk size (4 KiB .. max_chunk_bytes, clamped gracefully for small test heaps).
+        const heap_cap = @min(self.max_chunk_bytes, @max(NURSERY_MIN_CHUNK_BYTES, max_heap_bytes));
         const use_page_hdr = heap_cap >= CHUNK_PAGE_BYTES and @max(aligned_size + CHUNK_HEADER_BYTES, @min(self.next_chunk_size, heap_cap)) >= CHUNK_PAGE_BYTES;
         if (use_page_hdr) {
             const target_sz = @max(aligned_size + CHUNK_HEADER_BYTES, @min(self.next_chunk_size, heap_cap));
@@ -911,155 +905,256 @@ pub fn resizePayload(
     return obj;
 }
 
+inline fn copyWordsExact(dst: [*]align(8) u8, src: [*]align(8) const u8, total_bytes: usize) void {
+    @setRuntimeSafety(false);
+    const d64: [*]u64 = @ptrCast(dst);
+    const s64: [*]const u64 = @ptrCast(src);
+    switch (total_bytes) {
+        16 => {
+            d64[0] = s64[0];
+            d64[1] = s64[1];
+        },
+        24 => {
+            d64[0] = s64[0];
+            d64[1] = s64[1];
+            d64[2] = s64[2];
+        },
+        32 => {
+            d64[0] = s64[0];
+            d64[1] = s64[1];
+            d64[2] = s64[2];
+            d64[3] = s64[3];
+        },
+        40 => {
+            d64[0] = s64[0];
+            d64[1] = s64[1];
+            d64[2] = s64[2];
+            d64[3] = s64[3];
+            d64[4] = s64[4];
+        },
+        else => copyAlignedBytes8(dst, src, total_bytes),
+    }
+}
+
+inline fn allocNurseryEvac(self: *GenGc, total_bytes: usize) GcError![*]align(8) u8 {
+    @setRuntimeSafety(false);
+    if (self.nursery.cursor + total_bytes <= self.nursery.cap) {
+        const ptr: [*]align(8) u8 = @alignCast(self.nursery.cur_base.? + self.nursery.cursor);
+        self.nursery.cursor += total_bytes;
+        return ptr;
+    }
+    return self.nursery.allocSlow(self.allocator, self.max_heap_bytes, total_bytes);
+}
+
+inline fn reserveScanSlot(self: *GenGc) GcError!void {
+    if (self.scan_queue.items.len == self.scan_queue.capacity) {
+        self.scan_queue.ensureUnusedCapacity(self.allocator, 1) catch return error.OutOfMemory;
+    }
+}
+
+inline fn isYoungObj(cur: *const GcObject) bool {
+    @setRuntimeSafety(false);
+    const w0 = cur.id;
+    const tag = w0 & gc_mod.COMPACT8_TAG_MASK;
+    if (tag == gc_mod.COMPACT8_TAG_MASK) return (cur.asCompact8Const().flags & 0x01) == 0;
+    if (tag == COMPACT_OBJ_BIT) return (cur.asCompactConst().flags & 0x01) == 0;
+    return cur.generation == .young;
+}
+
 pub inline fn evacuateYoungPtr(self: *GenGc, slot: *?*GcObject) GcError!void {
+    return evacuateYoungPtrCtx(self, slot, self.nursery.maxObjBytes(self.max_heap_bytes), self.major_marking_active);
+}
+
+inline fn evacuateYoungPtrCtx(self: *GenGc, slot: *?*GcObject, max_nursery_obj: usize, major_active: bool) GcError!void {
+    @setRuntimeSafety(false);
     const cur = slot.* orelse return;
-    if (cur.getGeneration() == .old) return;
-    return evacuateYoungPtrSlow(self, slot, cur);
+    const w0 = cur.id;
+    const tag = w0 & gc_mod.COMPACT8_TAG_MASK;
+    if (tag == gc_mod.COMPACT8_TAG_MASK) {
+        const c8 = cur.asCompact8();
+        if ((c8.flags & 0x01) != 0) return;
+        if ((c8.hi32 & CompactObj8.HI32_FWD_BIT) != 0) {
+            const raw: [*]align(8) const u8 = @ptrCast(@alignCast(c8));
+            slot.* = @as(*const ?*GcObject, @ptrCast(@alignCast(raw + 8))).*;
+            return;
+        }
+        return evacuateCompact8Slow(self, slot, c8, max_nursery_obj, major_active);
+    }
+    if (tag == COMPACT_OBJ_BIT) {
+        const c = cur.asCompact();
+        if ((c.flags & 0x01) != 0) return;
+        if (c.is_forwarded != 0) {
+            const raw: [*]align(8) const u8 = @ptrCast(@alignCast(c));
+            slot.* = @as(*const ?*GcObject, @ptrCast(@alignCast(raw + 16))).*;
+            return;
+        }
+        return evacuateCompact16Slow(self, slot, c, max_nursery_obj, major_active);
+    }
+    if (cur.generation == .old) return;
+    if (cur.forward_ptr) |relocated| {
+        slot.* = relocated;
+        return;
+    }
+    return evacuateFullSlow(self, slot, cur, max_nursery_obj, major_active);
 }
 
 fn evacuateYoungPtrVis(self: *GenGc, slot: *?*GcObject) GcError!void {
     return evacuateYoungPtr(self, slot);
 }
 
-noinline fn evacuateYoungPtrSlow(self: *GenGc, slot: *?*GcObject, cur: *GcObject) GcError!void {
-    if (cur.isCompact8()) {
-        const c8 = cur.asCompact8();
-        if (c8.getForwardPtr()) |relocated| {
-            slot.* = relocated;
-            return;
-        }
-        const total_bytes = c8.totalBlockBytes();
-        const next_age: u8 = @min(3, c8.getAge() +| 1);
-        const promote = next_age >= self.promotion_age;
-        const use_nursery = !promote and total_bytes <= self.nursery.maxObjBytes(self.max_heap_bytes);
-
-        self.scan_queue.ensureUnusedCapacity(self.allocator, 1) catch return error.OutOfMemory;
-        if (!promote and !use_nursery) {
-            self.young_heap_backed_scratch.ensureUnusedCapacity(self.allocator, 1) catch return error.OutOfMemory;
-        }
-
-        const base: [*]align(8) u8 = if (use_nursery)
-            try self.nursery.alloc(self.allocator, self.max_heap_bytes, total_bytes)
-        else blk: {
-            const mem = self.allocator.alignedAlloc(u8, .@"8", total_bytes) catch return error.OutOfMemory;
-            break :blk mem.ptr;
-        };
-
-        const src_bytes: [*]align(8) const u8 = @ptrCast(@alignCast(c8));
-        copyAlignedBytes8(base, src_bytes, total_bytes);
-        const dst_c8: *CompactObj8 = @ptrCast(base);
-        const dst_gen: gc_mod.Generation = if (promote) .old else .young;
-        const dst_col: gc_mod.MarkColor = if (self.major_marking_active) .black else .white;
-        const dst_mode: AllocMode = if (use_nursery) .nursery else .single_block;
-        dst_c8.flags = CompactObj16.packFlags(dst_gen, dst_col, false, dst_mode, c8.isValueBox(), next_age);
-        dst_c8.setForwarded(false);
-
-        const dst: *GcObject = @ptrCast(dst_c8);
-        if (c8.getInlineId29() == CompactObj8.EXT_ID29_SENTINEL) {
-            if (self.ext_c8_ids.get(@intFromPtr(c8))) |sid| {
-                self.ext_c8_ids.put(self.allocator, @intFromPtr(dst_c8), sid) catch return error.OutOfMemory;
-            }
-        }
-        if (!promote and !use_nursery) {
-            self.young_heap_backed_scratch.appendAssumeCapacity(dst);
-        }
-        c8.setForwardPtr(dst);
-        self.scan_queue.appendAssumeCapacity(dst);
-        self.stats.objects_relocated += 1;
-        if (promote) self.stats.objects_promoted += 1;
-        slot.* = dst;
-        return;
-    }
-    if (cur.isCompact16()) {
-        const c = cur.asCompact();
-        if (c.getForwardPtr()) |relocated| {
-            slot.* = relocated;
-            return;
-        }
-        const total_bytes = c.totalBlockBytes();
-        const next_age: u8 = @min(3, c.getAge() +| 1);
-        const promote = next_age >= self.promotion_age;
-        const use_nursery = !promote and total_bytes <= self.nursery.maxObjBytes(self.max_heap_bytes);
-
-        self.scan_queue.ensureUnusedCapacity(self.allocator, 1) catch return error.OutOfMemory;
-        if (!promote and !use_nursery) {
-            self.young_heap_backed_scratch.ensureUnusedCapacity(self.allocator, 1) catch return error.OutOfMemory;
-        }
-
-        const base: [*]align(8) u8 = if (use_nursery)
-            try self.nursery.alloc(self.allocator, self.max_heap_bytes, total_bytes)
-        else blk: {
-            const mem = self.allocator.alignedAlloc(u8, .@"8", total_bytes) catch return error.OutOfMemory;
-            break :blk mem.ptr;
-        };
-
-        const src_bytes: [*]align(8) const u8 = @ptrCast(@alignCast(c));
-        copyAlignedBytes8(base, src_bytes, total_bytes);
-        const dst_c: *CompactObj16 = @ptrCast(base);
-        const dst_gen: gc_mod.Generation = if (promote) .old else .young;
-        const dst_col: gc_mod.MarkColor = if (self.major_marking_active) .black else .white;
-        const dst_mode: AllocMode = if (use_nursery) .nursery else .single_block;
-        dst_c.flags = CompactObj16.packFlags(dst_gen, dst_col, false, dst_mode, c.isValueBox(), next_age);
-        dst_c.is_forwarded = 0;
-
-        const dst: *GcObject = @ptrCast(dst_c);
-        if (!promote and !use_nursery) {
-            self.young_heap_backed_scratch.appendAssumeCapacity(dst);
-        }
-        c.setForwardPtr(dst);
-        self.scan_queue.appendAssumeCapacity(dst);
-        self.stats.objects_relocated += 1;
-        if (promote) self.stats.objects_promoted += 1;
-        slot.* = dst;
-        return;
-    }
-
-    if (cur.generation == .old) return;
-
-    if (cur.forward_ptr) |relocated| {
-        slot.* = relocated;
-        return;
-    }
-
-    const is_str_view = (cur.kind == .string_obj and cur.edges.len == 1 and cur.edges[0] != null and cur.detached_mask == 0);
-    const layout = try computeBlockLayout(cur.scalars.len, cur.edges.len, if (is_str_view) 0 else cur.bytes.len);
-    const next_age = cur.age +| 1;
+noinline fn evacuateCompact8Slow(self: *GenGc, slot: *?*GcObject, c8: *CompactObj8, max_nursery_obj: usize, major_active: bool) GcError!void {
+    @setRuntimeSafety(false);
+    const total_bytes = c8.totalBlockBytes();
+    const next_age: u8 = @min(3, c8.getAge() +| 1);
     const promote = next_age >= self.promotion_age;
-    const use_nursery = !promote and layout.total_bytes <= self.nursery.maxObjBytes(self.max_heap_bytes);
+    const use_nursery = !promote and total_bytes <= max_nursery_obj;
 
-    self.scan_queue.ensureUnusedCapacity(self.allocator, 1) catch return error.OutOfMemory;
+    try reserveScanSlot(self);
     if (!promote and !use_nursery) {
         self.young_heap_backed_scratch.ensureUnusedCapacity(self.allocator, 1) catch return error.OutOfMemory;
     }
 
     const base: [*]align(8) u8 = if (use_nursery)
-        try self.nursery.alloc(self.allocator, self.max_heap_bytes, layout.total_bytes)
+        try allocNurseryEvac(self, total_bytes)
     else blk: {
-        const mem = self.allocator.alignedAlloc(u8, .@"8", layout.total_bytes) catch return error.OutOfMemory;
+        const mem = self.allocator.alignedAlloc(u8, .@"8", total_bytes) catch return error.OutOfMemory;
+        break :blk mem.ptr;
+    };
+
+    const src_bytes: [*]align(8) const u8 = @ptrCast(@alignCast(c8));
+    copyWordsExact(base, src_bytes, total_bytes);
+    const dst_c8: *CompactObj8 = @ptrCast(base);
+    const dst_gen: gc_mod.Generation = if (promote) .old else .young;
+    const dst_col: gc_mod.MarkColor = if (major_active) .black else .white;
+    const dst_mode: AllocMode = if (use_nursery) .nursery else .single_block;
+    dst_c8.flags = CompactObj16.packFlags(dst_gen, dst_col, false, dst_mode, c8.isValueBox(), next_age);
+    dst_c8.setForwarded(false);
+
+    const dst: *GcObject = @ptrCast(dst_c8);
+    if (self.ext_c8_ids.count() > 0 and c8.getInlineId29() == CompactObj8.EXT_ID29_SENTINEL) {
+        if (self.ext_c8_ids.get(@intFromPtr(c8))) |sid| {
+            self.ext_c8_ids.put(self.allocator, @intFromPtr(dst_c8), sid) catch return error.OutOfMemory;
+        }
+    }
+    if (!promote and !use_nursery) {
+        self.young_heap_backed_scratch.appendAssumeCapacity(dst);
+    }
+    c8.setForwardPtr(dst);
+    self.scan_queue.appendAssumeCapacity(dst);
+    self.stats.objects_relocated += 1;
+    if (promote) self.stats.objects_promoted += 1;
+    slot.* = dst;
+}
+
+noinline fn evacuateCompact16Slow(self: *GenGc, slot: *?*GcObject, c: *CompactObj16, max_nursery_obj: usize, major_active: bool) GcError!void {
+    @setRuntimeSafety(false);
+    const total_bytes = c.totalBlockBytes();
+    const next_age: u8 = @min(3, c.getAge() +| 1);
+    const promote = next_age >= self.promotion_age;
+    const use_nursery = !promote and total_bytes <= max_nursery_obj;
+
+    try reserveScanSlot(self);
+    if (!promote and !use_nursery) {
+        self.young_heap_backed_scratch.ensureUnusedCapacity(self.allocator, 1) catch return error.OutOfMemory;
+    }
+
+    const base: [*]align(8) u8 = if (use_nursery)
+        try allocNurseryEvac(self, total_bytes)
+    else blk: {
+        const mem = self.allocator.alignedAlloc(u8, .@"8", total_bytes) catch return error.OutOfMemory;
+        break :blk mem.ptr;
+    };
+
+    const src_bytes: [*]align(8) const u8 = @ptrCast(@alignCast(c));
+    copyWordsExact(base, src_bytes, total_bytes);
+    const dst_c: *CompactObj16 = @ptrCast(base);
+    const dst_gen: gc_mod.Generation = if (promote) .old else .young;
+    const dst_col: gc_mod.MarkColor = if (major_active) .black else .white;
+    const dst_mode: AllocMode = if (use_nursery) .nursery else .single_block;
+    dst_c.flags = CompactObj16.packFlags(dst_gen, dst_col, false, dst_mode, c.isValueBox(), next_age);
+    dst_c.is_forwarded = 0;
+
+    const dst: *GcObject = @ptrCast(dst_c);
+    if (!promote and !use_nursery) {
+        self.young_heap_backed_scratch.appendAssumeCapacity(dst);
+    }
+    c.setForwardPtr(dst);
+    self.scan_queue.appendAssumeCapacity(dst);
+    self.stats.objects_relocated += 1;
+    if (promote) self.stats.objects_promoted += 1;
+    slot.* = dst;
+}
+
+noinline fn evacuateFullSlow(self: *GenGc, slot: *?*GcObject, cur: *GcObject, max_nursery_obj: usize, major_active: bool) GcError!void {
+    @setRuntimeSafety(false);
+    const hdr_size = comptime std.mem.alignForward(usize, @sizeOf(GcObject), 8);
+    const is_str_view = (cur.kind == .string_obj and cur.edges.len == 1 and cur.edges[0] != null and cur.detached_mask == 0);
+    const s_len = cur.scalars.len;
+    const e_len = cur.edges.len;
+    const b_len = cur.bytes.len;
+    const edges_off = hdr_size + s_len * @sizeOf(u64);
+    const bytes_off = edges_off + e_len * @sizeOf(?*GcObject);
+    const src_base: [*]align(8) const u8 = @ptrCast(@alignCast(cur));
+    const is_contig = cur.detached_mask == 0 and !is_str_view and
+        (s_len == 0 or @intFromPtr(cur.scalars.ptr) == @intFromPtr(src_base + hdr_size)) and
+        (e_len == 0 or @intFromPtr(cur.edges.ptr) == @intFromPtr(src_base + edges_off)) and
+        (b_len == 0 or @intFromPtr(cur.bytes.ptr) == @intFromPtr(src_base + bytes_off));
+    const total_bytes: usize = if (is_str_view)
+        (bytes_off + 7) & ~@as(usize, 7)
+    else
+        (bytes_off + b_len + 7) & ~@as(usize, 7);
+    const next_age = cur.age +| 1;
+    const promote = next_age >= self.promotion_age;
+    const use_nursery = !promote and total_bytes <= max_nursery_obj;
+
+    try reserveScanSlot(self);
+    if (!promote and !use_nursery) {
+        self.young_heap_backed_scratch.ensureUnusedCapacity(self.allocator, 1) catch return error.OutOfMemory;
+    }
+
+    const base: [*]align(8) u8 = if (use_nursery)
+        try allocNurseryEvac(self, total_bytes)
+    else blk: {
+        const mem = self.allocator.alignedAlloc(u8, .@"8", total_bytes) catch return error.OutOfMemory;
         break :blk mem.ptr;
     };
 
     const dst: *GcObject = @ptrCast(base);
-    const slices: CopiedPayload = if (is_str_view) blk: {
-        const s_out: []u64 = if (cur.scalars.len > 0) sblk: {
-            const s = @as([*]u64, @ptrCast(@alignCast(base + layout.scalars_off)))[0..cur.scalars.len];
+    const slices: CopiedPayload = if (is_contig) blk: {
+        if (total_bytes > hdr_size) {
+            copyAlignedBytes8(@alignCast(base + hdr_size), @alignCast(src_base + hdr_size), total_bytes - hdr_size);
+        }
+        break :blk .{
+            .scalars = if (s_len > 0) @as([*]u64, @ptrCast(@alignCast(base + hdr_size)))[0..s_len] else &.{},
+            .edges = if (e_len > 0) @as([*]?*GcObject, @ptrCast(@alignCast(base + edges_off)))[0..e_len] else &.{},
+            .bytes = if (b_len > 0) (base + bytes_off)[0..b_len] else &.{},
+        };
+    } else if (is_str_view) blk: {
+        const s_out: []u64 = if (s_len > 0) sblk: {
+            const s = @as([*]u64, @ptrCast(@alignCast(base + hdr_size)))[0..s_len];
             @memcpy(s, cur.scalars);
             break :sblk s;
         } else &.{};
-        const e_out: []?*GcObject = if (cur.edges.len > 0) eblk: {
-            const e = @as([*]?*GcObject, @ptrCast(@alignCast(base + layout.edges_off)))[0..cur.edges.len];
+        const e_out: []?*GcObject = if (e_len > 0) eblk: {
+            const e = @as([*]?*GcObject, @ptrCast(@alignCast(base + edges_off)))[0..e_len];
             @memcpy(e, cur.edges);
             break :eblk e;
         } else &.{};
         break :blk .{ .scalars = s_out, .edges = e_out, .bytes = cur.bytes };
-    } else slicePayloadCopied(base, layout, cur);
+    } else slicePayloadCopied(base, .{
+        .scalars_off = hdr_size,
+        .edges_off = edges_off,
+        .bytes_off = bytes_off,
+        .total_bytes = total_bytes,
+    }, cur);
+
     dst.* = .{
         .id = cur.id,
         .type_id = cur.type_id,
         .kind = cur.kind,
         .generation = if (promote) .old else .young,
         .age = next_age,
-        .color = if (self.major_marking_active) .black else .white,
+        .color = if (major_active) .black else .white,
         .in_remembered_set = false,
         .alloc_mode = if (use_nursery) .nursery else .single_block,
         .detached_mask = 0,
@@ -1071,7 +1166,7 @@ noinline fn evacuateYoungPtrSlow(self: *GenGc, slot: *?*GcObject, cur: *GcObject
         .aux_u32_2 = cur.aux_u32_2,
         .aux_u64 = cur.aux_u64,
         .approx_bytes = cur.approx_bytes,
-        .block_bytes = if (use_nursery) 0 else layout.total_bytes,
+        .block_bytes = if (use_nursery) 0 else total_bytes,
         .forward_ptr = null,
     };
 
@@ -1085,19 +1180,25 @@ noinline fn evacuateYoungPtrSlow(self: *GenGc, slot: *?*GcObject, cur: *GcObject
     slot.* = dst;
 }
 
-inline fn hasYoungEdge(obj: *const GcObject) bool {
-    for (obj.getEdgesConst()) |e| {
-        if (e) |child| {
-            if (child.getGeneration() == .young) return true;
-        }
+inline fn getEdgesFast(obj: *GcObject) struct { edges: []?*GcObject, is_old: bool } {
+    @setRuntimeSafety(false);
+    const w0 = obj.id;
+    const tag = w0 & gc_mod.COMPACT8_TAG_MASK;
+    if (tag == gc_mod.COMPACT8_TAG_MASK) {
+        const c8 = obj.asCompact8();
+        return .{ .edges = c8.getEdgesMut(), .is_old = (c8.flags & 0x01) != 0 };
     }
-    return false;
+    if (tag == COMPACT_OBJ_BIT) {
+        const c = obj.asCompact();
+        return .{ .edges = c.getEdgesMut(), .is_old = (c.flags & 0x01) != 0 };
+    }
+    return .{ .edges = obj.edges, .is_old = obj.generation == .old };
 }
 
 /// Minor GC: evacuates all reachable young objects to fresh To-Space nursery chunks (or promotes
 /// mature objects to single-block non-moving old gen), updates all roots/shadow frames/handles/
 /// remembered-set edges, recycles From-Space nursery chunks in O(1), and rebuilds the remembered
-/// set in O(remembered + newly_promoted).
+/// set in a single pass.
 pub fn collectMinor(self: *GenGc) GcError!void {
     self.flushAotNurseryAccounting();
     defer self.syncAndRefreshAotNurseryLimit();
@@ -1114,10 +1215,18 @@ pub fn collectMinor(self: *GenGc) GcError!void {
         return;
     }
 
+    const max_nursery_obj = self.nursery.maxObjBytes(self.max_heap_bytes);
+    const major_active = self.major_marking_active;
+    const promoted_before = self.stats.objects_promoted;
+    const rem_len = self.remembered.items.len;
+
     self.scan_queue.clearRetainingCapacity();
     self.young_scratch.clearRetainingCapacity();
     self.young_heap_backed_scratch.clearRetainingCapacity();
     self.remembered_scratch.clearRetainingCapacity();
+    if (rem_len > 0) {
+        self.remembered_scratch.ensureTotalCapacity(self.allocator, rem_len) catch return error.OutOfMemory;
+    }
 
     // Flip From-Space nursery chunks out of active_chunks so To-Space allocations are guaranteed
     // to land at strictly distinct memory addresses (`dst != cur`).
@@ -1128,13 +1237,6 @@ pub fn collectMinor(self: *GenGc) GcError!void {
             if (y.isCompact8()) {
                 y.asCompact8().setForwarded(false);
             } else if (y.isCompact16()) {
-                // Note: if forwarded, payload word 0 was overwritten only after copying; OOM rollback
-                // can only happen before `c.setForwardPtr` on the failing object, while earlier forwarded
-                // objects had their payload word 0 overwritten! Wait: to keep OOM rollback 100% lossless
-                // even on arbitrary artificial allocator failures, we only overwrite `base+16` AFTER
-                // saving or wait — even simpler: don't overwrite payload word 0 at all if we don't need to,
-                // OR store `is_forwarded = 0`? Wait: if OOM happens mid-minor-GC, earlier objects ALREADY
-                // updated some root slots! Wait: let's check how `GcObject` handles OOM rollback!
                 y.asCompact().is_forwarded = 0;
             } else {
                 y.forward_ptr = null;
@@ -1149,7 +1251,7 @@ pub fn collectMinor(self: *GenGc) GcError!void {
     while (f) |frame| {
         for (frame.slots) |*slot| {
             if (slot.isTraceable()) {
-                try evacuateYoungPtr(self, &slot.ptr);
+                try evacuateYoungPtrCtx(self, &slot.ptr, max_nursery_obj, major_active);
             }
         }
         f = frame.prev;
@@ -1163,10 +1265,32 @@ pub fn collectMinor(self: *GenGc) GcError!void {
         try hook.visit_fn(hook.ctx, &evacuateYoungPtrVis, self);
     }
 
-    // 3. Evacuate remembered set (old -> young edges)
-    for (self.remembered.items) |old_parent| {
-        for (old_parent.getEdges()) |*edge| {
-            try evacuateYoungPtr(self, edge);
+    // 3. Evacuate remembered set (old -> young edges) in a single pass:
+    //    partition into `kept` [0..kept) and `cleared` [cleared_end..rem_len) inside `remembered_scratch`
+    //    without mutating `self.remembered` or `in_remembered_set` before commit.
+    var kept: usize = 0;
+    var cleared_end: usize = rem_len;
+    if (rem_len > 0) {
+        const rem_buf = self.remembered_scratch.items.ptr;
+        for (self.remembered.items) |old_parent| {
+            const info = getEdgesFast(old_parent);
+            var has_young = false;
+            for (info.edges) |*edge| {
+                const c0 = edge.* orelse continue;
+                if (isYoungObj(c0)) {
+                    try evacuateYoungPtrCtx(self, edge, max_nursery_obj, major_active);
+                    if (edge.*) |c1| {
+                        if (isYoungObj(c1)) has_young = true;
+                    }
+                }
+            }
+            if (has_young) {
+                rem_buf[kept] = old_parent;
+                kept += 1;
+            } else {
+                cleared_end -= 1;
+                rem_buf[cleared_end] = old_parent;
+            }
         }
     }
 
@@ -1177,51 +1301,62 @@ pub fn collectMinor(self: *GenGc) GcError!void {
     var cursor: usize = 0;
     while (cursor < self.scan_queue.items.len) : (cursor += 1) {
         const obj = self.scan_queue.items[cursor];
-        for (obj.getEdges()) |*edge| {
-            try evacuateYoungPtr(self, edge);
-            // Preserve tri-color invariant if a young object promoted to old during active major mark
-            if (self.major_marking_active and obj.getGeneration() == .old) {
-                try major_mark.shadeOldGray(self, edge);
+        const info = getEdgesFast(obj);
+        if (info.edges.len == 0) continue;
+        if (info.is_old) {
+            var has_young = false;
+            for (info.edges) |*edge| {
+                if (edge.* != null) {
+                    try evacuateYoungPtrCtx(self, edge, max_nursery_obj, major_active);
+                    if (major_active) try major_mark.shadeOldGray(self, edge);
+                    if (edge.*) |c1| {
+                        if (isYoungObj(c1)) has_young = true;
+                    }
+                }
+            }
+            if (has_young) obj.setInRememberedSet(true);
+        } else {
+            for (info.edges) |*edge| {
+                if (edge.* != null) {
+                    try evacuateYoungPtrCtx(self, edge, max_nursery_obj, major_active);
+                }
             }
         }
     }
 
     // 5. Pre-reserve survivor lists so the commit section below is 100% infallible.
-    var promoted_count: usize = 0;
-    var young_survivor_count: usize = 0;
-    for (self.scan_queue.items) |survivor| {
-        if (survivor.getGeneration() == .old) promoted_count += 1 else young_survivor_count += 1;
-    }
+    const promoted_count: usize = @intCast(self.stats.objects_promoted - promoted_before);
+    const young_survivor_count = self.scan_queue.items.len - promoted_count;
     self.old.ensureUnusedCapacity(self.allocator, promoted_count) catch return error.OutOfMemory;
     self.young_scratch.ensureUnusedCapacity(self.allocator, young_survivor_count) catch return error.OutOfMemory;
-    self.remembered_scratch.ensureUnusedCapacity(self.allocator, self.remembered.items.len + promoted_count) catch return error.OutOfMemory;
+    if (rem_len > 0 or promoted_count > 0) {
+        self.remembered_scratch.items.len = rem_len;
+        self.remembered_scratch.ensureTotalCapacity(self.allocator, rem_len + promoted_count) catch return error.OutOfMemory;
+    }
 
     // Commit point: no error paths remain!
     committed = true;
+
+    if (cleared_end < rem_len) {
+        for (self.remembered_scratch.items[cleared_end..rem_len]) |old_obj| {
+            old_obj.setInRememberedSet(false);
+        }
+    }
+    self.remembered_scratch.items.len = kept;
 
     var survived_bytes: usize = 0;
     var next_young_bytes: usize = 0;
     for (self.scan_queue.items) |survivor| {
         const ab = survivor.getApproxBytes();
         survived_bytes += ab;
-        if (survivor.getGeneration() == .old) {
+        if (!isYoungObj(survivor)) {
             self.old.appendAssumeCapacity(survivor);
-            if (hasYoungEdge(survivor)) {
-                survivor.setInRememberedSet(true);
+            if (survivor.isInRememberedSet()) {
                 self.remembered_scratch.appendAssumeCapacity(survivor);
             }
         } else {
             next_young_bytes += ab;
             self.young_scratch.appendAssumeCapacity(survivor);
-        }
-    }
-
-    for (self.remembered.items) |old_obj| {
-        if (hasYoungEdge(old_obj)) {
-            old_obj.setInRememberedSet(true);
-            self.remembered_scratch.appendAssumeCapacity(old_obj);
-        } else {
-            old_obj.setInRememberedSet(false);
         }
     }
 
@@ -1258,9 +1393,29 @@ pub fn collectMinor(self: *GenGc) GcError!void {
 
     self.young_bytes = next_young_bytes;
     if (!self.gc_stress_mode) {
+        // Keep the nursery L2-hot (2 MiB / 16k objs) when death rate is high and old live set is small.
+        // Grow up to 8 MiB on high survival (>= 25%, holding >= 5%) or large old live set (>= 2 MiB).
+        const old_live = self.stats.live_bytes -| self.young_bytes;
+        const high_survival = young_count_before >= 1024 and (survived_count *| 4) >= young_count_before;
+        const hold_grown = self.young_gc_threshold > gc_mod.DEFAULT_YOUNG_GC_THRESHOLD_BYTES and
+            young_count_before >= 1024 and (survived_count *| 20) >= young_count_before;
         const half_max = @max(gc_mod.DEFAULT_YOUNG_GC_THRESHOLD_BYTES, self.max_heap_bytes / 2);
-        self.young_gc_threshold = @min(half_max, @max(gc_mod.DEFAULT_YOUNG_GC_THRESHOLD_BYTES, next_young_bytes *| 2 + (next_young_bytes >> 1)));
-        self.young_gc_object_threshold = @max(gc_mod.DEFAULT_YOUNG_GC_OBJECT_THRESHOLD, self.young.items.len *| 2 + (self.young.items.len >> 1));
+        const old_scaled = if (old_live >= 2 * 1024 * 1024 and self.max_heap_bytes >= 16 * 1024 * 1024)
+            @min(gc_mod.MAX_ADAPTIVE_YOUNG_GC_THRESHOLD_BYTES, @max(4 * 1024 * 1024, old_live / 2))
+        else
+            gc_mod.DEFAULT_YOUNG_GC_THRESHOLD_BYTES;
+        const surv_scaled = if ((high_survival or hold_grown) and self.max_heap_bytes >= 16 * 1024 * 1024)
+            gc_mod.MAX_ADAPTIVE_YOUNG_GC_THRESHOLD_BYTES
+        else
+            gc_mod.DEFAULT_YOUNG_GC_THRESHOLD_BYTES;
+        const base_thr = @max(old_scaled, surv_scaled);
+        self.young_gc_threshold = @min(half_max, @max(base_thr, next_young_bytes *| 2 + (next_young_bytes >> 1)));
+        const base_obj_thr = if (base_thr > gc_mod.DEFAULT_YOUNG_GC_THRESHOLD_BYTES)
+            @max(gc_mod.DEFAULT_YOUNG_GC_OBJECT_THRESHOLD, base_thr / 32)
+        else
+            gc_mod.DEFAULT_YOUNG_GC_OBJECT_THRESHOLD;
+        self.young_gc_object_threshold = @max(base_obj_thr, self.young.items.len *| 2 + (self.young.items.len >> 1));
+        self.nursery.max_chunk_bytes = @min(NURSERY_MAX_CHUNK_BYTES, @max(2 * 1024 * 1024, std.mem.alignForward(usize, self.young_gc_threshold, CHUNK_PAGE_BYTES)));
     }
     self.stats.live_bytes -|= swept_bytes;
     self.stats.objects_swept += swept_count;
