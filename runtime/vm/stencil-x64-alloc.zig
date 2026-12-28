@@ -1540,7 +1540,7 @@ pub fn tryEmitInlineGcObjCallee(
     cb.aluR64Imm(0, R_RAX, @as(i32, @intCast(caller_bc_cost)) + @as(i32, @intCast(best_cost)));
     cb.cmpR64Mem(R_RAX, R_FS, sx.OFF_FS_PHYS_LIMIT);
     try bail_jmps.append(alloc, cb.jccRel32(CC_A));
-    if (cb.ras_step_shift == 0) {
+    if (cb.ras_step_shift == 0 or callee_aligned > (@as(i32, 1) << @intCast(cb.ras_step_shift))) {
         cb.leaR64(R_R10, R_VALS, caller_aligned * 8);
         cb.loadR64(R_RAX, R_FS, sx.OFF_FS_VM);
         cb.loadR64(R_RCX_TMP, R_RAX, sx.OFF_VM_REG_SCALARS_LEN);

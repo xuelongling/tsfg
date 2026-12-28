@@ -2362,7 +2362,7 @@ pub fn tryEmitFillNullPushLoop(
     }
     var bottom = false; var idx_reg: u8 = 0; var bound_reg: u8 = NO_REG8; var bound_imm: i32 = 0; var bound_is_imm = false;
     var is_le = false; var hfuel: u32 = 0; var null_reg: u8 = 0; var arr_reg: u8 = 0; var push_dst: u8 = 0;
-    var const1_reg: u8 = NO_REG8; var body_pc: usize = 0; const exit_pc: usize = loop.latch_pc + 1;
+    var const1_reg: u8 = NO_REG8; var cmp_dst: u8 = NO_REG8; var not_dst: u8 = NO_REG8; var body_pc: usize = 0; const exit_pc: usize = loop.latch_pc + 1;
     if (n == 3 and ops[pcs[0]].op == @intFromEnum(Op.const_null) and ops[pcs[1]].op == @intFromEnum(Op.array_push) and ops[pcs[1]].b == ops[pcs[0]].dst) {
         const lt = ops[pcs[2]]; const s16 = f.predecoded.fused_stream[pcs[2]];
         if (lt.op == regtypes.OP_SUPER_FOR_INC1_LT_I32_SS and lt.imm32 == @as(i32, @intCast(loop.hdr_pc))) {
@@ -2396,7 +2396,7 @@ pub fn tryEmitFillNullPushLoop(
             ops[pcs[p + 1]].a == c_ins.dst and ops[pcs[p + 2]].op == @intFromEnum(Op.cond_br) and
             ops[pcs[p + 2]].a == ops[pcs[p + 1]].dst and ops[pcs[p + 2]].imm32 == @as(i32, @intCast(exit_pc)))
         {
-            idx_reg = c_ins.a; bound_reg = c_ins.b;
+            idx_reg = c_ins.a; bound_reg = c_ins.b; cmp_dst = c_ins.dst; not_dst = ops[pcs[p + 1]].dst;
             is_le = (c_ins.op == regtypes.OP_LE_I32_SS or c_ins.op == @intFromEnum(Op.le_i32));
             p += 3;
         } else return false;
@@ -2417,7 +2417,10 @@ pub fn tryEmitFillNullPushLoop(
     }
     if (plan.getGpr(null_reg) != null or arr_reg == idx_reg or null_reg == arr_reg or null_reg == idx_reg or
         (!bound_is_imm and (arr_reg == bound_reg or idx_reg == bound_reg or null_reg == bound_reg)) or
-        (push_dst != NO_REG8 and (push_dst == arr_reg or push_dst == idx_reg or (!bound_is_imm and push_dst == bound_reg) or push_dst == null_reg))) return false;
+        (push_dst != NO_REG8 and (push_dst == arr_reg or push_dst == idx_reg or (!bound_is_imm and push_dst == bound_reg) or push_dst == null_reg)) or
+        (cmp_dst != NO_REG8 and (cmp_dst == arr_reg or cmp_dst == idx_reg or (!bound_is_imm and cmp_dst == bound_reg) or cmp_dst == null_reg or (push_dst != NO_REG8 and cmp_dst == push_dst))) or
+        (not_dst != NO_REG8 and (not_dst == arr_reg or not_dst == idx_reg or (!bound_is_imm and not_dst == bound_reg) or not_dst == null_reg or (push_dst != NO_REG8 and not_dst == push_dst))) or
+        (const1_reg != NO_REG8 and (const1_reg == arr_reg or const1_reg == idx_reg or (!bound_is_imm and const1_reg == bound_reg) or const1_reg == null_reg or (push_dst != NO_REG8 and const1_reg == push_dst) or const1_reg == cmp_dst or const1_reg == not_dst))) return false;
     const hdr_phys: u32 = if (bottom) 0 else blks[loop.hdr_pc].phys_cost;
     const body_phys: u32 = if (bottom) blks[loop.hdr_pc].phys_cost else if (body_pc > loop.hdr_pc and body_pc < blks.len) blks[body_pc].phys_cost else 0;
     const iter_phys: u32 = hdr_phys + body_phys; const exit_cost: u32 = blks[exit_pc].phys_cost;
@@ -2473,8 +2476,10 @@ pub fn tryEmitFillNullPushLoop(
     if (push_dst != NO_REG8) { emitPinnedLoopStoreGpr(cb, plan, push_dst, R_RAX); cb.storeR64(R_VALS, @as(i32, push_dst) * 8, R_RAX); cb.storeImm8(R_TAGS, @intCast(push_dst), @intFromEnum(ValTag.u32)); }
     cb.xorR32R32(R_RAX, R_RAX); cb.storeR64(R_VALS, @as(i32, null_reg) * 8, R_RAX); cb.storeImm8(R_TAGS, @intCast(null_reg), @intFromEnum(ValTag.@"null"));
     if (const1_reg != NO_REG8) { cb.movImm32z(R_RAX, 1); emitPinnedLoopStoreGpr(cb, plan, const1_reg, R_RAX); cb.storeR64(R_VALS, @as(i32, const1_reg) * 8, R_RAX); cb.storeImm8(R_TAGS, @intCast(const1_reg), @intFromEnum(ValTag.i32)); }
+    if (cmp_dst != NO_REG8) { cb.xorR32R32(R_RAX, R_RAX); emitPinnedLoopStoreGpr(cb, plan, cmp_dst, R_RAX); cb.storeR64(R_VALS, @as(i32, cmp_dst) * 8, R_RAX); cb.storeImm8(R_TAGS, @intCast(cmp_dst), @intFromEnum(ValTag.bool)); }
+    if (not_dst != NO_REG8) { cb.movImm32z(R_RAX, 1); emitPinnedLoopStoreGpr(cb, plan, not_dst, R_RAX); cb.storeR64(R_VALS, @as(i32, not_dst) * 8, R_RAX); cb.storeImm8(R_TAGS, @intCast(not_dst), @intFromEnum(ValTag.bool)); }
     const ex_po = cb.jmpRel32();
-    try cb.cold_fixups.append(alloc, .{ .patch_off = ex_po, .bc_pc = @intCast(loop.latch_pc), .blk_start = @intCast(loop.hdr_pc), .blk_cost = 0, .slot = .deopt_tgt, .deopt_tgt_pc = exit_cost, .flush_plan_idx = flush_idx, .jump_to_bc_fn = fn_idx, .jump_to_bc_pc = @intCast(exit_pc) });
+    try cb.cold_fixups.append(alloc, .{ .patch_off = ex_po, .bc_pc = @intCast(loop.latch_pc), .blk_start = @intCast(loop.hdr_pc), .blk_cost = 0, .slot = .deopt_tgt, .deopt_tgt_pc = exit_cost, .flush_plan_idx = flush_idx, .jump_to_bc_fn = fn_idx, .jump_to_bc_pc = @intCast(exit_pc), .in_ras = cb.in_ras, .ras_fn_idx = cb.ras_fn_idx });
     for (bails[0..bn]) |bp| cb.patchRel32Here(bp);
     return true;
 }

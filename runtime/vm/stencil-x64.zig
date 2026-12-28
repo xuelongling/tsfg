@@ -509,6 +509,10 @@ pub const StencilCache = struct {
     ) ?StencilFn {
         if (comptime !STENCIL_ENABLED_PLATFORM) return null;
         if (self.compiled_mod == mod and self.compiled_epoch == epoch and self.attempted) {
+            if (self.deferred_any and fn_idx < self.hot_fns_mask.len and self.hot_fns_mask[fn_idx] < 0x80 and stencilFnShouldCompile(&mod.functions[fn_idx])) {
+                self.hot_fns_mask[fn_idx] = 0x80;
+                self.needs_tier_up = true;
+            }
             if (!self.needs_tier_up or !can_free_now) return self.getPcFn(fn_idx, pc);
             self.needs_tier_up = false;
             self.releaseActiveEntries(allocator, true, false);

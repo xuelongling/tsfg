@@ -1813,6 +1813,10 @@ test "Wave 3B (v10b): hotness-gated lazy compilation promotes deferred helper an
     try std.testing.expect(inst.stencil_cache.getPcFn(1, 0) != null);
     try std.testing.expect(inst.stencil_cache.getPcFn(2, 0) != null);
     try std.testing.expect(inst.stencil_cache.getPcFn(4, 0) == null);
+    // Direct ensureModulePcFn for deferred fn 5 promotes it immediately without waiting for 2nd call.
+    try std.testing.expect(inst.stencil_cache.ensureModulePcFn(alloc, &mod, inst.code_version_epoch, 5, 0, true) != null);
+    try std.testing.expectEqual(@as(u32, 5), inst.stencil_cache.compiled_fns);
+    try std.testing.expect(inst.stencil_cache.getPcFn(6, 0) == null);
 
     const r_un = vm_eval.eval_bytecode(rt, &mod, fids[0], &.{arg}, &rt.capabilities, .{ .semantic_fuel = 500, .use_superinstructions = false, .enable_stencil = false });
     try std.testing.expectEqual(r_un.fuel_consumed, r1.fuel_consumed);
@@ -1921,4 +1925,137 @@ test "Wave 3B (v10b): ras_step_shift=7 with 74-reg loop fn and excluded 150-reg 
     try std.testing.expectEqual(types.OutcomeStatus.ok, r_ok.status);
     try std.testing.expectEqual(types.OutcomeStatus.trap, r_tr.status);
     try std.testing.expectEqualStrings("r01-t-fuel", r_tr.code);
+}
+
+test "Wave 3B (v10b): RAS fill-null phys_limit exit, cmp/not exit materialization, and deferred vtable getter bounds" {
+    if (comptime !STENCIL_ENABLED_PLATFORM) return;
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 512);
+    defer rt.destroy();
+    const vm_eval = @import("eval-bridge.zig");
+
+    // 1. Self-recursive RAS fn (depth 2) with top-tested fill-null loop reading cmp_dst, not_dst, and aliased cmp==not.
+    const ras_fn_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, // 0
+        .{ .op = .const_i32, .dst = 1, .imm32 = 0 }, // 1
+        .{ .op = .le_i32, .dst = 2, .a = 0, .b = 1 }, // 2
+        .{ .op = .cond_br, .a = 2, .imm32 = 17 }, // 3 -> base case
+        .{ .op = .const_i32, .dst = 3, .imm32 = 1 }, // 4
+        .{ .op = .sub_i32, .dst = 4, .a = 0, .b = 3 }, // 5
+        .{ .op = .call_direct, .dst = 5, .a = 4, .b = 1, .imm32 = 0 }, // 6
+        .{ .op = .array_new, .dst = 6, .a = 0, .b = 0, .imm32 = 12 }, // 7
+        .{ .op = .const_i32, .dst = 7, .imm32 = 0 }, // 8: i = 0
+        .{ .op = .const_i32, .dst = 8, .imm32 = 4 }, // 9: bound = 4
+        .{ .op = .fuel, .a = 2 }, // 10: hdr
+        .{ .op = .lt_i32, .dst = 9, .a = 7, .b = 8 }, // 11: cmp_dst = r9
+        .{ .op = .bool_not, .dst = 10, .a = 9 }, // 12: not_dst = r10
+        .{ .op = .cond_br, .a = 10, .imm32 = 18 }, // 13 -> exit
+        .{ .op = .const_null, .dst = 11 }, // 14
+        .{ .op = .array_push, .dst = 12, .a = 6, .b = 11 }, // 15
+        .{ .op = .add_i32, .dst = 7, .a = 7, .b = 3 }, // 16
+        .{ .op = .br, .imm32 = 10 }, // 17 (fixed below)
+        .{ .op = .cond_br, .a = 9, .imm32 = 22 }, // 18: if cmp_dst still true -> bad (-1)!
+        .{ .op = .cond_br, .a = 10, .imm32 = 20 }, // 19: if not_dst true -> good!
+        .{ .op = .const_i32, .dst = 13, .imm32 = 100 }, // 20 (fixed below)
+        .{ .op = .add_i32, .dst = 13, .a = 13, .b = 5 }, // 21
+        .{ .op = .ret, .a = 13 }, // 22
+        .{ .op = .const_i32, .dst = 14, .imm32 = -1 }, // 23
+        .{ .op = .ret, .a = 14 }, // 24
+    };
+    var rops = ras_fn_ops;
+    rops[3].imm32 = 25; rops[13].imm32 = 18; rops[17].imm32 = 10; rops[18].imm32 = 23; rops[19].imm32 = 21;
+    // Append base case returning 0 at pc 25
+    const rops_full = rops ++ [_]bc.RawOpSpec{ .{ .op = .const_i32, .dst = 15, .imm32 = 0 }, .{ .op = .ret, .a = 15 } };
+    // Fix pc 20/21/22: if not_dst false -> -1, else 100+rec
+    var rf = rops_full;
+    rf[19] = .{ .op = .cond_br, .a = 10, .imm32 = 20 };
+    rf[20] = .{ .op = .const_i32, .dst = 13, .imm32 = 100 };
+    var rf2: [28]bc.RawOpSpec = undefined;
+    @memcpy(rf2[0..19], rf[0..19]);
+    rf2[19] = .{ .op = .cond_br, .a = 10, .imm32 = 21 }; // true -> good
+    rf2[20] = .{ .op = .br, .imm32 = 24 }; // false -> bad
+    rf2[21] = .{ .op = .const_i32, .dst = 13, .imm32 = 100 };
+    rf2[22] = .{ .op = .add_i32, .dst = 13, .a = 13, .b = 5 };
+    rf2[23] = .{ .op = .ret, .a = 13 };
+    rf2[24] = .{ .op = .const_i32, .dst = 14, .imm32 = -1 };
+    rf2[25] = .{ .op = .ret, .a = 14 };
+    rf2[26] = .{ .op = .const_i32, .dst = 15, .imm32 = 0 };
+    rf2[27] = .{ .op = .ret, .a = 15 };
+    rf2[3].imm32 = 26; rf2[18].imm32 = 24;
+    // Aliased cmp_dst == not_dst (r9) test
+    const alias_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, .{ .op = .array_new, .dst = 1, .a = 0, .b = 0, .imm32 = 12 },
+        .{ .op = .const_i32, .dst = 2, .imm32 = 0 }, .{ .op = .const_i32, .dst = 3, .imm32 = 4 }, .{ .op = .const_i32, .dst = 4, .imm32 = 1 },
+        .{ .op = .fuel, .a = 2 }, .{ .op = .lt_i32, .dst = 9, .a = 2, .b = 3 }, .{ .op = .bool_not, .dst = 9, .a = 9 },
+        .{ .op = .cond_br, .a = 9, .imm32 = 13 }, .{ .op = .const_null, .dst = 5 }, .{ .op = .array_push, .dst = 6, .a = 1, .b = 5 },
+        .{ .op = .add_i32, .dst = 2, .a = 2, .b = 4 }, .{ .op = .br, .imm32 = 5 }, .{ .op = .ret, .a = 9 },
+    };
+    var fid_r: [32]u8 = @splat(0); fid_r[0] = 251;
+    var fid_a: [32]u8 = @splat(0); fid_a[0] = 252;
+    const b1 = try bc.encodeModule(alloc, .{
+        .module_id = @splat(0xE3), .abi_hash = @as([32]u8, @splat(0xF2)), .static_schema_hash = @as([32]u8, @splat(0xF3)),
+        .functions = &.{
+            .{ .function_id = fid_r, .param_count = 1, .reg_count = 16, .ops = &rf2 },
+            .{ .function_id = fid_a, .param_count = 0, .reg_count = 12, .ops = &alias_ops },
+        },
+    });
+    defer alloc.free(b1);
+    var m1 = try bc.verifyAndPredecode(alloc, b1, @as([32]u8, @splat(0xF2)));
+    defer m1.deinit();
+
+    const r_un = vm_eval.eval_bytecode(rt, &m1, fid_r, &.{TypedVal.fromI32(2)}, &rt.capabilities, .{ .semantic_fuel = 1000, .use_superinstructions = false, .enable_stencil = false });
+    const r_st = vm_eval.eval_bytecode(rt, &m1, fid_r, &.{TypedVal.fromI32(2)}, &rt.capabilities, .{ .semantic_fuel = 1000, .use_superinstructions = true, .enable_stencil = true });
+    try std.testing.expectEqual(@as(i32, 200), r_un.value.asI32());
+    try std.testing.expectEqual(@as(i32, 200), r_st.value.asI32());
+    try std.testing.expectEqual(r_un.fuel_consumed, r_st.fuel_consumed);
+    // Sweep tight physical_instructions around exact boundary to hit RAS loop-exit phys_limit deopt at depth >= 1!
+    const exact_p = r_st.instructions_executed;
+    const p_ok = vm_eval.eval_bytecode(rt, &m1, fid_r, &.{TypedVal.fromI32(2)}, &rt.capabilities, .{ .semantic_fuel = 1000, .physical_instructions = exact_p, .use_superinstructions = true, .enable_stencil = true });
+    try std.testing.expectEqual(types.OutcomeStatus.ok, p_ok.status);
+    try std.testing.expectEqual(@as(i32, 200), p_ok.value.asI32());
+    for (1..@min(@as(u64, 12), exact_p)) |delta| {
+        const p_un = vm_eval.eval_bytecode(rt, &m1, fid_r, &.{TypedVal.fromI32(2)}, &rt.capabilities, .{ .semantic_fuel = 1000, .physical_instructions = exact_p - delta, .use_superinstructions = false, .enable_stencil = false });
+        const p_tr = vm_eval.eval_bytecode(rt, &m1, fid_r, &.{TypedVal.fromI32(2)}, &rt.capabilities, .{ .semantic_fuel = 1000, .physical_instructions = exact_p - delta, .use_superinstructions = true, .enable_stencil = true });
+        try std.testing.expectEqual(types.OutcomeStatus.execution_abort, p_tr.status);
+        try std.testing.expectEqual(p_un.status, p_tr.status);
+        try std.testing.expectEqualStrings(p_un.code, p_tr.code);
+    }
+    const r_al = vm_eval.eval_bytecode(rt, &m1, fid_a, &.{}, &rt.capabilities, .{ .semantic_fuel = 1000, .use_superinstructions = true, .enable_stencil = true });
+    try std.testing.expectEqual(types.OutcomeStatus.ok, r_al.status);
+    try std.testing.expectEqual(types.ValTag.bool, r_al.value.tag);
+    try std.testing.expectEqual(@as(u64, 1), r_al.value.payload);
+
+    // 2. Large module (>12 fns, >520 ops): caller (reg_count=8, ras_step_shift=4) inlines deferred vtable getter (reg_count=32 > 16).
+    const getter_ops = [_]bc.RawOpSpec{ .{ .op = .fuel, .a = 1 }, .{ .op = .field_get, .dst = 1, .a = 0, .imm32 = 0 }, .{ .op = .ret, .a = 1 } };
+    const caller_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 }, .{ .op = .new_obj, .dst = 1, .imm32 = 701 },
+        .{ .op = .const_i32, .dst = 2, .imm32 = 77 }, .{ .op = .field_set, .dst = 2, .a = 1, .imm32 = 0 },
+        .{ .op = .const_i32, .dst = 3, .imm32 = 0 }, .{ .op = .const_i32, .dst = 4, .imm32 = 1 },
+        .{ .op = .const_i32, .dst = 5, .imm32 = 3 }, .{ .op = .const_i32, .dst = 6, .imm32 = 0 },
+        .{ .op = .fuel, .a = 2 }, .{ .op = .call_vtable, .dst = 7, .a = 1, .b = 1, .imm32 = 0 },
+        .{ .op = .add_i32, .dst = 6, .a = 6, .b = 7 }, .{ .op = .add_i32, .dst = 3, .a = 3, .b = 4 },
+        .{ .op = .lt_i32, .dst = 7, .a = 3, .b = 5 }, .{ .op = .cond_br, .a = 7, .imm32 = 8 }, .{ .op = .ret, .a = 6 },
+    };
+    var pad_ops: [60]bc.RawOpSpec = undefined;
+    pad_ops[0] = .{ .op = .fuel, .a = 1 };
+    for (1..59) |k| pad_ops[k] = .{ .op = .const_i32, .dst = 1, .imm32 = @intCast(k) };
+    pad_ops[59] = .{ .op = .ret, .a = 1 };
+    var fids_v: [14][32]u8 = undefined;
+    var fspecs_v: [14]bc.RawFnSpec = undefined;
+    for (0..14) |i| { fids_v[i] = @splat(0); fids_v[i][0] = @intCast(230 - i); }
+    fspecs_v[0] = .{ .function_id = fids_v[0], .param_count = 0, .reg_count = 8, .ops = &caller_ops };
+    fspecs_v[1] = .{ .function_id = fids_v[1], .param_count = 1, .reg_count = 32, .ops = &getter_ops };
+    for (2..14) |i| fspecs_v[i] = .{ .function_id = fids_v[i], .param_count = 0, .reg_count = 4, .ops = &pad_ops };
+    const vtbl_v = [_]u32{1};
+    const b2 = try bc.encodeModule(alloc, .{
+        .module_id = @splat(0xE4), .abi_hash = @as([32]u8, @splat(0xF2)), .static_schema_hash = @as([32]u8, @splat(0xF3)),
+        .type_table = &.{.{ .numeric_type_id = 701, .kind = .class, .scalar_fields = 1, .ref_fields = 0, .vtable_fn_indices = &vtbl_v }},
+        .functions = &fspecs_v,
+    });
+    defer alloc.free(b2);
+    var m2 = try bc.verifyAndPredecode(alloc, b2, @as([32]u8, @splat(0xF2)));
+    defer m2.deinit();
+    const rv = vm_eval.eval_bytecode(rt, &m2, fids_v[0], &.{}, &rt.capabilities, .{ .semantic_fuel = 1000, .use_superinstructions = true, .enable_stencil = true });
+    try std.testing.expectEqual(types.OutcomeStatus.ok, rv.status);
+    try std.testing.expectEqual(@as(i32, 231), rv.value.asI32());
 }

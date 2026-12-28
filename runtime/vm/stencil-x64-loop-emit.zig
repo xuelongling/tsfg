@@ -668,8 +668,8 @@ pub fn emitLoopBranchOutOrIn(
             .slot = .deopt_tgt,
             .deopt_tgt_pc = @intCast(blocks[tgt_pc].phys_cost),
             .flush_plan_idx = flush_idx,
-            .jump_to_bc_fn = fn_idx,
-            .jump_to_bc_pc = @intCast(tgt_pc),
+            .jump_to_bc_fn = fn_idx, .jump_to_bc_pc = @intCast(tgt_pc),
+            .in_ras = cb.in_ras, .ras_fn_idx = cb.ras_fn_idx,
         });
     }
 }
@@ -1479,8 +1479,8 @@ fn emitBulkPreheaderAndLoop(
         .slot = .deopt_tgt,
         .deopt_tgt_pc = @intCast(blocks[bp.exit_pc].phys_cost),
         .flush_plan_idx = flush_idx,
-        .jump_to_bc_fn = fn_idx,
-        .jump_to_bc_pc = bp.exit_pc,
+        .jump_to_bc_fn = fn_idx, .jump_to_bc_pc = bp.exit_pc,
+        .in_ras = cb.in_ras, .ras_fn_idx = cb.ras_fn_idx,
     });
 
     // Guard miss fallback -> restore %rdx & slot 0 and fall straight into exact single-step loop!
