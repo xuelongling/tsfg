@@ -3,9 +3,9 @@
 # tsfg-vm daScript 级性能追平专项方案（Wave V8–V10）
 
 - **专项代号**：`2026-12-vm-dascript-parity`
-- **状态**：Active — Wave 0（卫生收口与模块化拆分）执行中
-- **实施基线提交**：`tcfg`（本地 `dev`）：`f9e70396`（Wave V5–V7 归档与 Review & Fix 基线；上一里程碑 Wave 6：`47c776f8` / `1fb99479`）
-- **前置归档专项**：[`2026-12-vm-nextgen-v5-v7`](../../archive/2026-12-vm-nextgen-v5-v7/plan.md)（`ECP 2026-0019` / `ADR-0030`）
+- **状态**：Archived — 全量验收通过并归档（2026-12-28，最终代码/SDK HEAD `c329c473`）
+- **实施基线提交**：`tcfg`（本地 `dev`）：`f9e70396`（Wave V5–V7 归档与 Review & Fix 基线；上一里程碑 Wave 6：`47c776f8` / `1fb99479`；终态提交：`c329c473`，含 `2c984610` + `1e5e6b0e` + `c329c473`）
+- **前置归档专项**：[`2026-12-vm-nextgen-v5-v7`](../2026-12-vm-nextgen-v5-v7/plan.md)（`ECP 2026-0019` / `ADR-0030`）
 - **工具链基线**：Zig `0.17.1`（LLVM `22.1.8`）；`TAIL_CC` = `x86_64_preserve_none` / `aarch64_preserve_none`；纯 `.tbc`（`TSFGR05B 3.1.0`）零格式破坏
 
 ## 1. 基线快照（`f9e70396`，独占 CPU-0，AMD EPYC 9754）

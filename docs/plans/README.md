@@ -28,7 +28,6 @@ docs/plans/
 | 专项 | 周期 | 当前阶段 | 入口 |
 | :--- | :--- | :--- | :--- |
 | tsfg `v1.0.0` 生产化收口与零拷贝 FFI（P2 + P3） | 2026-12 | Linux x64 全量验收与 Review & Fix 已同步 `origin/dev`（待异构补验归档） | [plan.md](active/2026-12-v1-p2-p3-roadmap/plan.md) / [progress.md](active/2026-12-v1-p2-p3-roadmap/progress.md) |
-| `tsfg-vm` daScript 级性能追平专项（Wave V8–V10） | 2026-12 | Wave 0（卫生收口与模块化拆分）执行中 | [plan.md](active/2026-12-vm-dascript-parity/plan.md) / [progress.md](active/2026-12-vm-dascript-parity/progress.md) |
 
 ## 已归档专项（Archive）
 
@@ -47,6 +46,7 @@ docs/plans/
 | tsfg P0–P1 核心特性演进与帧驱动无栈协程（ECS v3、值平面闭环、回滚数学与隔离舱，`ECP 2026-0017` / `ADR-0028`） | 2026-12-26 | Wave 0–4 全量验收通过：`tmeta 1.4.0` / `hir 0.15.0` / `abi 1.4.0`（`r05-bytecode 3.1.0` 零新操作码）；`runtime` `1,615/1,615`、`tsfgc` `60/60`、391 探针 `PASS 193 / WRONG 0 / BUG 0 / GAP 0`、`AOT vs VM 200/200`、18/18 隔离舱导出、L1i `30,587 B <= 32 KiB` | [plan.md](archive/2026-12-p0-p1-coroutines-ecs-v3/plan.md) / [progress.md](archive/2026-12-p0-p1-coroutines-ecs-v3/progress.md) |
 | Zig `0.16.0 -> 0.17.1` 运行时与 CLI 工具链升级（Phase 0，`ECP 2026-0018` / `ADR-0029`） | 2026-12-26 | 全量验收通过：`runtime` `1,651/1,651`、`tsfgc` `62/62`、Web/Wasm32 `24/24`（含 `3/3` 复现）、R00 `67/67`、加固/原生复现 `6/6`、`AOT vs VM 200/200`、`391` 探针零缺口、L1i `30,613 B <= 32 KiB`、性能抽检零退化 `> 5%` | [plan.md](archive/2026-12-zig-0-17-1-upgrade/plan.md) / [progress.md](archive/2026-12-zig-0-17-1-upgrade/progress.md) |
 | `tsfg-vm` 下一代性能优化专项（V5–V7 / Phases 1–6，`ECP 2026-0019` / `ADR-0030`） | 2026-12-27 | 全量验收通过并归档（`1fb99479`；Phase 6 `r0/fp0` 原型 `+2.22%` 丢弃）：`182` 项 / `25,361 B`、`0 callq`、`0 FMA`、`0 AVX`、`54 dual_jmp`；`suites-tsfg GM21 15.165 / 14.668 ms`（快于 `luajit-interp` `17.884 ms`）、`100k ECS` `5.855 ms`、`bridgeOverheadNs 8.140 ns`（`95%/5%` `1.1119x`）；`runtime` `1,867/1,867`、`tsfgc` `64/64`、`200/200`、`6/6` | [plan.md](archive/2026-12-vm-nextgen-v5-v7/plan.md) / [progress.md](archive/2026-12-vm-nextgen-v5-v7/progress.md) |
+| `tsfg-vm` daScript 级性能追平专项（Wave V8–V10，纯 `.tbc`） | 2026-12-28 | 全量验收通过并归档（`c329c473`；`2c984610` + `1e5e6b0e` + `c329c473`）：`suites-tsfg` `vm-stencil GM22 2.143 ms`（`GM21 2.160 ms`，超越 `v8-jit 2.608` 与 `luajit-jit 3.157`）、`vm-fast GM22 5.054 ms`、`suites GM22 4.863 ms`、`100k ECS auto 5.693 ms`、热 `compile_ns 1.476 / 0.351 ms`、`DISPATCH_TABLE 182 / 25,734 B / 0 callq / 54 dualJmp`、`22/22` 4 模逐指令精确对齐、`run-aot-diff 200/200`、`runtime 2,288/2,288`（`1e5e6b0e`: `2,326/2,326`）、`tsfgc 64/64`、`tests/web 24/24`、`tests/abi 15/15`、`hardening 6/6`、`ecp-gate passed` | [plan.md](archive/2026-12-vm-dascript-parity/plan.md) / [progress.md](archive/2026-12-vm-dascript-parity/progress.md) |
 
 完整归档索引见 [archive/README.md](archive/README.md)。
 
