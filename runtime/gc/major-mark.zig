@@ -107,7 +107,7 @@ pub fn finishMajorSweep(self: *GenGc) GcError!void {
     self.flushAotNurseryAccounting();
     defer self.syncAndRefreshAotNurseryLimit();
     try stackmap_roots.validateAotShadowFrames(self);
-    const t0 = if (self.trace_recorder) |tr| tr.beginScope() else 0;
+    const t0 = if (self.trace_recorder) |tr| tr.beginScope("gc", "gc_major_sweep") else 0;
     try markRootsForMajor(self);
     while (self.gray_stack.items.len > 0) {
         const obj = self.gray_stack.pop().?;

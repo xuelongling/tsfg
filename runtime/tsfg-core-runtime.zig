@@ -112,6 +112,7 @@ pub const R06Runtime = struct {
     log_user_data: ?*anyopaque = null,
     log_engine_handle: ?*anyopaque = null,
     ecs_p4_state: ?*anyopaque = null,
+    ecs_p4_world: ?*anyopaque = null,
     ecs_p4_destroy_fn: ?*const fn (?*anyopaque) void = null,
     total_fuel_consumed: u64 = 0,
 
@@ -144,6 +145,7 @@ pub const R06Runtime = struct {
     }
 
     pub fn destroy(self: *R06Runtime) void {
+        self.ecs_p4_world = null;
         if (self.ecs_p4_state) |p| {
             if (self.ecs_p4_destroy_fn) |df| df(p);
             self.ecs_p4_state = null;

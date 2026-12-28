@@ -8,6 +8,7 @@ const pipeline_mod = @import("pipeline.zig");
 const shared_atomics = @import("shared-atomics.zig");
 const ext_dev = @import("external-device.zig");
 const host_types = @import("../core/host-types.zig");
+const profiler = @import("../tsfg-profiler.zig");
 
 const GpuError = types.GpuError;
 const DescriptorKind = types.DescriptorKind;
@@ -76,6 +77,7 @@ pub const VulkanGpuDevice = struct {
     next_external_buffer_handle: u32 = 1,
     recorded_kernels: std.ArrayList(ext_dev.CachedExternalKernel) = .empty,
     recorded_dsets: std.ArrayList(vk.VkDescriptorSet) = .empty,
+    trace_recorder: ?*profiler.TraceRecorder = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -559,6 +561,8 @@ pub const VulkanGpuDevice = struct {
         if (self.vk.CreateFence(self.device, &fci, null, &fence) != vk.VK_SUCCESS) return error.VulkanCallFailed;
         defer if (!keep_in_flight) self.vk.DestroyFence(self.device, fence, null);
 
+        const t0 = if (self.trace_recorder) |tr| tr.beginZone("gpu", "gpu.copy_barrier", @intCast(byte_len)) else 0;
+        defer if (self.trace_recorder) |tr| tr.endZone(t0, "gpu", "gpu.copy_barrier", @intCast(byte_len));
         const sub = vk.VkSubmitInfo{ .pCommandBuffers = &cmd };
         const qres = self.submitToQueue(&sub, fence);
         if (qres == vk.VK_ERROR_DEVICE_LOST) {
@@ -741,6 +745,8 @@ pub const VulkanGpuDevice = struct {
         var fence: vk.VkFence = 0;
         if (self.vk.CreateFence(self.device, &fci, null, &fence) != vk.VK_SUCCESS) return error.VulkanCallFailed;
 
+        const total_groups: u64 = @as(u64, @max(groups[0], 1)) *| @as(u64, @max(groups[1], 1)) *| @as(u64, @max(groups[2], 1));
+        const t0 = if (self.trace_recorder) |tr| tr.beginZone("gpu", "gpu.dispatch_kernel", total_groups) else 0;
         const sub = vk.VkSubmitInfo{ .pCommandBuffers = &cmd };
         const qres = self.submitToQueue(&sub, fence);
         if (qres == vk.VK_ERROR_DEVICE_LOST) {
@@ -754,7 +760,7 @@ pub const VulkanGpuDevice = struct {
         }
         kv.in_flight_fences += 1;
         self.in_flight_internal_submits += 1;
-        return .{ .kernel = kv, .fence = fence, .cmd = cmd, .dset = dset };
+        return .{ .kernel = kv, .fence = fence, .cmd = cmd, .dset = dset, .trace_t0 = t0 };
     }
 
     pub fn dispatchAsync(
@@ -796,6 +802,7 @@ pub const VulkanGpuDevice = struct {
         self.vk.DestroyFence(self.device, disp.fence, null);
         self.vk.FreeCommandBuffers(self.device, self.cmd_pool, 1, &disp.cmd);
         _ = self.vk.FreeDescriptorSets(self.device, self.desc_pool, 1, &disp.dset);
+        if (self.trace_recorder) |tr| tr.endZone(disp.trace_t0, "gpu", "gpu.dispatch_kernel", 0);
         disp.completed = true;
         if (disp.kernel.in_flight_fences > 0) disp.kernel.in_flight_fences -= 1;
         if (self.in_flight_internal_submits > 0) self.in_flight_internal_submits -= 1;

@@ -359,6 +359,7 @@ pub const TsfgEngine = struct {
             .compute_backend = null,
         };
         eng.rt.log_engine_handle = eng;
+        eng.rt.ecs_p4_world = &eng.dynamic_world;
         eng.rt.ecs_p4_destroy_fn = &ecs.spatial_builtins.destroyOpaqueState;
         eng.hot.setEngineHandle(eng);
         eng.hot.setHostApi(&rt_facade.HOST_API_TABLE);
@@ -553,6 +554,7 @@ pub const TsfgEngine = struct {
             p.destroy();
             self.pool = null;
         }
+        self.rt.ecs_p4_world = null;
         self.dynamic_world.deinit();
         self.world.deinit();
         self.hot.deinit();

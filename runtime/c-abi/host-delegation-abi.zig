@@ -7,6 +7,7 @@ const std = @import("std");
 const core_rt = @import("../tsfg-core-runtime.zig");
 const hot_reload = @import("../hot-reload.zig");
 const ecs = @import("../ecs-jobs.zig");
+const gpu = @import("../vulkan-gpu.zig");
 const rt_facade = @import("../tsfg-runtime.zig");
 const host_types = @import("../core/host-types.zig");
 const host_alloc = @import("../core/host-allocator.zig");
@@ -392,11 +393,38 @@ pub fn bindExternalVulkanImpl(eng: *TsfgEngine, desc_opt: ?*const TsfgExternalVu
         return;
     };
     const opts = try ext_vk.ExternalVulkanOptions.fromCDesc(desc);
-    const new_dev = try ext_vk.initExternal(eng.allocator, opts);
+    var new_dev = try ext_vk.initExternal(eng.allocator, opts);
+    new_dev.trace_recorder = &eng.rt.trace;
     if (eng.gpu_device) |*old| {
         old.deinit();
     }
     eng.gpu_device = new_dev;
+}
+
+/// Engine-level ECS multi-pass compute entrypoint reading `eng.compute_backend` and falling back
+/// automatically to `VulkanBackendVtableCtx` wrapping `eng.gpu_device` when unset.
+pub fn executeEngineEcsMultiPass(
+    eng: *TsfgEngine,
+    required_mask: u64,
+    excluded_mask: u64,
+    column_slots: []const gpu.EcsColumnSlot,
+    passes: []const gpu.ecs_gpu_bridge.BackendEcsGpuPass,
+    mirror_opt: ?*gpu.GpuMirrorTable,
+    opts: gpu.EcsGpuBridgeOptions,
+) gpu.BridgeError!gpu.EcsGpuBridgeStats {
+    const dev_ptr: ?*gpu.VulkanGpuDevice = if (eng.gpu_device) |*d| d else null;
+    return gpu.ecs_gpu_bridge.executeEcsMultiPassAutoBackend(
+        eng.allocator,
+        eng.compute_backend,
+        dev_ptr,
+        &eng.dynamic_world,
+        required_mask,
+        excluded_mask,
+        column_slots,
+        passes,
+        mirror_opt,
+        opts,
+    );
 }
 
 pub export fn tsfg_engine_bind_external_vulkan(

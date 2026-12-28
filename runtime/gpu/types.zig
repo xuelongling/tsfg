@@ -198,5 +198,6 @@ pub const InFlightDispatch = struct {
     fence: vk.VkFence,
     cmd: vk.VkCommandBuffer,
     dset: vk.VkDescriptorSet,
+    trace_t0: i64 = 0,
     completed: bool = false,
 };

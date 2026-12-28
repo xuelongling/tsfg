@@ -1202,7 +1202,7 @@ inline fn getEdgesFast(obj: *GcObject) struct { edges: []?*GcObject, is_old: boo
 pub fn collectMinor(self: *GenGc) GcError!void {
     self.flushAotNurseryAccounting();
     defer self.syncAndRefreshAotNurseryLimit();
-    const t0 = if (self.trace_recorder) |tr| tr.beginScope() else 0;
+    const t0 = if (self.trace_recorder) |tr| tr.beginScope("gc", "gc_minor") else 0;
     const reloc_before = self.stats.objects_relocated;
     defer if (self.trace_recorder) |tr| tr.endScope(t0, "gc", "gc_minor", @intCast(self.stats.objects_relocated - reloc_before));
 

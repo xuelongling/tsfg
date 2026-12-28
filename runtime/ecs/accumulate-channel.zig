@@ -69,6 +69,10 @@ pub const AccumulateValueKind = enum(u8) {
     u32 = 3,
     i64 = 4,
     u64 = 5,
+    i8 = 6,
+    u8 = 7,
+    i16 = 8,
+    u16 = 9,
 };
 
 /// Deterministic 4-tuple total ordering key independent of OS worker scheduling.
@@ -275,6 +279,22 @@ pub const WorkerAccumulateBuffer = struct {
             .val_bits = val,
         });
     }
+
+    pub inline fn recordI8(self: *WorkerAccumulateBuffer, key: AccumulateKey, comp_id: u32, field_idx: u16, op: AccumulateOp, val: i8) EcsError!void {
+        return self.push(.{ .key = key, .comp_id = comp_id, .field_idx = field_idx, .op = op, .val_kind = .i8, .val_bits = @as(u8, @bitCast(val)) });
+    }
+
+    pub inline fn recordU8(self: *WorkerAccumulateBuffer, key: AccumulateKey, comp_id: u32, field_idx: u16, op: AccumulateOp, val: u8) EcsError!void {
+        return self.push(.{ .key = key, .comp_id = comp_id, .field_idx = field_idx, .op = op, .val_kind = .u8, .val_bits = val });
+    }
+
+    pub inline fn recordI16(self: *WorkerAccumulateBuffer, key: AccumulateKey, comp_id: u32, field_idx: u16, op: AccumulateOp, val: i16) EcsError!void {
+        return self.push(.{ .key = key, .comp_id = comp_id, .field_idx = field_idx, .op = op, .val_kind = .i16, .val_bits = @as(u16, @bitCast(val)) });
+    }
+
+    pub inline fn recordU16(self: *WorkerAccumulateBuffer, key: AccumulateKey, comp_id: u32, field_idx: u16, op: AccumulateOp, val: u16) EcsError!void {
+        return self.push(.{ .key = key, .comp_id = comp_id, .field_idx = field_idx, .op = op, .val_kind = .u16, .val_bits = val });
+    }
 };
 
 /// Task-local recorder bound to the active worker's exclusive buffer and deterministic chunk origin.
@@ -317,6 +337,22 @@ pub const ChunkAccumulateRecorder = struct {
 
     pub fn emitU64(self: *ChunkAccumulateRecorder, target: EntityHandle, comp_id: u32, field_idx: u16, op: AccumulateOp, delta: u64) EcsError!void {
         return self.buf.recordU64(self.nextKey(target), comp_id, field_idx, op, delta);
+    }
+
+    pub fn emitI8(self: *ChunkAccumulateRecorder, target: EntityHandle, comp_id: u32, field_idx: u16, op: AccumulateOp, delta: i8) EcsError!void {
+        return self.buf.recordI8(self.nextKey(target), comp_id, field_idx, op, delta);
+    }
+
+    pub fn emitU8(self: *ChunkAccumulateRecorder, target: EntityHandle, comp_id: u32, field_idx: u16, op: AccumulateOp, delta: u8) EcsError!void {
+        return self.buf.recordU8(self.nextKey(target), comp_id, field_idx, op, delta);
+    }
+
+    pub fn emitI16(self: *ChunkAccumulateRecorder, target: EntityHandle, comp_id: u32, field_idx: u16, op: AccumulateOp, delta: i16) EcsError!void {
+        return self.buf.recordI16(self.nextKey(target), comp_id, field_idx, op, delta);
+    }
+
+    pub fn emitU16(self: *ChunkAccumulateRecorder, target: EntityHandle, comp_id: u32, field_idx: u16, op: AccumulateOp, delta: u16) EcsError!void {
+        return self.buf.recordU16(self.nextKey(target), comp_id, field_idx, op, delta);
     }
 };
 
@@ -430,6 +466,30 @@ fn applyEntryToColumn(world: *DynamicEcsWorld, entry: *const AccumulateEntry, me
             if (entry.val_kind != .u64) return .invalid;
             const cur = std.mem.readInt(u64, fb[row * 8 ..][0..8], .little);
             std.mem.writeInt(u64, fb[row * 8 ..][0..8], applyIntOp(u64, cur, entry.val_bits, entry.op), .little);
+        },
+        .i8 => {
+            if (entry.val_kind != .i8) return .invalid;
+            const cur: i8 = @bitCast(fb[row]);
+            const delta: i8 = @bitCast(@as(u8, @truncate(entry.val_bits)));
+            fb[row] = @bitCast(applyIntOp(i8, cur, delta, entry.op));
+        },
+        .u8 => {
+            if (entry.val_kind != .u8) return .invalid;
+            const cur: u8 = fb[row];
+            const delta: u8 = @truncate(entry.val_bits);
+            fb[row] = applyIntOp(u8, cur, delta, entry.op);
+        },
+        .i16 => {
+            if (entry.val_kind != .i16) return .invalid;
+            const cur = std.mem.readInt(i16, fb[row * 2 ..][0..2], .little);
+            const delta: i16 = @bitCast(@as(u16, @truncate(entry.val_bits)));
+            std.mem.writeInt(i16, fb[row * 2 ..][0..2], applyIntOp(i16, cur, delta, entry.op), .little);
+        },
+        .u16 => {
+            if (entry.val_kind != .u16) return .invalid;
+            const cur = std.mem.readInt(u16, fb[row * 2 ..][0..2], .little);
+            const delta: u16 = @truncate(entry.val_bits);
+            std.mem.writeInt(u16, fb[row * 2 ..][0..2], applyIntOp(u16, cur, delta, entry.op), .little);
         },
         else => return .invalid,
     }
