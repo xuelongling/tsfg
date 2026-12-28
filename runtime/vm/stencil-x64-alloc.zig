@@ -184,9 +184,18 @@ pub fn stencilNurseryRefillOrGc(
         else
             null;
         const orig_cur_mask = if (widen_idx) |wi| vm.reg_file.frames.items[wi].may_hold_ref else undefined;
-        if (widen_idx) |wi| vm.reg_file.frames.items[wi].may_hold_ref = &fs.cur_func.predecoded.call_ready_ref_mask;
+        const orig_inline_idx: u16 = if (widen_idx) |wi| vm.reg_file.frames.items[wi].inline_mask_idx else 0xFFFF;
+        const has_inline_mask = orig_inline_idx != 0xFFFF and orig_inline_idx < vm.reg_file.inline_masks.items.len;
+        const orig_inline_mask = if (has_inline_mask) vm.reg_file.inline_masks.items[orig_inline_idx] else undefined;
+        if (widen_idx) |wi| {
+            vm.reg_file.frames.items[wi].may_hold_ref = &fs.cur_func.predecoded.call_ready_ref_mask;
+            if (has_inline_mask) vm.reg_file.inline_masks.items[orig_inline_idx].setUnion(fs.cur_func.predecoded.call_ready_ref_mask);
+        }
         defer {
-            if (widen_idx) |wi| vm.reg_file.frames.items[wi].may_hold_ref = orig_cur_mask;
+            if (widen_idx) |wi| {
+                vm.reg_file.frames.items[wi].may_hold_ref = orig_cur_mask;
+                if (has_inline_mask) vm.reg_file.inline_masks.items[orig_inline_idx] = orig_inline_mask;
+            }
             vm.reg_file.frames.items.len = orig_frames_len;
             vm.reg_file.sp = orig_sp;
         }
@@ -2241,7 +2250,7 @@ test "stencil-x64-alloc: closure Op.call_indirect RAS fast path & exact fuel par
     try std.testing.expectEqualStrings("r01-t-fuel", short.code);
     // Captured-env closure (param_count == argc + 1) + mid-body GcObj bail + mov-into-field_set rejection.
     const env_cal = [_]bc.RawOpSpec{ .{ .op = .fuel, .a = 1 }, .{ .op = .field_get, .dst = 2, .a = 0, .b = 0 }, .{ .op = .add_i32, .dst = 3, .a = 2, .b = 1 }, .{ .op = .ret, .a = 3 } };
-    const env_main = [_]bc.RawOpSpec{ .{ .op = .fuel, .a = 1 }, .{ .op = .make_closure, .dst = 1, .a = 0, .imm32 = 0 }, .{ .op = .const_i32, .dst = 2, .imm32 = 2 }, .{ .op = .call_indirect, .dst = 3, .a = 1, .b = 1 }, .{ .op = .ret, .a = 3 } };
+    const env_invoke = [_]bc.RawOpSpec{ .{ .op = .fuel, .a = 1 }, .{ .op = .call_indirect, .dst = 2, .a = 0, .b = 1 }, .{ .op = .ret, .a = 2 } };
     const bail_cal = [_]bc.RawOpSpec{ .{ .op = .fuel, .a = 1 }, .{ .op = .field_get, .dst = 1, .a = 0, .b = 0 }, .{ .op = .ret, .a = 1 } };
     const bail_main = [_]bc.RawOpSpec{ .{ .op = .fuel, .a = 1 }, .{ .op = .call_direct, .dst = 1, .a = 0, .b = 1, .imm32 = 2 }, .{ .op = .const_i32, .dst = 2, .imm32 = 42 }, .{ .op = .ret, .a = 2 } };
     const mov_cal = [_]bc.RawOpSpec{ .{ .op = .fuel, .a = 1 }, .{ .op = .mov, .dst = 2, .a = 1 }, .{ .op = .field_set, .a = 0, .b = 0, .dst = 2 }, .{ .op = .ret, .a = 2 } };
@@ -2253,7 +2262,7 @@ test "stencil-x64-alloc: closure Op.call_indirect RAS fast path & exact fuel par
         .module_id = @splat(0xEB), .abi_hash = @splat(0xEC), .static_schema_hash = @splat(0xED),
         .functions = &.{
             .{ .function_id = g0, .param_count = 2, .reg_count = 4, .ops = &env_cal },
-            .{ .function_id = g1, .param_count = 1, .reg_count = 4, .ops = &env_main },
+            .{ .function_id = g1, .param_count = 2, .reg_count = 3, .ops = &env_invoke },
             .{ .function_id = g2, .param_count = 1, .reg_count = 2, .ops = &bail_cal },
             .{ .function_id = g3, .param_count = 1, .reg_count = 3, .ops = &bail_main },
             .{ .function_id = g4, .param_count = 3, .reg_count = 3, .ops = &mov_cal },
@@ -2264,10 +2273,13 @@ test "stencil-x64-alloc: closure Op.call_indirect RAS fast path & exact fuel par
     var m2 = try bc.verifyAndPredecode(alloc, b2, @as([32]u8, @splat(0xEC)));
     defer m2.deinit();
     const env_o = try rt.gc.alloc(1, .class_instance, 3, 1); env_o.scalars[1] = @intFromEnum(ValTag.i32); env_o.scalars[2] = 40;
-    const er_ref = vm_eval.eval_bytecode(rt, &m2, g1, &.{types.TypedVal.fromManaged(.ref, env_o)}, &rt.capabilities, .{ .semantic_fuel = 50, .enable_stencil = false });
-    const er_st = vm_eval.eval_bytecode(rt, &m2, g1, &.{types.TypedVal.fromManaged(.ref, env_o)}, &rt.capabilities, .{ .semantic_fuel = 50, .enable_stencil = true });
+    const cl_o = try rt.gc.alloc(1, .closure_obj, 2, 1); cl_o.scalars[0] = 0; cl_o.scalars[1] = @intFromPtr(&m2); cl_o.aux_u32 = 0; cl_o.edges[0] = env_o;
+    const er_ref = vm_eval.eval_bytecode(rt, &m2, g1, &.{ types.TypedVal.fromManaged(.closure, cl_o), types.TypedVal.fromI32(2) }, &rt.capabilities, .{ .semantic_fuel = 50, .enable_stencil = false });
+    const er_st = vm_eval.eval_bytecode(rt, &m2, g1, &.{ types.TypedVal.fromManaged(.closure, cl_o), types.TypedVal.fromI32(2) }, &rt.capabilities, .{ .semantic_fuel = 50, .enable_stencil = true });
     try std.testing.expectEqual(@as(i32, 42), er_st.value.asI32());
     try std.testing.expectEqual(er_ref.fuel_consumed, er_st.fuel_consumed);
+    const er_sh = vm_eval.eval_bytecode(rt, &m2, g1, &.{ types.TypedVal.fromManaged(.closure, cl_o), types.TypedVal.fromI32(2) }, &rt.capabilities, .{ .semantic_fuel = er_st.fuel_consumed - 1, .enable_stencil = true });
+    try std.testing.expectEqualStrings("r01-t-fuel", er_sh.code);
     const vo = try rt.gc.alloc(1, .class_instance, 3, 1); vo.scalars[1] = @intFromEnum(ValTag.vec3f); vo.scalars[2] = 0;
     const br_ref = vm_eval.eval_bytecode(rt, &m2, g3, &.{types.TypedVal.fromManaged(.ref, vo)}, &rt.capabilities, .{ .semantic_fuel = 50, .enable_stencil = false });
     const br_st = vm_eval.eval_bytecode(rt, &m2, g3, &.{types.TypedVal.fromManaged(.ref, vo)}, &rt.capabilities, .{ .semantic_fuel = 50, .enable_stencil = true });
@@ -2442,6 +2454,8 @@ pub fn emitRasClosureCall(
             cb.storeU8(R_R11, @intCast(k), R_RAX);
         }
     }
+    cb.leaR64(R_R10, R_VALS, caller_aligned * 8);
+    cb.leaR64(R_R11, R_TAGS, caller_aligned);
     cb.movImm64(R_R8, @as(u64, fn_idx) | (@as(u64, @intCast(pc)) << 32));
     cb.movImm32z(R_R9, dst);
     cb.addMem32Imm8Fs(sx.OFF_FS_RAS_DEPTH, 1);
