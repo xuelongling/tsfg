@@ -1892,6 +1892,9 @@ pub fn emitPinnedLoopHeapOrBranchOp(
                 cb.cmpMem32Imm32(R_R10, OFF_OBJ_AUX_U32_2, 0);
                 try cb.emitColdJcc(alloc, CC_NE, pc, cur_blk_start, cur_blk_cost, .dispatch_bridge);
                 cb.loadR64(R_RAX, R_R10, OFF_OBJ_AUX_U64);
+                // Check packed_ref (12) first for awfy-storage / deltablue loops!
+                cb.aluR64Imm(7, R_RAX, 12);
+                const pk_pref = cb.jccRel32(CC_E);
                 cb.aluR64Imm(7, R_RAX, 6);
                 const pk_i32 = cb.jccRel32(CC_E);
                 cb.aluR64Imm(7, R_RAX, 3);
@@ -1904,8 +1907,8 @@ pub fn emitPinnedLoopHeapOrBranchOp(
                 const pk_f32 = cb.jccRel32(CC_E);
                 cb.aluR64Imm(7, R_RAX, 11);
                 const pk_f64 = cb.jccRel32(CC_E);
-                cb.aluR64Imm(7, R_RAX, 12);
-                try cb.emitColdJcc(alloc, CC_NE, pc, cur_blk_start, cur_blk_cost, .dispatch_bridge);
+                try cb.emitColdJmp(alloc, pc, cur_blk_start, cur_blk_cost, .dispatch_bridge);
+                cb.patchRel32Here(pk_pref);
                 // packed_ref push with generational + SATB/major_marking barrier
                 cb.cmpMem8Imm8(R_FS, OFF_FS_MAJOR_MARKING, 0);
                 try cb.emitColdJcc(alloc, CC_NE, pc, cur_blk_start, cur_blk_cost, .dispatch_bridge);
