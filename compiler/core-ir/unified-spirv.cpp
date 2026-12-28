@@ -64,6 +64,7 @@ struct SpirvKernelBuilder {
   std::map<std::string, SpirvBindingInfo> bindingsByName;
   std::vector<spv::GlobalVariableOp> allModuleGlobals;
   std::map<std::string, SpirvLocal> locals;
+  std::map<std::string, std::pair<std::string, mlir::Value>> bindlessAliases;
   std::vector<std::pair<mlir::Block *, mlir::Block *>> loopBlocks; // {continueBlk, mergeBlk}
   std::string error;
 
@@ -110,8 +111,10 @@ struct SpirvKernelBuilder {
   void collectLocalVarStmt(const HirStmt &s) {
     if (s.kind == "var" && !s.name.empty() && !locals.count(s.name)) {
       if (isWorkgroupSharedType(s.type) || sharedVars.isSharedLocal(s.name) ||
-          (s.expr && s.expr->kind == "gpu_shared")) {
-        // Bound via `sharedVars.localToSharedName`, not a Function-scope variable.
+          (s.expr && s.expr->kind == "gpu_shared") ||
+          llvm::StringRef(s.type).starts_with("StorageBuffer<") ||
+          llvm::StringRef(s.type).starts_with("StorageReadBuffer<")) {
+        // Bound via `sharedVars` or `bindlessAliases`, not a Function-scope variable.
       } else {
         mlir::Type lt = mapLocalType(s.type);
         if (lt) {
@@ -593,6 +596,16 @@ struct SpirvKernelBuilder {
         }
       }
       if (e->receiver && e->receiver->kind == "local") {
+        auto ait = bindlessAliases.find(e->receiver->name);
+        if (ait != bindlessAliases.end()) {
+          auto bit = bindingsByName.find(ait->second.first);
+          if (bit != bindingsByName.end()) {
+            mlir::Value elemIdx = lowerExpr(!e->args.empty() ? e->args[0].get() : e->right.get());
+            if (!elemIdx) return nullptr;
+            auto elemPtr = emitBindlessBufferElemPtr(bit->second, ait->second.second, elemIdx);
+            return spv::LoadOp::create(b, loc, elemPtr).getResult();
+          }
+        }
         if (const auto *si = sharedVars.findByLocal(e->receiver->name)) {
           mlir::Value idx = lowerExpr(!e->args.empty() ? e->args[0].get() : e->right.get());
           if (!idx) return nullptr;
@@ -650,6 +663,26 @@ struct SpirvKernelBuilder {
         }
       }
       if (e->receiver && e->receiver->kind == "local") {
+        auto ait = bindlessAliases.find(e->receiver->name);
+        if (ait != bindlessAliases.end()) {
+          auto bit = bindingsByName.find(ait->second.first);
+          if (bit != bindingsByName.end()) {
+            mlir::Value elemIdx = lowerExpr(!e->args.empty() ? e->args[0].get() : e->left.get());
+            const HirExpr *rhsNode = (e->args.size() >= 2) ? e->args[1].get() : e->right.get();
+            mlir::Value rhs = lowerExpr(rhsNode);
+            if (!elemIdx || !rhs) return nullptr;
+            auto elemPtr = emitBindlessBufferElemPtr(bit->second, ait->second.second, elemIdx);
+            if (!e->op.empty() && e->op != "=") {
+              std::string binOp = e->op.substr(0, e->op.size() - 1);
+              mlir::Value oldVal = spv::LoadOp::create(b, loc, elemPtr).getResult();
+              rhs = emitBinary(binOp, bit->second.tsfgElemType, bit->second.tsfgElemType, oldVal, rhs);
+              if (!rhs) return nullptr;
+            }
+            rhs = coerceValue(rhs, rhsNode ? rhsNode->type : e->type, bit->second.tsfgElemType);
+            spv::StoreOp::create(b, loc, elemPtr, rhs);
+            return rhs;
+          }
+        }
         if (const auto *si = sharedVars.findByLocal(e->receiver->name)) {
           mlir::Value idx = lowerExpr(!e->args.empty() ? e->args[0].get() : e->left.get());
           const HirExpr *rhsNode = (e->args.size() >= 2) ? e->args[1].get() : e->right.get();
@@ -853,6 +886,22 @@ struct SpirvKernelBuilder {
     if (blockTerminated(b.getInsertionBlock())) return;
 
     if (s.kind == "var") {
+      if (s.expr && s.expr->kind == "local") {
+        auto ait = bindlessAliases.find(s.expr->name);
+        if (ait != bindlessAliases.end()) {
+          bindlessAliases[s.name] = ait->second;
+          return;
+        }
+      }
+      if (s.expr && s.expr->kind == "elem_get" && s.expr->receiver && s.expr->receiver->kind == "local") {
+        auto bit = bindingsByName.find(s.expr->receiver->name);
+        if (bit != bindingsByName.end() && bit->second.isBindless && !bit->second.isBindlessTex) {
+          mlir::Value slotVal = lowerExpr(!s.expr->args.empty() ? s.expr->args[0].get() : s.expr->right.get());
+          if (!slotVal) return;
+          bindlessAliases[s.name] = {bit->first, slotVal};
+          return;
+        }
+      }
       auto lit = locals.find(s.name);
       if (lit != locals.end() && s.expr) {
         mlir::Value val = lowerExpr(s.expr.get());

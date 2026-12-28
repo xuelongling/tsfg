@@ -545,12 +545,6 @@ bool verifyCompiledFn(const RawFn &fn, uint32_t wireVer, uint32_t totalFns, uint
 
 namespace {
 
-uint64_t alignUpU64(uint64_t value, uint64_t align) {
-  if (align <= 1) return value;
-  const uint64_t rem = value % align;
-  return rem == 0 ? value : (value + (align - rem));
-}
-
 struct FieldLayoutMetrics {
   uint64_t size = 8;
   uint64_t align = 8;
@@ -660,7 +654,8 @@ std::optional<llvm::json::Value> extractConstDefaultJson(const HirExpr *expr, ll
 }
 
 llvm::json::Object buildTypeDescriptorObj(const HirTypeDecl &td, const HirProgram &prog,
-                                           const ValueTypesModuleInfo *vtInfo) {
+                                           const ValueTypesModuleInfo *vtInfo,
+                                           DodLayoutSummary *dodOut = nullptr) {
   std::set<std::string> visiting;
   const std::string effectiveId = !td.id.empty() ? td.id : td.name;
   if (!effectiveId.empty()) visiting.insert(effectiveId);
@@ -668,6 +663,7 @@ llvm::json::Object buildTypeDescriptorObj(const HirTypeDecl &td, const HirProgra
   llvm::json::Array fieldsArr;
   llvm::json::Array hashFieldsArr;
   uint64_t cursor = 0;
+  uint64_t rawBytes = 0;
   uint64_t maxAlign = 1;
   int64_t fieldIdx = 0;
 
@@ -691,6 +687,7 @@ llvm::json::Object buildTypeDescriptorObj(const HirTypeDecl &td, const HirProgra
     cursor = alignUpU64(cursor, fAlign);
     const uint64_t off = cursor;
     cursor += fSize;
+    rawBytes += fSize;
     if (fAlign > maxAlign) maxAlign = fAlign;
 
     llvm::json::Object fobj{
@@ -767,10 +764,22 @@ llvm::json::Object buildTypeDescriptorObj(const HirTypeDecl &td, const HirProgra
   if (isComponent) {
     obj["componentId"] = effectiveId;
   }
+  if (dodOut) {
+    dodOut->byteSize = stride;
+    dodOut->alignment = maxAlign;
+    dodOut->paddingBytes = stride >= rawBytes ? (stride - rawBytes) : 0;
+    dodOut->soaCols = static_cast<uint64_t>(fieldIdx);
+  }
   return obj;
 }
 
 } // namespace
+
+std::pair<uint64_t, uint64_t> computeTypeSizeAlignPair(llvm::StringRef rawType, const HirProgram &prog,
+                                                       std::set<std::string> &visiting) {
+  auto fm = computeTypeSizeAlign(rawType, prog, visiting);
+  return {fm.size, fm.align};
+}
 
 bool emitUnifiedBytecodeImpl(const HirProgram &prog, const VerifiedEffects &effects,
                          const BytecodeEmitOptions &opts, BytecodeEmitResult &out,
@@ -1011,8 +1020,15 @@ bool emitUnifiedBytecodeImpl(const HirProgram &prog, const VerifiedEffects &effe
     if (a->name != b->name) return a->name < b->name;
     return a->id < b->id;
   });
+  std::vector<DodLayoutEntry> dodEntries;
+  dodEntries.reserve(sortedTypes.size());
   for (const HirTypeDecl *td : sortedTypes) {
-    typesArr.push_back(buildTypeDescriptorObj(*td, prog, opts.valueTypesInfo));
+    DodLayoutSummary dodSum;
+    typesArr.push_back(buildTypeDescriptorObj(*td, prog, opts.valueTypesInfo, &dodSum));
+    const char *dodKind = td->isAbi ? "abi_struct"
+                          : (td->kind == "component" ? "component"
+                             : (td->kind == "value" ? "value" : "struct"));
+    dodEntries.push_back({td->name, dodKind, dodSum});
     if (td->kind == "component") {
       compArr.push_back(buildTypeDescriptorObj(*td, prog, opts.valueTypesInfo));
     }
@@ -1132,6 +1148,10 @@ bool emitUnifiedBytecodeImpl(const HirProgram &prog, const VerifiedEffects &effe
   };
   if (!corosArr.empty()) {
     tmetaObj["coroutines"] = std::move(corosArr);
+  }
+  llvm::json::Array dodLayoutsArr = finalizeDodLayoutsJson(dodEntries, prog, opts.coroInfo);
+  if (!dodLayoutsArr.empty()) {
+    tmetaObj["dodLayouts"] = std::move(dodLayoutsArr);
   }
   if (opts.ecsV3Info && !opts.ecsV3Info->empty()) {
     tmetaObj["ecsSchedule"] = buildEcsV3ScheduleJson(*opts.ecsV3Info);

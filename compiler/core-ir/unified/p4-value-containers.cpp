@@ -116,6 +116,67 @@ struct FormatLowerer {
   std::vector<HirFunction> synthFns;
   std::vector<HirDiagnostic> &diags;
   uint32_t seq = 0;
+  std::map<std::string, std::string> zoneLiteralLabels;
+  std::map<std::string, std::string> zoneLocalLabels;
+  std::map<std::string, std::pair<std::string, std::string>> zoneBeginHelperByLabel;
+  std::map<std::string, std::pair<std::string, std::string>> zoneEndHelperByLabel;
+
+  std::pair<std::string, std::string> ensureZoneBeginHelper(llvm::StringRef label, const HirSpan &sp) {
+    auto it = zoneBeginHelperByLabel.find(label.str());
+    if (it != zoneBeginHelperByLabel.end()) return it->second;
+    HirFunction hf;
+    hf.id = "p4:pz_begin_" + std::to_string(seq++);
+    hf.name = "__tsfg_p4_pz_begin_" + std::to_string(seq);
+    hf.kind = "function";
+    hf.returnType = "u64";
+    hf.span = sp;
+    hf.body.push_back(mkVar("mk", "u64", false, mkScopeMark(sp), sp));
+    hf.body.push_back(mkVar("buf", "ScratchSpan<u8>", false,
+                            mkScratchAlloc("u8", mkU32(static_cast<uint32_t>(label.size()), sp), sp), sp));
+    hf.body.push_back(mkVar("pos", "u32", true, mkU32(0, sp), sp));
+    appendLiteralWriteStmts(hf.body, label, sp);
+    hf.body.push_back(mkExprStmt(mkScratchWrite("fmt_finalize", mkLocal("buf", "ScratchSpan<u8>", sp),
+                                                mkLocal("pos", "u32", sp), mkU32(0, sp), sp), sp));
+    hf.body.push_back(mkVar("tok", "u64", false,
+                            mkCall("extern:__tsfg_p4_profile_zone_begin", "__tsfg_p4_profile_zone_begin",
+                                   "u64", mkExpr1(mkLocal("buf", "ScratchSpan<u8>", sp)), sp), sp));
+    hf.body.push_back(mkScopeRestore("mk", sp));
+    hf.body.push_back(mkRet(mkLocal("tok", "u64", sp), sp));
+    std::pair<std::string, std::string> ref{hf.id, hf.name};
+    synthFns.push_back(std::move(hf));
+    zoneBeginHelperByLabel[label.str()] = ref;
+    return ref;
+  }
+
+  std::pair<std::string, std::string> ensureZoneEndHelper(llvm::StringRef label, const HirSpan &sp) {
+    auto it = zoneEndHelperByLabel.find(label.str());
+    if (it != zoneEndHelperByLabel.end()) return it->second;
+    HirFunction hf;
+    hf.id = "p4:pz_end_" + std::to_string(seq++);
+    hf.name = "__tsfg_p4_pz_end_" + std::to_string(seq);
+    hf.kind = "function";
+    hf.returnType = "void";
+    hf.span = sp;
+    hf.params.push_back({"tok", "u64", false, false, -1, nullptr});
+    hf.body.push_back(mkVar("mk", "u64", false, mkScopeMark(sp), sp));
+    hf.body.push_back(mkVar("buf", "ScratchSpan<u8>", false,
+                            mkScratchAlloc("u8", mkU32(static_cast<uint32_t>(label.size()), sp), sp), sp));
+    hf.body.push_back(mkVar("pos", "u32", true, mkU32(0, sp), sp));
+    appendLiteralWriteStmts(hf.body, label, sp);
+    hf.body.push_back(mkExprStmt(mkScratchWrite("fmt_finalize", mkLocal("buf", "ScratchSpan<u8>", sp),
+                                                mkLocal("pos", "u32", sp), mkU32(0, sp), sp), sp));
+    std::vector<std::unique_ptr<HirExpr>> cargs;
+    cargs.push_back(mkLocal("tok", "u64", sp));
+    cargs.push_back(mkLocal("buf", "ScratchSpan<u8>", sp));
+    hf.body.push_back(mkExprStmt(mkCall("extern:__tsfg_p4_profile_zone_end", "__tsfg_p4_profile_zone_end",
+                                        "void", std::move(cargs), sp), sp));
+    hf.body.push_back(mkScopeRestore("mk", sp));
+    hf.body.push_back(mkRet(nullptr, sp));
+    std::pair<std::string, std::string> ref{hf.id, hf.name};
+    synthFns.push_back(std::move(hf));
+    zoneEndHelperByLabel[label.str()] = ref;
+    return ref;
+  }
 
   void appendLiteralWriteStmts(std::vector<HirStmt> &body, llvm::StringRef bytes, const HirSpan &sp) {
     size_t i = 0;
@@ -154,11 +215,53 @@ struct FormatLowerer {
     for (auto &p : e->props) rewriteExpr(p.value);
 
     if (e->kind == "call" && (e->target == "builtin:profile_zone_begin" || e->op == "profile_zone_begin")) {
-      e = mkU64(0, e->span);
+      const HirSpan sp = e->span;
+      if (!e->args.empty() && e->args[0] && e->args[0]->kind == "str_lit") {
+        if (e->args[0]->strVal.empty()) {
+          e = mkCall("extern:__tsfg_p4_profile_zone_begin", "__tsfg_p4_profile_zone_begin",
+                     "u64", mkExpr1(mkU64(0, sp)), sp);
+        } else {
+          auto [hid, hname] = ensureZoneBeginHelper(e->args[0]->strVal, sp);
+          e = mkCall(hid, hname, "u64", {}, sp);
+        }
+      } else {
+        std::vector<std::unique_ptr<HirExpr>> cargs;
+        if (!e->args.empty() && e->args[0]) cargs.push_back(std::move(e->args[0]));
+        else cargs.push_back(mkU64(0, sp));
+        e = mkCall("extern:__tsfg_p4_profile_zone_begin", "__tsfg_p4_profile_zone_begin",
+                   "u64", std::move(cargs), sp);
+      }
       return;
     }
     if (e->kind == "call" && (e->target == "builtin:profile_zone_end" || e->op == "profile_zone_end")) {
-      e = mkUndef("void", e->span);
+      const HirSpan sp = e->span;
+      std::string guardName;
+      if (!e->args.empty() && e->args[0] && e->args[0]->kind == "local") {
+        guardName = e->args[0]->name;
+      }
+      std::unique_ptr<HirExpr> tokExpr = (!e->args.empty() && e->args[0]) ? std::move(e->args[0]) : mkU64(0, sp);
+      if (!guardName.empty()) {
+        auto litIt = zoneLiteralLabels.find(guardName);
+        if (litIt != zoneLiteralLabels.end() && !litIt->second.empty()) {
+          auto [hid, hname] = ensureZoneEndHelper(litIt->second, sp);
+          e = mkCall(hid, hname, "void", mkExpr1(std::move(tokExpr)), sp);
+          return;
+        }
+        auto locIt = zoneLocalLabels.find(guardName);
+        if (locIt != zoneLocalLabels.end()) {
+          std::vector<std::unique_ptr<HirExpr>> cargs;
+          cargs.push_back(std::move(tokExpr));
+          cargs.push_back(mkLocal(locIt->second, "string", sp));
+          e = mkCall("extern:__tsfg_p4_profile_zone_end", "__tsfg_p4_profile_zone_end",
+                     "void", std::move(cargs), sp);
+          return;
+        }
+      }
+      std::vector<std::unique_ptr<HirExpr>> cargs;
+      cargs.push_back(std::move(tokExpr));
+      cargs.push_back(mkU64(0, sp));
+      e = mkCall("extern:__tsfg_p4_profile_zone_end", "__tsfg_p4_profile_zone_end",
+                 "void", std::move(cargs), sp);
       return;
     }
     if (e->kind != "scratch_op" || e->op != "format") return;
@@ -250,6 +353,18 @@ struct FormatLowerer {
     for (auto &s : stmts) {
       s.type = eraseGuardType(s.type);
       for (auto &it : s.iterTypes) it = eraseGuardType(it);
+      if (s.kind == "var" && !s.name.empty() && s.expr && s.expr->kind == "call" &&
+          (s.expr->target == "builtin:profile_zone_begin" || s.expr->op == "profile_zone_begin")) {
+        if (!s.expr->args.empty() && s.expr->args[0]) {
+          if (s.expr->args[0]->kind == "str_lit") {
+            zoneLiteralLabels[s.name] = s.expr->args[0]->strVal;
+            zoneLocalLabels.erase(s.name);
+          } else if (s.expr->args[0]->kind == "local") {
+            zoneLocalLabels[s.name] = s.expr->args[0]->name;
+            zoneLiteralLabels.erase(s.name);
+          }
+        }
+      }
       rewriteExpr(s.expr); rewriteExpr(s.cond); rewriteExpr(s.update);
       if (s.init) {
         std::vector<HirStmt> tmp;
@@ -929,7 +1044,7 @@ bool programHasP4Ergonomics(const HirProgram &prog) {
 
 bool lowerP4ArenaFormatAndGuards(HirProgram &prog, std::vector<HirDiagnostic> &diags) {
   const size_t initialDiags = diags.size();
-  FormatLowerer fl{{}, diags, 0};
+  FormatLowerer fl{{}, diags, 0, {}, {}, {}, {}};
   for (auto &td : prog.types) {
     for (auto &f : td.fields) f.type = eraseGuardType(f.type);
     for (auto &f : td.staticFields) f.type = eraseGuardType(f.type);
@@ -940,11 +1055,15 @@ bool lowerP4ArenaFormatAndGuards(HirProgram &prog, std::vector<HirDiagnostic> &d
   }
   for (auto &g : prog.globals) {
     g.type = eraseGuardType(g.type);
+    fl.zoneLiteralLabels.clear();
+    fl.zoneLocalLabels.clear();
     fl.rewriteExpr(g.initExpr);
   }
   for (auto &fn : prog.functions) {
     fn.returnType = eraseGuardType(fn.returnType);
     for (auto &p : fn.params) p.type = eraseGuardType(p.type);
+    fl.zoneLiteralLabels.clear();
+    fl.zoneLocalLabels.clear();
     fl.rewriteStmts(fn.body);
   }
   for (auto &hf : fl.synthFns) prog.functions.push_back(std::move(hf));

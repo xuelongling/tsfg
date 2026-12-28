@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "bc-builder.h"
+#include "../coro-liveness.h"
 
 namespace tsfg::unified::bc {
 
@@ -1076,6 +1077,54 @@ void FnCompiler::emitBinaryOp(uint16_t dst, llvm::StringRef op, llvm::StringRef 
   if (op == ">") { emit(OP_GT_DYN, dst, lReg, rReg, 0, sp); return; }
   if (op == ">=") { emit(OP_GE_DYN, dst, lReg, rReg, 0, sp); return; }
   FnCompiler::emit(OP_ADD_DYN, dst, lReg, rReg, 0, sp);
+}
+
+uint64_t alignUpU64(uint64_t value, uint64_t align) {
+  if (align <= 1) return value;
+  const uint64_t rem = value % align;
+  return rem == 0 ? value : (value + (align - rem));
+}
+
+llvm::json::Array finalizeDodLayoutsJson(std::vector<DodLayoutEntry> &entries,
+                                         const HirProgram &prog,
+                                         const CoroModuleInfo *coroInfo) {
+  if (coroInfo && !coroInfo->empty()) {
+    for (const auto &c : coroInfo->coroutines) {
+      const HirFunction *cf = prog.findFunction(c.stepFnId);
+      std::string cname = (cf && !cf->name.empty()) ? cf->name : c.stepFnId;
+      uint64_t maxEnd = 0, rawBytes = 0, maxAlign = 1, maxCols = 0;
+      for (const auto &spMeta : c.suspendPoints) {
+        std::set<std::string> spVisit;
+        uint64_t spRaw = 0;
+        for (const auto &ls : spMeta.liveSlots) {
+          auto [fsz, fal] = computeTypeSizeAlignPair(ls.type, prog, spVisit);
+          maxEnd = std::max(maxEnd, static_cast<uint64_t>(std::max<int64_t>(0, ls.slotOffset)) + fsz);
+          spRaw += fsz;
+          maxAlign = std::max(maxAlign, fal);
+        }
+        rawBytes = std::max(rawBytes, spRaw);
+        maxCols = std::max(maxCols, static_cast<uint64_t>(spMeta.liveSlots.size()));
+      }
+      uint64_t byteSize = alignUpU64(maxEnd, maxAlign);
+      entries.push_back({std::move(cname), "coroutine", {byteSize, maxAlign, byteSize >= rawBytes ? byteSize - rawBytes : 0, maxCols}});
+    }
+  }
+  std::sort(entries.begin(), entries.end(), [](const DodLayoutEntry &a, const DodLayoutEntry &b) {
+    return (a.typeName != b.typeName) ? (a.typeName < b.typeName) : (a.kind < b.kind);
+  });
+  if (entries.size() > 4096) entries.resize(4096);
+  llvm::json::Array arr;
+  for (const auto &e : entries) {
+    arr.push_back(llvm::json::Object{
+        {"alignment", static_cast<int64_t>(e.sum.alignment)},
+        {"byteSize", static_cast<int64_t>(e.sum.byteSize)},
+        {"kind", e.kind},
+        {"paddingBytes", static_cast<int64_t>(e.sum.paddingBytes)},
+        {"soaCols", static_cast<int64_t>(e.sum.soaCols)},
+        {"typeName", e.typeName},
+    });
+  }
+  return arr;
 }
 
 } // namespace tsfg::unified::bc
