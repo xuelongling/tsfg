@@ -33,7 +33,7 @@ Authoritative, reproducible dual-baseline benchmark infrastructure comparing **`
   - `spatial-grid-bench.zig` + `spatial-grid-ref.{cpp,lua,mjs}` — 100,000-point `256×256` counting-sort rebuild + 1,000 `queryRadius(12.0)` benchmark (`661,683` exact hits; `sort+unique` in C++/JS, `O(1) seen_stamp` in LuaJIT, native `rt.ecs.spatial_grid` in Zig).
   - `snapshot-cow-bench.zig` + `snapshot-cow-ref.{cpp,lua,mjs}` — 100,000-entity × 600-frame snapshot ring-buffer (`cap=64`) benchmark (`chk = -3702784`; `pureCow`/`cow1Chunk`/`cow4096Page` vs `fullCopy`/`cow4096Page`).
   - `ecs-fragmented-sub32` & `cross-tier-vec-pingpong` — Sub-32 archetype `Tile-SIMD` integration guardrail and 100k-call unboxed `VM <-> AOT` `fnSemanticHash` bridge microbenchmark (`25.127 ns`/call, `0` boxings, `95%/5%` hybrid ratio).
-- `tests/bench/dascript/` — **`daScript v0.6.5` (`daslang`) benchmark suite (`run-dascript-bench.mjs` + 23 `.das` workloads)**: covers `HPC-9`, `vec3d-trs-skinning`, `ecs-100k-soa`, `spatial-grid-100k`, and 11 `OOP-11` workloads running in pure `SimNode` interpreter mode (`-DDAS_LLVM_DISABLED=ON`, `-no-module-cache`, `[sideeffects]` on benchmark entries, exact checksum verification).
+- `tests/bench/dascript/` — **`daScript v0.6.5` (`daslang`) benchmark suite (`run-dascript-bench.mjs` + 26 `.das` workloads)**: covers `HPC-9`, `vec3d-trs-skinning`, `ecs-100k-soa`, `spatial-grid-100k`, `snapshot-cow-100k`, and 13 `OOP`/macro workloads (incl. `awfy-cd`, `awfy-havlak`) running in pure `SimNode` interpreter mode (`-DDAS_LLVM_DISABLED=ON`, `-no-module-cache`, exact checksum verification).
 
 ## Benchmark File Contract
 

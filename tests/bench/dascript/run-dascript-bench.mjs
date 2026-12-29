@@ -54,6 +54,10 @@ export const DASCRIPT_BENCHMARKS = [
   { id: "awfy-richards", group: "oop", inner: 1, expectedChecksum: 729923 },
   { id: "awfy-json", group: "oop", inner: 1, expectedChecksum: 2022701561 },
   { id: "game-host-c-abi", group: "oop", inner: 1, expectedChecksum: -357437796 },
+  // Remaining 3 workloads (AWFY macro + snapshot-cow-100k specialty)
+  { id: "awfy-cd", group: "oop", inner: 2, expectedChecksum: 42 },
+  { id: "awfy-havlak", group: "oop", inner: 1, expectedChecksum: 16055213 },
+  { id: "snapshot-cow-100k", group: "specialty", inner: 600, expectedChecksum: -3702784 },
 ];
 
 function parseCli(argv) {
@@ -167,6 +171,7 @@ function main() {
       String(opts.iters),
     ];
     const samplesMs = [];
+    const extraMetricSamples = new Map();
     let checksum = null;
     let failed = null;
 
@@ -188,6 +193,12 @@ function main() {
       checksum = parsed.checksum;
       const perIterMs = parsed.elapsedMs / Math.max(1, opts.iters);
       samplesMs.push(perIterMs);
+      for (const k of ["fullCopyTotalMs", "fullCopyUsPerFrame", "cow4096PageTotalMs", "cow4096PageUsPerFrame"]) {
+        if (typeof parsed[k] === "number") {
+          if (!extraMetricSamples.has(k)) extraMetricSamples.set(k, []);
+          extraMetricSamples.get(k).push(parsed[k]);
+        }
+      }
     }
 
     if (failed) {
@@ -216,6 +227,9 @@ function main() {
       ...(bench.referenceChecksum !== undefined ? { referenceChecksum: bench.referenceChecksum } : {}),
       ...(bench.checksumNote ? { checksumNote: bench.checksumNote } : {}),
     };
+    for (const [k, vals] of extraMetricSamples.entries()) {
+      entry[k] = Number(median(vals).toFixed(4));
+    }
     results.push(entry);
     const mark = checksumOk ? "OK  " : "CHK!";
     process.stdout.write(
