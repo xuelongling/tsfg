@@ -30,10 +30,10 @@ Historical R11/R13/R14 Linux `Xeon Platinum 8481C` columns are preserved alongsi
 | **AWFY Macro (5)** | 21.909 / 20.557 / **8.068** | 23.007 / **7.917** | 23.400 / 22.016 / **20.961** | 26.379 / 24.835 / **21.535** | 16.66 / **14.64** | 17.20 / 15.44 | 22.43 | 15.93 | 11.64 | 31.02 | 1.633 / 1.596 | **1.587** / **1.567** | 1.709 / 1.654 | **1.426** / **1.453** | 4.202 | 2.765 | 0.559 / 0.548 |
 | **Overall GeoMean (`GM22` / `GM21` / `GM23`)** | **5.394 / 5.054 / 2.143** (`GM21`: 5.515 / 5.175 / **2.160**; `GM23`: 5.376 / 5.039 / **2.173**) | **12.929 / 4.863** (`GM21`: 13.956 / **5.289**) | **15.372 / 14.144 / 9.577** (`GM21`: 16.483 / 15.178 / **10.178**; `GM23`: 15.373 / 14.138 / **9.283**) | **20.219 / 18.689 / 13.495** (`GM21`: 21.873 / 20.221 / **14.482**; `GM23`: 19.982 / 18.457 / **12.887**) | **15.64 / 14.17** | **15.91 / 14.71** | **28.20** | **24.55** | **13.64** | **20.58** | **1.187 / 1.140** | **0.970 / 0.920** | **0.962 / 0.937** | **0.875 / 0.870** | **2.739** | **1.417** | **0.595 / 0.598** |
 
-- **Wave V8–V10 Closeout (`dev` `1e5e6b0e` + review-fix `c329c473`, `AMD EPYC 9754`, Windows x64, `Zig 0.17.1` / `LLVM 22.1.8`, CPU-0 Pinned, Pure `.tbc` Only — Full Matrix in Section `Wave V8–V10` Below)**:
-  - **`tsfg-vm-stencil` beats `v8-jit`, `ts-v8-jit`, `luajit-jit`, and `jsc-jit` on `suites-tsfg` (`23/23` exact checksums, `vecStoreAllocs = 0`)**: `GM22 = 2.143 ms` (`4.47x` faster than `f9e70396` `9.577 ms`; vs `v8-jit 2.608`, `ts-v8-jit 2.584`, `luajit-jit 3.157`, `jsc-jit 4.416`, `luajit-interp 18.126`, `v8-jitless 40.512`, `quickjs 80.227 ms`), `GM21 = 2.160 ms`, `GM23 = 2.173 ms`. Pure interpreted **`tsfg-vm-fast`** (zero `PROT_EXEC`) reaches `GM22 = 5.054 ms` (`2.80x` faster than `f9e70396` `14.144 ms`, `3.59x` faster than `luajit-interp`). On **`suites`** (JS-compat), `tsfg-vm-stencil` reaches `GM22 = 4.863 ms` (`2.6586x` over `vm-fast 12.929 ms`).
-  - **Key Headliners (`--stencil`, ECS, Compile & Post-Fix Parity)**: `awfy-nbody 11.438 ms`, `clbg-fannkuch-redux 27.226 ms`, `game-aabb-raycast 0.663 ms`, `game-packet-codec 0.411 ms` (all 4 faster than `luajit-jit` `53.994 / 47.747 / 4.818 / 1.672 ms`), `awfy-sieve 0.097 ms`, `awfy-queens 0.217 ms`, `awfy-deltablue 0.983 ms`, `awfy-richards 8.041 ms`, `awfy-storage 0.439 ms`, `awfy-list 1.0596 ms` (post-`c329c473` CPU-0 A/B, `-0.56%` vs `1.0656 ms`, `insns=2479693/2479693`, **`22/22` exact 4-mode parity**); **`100k x 60f ECS SoA`** `auto` `vmVcol = 5.693 ms` (`aotV2 5.051`, `aotAvx2 3.905 ms`), `v2` `7.415 / 4.845 / 4.275 ms`; **`ecs-fragmented-sub32`** `integrate 3.8438x`; **`cross-tier-vec-pingpong`** `25.127 ns` (`bridgeOverheadNs = 13.623 ns`, `95%/5%` `1.0674x`); warm 23-module Stencil `compile_ns` **`1.476 ms` total / `0.351 ms` max** (cold CLI `5.757 / 0.770 ms`); Linux ELF `DISPATCH_TABLE*.run` `182` entries / **`25,734 B <= 32,768 B`**, `0 callq`, `54 dualJmp`, `0` FMA/AVX/VEX.
-  - **Pure-Interpreter HPC & Game Data-Parallel Parity (`0` `PROT_EXEC`, Tier-0 `tsfg-vm-fast`)**: Across the **9 cross-language data-parallel/numerical kernels (`HPC-9`)**, pure interpreted `tsfg-vm-fast` achieves **`1.728 ms` GeoMean** (**`0.997x` of `tsfg-aot-v2` `1.734 ms`**, **`1.116x` of `tsfg-aot-avx2` `1.548 ms`**, **`1.065x` of `clang++ 22.1.6 -O2` `1.623 ms`**, **`2.79x` faster than `luajit-jit` `4.827 ms`**, and **`29.87x` faster than `luajit-interp` `51.613 ms`**); adding 3D TRS skinning and `100k x 60f` ECS SoA (**`HPC-11`**), `tsfg-vm-fast` reaches **`2.109 ms` GeoMean** (**`1.100x` of `tsfg-aot-v2` `1.918 ms`**, **`1.240x` of `tsfg-aot-avx2` `1.701 ms`**). See `### Pure-Interpreter HPC & Game Data-Parallel Parity` below for full per-kernel ratios and OOP/graph scope boundaries.
+- **Wave V8–V10 Closeout (`dev` `1e5e6b0e` + review-fix `c329c473`, `AMD EPYC 9754`, Windows x64, `Zig 0.17.1` / `LLVM 22.1.8`, CPU-0 Pinned, Pure `.tbc` Only — Full Matrices Below)**:
+  - **Corrected Horizontal `GM22` (`awfy-json` fixed from `StringView` UTF-8 shim to native JS string + Run 2A filling `game-aabb-raycast`, `game-ecs-boids`, `game-host-c-abi` across all 9 external engines — zero `—` cells; `23/23` exact checksums, `vecStoreAllocs = 0`)**: **`tsfg-aot-avx2` (`0.738 ms`) beats ALL engines**, including `clang++ 22.1.6 -O2` (`0.890 ms`, `0.829x`; pre-Run-2A `0.889 ms`, `0.830x`) and corrected **`v8-jit` (`1.768 ms`) by `2.40x`**. **`tsfg-vm-stencil` (`2.143 ms`) beats `jsc-jit` (`2.633 ms`, `1.23x`), `luajit-jit` (`2.838 ms`, `1.32x`), `daScript v0.6.5` (`GM20 13.256 ms`, `8.02x` on `GM20`), `luajit-interp` (`17.503 ms`, `8.17x`), `v8-jitless` (`30.050 ms`, `14.02x`), and `quickjs` (`58.080 ms`, `27.10x`)**, and trails corrected `v8-jit` (`1.768 ms`) by `1.21x` (`ts-v8-jit 1.758 ms`, `1.22x`). *(The historical `1e5e6b0e` snapshot logged `v8-jit 2.608`, `ts-v8-jit 2.584`, `jsc-jit 4.416`, `v8-jitless 40.512`, `quickjs 80.227 ms` because `awfy-json` ran the `StringView` UTF-8 polyfill `2,447.853 ms` on V8 instead of native JS strings `0.476 ms`.)* Pure interpreted **`tsfg-vm-fast`** (zero `PROT_EXEC`) reaches `GM22 = 5.053 ms` (`2.80x` faster than `f9e70396` `14.144 ms`, `3.46x` faster than `luajit-interp 17.503 ms`). On **`suites`** (JS-compat), `tsfg-vm-stencil` reaches `GM22 = 4.863 ms` (`2.6586x` over `vm-fast 12.929 ms`).
+  - **Key Headliners (`--stencil`, ECS, Compile & Post-Fix Parity)**: `awfy-nbody 11.438 ms`, `clbg-fannkuch-redux 27.226 ms`, `game-aabb-raycast 0.663 ms`, `game-packet-codec 0.411 ms` (all 4 faster than `luajit-jit` `53.994 / 47.747 / 4.786 / 1.672 ms`), `awfy-sieve 0.097 ms`, `awfy-queens 0.217 ms`, `awfy-deltablue 0.983 ms`, `awfy-richards 8.041 ms`, `awfy-storage 0.439 ms`, `awfy-list 1.0596 ms` (post-`c329c473` CPU-0 A/B, `-0.56%` vs `1.0656 ms`, `insns=2479693/2479693`, **`22/22` exact 4-mode parity**); **`100k x 60f ECS SoA`** `auto` `vmVcol = 5.693 ms` (`aotV2 5.051`, `aotAvx2 3.905 ms`), `v2` `7.415 / 4.845 / 4.275 ms`; **`ecs-fragmented-sub32`** `integrate 3.8438x`; **`cross-tier-vec-pingpong`** `25.127 ns` (`bridgeOverheadNs = 13.623 ns`, `95%/5%` `1.0674x`); warm 23-module Stencil `compile_ns` **`1.476 ms` total / `0.351 ms` max** (cold CLI `5.757 / 0.770 ms`); Linux ELF `DISPATCH_TABLE*.run` `182` entries / **`25,734 B <= 32,768 B`**, `0 callq`, `54 dualJmp`, `0` FMA/AVX/VEX.
+  - **Pure-Interpreter HPC & Game Data-Parallel Parity (`0` `PROT_EXEC`, Tier-0 `tsfg-vm-fast` vs `daScript v0.6.5` `SimNode`)**: Across the **9 cross-language data-parallel/numerical kernels (`HPC-9`)**, pure interpreted `tsfg-vm-fast` achieves **`1.728 ms` GeoMean** (**`0.997x` of `tsfg-aot-v2` `1.734 ms`**, **`1.116x` of `tsfg-aot-avx2` `1.548 ms`**, **`1.063x` of `clang++ 22.1.6 -O2` `1.625 ms`**, **`2.79x` faster than `luajit-jit` `4.823 ms`**, **`19.38x` faster than `daScript v0.6.5` `SimNode` `33.484 ms`**, and **`29.78x` faster than `luajit-interp` `51.452 ms`**); adding 3D TRS skinning and `100k x 60f` ECS SoA (**`HPC-11`**), `tsfg-vm-fast` reaches **`2.109 ms` GeoMean** (**`1.100x` of `tsfg-aot-v2` `1.918 ms`**, **`1.240x` of `tsfg-aot-avx2` `1.701 ms`**, **`17.47x` faster than `daScript v0.6.5` `36.842 ms`**). Across the **11 OOP/recursion/graph workloads (`OOP-11`)**, `tsfg-vm-fast` (`7.711 ms`) trails `daScript v0.6.5` (`6.211 ms`, `0.81x`), while opt-in `tsfg-vm-stencil` (`1.802 ms`) beats `daScript v0.6.5` by **`3.45x`**. Across all 20 shared workloads (**`GM20`**), `tsfg-vm-fast` (`3.934 ms`) beats `daScript v0.6.5` (`13.256 ms`) by **`3.37x`** and `tsfg-vm-stencil` (`1.652 ms`) by **`8.02x`**. See `## Cross-Language Horizontal Fill & daScript v0.6.5 Comparison` below for full tables.
 - **Wave V5–V7 + Post-Archival Review-Fix Refresh (`dev` `c670c606`, `AMD EPYC 9754`, Windows x64, `Zig 0.17.1` / `LLVM 22.1.8`, CPU-0 Pinned — Full Details in Section `Wave V5–V7` Below)**:
   - **`tsfg-vm` (`suites-tsfg`, 23/23 exact checksums, `vecStoreAllocsTotal = 0/0/0`)**: 3-plane `vals[] + tags[] + 16B vregs[]`, `VecStore` lazy escape pool (`VecStore.{loadSlots,storeSlots}` reused in `VmRegFile`), `x86_64_preserve_none` 5-GPR dispatch (`182` handlers / **`25,193 B <= 32,768 B`**, `0` `callq`, `0` FMA, `0` AVX, `54` dual-indirect-jmp), zero-JIT `64-Row` Tile-SIMD, and opt-in `W^X` `--stencil`. **`tsfg-vm-stencil`** reaches **`GM21 = 10.178 ms`** (**`-30.6%` / `1.44x`** vs Wave 6 `1fb99479` `14.668 ms`, **`1.76x` faster than Wave 6 `luajit-interp` `17.884 ms`**), **`GM22 = 9.577 ms`** (**`-29.6%` / `1.42x`**), and **`GM23 = 9.283 ms`** (**`-28.5%` / `1.40x`**); pure **`tsfg-vm-fast`** `GM21/GM22/GM23 = 15.178 / 14.144 / 14.138 ms`; **`tsfg-vm-norm`** `16.483 / 15.372 / 15.373 ms`. On **`suites`** (JS-compat), `tsfg-vm-stencil` reaches **`GM21 = 14.482 / GM22 = 13.495 / GM23 = 12.887 ms`**.
   - **Key `--stencil`, ECS & Cross-Tier Headlines (`c670c606`)**: `awfy-sieve` **`1.275 ms`** (`31.8x` vs Wave 6 `40.591 ms`), `awfy-nbody` **`151.544 ms`** (`2.76x`), `awfy-bounce` **`1.370 ms`** (`2.16x`), `awfy-queens` **`2.457 ms`** (`1.78x`), `game-aabb-raycast` **`13.154 ms`** (`3.14x`), `game-packet-codec` **`7.798 ms`** (`1.31x`), `vec3d-trs-skinning` **`4.669 ms`**; **`100k x 60f ECS SoA`** `vmVcol = 5.716 ms` (`auto`) / `6.507 ms` (`v2`, SHA-256 `1d87e2c9...24b5`); **`ecs-fragmented-sub32`** `integrate 3.8531x` / `branchingClamp 1.0054x`; **`cross-tier-vec-pingpong`** `totalCallNs = 25.433 / directAotFnNs = 10.449 / bridgeOverheadNs = 14.984 ns`, `0` boxings / `0/0/0` `vec_store` allocs, `95%/5%` hybrid frame **`1.0343x <= 1.15x`**.
@@ -876,13 +876,13 @@ Final archived closeout of `2026-12-vm-dascript-parity` on `tcfg` `dev` HEAD `c3
 | `suites-tsfg` / `tsfg-aot-avx2-fastmath` | **0.921** (21) | **0.832** (22) | **0.855** (23) | 0.537 | 1.518 | 1.334 | 1.319 / 0.854 | Opt-in function-scoped `@fast_math` |
 | `suites-tsfg` / `cpp-o2-v2` | **0.982** (21) | **0.889** (22) | **0.889** (22) | 0.609 | 1.261 | 2.035 | 1.217 / 0.752 | Native `clang++ 22.1.6 -O2` `x86-64-v2` (22 comparable) |
 | `suites-tsfg` / `cpp-o3-native` | **1.005** (21) | **0.908** (22) | **0.908** (22) | 0.660 | 1.258 | 2.019 | 1.156 / 0.722 | Native `clang++ 22.1.6 -O3 -march=native` (22 comparable) |
-| `suites-tsfg` / `v8-jit` | **2.941** (19) | **2.608** (20) | **2.608** (20) | 1.363 | 10.514 | 3.223 | 3.386 / 1.451 | Node.js V8 TurboFan JIT (20 comparable; `awfy-json`* shim) |
-| `suites-tsfg` / `ts-v8-jit` | **2.914** (19) | **2.584** (20) | **2.584** (20) | 1.344 | 10.405 | 3.213 | 3.391 / 1.448 | `tsc` + Node.js V8 JIT (20 comparable; `awfy-json`* shim) |
-| `suites-tsfg` / `luajit-jit` | **3.157** (21) | **3.157** (21) | **3.157** (21) | 2.317 | 4.549 | 3.109 | 4.058 / 4.058 | LuaJIT 2.1 Trace-JIT (21 comparable) |
-| `suites-tsfg` / `jsc-jit` | **4.724** (19) | **4.416** (20) | **4.416** (20) | 2.581 | 19.369 | 3.209 | 3.761 / 2.589 | Bun JSC JIT (20 comparable; `awfy-json`* shim) |
-| `suites-tsfg` / `luajit-interp` | **18.126** (21) | **18.126** (21) | **18.126** (21) | 12.352 | 14.539 | 13.715 | 69.754 / 69.754 | LuaJIT 2.1 `-joff` (21 comparable) |
-| `suites-tsfg` / `v8-jitless` | **43.942** (19) | **40.512** (20) | **40.512** (20) | 23.992 | 92.446 | 39.567 | 121.980 / 50.491 | Node.js V8 `--jitless` (20 comparable; `awfy-json`* shim) |
-| `suites-tsfg` / `quickjs` | **87.455** (19) | **80.227** (20) | **80.227** (20) | 42.225 | 245.593 | 76.442 | 214.467 / 89.485 | QuickJS interpreter (20 comparable; `awfy-json`* shim) |
+| `suites-tsfg` / `v8-jit` | **2.941** (19) | **2.608** (20) | **2.608** (20) | 1.363 | 10.514 | 3.223 | 3.386 / 1.451 | Pre-fix `1e5e6b0e` snapshot (`awfy-json`* shim; corrected `GM22 = 1.768 ms` below) |
+| `suites-tsfg` / `ts-v8-jit` | **2.914** (19) | **2.584** (20) | **2.584** (20) | 1.344 | 10.405 | 3.213 | 3.391 / 1.448 | Pre-fix `1e5e6b0e` snapshot (`awfy-json`* shim; corrected `GM22 = 1.758 ms` below) |
+| `suites-tsfg` / `luajit-jit` | **3.157** (21) | **3.157** (21) | **3.157** (21) | 2.317 | 4.549 | 3.109 | 4.058 / 4.058 | Pre-fix `1e5e6b0e` (21 comparable; full 22/22 `GM22 = 2.838 ms` below) |
+| `suites-tsfg` / `jsc-jit` | **4.724** (19) | **4.416** (20) | **4.416** (20) | 2.581 | 19.369 | 3.209 | 3.761 / 2.589 | Pre-fix `1e5e6b0e` snapshot (`awfy-json`* shim; corrected `GM22 = 2.633 ms` below) |
+| `suites-tsfg` / `luajit-interp` | **18.126** (21) | **18.126** (21) | **18.126** (21) | 12.352 | 14.539 | 13.715 | 69.754 / 69.754 | Pre-fix `1e5e6b0e` (21 comparable; full 22/22 `GM22 = 17.503 ms` below) |
+| `suites-tsfg` / `v8-jitless` | **43.942** (19) | **40.512** (20) | **40.512** (20) | 23.992 | 92.446 | 39.567 | 121.980 / 50.491 | Pre-fix `1e5e6b0e` snapshot (`awfy-json`* shim; corrected `GM22 = 30.050 ms` below) |
+| `suites-tsfg` / `quickjs` | **87.455** (19) | **80.227** (20) | **80.227** (20) | 42.225 | 245.593 | 76.442 | 214.467 / 89.485 | Pre-fix `1e5e6b0e` snapshot (`awfy-json`* shim; corrected `GM22 = 58.080 ms` below) |
 | `suites` / `tsfg-vm-fast` | **13.956** (21) | **12.929** (22) | **12.929** (22) | 9.713 | 23.007 | 5.935 | 32.064 / 19.394 | Pure `.tbc` interpreted zero `PROT_EXEC` |
 | `suites` / `tsfg-vm-stencil` | **5.289** (21) | **4.863** (22) | **4.863** (22) | 2.998 | 7.917 | 3.068 | 17.233 / 9.406 | Pure `.tbc` opt-in `W^X` Tier-0.5 (`2.6586x` over `vm-fast`, `21/22` `st <= fast`) |
 | `suites` / `tsfg-aot-v2` | **2.949** (21) | **2.698** (22) | **2.698** (22) | 2.238 | 2.911 | 3.483 | 4.923 / 3.004 | Shipping `x86-64-v2` zero-FMA (`22/22` OK) |
@@ -950,7 +950,7 @@ Derived directly from the verified `1e5e6b0e` CPU-0 matrix above (zero additiona
   - `vec3d-trs-skinning` (65,536 3D joint transforms, `vecStoreAllocs = 0`): `vm-fast 4.705 ms` (`--stencil 2.948 ms`) vs `aot-v2 1.811 ms` / `aot-avx2 1.730 ms`
   - `100k x 60f ECS SoA` (`auto` `x86_64_v3`, 6M entity updates): `vmVcol 5.693 ms` vs `aotV2 5.051 ms` (`1.127x`) / `aotAvx2 3.905 ms` (`1.458x`)
 - **Why pure Tier-0 aligns with daScript & reaches AOT-level HPC throughput**: parameterized `64-Row` L1d `Tile-SIMD 2.0` (`tile-simd-match.zig` + `dispatch-tile-simd.zig`), `vregs[]` 16B third register plane + `SimNode`-style `FC_TRS_SKIN_ACCUM` macro-fusion (`dispatch-macro.zig`), and dual-ISA `vcol_*` ECS column kernels (`dispatch-simd.zig` + `ecs-fragmented-sub32 3.8438x`) eliminate per-iteration bytecode dispatch and `VecStore` allocations while preserving `@setFloatMode(.strict)` zero-FMA determinism and exact single-step `r01-t-fuel`.
-- **Full-suite OOP / pointer-chasing boundary**: across all 22 workloads including graph/OOP workloads (`awfy-havlak`, `awfy-richards`, `awfy-deltablue`, `awfy-towers`, `game-grid-astar`), pure `0` `PROT_EXEC` `tsfg-vm-fast` finishes at `GM22 = 5.054 ms` (`3.59x` faster than `luajit-interp 18.126 ms`), opt-in single-pass `--stencil` (`1.476 ms` warm 23-module compile) closes the gap to `GM22 = 2.143 ms` (faster than `v8-jit 2.608 ms` and `luajit-jit 3.157 ms`), and native `tsfg-aot-avx2` achieves `GM22 = 0.738 ms` (`0.830x` of `cpp-o2-v2 0.889 ms`).
+- **Full-suite OOP / pointer-chasing boundary**: across all 22 workloads including graph/OOP workloads (`awfy-havlak`, `awfy-richards`, `awfy-deltablue`, `awfy-towers`, `game-grid-astar`), pure `0` `PROT_EXEC` `tsfg-vm-fast` finishes at `GM22 = 5.053 ms` (`3.46x` faster than `luajit-interp 17.503 ms`), opt-in single-pass `--stencil` (`1.476 ms` warm 23-module compile) closes the gap to `GM22 = 2.143 ms` (faster than `jsc-jit 2.633 ms`, `luajit-jit 2.838 ms`, and `daScript v0.6.5` `GM20 13.256 ms`, and `1.21x` behind corrected `v8-jit 1.768 ms`), and native `tsfg-aot-avx2` achieves `GM22 = 0.738 ms` (`0.829x` of `cpp-o2-v2 0.890 ms`, `2.40x` faster than corrected `v8-jit 1.768 ms`). See the cross-language horizontal fill section below for the complete zero-`—` matrix and `daScript v0.6.5` comparison.
 
 ### All 22 `suites` (JS-Compat) Workloads — 11 Targets (`1e5e6b0e`, CPU-0, Pure `.tbc`, ms)
 
@@ -1032,3 +1032,216 @@ Warm in-process `15`-run median total = **`1.476 ms`**, max = **`0.351 ms`** (`a
 | **Wave V10B + V10C Final** | **`1e5e6b0e` / `c329c473`** | **`25,734 B` (`182`)** | **5.054** | **2.143** | **4.863** | **`2,288/2,288`** (`1e5e6b0e`: `2,326/2,326`) |
 
 *Historical Wave 2/3 script reported `26,970 B`; direct `llvm-objdump -t` ELF symbol sum on `c329c473` `runtime-linux-x64-fast/bin/tsfg-vm` is `25,734 B` (`182` entries, `callq=0`, `dualJmp=54`, `fma=0`, `avx=0`, `vex=0`).
+
+---
+
+## Cross-Language Horizontal Fill & `daScript v0.6.5` Comparison (`AMD EPYC 9754`, Windows x64, CPU-0 Pinned)
+
+Complete apples-to-apples horizontal fill closing every missing `—` cell across the 22-workload `GM22` suite (Run 2A, replacing the `StringView` UTF-8 shim on `awfy-json` with native JS string recursive descent and adding missing JS/LuaJIT entries), clock-anchor verification against `1e5e6b0e` (Run 2B), 5 cross-language native specialty benchmarks (Run 2C), and a full 23-workload **`daScript v0.6.5` pure `SimNode` interpreter** evaluation (Run 2D).
+
+### Tool Versions & Methodology
+
+- **Host & Affinity**: `AMD EPYC 9754 128-Core Processor` (`x64`, Windows `10.0.26100`, 32 logical cores, 64,511 MiB RAM), exclusive single-core CPU-0 pin via `--pin-cpu 0` (`run-cross-bench.mjs`, `run-cross-specialty.mjs`, `run-dascript-bench.mjs`).
+- **Toolchains**: `tsfgc 1.0.0 (windows-x86_64-msvc)` (`Zig 0.17.1` / `LLVM 22.1.8`, pure `.tbc`), `Node.js v24.18.0` (`v8-jit` & `v8-jitless`), `TypeScript 5.9.2 + Node.js v24.18.0` (`ts-v8-jit`), `Bun 1.5.0` (`jsc-jit`), `QuickJS` (`quickjs`), `LuaJIT 2.1.1795877850` (`luajit-jit` & `luajit-interp -joff`), `clang++ 22.1.6` (`-O2 -march=x86-64-v2` & `-O3 -march=native`), and **`daScript v0.6.5`** (`daslang`, Release AVX2 build with **`-DDAS_LLVM_DISABLED=ON -DDAS_TOOLS_DISABLED=OFF`**, pure `SimNode` interpreter — default `daScript` execution mode, `[sideeffects]` on benchmark entries to prevent constant folding, `-no-module-cache`).
+- **Idiomatic Layout, Identical Workload**: Each language uses its native idiomatic data layout (e.g., native JS strings in `awfy-json-typed.js`, `Float32Array` / `Int32Array` in `game-aabb-raycast-typed.js`, LuaJIT FFI/table in `game-host-c-abi.lua`, native structs/SoA/arrays in `.das`) while executing identical workload math and matching deterministic 32-bit checksums (with explicit IEEE-754/FMA/f64-intermediate delta annotations where noted).
+- **Sampling Protocols**: Run 2A (`suites-fill`): `7r x 15i, warmup=3, minMs=200, maxSampleMs=25000, --prefer-idiomatic-js`, `allChecksumsMatch = true`. Run 2B (`anchor`): `5r x 15i, warmup=3, minMs=200`, `allChecksumsMatch = true`. Run 2C (`specialty`): `5r`, `--pin-cpu 0`. Run 2D (`dascript`): `5r x 5i, warmup=3, --pin-cpu 0`, `23/23` `checksumOk = true`.
+
+### Run 2B — Clock-Anchor Alignment (`1e5e6b0e` vs Current Host, `5r x 15i`, CPU-0, ms)
+
+| Benchmark | `tsfg-vm-fast` (`1e5e6b0e` -> Run 2B) | Δ | `tsfg-vm-stencil` (`1e5e6b0e` -> Run 2B) | Δ | `cpp-o2-v2` (`1e5e6b0e` -> Run 2B) | Δ |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `awfy-deltablue` | 3.850 -> **3.855** | `+0.14%` | 0.983 -> **0.994** | `+1.13%` | 0.180 -> **0.183** | `+1.78%` |
+| `awfy-nbody` | 11.502 -> **11.334** | `-1.46%` | 11.438 -> **11.314** | `-1.08%` | 16.447 -> **16.251** | `-1.19%` |
+| `awfy-sieve` | 0.097 -> **0.120**\* | `+23.71%` | 0.097 -> **0.120**\* | `+23.81%` | 0.082 -> **0.079** | `-3.54%` |
+
+\*`awfy-sieve` sub-millisecond `tsfg-vm.exe` anchor records `minMs = 0.0971 ms` (`p95 = 0.1218 ms`, `covPct = 5.73%`) on `tsfg-vm-fast` and `minMs = 0.1126 ms` (`p95 = 0.1216 ms`, `covPct = 3.66%`) on `tsfg-vm-stencil`, reflecting short `0.1 ms` scheduling/timer granularity; longer anchors (`awfy-deltablue`, `awfy-nbody`) and `cpp-o2-v2` across all 3 benchmarks align within `-3.54%` to `+1.78%`.
+
+### Run 2A — Replacement Rows & Honest `awfy-json` Correction (`7r x 15i`, `--prefer-idiomatic-js`, CPU-0, ms)
+
+Replacing the old `ts-compat.ts` `StringView` UTF-8 codec polyfill on `awfy-json` (`2,447.853 ms` on `v8-jit`, `20,122.835 ms` on `v8-jitless`, `54,009.632 ms` on `quickjs`, `7,493.345 ms` on `jsc-jit`) with native JS string recursive descent (`tests/bench/suites-tsfg/awfy/awfy-json-typed.js`) speeds up JS JSON parsing by **`4,167x`–`13,415x`** and corrects the `suites-tsfg` `GM22` comparison to true apples-to-apples native-string performance.
+
+| Benchmark | Checksum | `v8-jit` | `ts-v8-jit` | `jsc-jit` | `luajit-jit` | `luajit-interp` | `v8-jitless` | `quickjs` | `cpp-o2-v2` | `cpp-o3-native` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `awfy-json` | `2022701561` | **0.476** *(was 2447.853)* | **0.485** *(was 2439.584)* | **0.559** *(was 7493.345)* | **0.930** *(was 0.988)* | **5.540** *(was 5.554)* | **4.829** *(was 20122.835)* | **11.611** *(was 54009.632)* | 0.652 | 0.650 |
+| `game-aabb-raycast` | `-2001084677` | **3.152** *(was —)* | **3.180** *(was —)* | **2.924** *(was —)* | 4.786 | 19.623 | **103.442** *(was —)* | **182.618** *(was —)* | 1.479 | 1.289 |
+| `game-ecs-boids` | `-1705226659` | **2.039** *(was —)* | **2.099** *(was —)* | **1.493** *(was —)* | 2.134 | 301.178 | **92.308** *(was —)* | **134.510** *(was —)* | 0.795 | 0.824 |
+| `game-host-c-abi` | `-357437796` | 0.277 | 0.274 | 0.842 | **0.325** *(was —)* | **8.662** *(was —)* | 8.666 | 15.556 | 0.110 | 0.110 |
+
+*(Raw 4-decimal medians from `suites-fill/baseline-report.json`: `awfy-json` `v8-jit 0.4758`, `ts-v8-jit 0.4852`, `jsc-jit 0.5586`, `luajit-jit 0.9296`, `luajit-interp 5.5396`, `v8-jitless 4.8286`, `quickjs 11.6110`, `cpp-o2-v2 0.6515`, `cpp-o3-native 0.6499`; `game-aabb-raycast` `v8-jit 3.1520`, `ts-v8-jit 3.1798`, `jsc-jit 2.9242`, `luajit-jit 4.7863`, `luajit-interp 19.6226`, `v8-jitless 103.4421`, `quickjs 182.6179`, `cpp-o2-v2 1.4785`, `cpp-o3-native 1.2886`; `game-ecs-boids` `v8-jit 2.0391`, `ts-v8-jit 2.0985`, `jsc-jit 1.4931`, `luajit-jit 2.1339`, `luajit-interp 301.1778`, `v8-jitless 92.3081`, `quickjs 134.5101`, `cpp-o2-v2 0.7945`, `cpp-o3-native 0.8237`; `game-host-c-abi` `v8-jit 0.2770`, `ts-v8-jit 0.2742`, `jsc-jit 0.8418`, `luajit-jit 0.3245`, `luajit-interp 8.6616`, `v8-jitless 8.6656`, `quickjs 15.5558`, `cpp-o2-v2 0.1103`, `cpp-o3-native 0.1099`.)*
+
+**Old vs Corrected `GM22` (Programmatically Computed Across All 22 Workloads)**:
+
+| Engine | Old `GM22` (`1e5e6b0e`, `n`) | Corrected `GM22` (Run 2A, `n=22`) | Key Comparison |
+| :--- | ---: | ---: | :--- |
+| `v8-jit` | 2.608 (`20`) | **1.768** (`22`) | `tsfg-aot-avx2` (`0.738 ms`) is **`2.40x` faster**; `tsfg-vm-stencil` (`2.143 ms`) trails by **`1.21x`** |
+| `ts-v8-jit` | 2.584 (`20`) | **1.758** (`22`) | `tsfg-vm-stencil` (`2.143 ms`) trails by **`1.22x`** |
+| `jsc-jit` | 4.416 (`20`) | **2.633** (`22`) | `tsfg-vm-stencil` (`2.143 ms`) is **`1.23x` faster** |
+| `luajit-jit` | 3.157 (`21`) | **2.838** (`22`) | `tsfg-vm-stencil` (`2.143 ms`) is **`1.32x` faster** |
+| `luajit-interp` | 18.126 (`21`) | **17.503** (`22`) | `tsfg-vm-fast` (`5.053 ms`) is **`3.46x` faster** |
+| `v8-jitless` | 40.512 (`20`) | **30.050** (`22`) | `tsfg-vm-fast` (`5.053 ms`) is **`5.95x` faster** |
+| `quickjs` | 80.227 (`20`) | **58.080** (`22`) | `tsfg-vm-fast` (`5.053 ms`) is **`11.49x` faster** |
+| `cpp-o2-v2` | 0.889 (`22`) | **0.890** (`22`) | `tsfg-aot-avx2` (`0.738 ms`) is **`0.829x`** (`17.1%` faster) |
+| `cpp-o3-native` | 0.908 (`22`) | **0.910** (`22`) | `tsfg-aot-avx2` (`0.738 ms`) is **`0.811x`** (`18.9%` faster) |
+
+### Complete 22-Workload Horizontal Matrix & Category GeoMeans (Zero `—` Cells for External Engines, ms)
+
+Rows marked `§` use the verified Run 2A replacement medians; all other rows use the verified `1e5e6b0e` CPU-0 matrix (with `daScript v0.6.5` from Run 2D). `GM20` covers the 20 benchmarks implemented across every engine including `daScript v0.6.5` (`HPC-9` + `OOP-11`, excluding `awfy-cd` and `awfy-havlak`). `Game (5)` covers `game-aabb-raycast`, `game-ecs-boids`, `game-grid-astar`, `game-host-c-abi`, and `game-packet-codec`; `Game (4)` excludes `game-host-c-abi`.
+
+| Workload / Subset | `vm-norm` | `vm-fast` | `vm-stencil` | `aot-v2` | `aot-avx2` | `cpp-o2-v2` | `cpp-o3-nat` | `v8-jit` | `ts-v8-jit` | `jsc-jit` | `luajit-jit` | `lj-interp` | `v8-jitless` | `quickjs` | `daScript` (`SimNode`) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `awfy-bounce` | 0.179 | 0.162 | **0.164** | 0.065 | 0.045 | 0.112 | 0.217 | 0.341 | 0.330 | 0.590 | 0.687 | 4.794 | 7.148 | 9.957 | 4.159 |
+| `awfy-cd` | 5.544 | 5.306 | **1.629** | 0.814 | 0.223 | 0.271 | 0.273 | 0.573 | 0.543 | 0.690 | 1.752 | 3.515 | 5.046 | 14.862 | n/a |
+| `awfy-deltablue` | 4.126 | 3.850 | **0.983** | 0.356 | 0.210 | 0.180 | 0.181 | 0.543 | 0.537 | 1.054 | 0.522 | 1.942 | 2.809 | 6.498 | 1.636 |
+| `awfy-havlak`† | 779.951 | 721.499 | **511.128** | ERR† | 167.003 | 215.553 | 212.602 | 124.474 | 125.562 | 149.875 | 341.562 | 690.656 | 901.266 | 3167.121 | n/a |
+| `awfy-json`§ | 6.544 | 6.224 | **5.193** | 0.700 | 0.587 | 0.652 | 0.650 | 0.476 | 0.485 | 0.559 | 0.930 | 5.540 | 4.829 | 11.611 | 146.077 |
+| `awfy-list`‡ | 8.312 | 7.557 | **1.066** | 0.461 | 0.287 | 0.219 | 0.222 | 0.476 | 0.476 | 1.524 | 1.005 | 3.505 | 4.950 | 11.719 | 4.605 |
+| `awfy-mandelbrot` | 23.398 | 23.527 | **23.653** | 44.649 | 44.300 | 44.425 | 43.788 | 44.356 | 44.366 | 44.131 | 47.911 | 229.217 | 721.052 | 1012.263 | 314.965 |
+| `awfy-nbody` | 11.107 | 11.502 | **11.438** | 31.371 | 28.218 | 16.447 | 16.967 | 39.675 | 39.832 | 30.273 | 53.994 | 476.247 | 1325.988 | 1396.438 | 337.245 |
+| `awfy-permute` | 10.377 | 9.473 | **2.115** | 1.401 | 0.255 | 0.219 | 0.217 | 0.776 | 0.771 | 3.140 | 0.512 | 8.037 | 14.824 | 24.844 | 7.843 |
+| `awfy-queens` | 5.022 | 4.296 | **0.217** | 0.465 | 0.159 | 0.130 | 0.128 | 0.567 | 0.560 | 0.761 | 1.437 | 6.436 | 16.889 | 32.610 | 3.942 |
+| `awfy-richards` | 43.237 | 40.015 | **8.041** | 1.679 | 0.608 | 0.471 | 0.470 | 1.356 | 1.364 | 3.337 | 6.314 | 24.804 | 26.267 | 54.088 | 22.979 |
+| `awfy-sieve` | 0.122 | 0.097 | **0.097** | 0.118 | 0.092 | 0.082 | 0.088 | 0.298 | 0.294 | 0.635 | 0.428 | 1.933 | 5.935 | 7.452 | 2.265 |
+| `awfy-storage` | 1.814 | 1.836 | **0.439** | 0.952 | 0.209 | 1.024 | 1.020 | 0.380 | 0.360 | 1.320 | 1.568 | 2.332 | 2.440 | 11.947 | 0.900 |
+| `awfy-towers` | 40.426 | 37.651 | **7.037** | 1.886 | 0.122 | 0.268 | 0.268 | 1.136 | 1.134 | 2.111 | 2.186 | 15.649 | 21.477 | 35.863 | 13.237 |
+| `clbg-binary-trees` | 1.080 | 1.020 | **0.143** | 0.382 | 0.041 | 0.262 | 0.261 | 0.073 | 0.072 | 0.323 | 0.276 | 0.374 | 0.781 | 2.679 | 0.290 |
+| `clbg-fannkuch-redux` | 27.166 | 27.123 | **27.226** | 26.208 | 26.182 | 23.746 | 23.245 | 29.639 | 29.747 | 29.950 | 47.747 | 207.744 | 573.239 | 797.968 | 274.804 |
+| `clbg-spectral-norm` | 0.879 | 0.875 | **0.869** | 1.782 | 1.357 | 1.355 | 1.357 | 15.513 | 15.547 | 3.419 | 2.277 | 33.211 | 138.383 | 208.980 | 35.896 |
+| `game-aabb-raycast`§ | 1.087 | 1.022 | **0.663** | 0.827 | 0.794 | 1.479 | 1.289 | 3.152 | 3.180 | 2.924 | 4.786 | 19.623 | 103.442 | 182.618 | 23.091 |
+| `game-ecs-boids`§ | 3.522 | 3.230 | **1.270** | 0.917 | 0.930 | 0.795 | 0.824 | 2.039 | 2.099 | 1.493 | 2.134 | 301.178 | 92.308 | 134.510 | 20.662 |
+| `game-grid-astar` | 99.228 | 89.543 | **40.711** | 7.277 | 7.396 | 6.071 | 5.629 | 9.285 | 9.245 | 9.761 | 15.770 | 63.573 | 224.984 | 385.524 | 90.459 |
+| `game-host-c-abi`§ | 3.389 | 3.077 | **1.802** | 0.334 | 0.097 | 0.110 | 0.110 | 0.277 | 0.274 | 0.842 | 0.325 | 8.662 | 8.666 | 15.556 | 2.172 |
+| `game-packet-codec` | 0.420 | 0.412 | **0.411** | 0.372 | 0.377 | 0.311 | 0.301 | 1.235 | 1.244 | 1.449 | 1.672 | 61.262 | 66.134 | 119.308 | 11.235 |
+| **`GM22` (22)** | **5.395** | **5.053** | **2.143** | 1.164 (21) | **0.738** | 0.890 | 0.910 | 1.768 | 1.758 | 2.633 | 2.838 | 17.503 | 30.050 | 58.080 | n/a (20) |
+| **`GM21` (21)** | 5.516 | 5.174 | **2.160** | 1.239 (20) | **0.813** | 0.983 | 1.006 | 1.931 | 1.920 | 2.780 | 3.147 | 18.099 | 31.883 | 61.840 | n/a (19) |
+| **`GM23` (+`vec3d`)** | 5.377 | 5.038 | **2.173** | 1.187 (22) | **0.766** | 0.890 (22) | 0.910 (22) | 1.768 (22) | 1.758 (22) | 2.633 (22) | 2.838 (22) | 17.503 (22) | 30.050 (22) | 58.080 (22) | n/a (20) |
+| **`AWFY Micro` (9)** | 3.837 | 3.554 | **1.231** | 1.216 | **0.487** | 0.609 | 0.660 | 1.362 | 1.345 | 2.581 | 2.317 | 12.352 | 23.992 | 42.225 | 10.605 |
+| **`AWFY Macro` (5)** | 21.909 | 20.557 | **8.068** | 0.764 (4) | **1.228** | 1.264 | 1.263 | 1.903 | 1.892 | 2.895 | 4.494 | 14.531 | 17.455 | 45.363 | 17.642 (3) |
+| **`CLBG` (3)** | 2.954 | 2.893 | **1.501** | 2.613 | **1.134** | 2.035 | 2.019 | 3.226 | 3.217 | 3.210 | 3.107 | 13.716 | 39.569 | 76.446 | 14.196 |
+| **`Game` (4 / 5)** | 3.554 / 3.520 | 3.322 / 3.271 | **1.937 / 1.910** | 1.197 / 0.927 | **1.198 / 0.725** | 1.220 / 0.755 | 1.158 / 0.723 | 2.930 / 1.828 | 2.960 / 1.839 | 2.803 / 2.204 | 4.051 / 2.445 | 69.265 / 45.701 | 109.176 / 65.775 | 183.339 / 111.939 | 26.388 / 16.014 |
+| **`HPC-9` (9)** | 1.819 | **1.728** | **1.486** | 1.734 | 1.548 | 1.625 | 1.736 | 4.427 | 4.431 | 4.096 | 4.823 | 51.452 | 108.196 | 154.873 | **33.484** |
+| **`HPC-11` (11)** | — | **2.109** | **1.786** | 1.918 | **1.701** | 1.569 | 1.562 | 5.635 | — | 4.890 | 5.679 | 87.010 | 153.754 | 219.564 | **36.842** |
+| **`OOP-11` (11)** | 8.334 | **7.711** | **1.802** | 0.868 | **0.274** | 0.368 | 0.364 | 0.628 | 0.623 | 1.434 | 1.243 | 6.001 | 9.095 | 20.486 | **6.211** |
+| **`GM20` (20)** | 4.201 | **3.934** | **1.652** | 1.185 | **0.597** | 0.718 | 0.736 | 1.512 | 1.506 | 2.300 | 2.288 | 15.782 | 27.717 | 50.909 | **13.256** |
+
+*Note on `HPC-11`: `tsfg` cells use `1e5e6b0e` `vec3d-trs-skinning` (`vm-fast 4.705 / vm-stencil 2.948 / aot-v2 1.811 / aot-avx2 1.730`) + `100k x 60f ECS SoA` (`auto`: `vmVcol 5.693 / aotV2 5.051 / aotAvx2 3.905`). Substituting Run 2C `vec3d` + `tsfg-s10-harness` (`4.673 / 6.945`) gives `tsfg-vm-fast HPC-11 = 2.146 ms`. External engines use Run 2C `vec3d-trs-skinning` and `ecs-100k-soa` medians directly.*
+
+### Run 2C — 5 Cross-Language Specialty Benchmarks (`5r`, CPU-0)
+
+#### 1. `vec3d-trs-skinning` (64 steps × 1,024 joints = 65,536 3D TRS transforms, canonical `chk = 1023377803`)
+
+| Engine | Median (ms) | Checksum | Canonical / Notes |
+| :--- | ---: | ---: | :--- |
+| `cpp-o3-native` | **0.490** (`0.4895`) | `1023377803` | Exact match |
+| `cpp-o2-v2` | **0.666** (`0.6661`) | `1023377803` | Exact match |
+| **`tsfg-aot-avx2`** | **1.712** (`1.7115`) | `1023377803` | Exact match, `gcAllocs = 0` |
+| **`tsfg-aot-v2`** | **1.832** (`1.8318`) | `1023377803` | Exact match, `gcAllocs = 0` |
+| **`tsfg-vm-stencil`** | **2.902** (`2.9018`) | `1023377803` | Exact match, `gcAllocs = 0` |
+| **`tsfg-vm-fast`** | **4.673** (`4.6725`) | `1023377803` | Exact match, `gcAllocs = 0` |
+| `jsc-jit` | 6.434 (`6.4337`) | `1023377803` | Exact match |
+| `luajit-jit` | 6.507 (`6.5073`) | `-73418614` | Δ vs `1023377803` (`f64` intermediate / FMA contraction) |
+| `daScript v0.6.5` (`SimNode`) | 10.075 (`10.0746`) | `-73418614` | Δ vs `1023377803` (`dag_vecMath` `v_mat44_mul`/`v_madd` FMA; steps 1–16 exact, step 32 differs by 1 LSB) |
+| `v8-jit` | 10.353 (`10.3529`) | `1023377803` | Exact match |
+| `v8-jitless` | 433.453 (`433.4531`) | `1023377803` | Exact match |
+| `luajit-interp` | 448.769 (`448.7691`) | `-73418614` | Δ vs `1023377803` (`f64` intermediate / FMA contraction) |
+| `quickjs` | 709.753 (`709.7528`) | `1023377803` | Exact match |
+
+#### 2. `ecs-100k-soa` (100,000 entities × 60 frames = 6M updates, canonical `chk = -1063894641`)
+
+| Engine | Median (ms) | Checksum | Canonical / Notes |
+| :--- | ---: | ---: | :--- |
+| `cpp-o3-native` | **1.933** (`1.9328`) | `57074825` | Δ vs `-1063894641` (FMA / `f64` intermediate on entity-0 triplet) |
+| `cpp-o2-v2` | **2.701** (`2.7013`) | `-1063894641` | Exact match |
+| **`tsfg-s10-harness` (`aotAvx2`)** | **4.725** (`1e5e6b0e`: `3.905`) | `-1063894641` | Exact match, SHA-256 `1d87e2c9...24b5`, `checkedDivOk=true`, `branchingFallbackOk=true` |
+| **`tsfg-s10-harness` (`aotV2`)** | **5.450** (`1e5e6b0e`: `5.051`) | `-1063894641` | Exact match, SHA-256 `1d87e2c9...24b5` |
+| **`tsfg-s10-harness` (`vmVcol`)** | **6.945** (`1e5e6b0e`: `5.693`) | `-1063894641` | Exact match, SHA-256 `1d87e2c9...24b5` |
+| `jsc-jit` | 18.330 (`18.3303`) | `-1063894641` | Exact match |
+| `luajit-jit` (`ffi`) | 21.547 (`21.5466`) | `57074825` | Δ vs `-1063894641` (FMA / `f64` intermediate on entity-0 triplet) |
+| `luajit-tbl-f64-jit` (pure `f64` table) | 25.898 (`25.8981`) | `-1852564285` | Pure `f64` Lua table delta |
+| `v8-jit` (`Float32Array`) | 26.940 (`26.9403`) | `-1063894641` | Exact match |
+| `daScript v0.6.5` (`SimNode`) | 318.483 (`318.4832`) | `-1063894641` | Exact match |
+| `v8-jitless` | 1,288.966 (`1288.9657`) | `-1063894641` | Exact match |
+| `quickjs` | 1,571.454 (`1571.4540`) | `-1063894641` | Exact match |
+| `luajit-interp` (`ffi`) | 1,908.321 (`1908.3213`) | `57074825` | Δ vs `-1063894641` (FMA / `f64` intermediate on entity-0 triplet) |
+
+#### 3. `host-vec4-pingpong` (100,000 host boundary calls, canonical `chk = 25734863`)
+
+| Engine | Total (ms) | `ns/call` | Mechanism |
+| :--- | ---: | ---: | :--- |
+| `cpp-o2-v2` | **1.003** (`1.0034`) | **10.034** | `direct-dll-fnptr` |
+| `cpp-o3-native` | **1.004** (`1.0042`) | **10.042** | `direct-dll-fnptr` |
+| `luajit-jit` | **1.013** (`1.0128`) | **10.128** | `luajit-ffi-dlopen` |
+| `v8-jit` | 1.532 (`1.5324`) | 15.324 | `js-callback-fallback (node_api.h unavailable)` |
+| `jsc-jit` | 1.681 (`1.6812`) | 16.812 | `bun-ffi-dlopen` |
+| **`tsfg-cross-tier`** | — | **25.353** (`directAotFnNs 10.811`, `bridgeOverheadNs 14.542`) | `tsfg-unboxed-vm-aot-pingpong` (`95%/5%`: `106.3592` vs `101.2128 ms`, **`1.0508x`**) |
+| `luajit-interp` | 15.591 (`15.5909`) | 155.909 | `luajit-ffi-dlopen` |
+| `v8-jitless` | 94.224 (`94.2239`) | 942.239 | `js-callback-fallback (node_api.h unavailable)` |
+
+*Mechanism note: `node_api.h` is not installed on this Windows host, so Node `v8-jit`/`v8-jitless` execute `js-callback-fallback` rather than a native N-API DLL addon, while Bun executes real `bun:ffi` `dlopen` (`bun-ffi-dlopen`) and LuaJIT executes real `ffi.load` (`luajit-ffi-dlopen`).*
+
+#### 4. `spatial-grid-100k` (100,000 points in `256×256`, `cellSize=4.0`, counting-sort rebuild + 1,000 `queryRadius(12.0)`, all `661683` hits)
+
+| Engine | Rebuild (ms) | Query (ms) | Total (ms) | Deduplication Strategy |
+| :--- | ---: | ---: | ---: | :--- |
+| `jsc-jit` | 0.842 | **12.632** | **13.474** | `sort+unique` |
+| `luajit-jit` | 0.836 | **15.442** | **16.278** | `O(1) seen_stamp` |
+| `cpp-o3-native` | **0.669** | 31.089 | 31.759 | `sort+unique` |
+| `cpp-o2-v2` | 0.718 | 31.262 | 31.980 | `sort+unique` |
+| **`tsfg-runtime-releasefast`** | 1.200 | 32.849 | **34.048** | Native `rt.ecs.spatial_grid` (`SpatialGrid2D`) |
+| `v8-jit` | 1.690 | 35.275 | 36.965 | `sort+unique` |
+| `daScript v0.6.5` (`SimNode`) | — | — | **96.182** | `O(1) seen_stamp` |
+| `luajit-interp` | 85.477 | 235.774 | 321.251 | `O(1) seen_stamp` |
+| `v8-jitless` | 45.812 | 295.742 | 341.554 | `sort+unique` |
+| `quickjs` | 68.670 | 473.963 | 542.633 | `sort+unique` |
+
+*Dedup note: C++ (`spatial-grid-ref.cpp`) and JS (`spatial-grid-ref.mjs`) deduplicate candidate hits via `sort+unique`, whereas LuaJIT (`spatial-grid-ref.lua`) and `daScript` (`spatial-grid-100k.das`) use an `O(1) seen_stamp` epoch array; all 10 engines return exact `661,683` unique hits.*
+
+#### 5. `snapshot-cow-100k` (100,000 entities × 600 frames, ring cap `64`, all `chk = -3702784`)
+
+| Engine | Primary Snapshot Mode Total (ms) | `us/frame` | CoW 4,096-Page Total (ms) | `us/frame` |
+| :--- | ---: | ---: | ---: | ---: |
+| **`tsfg-runtime-releasefast`** | **0.024** (`pureCow`, `restoreOk=true`) / **0.486** (`cow1Chunk`) | **0.039** / **0.810** | 10.992 (`cow4096Page`) | 18.320 |
+| `cpp-o2-v2` | 37.699 (`fullCopy`) | 62.832 | **4.616** | **7.693** |
+| `cpp-o3-native` | 37.623 (`fullCopy`) | 62.705 | 6.508 | 10.847 |
+| `luajit-jit` | 40.230 (`fullCopy`) | 67.051 | 19.234 | 32.056 |
+| `jsc-jit` | 180.867 (`fullCopy`) | 301.445 | 45.773 | 76.287 |
+| `v8-jit` | 257.700 (`fullCopy`) | 429.500 | 33.904 | 56.507 |
+| `v8-jitless` | 631.508 (`fullCopy`) | 1,052.514 | 396.762 | 661.269 |
+| `quickjs` | 719.575 (`fullCopy`) | 1,199.292 | 475.818 | 793.031 |
+| `luajit-interp` | 1,832.151 (`fullCopy`) | 3,053.586 | 1,734.572 | 2,890.954 |
+
+### Run 2D — `daScript v0.6.5` Pure `SimNode` Interpreter (Full 23 Workloads, `5r x 5i, warmup=3`, CPU-0)
+
+Built in Release AVX2 mode with `-DDAS_LLVM_DISABLED=ON -DDAS_TOOLS_DISABLED=OFF` (`daslang` pure `SimNode` interpreter, `-no-module-cache`, `[sideeffects]` on benchmark entries). Ratios are `daScript / target` (values `> 1.00x` mean `tsfg` / `cpp` is faster).
+
+| Workload | Group | `daScript` (ms) | Checksum | vs `vm-fast` | vs `vm-stencil` | vs `aot-avx2` | vs `cpp-o2-v2` |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `awfy-sieve` | `hpc9` | 2.265 (`2.2648`) | `6690` | `23.35x` | `23.35x` | `24.62x` | `27.62x` |
+| `game-packet-codec` | `hpc9` | 11.235 (`11.2350`) | `1033396843` | `27.27x` | `27.34x` | `29.80x` | `36.13x` |
+| `game-aabb-raycast` | `hpc9` | 23.091 (`23.0910`) | `-2001084677` | `22.59x` | `34.83x` | `29.08x` | `15.62x` |
+| `clbg-fannkuch-redux` | `hpc9` | 274.804 (`274.8042`) | `8629030` | `10.13x` | `10.09x` | `10.50x` | `11.57x` |
+| `clbg-spectral-norm` | `hpc9` | 35.896 (`35.8958`) | `127422287` | `41.02x` | `41.31x` | `26.45x` | `26.49x` |
+| `awfy-nbody` | `hpc9` | 337.245 (`337.2450`) | `-169085989` | `29.32x` | `29.48x` | `11.95x` | `20.50x` |
+| `awfy-mandelbrot` | `hpc9` | 314.965 (`314.9646`) | `191` | `13.39x` | `13.32x` | `7.11x` | `7.09x` |
+| `awfy-bounce` | `hpc9` | 4.159 (`4.1590`) | `13310` | `25.67x` | `25.36x` | `92.42x` | `37.13x` |
+| `game-ecs-boids` | `hpc9` | 20.662 (`20.6624`) | `-1705226659` | `6.40x` | `16.27x` | `22.22x` | `26.01x` |
+| `vec3d-trs-skinning`* | `hpc11` | 10.075 (`10.0746`) | `-73418614`* | `2.14x` | `3.42x` | `5.82x` | `15.12x` |
+| `ecs-100k-soa` | `hpc11` | 318.483 (`318.4832`) | `-1063894641` | `55.94x` | `55.94x` | `81.56x` | `117.90x` |
+| `spatial-grid-100k` | `specialty` | 96.182 (`96.1818`) | `661683` | `2.82x`† | `2.82x`† | `2.82x`† | `3.01x` |
+| `awfy-queens` | `oop` | 3.942 (`3.9416`) | `10` | `0.92x` | `18.16x` | `24.79x` | `30.32x` |
+| `awfy-permute` | `oop` | 7.843 (`7.8426`) | `86600` | `0.83x` | `3.71x` | `30.76x` | `35.81x` |
+| `awfy-towers` | `oop` | 13.237 (`13.2368`) | `81910` | `0.35x` | `1.88x` | `108.50x` | `49.39x` |
+| `awfy-list` | `oop` | 4.605 (`4.6050`) | `100` | `0.61x` | `4.32x` | `16.05x` | `21.03x` |
+| `awfy-storage` | `oop` | 0.900 (`0.9002`) | `5461` | `0.49x` | `2.05x` | `4.31x` | `0.88x` |
+| `clbg-binary-trees` | `oop` | 0.290 (`0.2900`) | `4398` | `0.28x` | `2.03x` | `7.07x` | `1.11x` |
+| `game-grid-astar` | `oop` | 90.459 (`90.4586`) | `1952325420` | `1.01x` | `2.22x` | `12.23x` | `14.90x` |
+| `awfy-deltablue` | `oop` | 1.636 (`1.6358`) | `227449` | `0.42x` | `1.66x` | `7.79x` | `9.09x` |
+| `awfy-richards` | `oop` | 22.979 (`22.9788`) | `729923` | `0.57x` | `2.86x` | `37.79x` | `48.79x` |
+| `awfy-json` | `oop` | 146.077 (`146.0770`) | `2022701561` | `23.47x` | `28.13x` | `248.85x` | `224.22x` |
+| `game-host-c-abi` | `oop` | 2.172 (`2.1722`) | `-357437796` | `0.71x` | `1.21x` | `22.39x` | `19.69x` |
+| **GeoMean `HPC-9`** | `9` | **33.484** | `9/9 OK` | **`19.38x`** | **`22.54x`** | **`21.63x`** | **`20.61x`** |
+| **GeoMean `HPC-11`** | `11` | **36.842** | `10/11` + FMA* | **`17.47x`** | **`20.63x`** | **`21.66x`** | — |
+| **GeoMean `OOP-11`** | `11` | **6.211** | `11/11 OK` | **`0.81x`** | **`3.45x`** | **`22.67x`** | **`16.88x`** |
+| **GeoMean `GM20`** | `20` | **13.256** | `20/20 OK` | **`3.37x`** | **`8.02x`** | **`22.20x`** | **`18.46x`** |
+
+- `*` `vec3d-trs-skinning` checksum `-73418614`: `daScript` native `dag_vecMath` `v_mat44_mul`/`v_madd` FMA produces 1-LSB drift versus strict scalar non-FMA `1023377803` (steps `1, 2, 8, 16` match bit-for-bit; step `32` differs by 1 LSB).
+- `†` `spatial-grid-100k` compares against `tsfg-runtime-releasefast` (`34.048 ms`); `vec3d-trs-skinning` and `ecs-100k-soa` compare against `1e5e6b0e` (`4.705 / 2.948 / 1.730 ms` and `5.693 / 5.693 / 3.905 ms`).

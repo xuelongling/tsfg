@@ -78,6 +78,7 @@ function parseCli(argv) {
     perfStat: false, envPath: "",
     outDir: path.join(REPO_ROOT, "out", "bench"), jsonOut: "", mdOut: "",
     clean: false, reuseBuild: false, strictTargets: false, allowTimeouts: false, includeNativeExtra: false,
+    preferIdiomaticJs: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -108,13 +109,14 @@ function parseCli(argv) {
     else if (a === "--strict-targets") opts.strictTargets = true;
     else if (a === "--allow-timeouts") opts.allowTimeouts = true;
     else if (a === "--include-native-extra") opts.includeNativeExtra = true;
+    else if (a === "--prefer-idiomatic-js") opts.preferIdiomaticJs = true;
     else if (a === "--help" || a === "-h") {
       process.stdout.write(
         "Usage: node tests/bench/run-cross-bench.mjs [--suite all|awfy|clbg|game] [--filter id1,id2]\n" +
           "  [--targets t1,t2|group|-excl] [--merge a.json,b.json,...] [--baseline-cache base.json[,...]]\n" +
           "  [--repeats M] [--warmup W] [--iters N] [--min-ms MS] [--max-sample-ms MS] [--timeout-ms MS]\n" +
           "  [--allow-timeouts] [--inner K] [--pin-cpu core] [--cpu-lock file | --no-cpu-lock] [--lock-wait-ms MS]\n" +
-          "  [--reuse-build] [--clean] [--perf-stat] [--env path] [--out-dir dir] [--suites-dir dir]\n",
+          "  [--prefer-idiomatic-js] [--reuse-build] [--clean] [--perf-stat] [--env path] [--out-dir dir] [--suites-dir dir]\n",
       );
       process.exit(0);
     }
@@ -670,7 +672,7 @@ function writeArtifactMeta(metaPath, artifact) {
   }
 }
 
-function buildArtifactsForBench(envInfo, bench, activeTargets, buildDir, reuseBuild = false) {
+function buildArtifactsForBench(envInfo, bench, activeTargets, buildDir, reuseBuild = false, preferIdiomaticJs = false) {
   const artifacts = {};
   const needTsfgVm = activeTargets.some((t) => t.startsWith("tsfg-vm-"));
   const needJs = activeTargets.some((t) => JS_TARGETS.has(t));
@@ -722,17 +724,24 @@ function buildArtifactsForBench(envInfo, bench, activeTargets, buildDir, reuseBu
     }
   }
   if (needJs) {
-    const jsPath = path.join(buildDir, "js-out", `${bench.id}.mjs`);
-    const jsMetaPath = `${jsPath}.benchmeta.json`;
-    const jsInputs = [bench.tsPath, TS_COMPAT_PATH, envInfo.tools.tsc];
-    const cachedJs = reuseBuild ? tryLoadCachedArtifact(jsMetaPath, [jsPath], jsInputs) : null;
-    if (cachedJs && cachedJs.mjsPath) {
-      artifacts.js = cachedJs;
+    if (preferIdiomaticJs && bench.typedJsPath) {
+      const idiomaticMjs = path.join(buildDir, "js-out", `${bench.id}.idiomatic.mjs`);
+      mkdirSync(path.dirname(idiomaticMjs), { recursive: true });
+      copyFileSync(bench.typedJsPath, idiomaticMjs);
+      artifacts.js = { mjsPath: idiomaticMjs, tscCompileMs: 0 };
     } else {
-      try {
-        artifacts.js = compileTsToMjs(envInfo, bench, buildDir);
-        writeArtifactMeta(jsMetaPath, artifacts.js);
-      } catch (err) { artifacts.jsErr = String(err.message || err); }
+      const jsPath = path.join(buildDir, "js-out", `${bench.id}.mjs`);
+      const jsMetaPath = `${jsPath}.benchmeta.json`;
+      const jsInputs = [bench.tsPath, TS_COMPAT_PATH, envInfo.tools.tsc];
+      const cachedJs = reuseBuild ? tryLoadCachedArtifact(jsMetaPath, [jsPath], jsInputs) : null;
+      if (cachedJs && cachedJs.mjsPath) {
+        artifacts.js = cachedJs;
+      } else {
+        try {
+          artifacts.js = compileTsToMjs(envInfo, bench, buildDir);
+          writeArtifactMeta(jsMetaPath, artifacts.js);
+        } catch (err) { artifacts.jsErr = String(err.message || err); }
+      }
     }
   }
   for (const cppTid of CPP_TARGETS) {
@@ -1056,7 +1065,7 @@ async function main() {
   // Phase 1: Unpinned multi-core artifact compilation
   const artifactsByBench = benchmarks.map((bench) => {
     process.stderr.write(`[build] ${bench.id} (targets=${activeTargets.join(",")})\n`);
-    return buildArtifactsForBench(envInfo, bench, activeTargets, buildDir, reuseBuild);
+    return buildArtifactsForBench(envInfo, bench, activeTargets, buildDir, reuseBuild, opts.preferIdiomaticJs);
   });
 
   // Phase 2: Exclusive CPU-locked, single-core pinned measurement
@@ -1132,7 +1141,7 @@ async function main() {
         });
 
         // Optional JS TypedArray SoA comparative variant (e.g. game-ecs-boids-typed.js)
-        if (bench.typedJsPath) {
+        if (bench.typedJsPath && !opts.preferIdiomaticJs) {
           const jsActive = activeTargets.filter((t) => JS_TARGETS.has(t) && t !== "ts-v8-jit");
           if (jsActive.length > 0) {
             const varId = `${bench.id}-typed`;
@@ -1178,6 +1187,7 @@ async function main() {
       suite: opts.suite, filter: opts.filter, activeTargets, repeats: opts.repeats,
       warmup: opts.warmup, iters: opts.iters, minMs: opts.minMs, maxSampleMs: opts.maxSampleMs,
       timeoutMs: opts.timeoutMs, allowTimeouts: opts.allowTimeouts, pinCpu: opts.pinCpu || null,
+      ...(opts.preferIdiomaticJs ? { preferIdiomaticJs: true } : {}),
     },
     environment: { host: envInfo.host, capabilities: envInfo.capabilities, targets: envInfo.targets },
     benchmarks: benchReports,

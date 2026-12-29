@@ -11,7 +11,7 @@ Authoritative, reproducible dual-baseline benchmark infrastructure comparing **`
 ## Directory Layout
 
 - `tests/bench/env-probe.mjs` — Probes host CPU/OS/glibc and all 18 runtime targets (reads `<workspace>/.scratch/bench-env.json` or `TSFG_BENCH_ENV`, with automatic fallback discovery, `TSFG_CORE_IR_LIB` and `TSFG_LOCKED_ZIG` propagation, automatic `tsfg-vm --no-fuel`/`--stencil`/`--pin-cpu` capability detection, target-group aliases `vm`/`vm-core`/`aot`/`cpp`/`js`/`lua`/`ext`/`non-vm`/`non-aot` via `expandTargetSelection`, and scoped probing when `--targets` narrows the active set).
-- `tests/bench/run-cross-bench.mjs` — Orchestrator running Phase 1 unpinned multi-core compilation followed by Phase 2 CPU-locked (`--cpu-lock`, stale dead-PID recovery) single-core pinned measurement, supporting `--include-native-extra` (appends 100k ECS SoA, 7-mode C11 Host-ABI, and 3D `vec3d-trs-skinning` suites), `--reuse-build` sidecar artifact caching (`.benchmeta.json`), `--targets` group aliases and exclusions (e.g. `vm,-tsfg-vm-pgo`), `--baseline-cache <report.json[,...]>`, target-column deep `--merge` (with cross-runtime Checksum re-verification), adaptive slow-workload budgets (`--max-sample-ms`), explicit `TIMEOUT` classification (`--timeout-ms` / `--allow-timeouts`), raw JSON output, and dual independent Markdown tables.
+- `tests/bench/run-cross-bench.mjs` — Orchestrator running Phase 1 unpinned multi-core compilation followed by Phase 2 CPU-locked (`--cpu-lock`, stale dead-PID recovery) single-core pinned measurement, supporting `--include-native-extra` (appends 100k ECS SoA, 7-mode C11 Host-ABI, and 3D `vec3d-trs-skinning` suites), `--prefer-idiomatic-js` (runs native idiomatic `*-typed.js` siblings such as `awfy-json-typed.js` and `game-aabb-raycast-typed.js` instead of `ts-compat.ts` polyfills for JS targets, avoiding duplicate `-typed` variant rows), `--reuse-build` sidecar artifact caching (`.benchmeta.json`), `--targets` group aliases and exclusions (e.g. `vm,-tsfg-vm-pgo`), `--baseline-cache <report.json[,...]>`, target-column deep `--merge` (with cross-runtime Checksum re-verification), adaptive slow-workload budgets (`--max-sample-ms`), explicit `TIMEOUT` classification (`--timeout-ms` / `--allow-timeouts`), raw JSON output, and dual independent Markdown tables.
 - `tests/bench/check-regression.mjs` — Compares historical `--baseline` vs `--candidate` reports for 100% checksum identity and statistically non-overlapping 95% CI speedups/regressions, and enforces `--assert-idiomatic-le-orig` (`--orig` vs `--idiomatic`, `--idiomatic-tolerance-pct`) so idiomatic `tsfg` features (`@value`, `StringView`, `ScratchSpan`, `Vec2f..Mat4f`, typed `Map`/`Set`) never regress against JS-compatible `suites/`.
 - `tests/bench/shims/` — Language-specific timing harnesses, CPU affinity helpers, and `ts-compat.ts` same-source compatibility prelude:
   - `pin-cpu-win32.c` + `pin-cpu.mjs` — Cross-platform per-process CPU affinity launcher (`CREATE_SUSPENDED` + `SetProcessAffinityMask` + kill-on-close Job Object on Windows; `taskset -c` on Linux) plus automatic parent affinity restoration (`--unpin-pid`) when an outer shell narrowed `node.exe` to a single core.
@@ -22,13 +22,18 @@ Authoritative, reproducible dual-baseline benchmark infrastructure comparing **`
   - `harness-luajit.lua` — LuaJIT FFI `CLOCK_MONOTONIC` runner (`luajit` and `luajit -joff`).
   - `harness-cpp.hpp` — Header-only C++20 `steady_clock` runner (`TSFG_BENCH_MAIN(fn)`).
 - `tests/bench/suites/{awfy,clbg,game}/` — 22 JS-intersection same-source cross-language workloads (AWFY 14 + CLBG 3 + Game 5, plus comparative `game-ecs-boids-typed.js` and C11 `game-host-c-abi.c`).
-- `tests/bench/suites-tsfg/{awfy,clbg,game}/` — Complete 22/22 `tsfg`-idiomatic workloads (plus 23rd `vec3d-trs-skinning` under `native-extra/`) exercising `withScratch` / `ScratchSpan<T>`, `Vec2f..Mat4f` SIMD math, immutable `@value` structs, typed reference/scalar `Map<K,V>` & `Set<K>`, `ByteWriter`/`ByteReader`, and `StringView` with identical deterministic checksums.
+- `tests/bench/suites-tsfg/{awfy,clbg,game}/` — Complete 22/22 `tsfg`-idiomatic workloads (plus 23rd `vec3d-trs-skinning` under `native-extra/`) exercising `withScratch` / `ScratchSpan<T>`, `Vec2f..Mat4f` SIMD math, immutable `@value` structs, typed reference/scalar `Map<K,V>` & `Set<K>`, `ByteWriter`/`ByteReader`, and `StringView` with identical deterministic checksums, alongside idiomatic external comparison files (`awfy-json-typed.js`, `game-aabb-raycast-typed.js`, `game-host-c-abi.lua`).
 - `tests/bench/suites-ablation/{awfy,game}/` — Packed scalar array (`f64[]` / `f32[]`) SoA ablation workloads (`awfy-nbody`, `game-aabb-raycast`).
-- `tests/bench/native-extra/` — Native specialty suites and latest verified JSON summaries:
-  - `systems.ts` + `s10_harness.zig` + `ecs_s10_results.json` — 100,000-entity × 60-frame `@component + @system` ECS SoA benchmark (0-ULP strict IEEE-754 SHA-256 verification and opt-in `@fast_math` AVX2 FMA benchmark).
+- `tests/bench/native-extra/` — Native specialty suites, cross-language specialty orchestrator, and latest verified JSON summaries:
+  - `run-cross-specialty.mjs` — Unified CPU-0 pinned cross-language runner across all 5 specialty workloads: `vec3d-trs-skinning`, `ecs-100k-soa`, `host-vec4-pingpong`, `spatial-grid-100k`, and `snapshot-cow-100k` (`--only`, `--repeats`, `--warmup`, `--iters`, `--pin-cpu`, `--out-json`, `--build-dir`, `--smoke`).
+  - `systems.ts` + `s10_harness.zig` + `ecs_ref.{cpp,lua}` + `ecs_tbl.lua` + `ecs-100k-soa.mjs` + `ecs_s10_results.json` — 100,000-entity × 60-frame `@component + @system` ECS SoA benchmark (0-ULP strict IEEE-754 SHA-256 verification and opt-in `@fast_math` AVX2 FMA benchmark).
   - `host_all.c` + `host_bindgen.h` + `host_abi_results.json` — 7-mode C11 Host-ABI interop benchmark (`cpp-virt`, `tsfg_module_call`, `tsfgc bindgen --exports`, and `tsfg_module_eval_i32` across VM `.tbc` and hot-loaded AOT `.so`).
-  - `vec3d-trs-skinning.ts` + `vec3d_trs_ref.cpp` + `vec3d_trs_results.json` — 64-step × 1,024-joint (65,536 joint transforms) 3D `Vec3f` + `Quatf` + `Mat4f` hierarchy TRS skinning benchmark verifying native LLVM `<4 x float>` SIMD lowering and VM `vregs[]` / macro-fusion (`chk = 1023377803`, `gcAllocs = 0`, `vecStoreAllocs = 0`).
+  - `vec4-host-dll.c` + `host-vec4-pingpong-ref.cpp` + `host-vec4-pingpong.lua` + `host-vec4-pingpong-{bun,node}.mjs` — 100,000-call cross-boundary host ping-pong benchmark (`direct-dll-fnptr`, `luajit-ffi-dlopen`, `bun-ffi-dlopen`, Node `js-callback-fallback` when `node_api.h` is unavailable, and `tsfg-cross-tier`).
+  - `vec3d-trs-skinning.ts` + `vec3d-trs-ref.cpp` + `vec3d_trs_ref.cpp` + `vec3d-trs-skinning.lua` + `vec3d-trs-idiom.mjs` + `vec3d_trs_results.json` — 64-step × 1,024-joint (65,536 joint transforms) 3D `Vec3f` + `Quatf` + `Mat4f` hierarchy TRS skinning benchmark (`chk = 1023377803`, `gcAllocs = 0`, `vecStoreAllocs = 0`; notes `-73418614` `f64`/FMA delta on LuaJIT).
+  - `spatial-grid-bench.zig` + `spatial-grid-ref.{cpp,lua,mjs}` — 100,000-point `256×256` counting-sort rebuild + 1,000 `queryRadius(12.0)` benchmark (`661,683` exact hits; `sort+unique` in C++/JS, `O(1) seen_stamp` in LuaJIT, native `rt.ecs.spatial_grid` in Zig).
+  - `snapshot-cow-bench.zig` + `snapshot-cow-ref.{cpp,lua,mjs}` — 100,000-entity × 600-frame snapshot ring-buffer (`cap=64`) benchmark (`chk = -3702784`; `pureCow`/`cow1Chunk`/`cow4096Page` vs `fullCopy`/`cow4096Page`).
   - `ecs-fragmented-sub32` & `cross-tier-vec-pingpong` — Sub-32 archetype `Tile-SIMD` integration guardrail and 100k-call unboxed `VM <-> AOT` `fnSemanticHash` bridge microbenchmark (`25.127 ns`/call, `0` boxings, `95%/5%` hybrid ratio).
+- `tests/bench/dascript/` — **`daScript v0.6.5` (`daslang`) benchmark suite (`run-dascript-bench.mjs` + 23 `.das` workloads)**: covers `HPC-9`, `vec3d-trs-skinning`, `ecs-100k-soa`, `spatial-grid-100k`, and 11 `OOP-11` workloads running in pure `SimNode` interpreter mode (`-DDAS_LLVM_DISABLED=ON`, `-no-module-cache`, `[sideeffects]` on benchmark entries, exact checksum verification).
 
 ## Benchmark File Contract
 
@@ -81,6 +86,14 @@ node tests/bench/check-regression.mjs \
   --candidate out/bench/idiomatic/baseline-report.json \
   --targets tsfg-vm-norm,tsfg-vm-fast,tsfg-aot-v2,tsfg-aot-avx2 \
   --threshold-pct 5
+# 8. Idiomatic JS external fill (replaces ts-compat StringView polyfills with *-typed.js siblings)
+node tests/bench/run-cross-bench.mjs \
+  --suites-dir tests/bench/suites-tsfg --filter awfy-json,game-aabb-raycast,game-ecs-boids,game-host-c-abi \
+  --targets ext --prefer-idiomatic-js --repeats 7 --warmup 3 --iters 15 --min-ms 200 --pin-cpu 0
+
+# 9. Cross-language 5-specialty suite & daScript v0.6.5 pure SimNode interpreter suite
+node tests/bench/native-extra/run-cross-specialty.mjs --repeats 5 --warmup 2 --iters 7 --pin-cpu 0 --out-json out/bench/specialty.json
+node tests/bench/dascript/run-dascript-bench.mjs --repeats 5 --warmup 3 --iters 5 --pin-cpu 0 --out-json out/bench/dascript.json
 ```
 
 ## Outputs (`out/bench/`)

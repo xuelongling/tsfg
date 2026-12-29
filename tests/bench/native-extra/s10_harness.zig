@@ -64,6 +64,21 @@ fn hashPosColumns(world: *const ecs.DynamicEcsWorld, pos_id: u32) [64]u8 {
     return std.fmt.bytesToHex(digest, .lower);
 }
 
+fn xorPosColumns(world: *const ecs.DynamicEcsWorld, pos_id: u32) i32 {
+    var chk: u32 = 0;
+    for (world.archetypes.items[0].chunks.items) |ch| {
+        const col = ch.findColumnConst(pos_id).?;
+        const px_bytes = col.field_buffers[0];
+        const py_bytes = col.field_buffers[1];
+        for (0..ch.len) |row| {
+            const x_bits = std.mem.readInt(u32, px_bytes[row * 4 ..][0..4], .little);
+            const y_bits = std.mem.readInt(u32, py_bytes[row * 4 ..][0..4], .little);
+            chk = (chk *% 31) ^ x_bits ^ y_bits;
+        }
+    }
+    return @bitCast(chk);
+}
+
 fn ticksToMs(ticks: i64, freq: i64) f64 {
     return @as(f64, @floatFromInt(@max(@as(i64, 1), ticks))) * 1000.0 / @as(f64, @floatFromInt(@max(@as(i64, 1), freq)));
 }
@@ -174,6 +189,9 @@ pub fn main(init: std.process.Init) !void {
     const sha_vm = hashPosColumns(&s_vm.world, s_vm.pos_id);
     const sha_v2 = hashPosColumns(&s_v2.world, s_v2.pos_id);
     const sha_av = if (host_has_avx2) hashPosColumns(&s_av.world, s_av.pos_id) else sha_v2;
+    const chk_vm = xorPosColumns(&s_vm.world, s_vm.pos_id);
+    const chk_v2 = xorPosColumns(&s_v2.world, s_v2.pos_id);
+    const chk_av = if (host_has_avx2) xorPosColumns(&s_av.world, s_av.pos_id) else chk_v2;
 
     // 3. Verify checkedDiv exact first-trap lane parity (div-by-0 traps at lane 5) and R01 INT32_MIN/-1 wrap parity (lane 7 == INT32_MIN, no trap)
     var checked_div_ok = true;
@@ -251,7 +269,7 @@ pub fn main(init: std.process.Init) !void {
     defer out.deinit(alloc);
     try out.print(
         alloc,
-        "{{\"status\":\"ok\",\"activeIsa\":\"{s}\",\"hostAvx2\":{s},\"entities\":{d},\"frames\":{d},\"sha256VmVcol\":\"{s}\",\"sha256AotV2\":\"{s}\",\"sha256AotAvx2\":\"{s}\",\"vmVcolMs\":{d:.3},\"aotV2Ms\":{d:.3},\"aotAvx2Ms\":{d:.3},\"vmToAotV2Ratio\":{d:.3},\"vmToAotAvx2Ratio\":{d:.3},\"checkedDivOk\":{s},\"branchingFallbackOk\":{s}}}\n",
+        "{{\"status\":\"ok\",\"activeIsa\":\"{s}\",\"hostAvx2\":{s},\"entities\":{d},\"frames\":{d},\"sha256VmVcol\":\"{s}\",\"sha256AotV2\":\"{s}\",\"sha256AotAvx2\":\"{s}\",\"checksumVmVcol\":{d},\"checksumAotV2\":{d},\"checksumAotAvx2\":{d},\"vmVcolMs\":{d:.3},\"aotV2Ms\":{d:.3},\"aotAvx2Ms\":{d:.3},\"vmToAotV2Ratio\":{d:.3},\"vmToAotAvx2Ratio\":{d:.3},\"checkedDivOk\":{s},\"branchingFallbackOk\":{s}}}\n",
         .{
             ecs.isa_dispatch.activeIsa().name(),
             if (host_has_avx2) "true" else "false",
@@ -260,6 +278,9 @@ pub fn main(init: std.process.Init) !void {
             sha_vm,
             sha_v2,
             sha_av,
+            chk_vm,
+            chk_v2,
+            chk_av,
             vm_ms,
             aot_v2_ms,
             aot_avx2_ms,
