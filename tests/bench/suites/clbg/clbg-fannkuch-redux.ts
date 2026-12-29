@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: MIT
+// @bench-id: clbg-fannkuch-redux
+// @bench-suite: clbg
+// @bench-default-inner: 9
+// @bench-fuel: 100000000
+// Computer Language Benchmarks Game: fannkuch-redux (prefix-reversal pancake sorting).
+
+export function main(inner: i32): i32 {
+  const n: i32 = inner > 0 ? inner : 1;
+  const perm: i32[] = [];
+  const perm1: i32[] = [];
+  const count: i32[] = [];
+  for (let i: i32 = 0; i < n; i = i + 1) {
+    perm.push(0);
+    perm1.push(i);
+    count.push(0);
+  }
+
+  let maxFlipsCount: i32 = 0;
+  let permCount: i32 = 0;
+  let checksum: i32 = 0;
+  let r: i32 = n;
+
+  while (true) {
+    while (r !== 1) {
+      count[r - 1] = r;
+      r = r - 1;
+    }
+
+    for (let i: i32 = 0; i < n; i = i + 1) {
+      perm[i] = perm1[i];
+    }
+
+    let flipsCount: i32 = 0;
+    let k: i32 = perm[0];
+    while (k !== 0) {
+      const k2: i32 = (k + 1) >> 1;
+      for (let i: i32 = 0; i < k2; i = i + 1) {
+        const temp: i32 = perm[i];
+        perm[i] = perm[k - i];
+        perm[k - i] = temp;
+      }
+      flipsCount = flipsCount + 1;
+      k = perm[0];
+    }
+
+    if (flipsCount > maxFlipsCount) {
+      maxFlipsCount = flipsCount;
+    }
+    if ((permCount & 1) === 0) {
+      checksum = checksum + flipsCount;
+    } else {
+      checksum = checksum - flipsCount;
+    }
+
+    let done: bool = false;
+    while (true) {
+      if (r === n) {
+        done = true;
+        break;
+      }
+      const perm0: i32 = perm1[0];
+      let i: i32 = 0;
+      while (i < r) {
+        const j: i32 = i + 1;
+        perm1[i] = perm1[j];
+        i = j;
+      }
+      perm1[r] = perm0;
+      count[r] = count[r] - 1;
+      if (count[r] > 0) {
+        break;
+      }
+      r = r + 1;
+    }
+    if (done) {
+      break;
+    }
+    permCount = permCount + 1;
+  }
+
+  return wrapI32(checksum * 1000 + maxFlipsCount);
+}

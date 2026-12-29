@@ -1,0 +1,7 @@
+{
+  "name": "demo",
+  "version": "0.1.0",
+  "entries": ["src/game.ts"],
+  "entryFile": "src/game.ts",
+  "entryFunction": "main"
+}

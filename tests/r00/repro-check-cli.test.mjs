@@ -563,7 +563,10 @@ test("repro-check rejects identical stale packages from a different Build Input 
     });
     assert.equal(cloned.status, 0, cloned.stderr);
     await writeFile(path.join(currentWorkspace, "README.md"), "current comparator input\n");
-    const committed = spawnSync("git", ["commit", "--quiet", "-am", "change build input"], {
+    const committed = spawnSync("git", [
+      "-c", "user.name=tsfg test", "-c", "user.email=test@tsfg.invalid",
+      "commit", "--quiet", "-am", "change build input",
+    ], {
       cwd: currentWorkspace,
       encoding: "utf8",
       env: {
@@ -587,7 +590,7 @@ test("repro-check rejects identical stale packages from a different Build Input 
     assert.equal(report.error.issues[0].code, "build-identity-mismatch");
     assert.equal(report.error.issues[0].member, "comparator-workspace#buildIdentity");
   } finally {
-    await rm(sandbox, { recursive: true, force: true });
+    await rm(sandbox, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -709,7 +712,7 @@ test("repro-check independently derives rather than trusts the claimed Build Ide
   }
 });
 
-test("repro-check rejects non-canonical Build Input entries and a non-empty R00 Contract Set", async () => {
+test("repro-check rejects non-canonical Build Input entries and a mismatched Contract Set", async () => {
   const sandbox = await mkdtemp(path.join(tmpdir(), "tsfg-repro-canonical-inputs-"));
   const scenarios = [
     {
@@ -749,8 +752,8 @@ test("repro-check rejects non-canonical Build Input entries and a non-empty R00 
     {
       name: "invented contract family",
       evidence: { contractSet: { invented: { version: "1.0.0" } } },
-      code: "member-mismatch",
-      member: "contract-set.json",
+      code: "build-identity-mismatch",
+      member: "comparator-workspace#buildIdentity",
     },
   ];
   try {

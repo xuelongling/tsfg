@@ -1,0 +1,11 @@
+#!/usr/bin/env sh
+# SPDX-License-Identifier: MIT
+# Standalone POSIX Launcher for the tsfg Linux x64 SDK (`tsfgc`).
+set -eu
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+SDK_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
+export TSFG_FRONTEND_EXE="${TSFG_FRONTEND_EXE:-$SDK_ROOT/bin/tsfg-frontend}"
+export TSFG_R05_VM_EXE="${TSFG_R05_VM_EXE:-$SDK_ROOT/bin/tsfg-vm}"
+export TSFG_RUNTIME_EXE="${TSFG_RUNTIME_EXE:-$SDK_ROOT/bin/tsfg-runtime}"
+export TSFG_COMMON_ENGINE_LIB="${TSFG_COMMON_ENGINE_LIB:-$SDK_ROOT/lib/libtsfg_common_engine.a}"
+exec node "$SDK_ROOT/tooling/tsfgc.mjs" "$@"

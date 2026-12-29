@@ -1,0 +1,40 @@
+{
+  "tsfg-vm-norm": {
+    "medianMs": 83.9904,
+    "checksum": 1023377803,
+    "gcAllocs": 0
+  },
+  "tsfg-vm-fast": {
+    "medianMs": 74.5799,
+    "checksum": 1023377803,
+    "gcAllocs": 0
+  },
+  "tsfg-aot-v2": {
+    "medianMs": 1.889,
+    "checksum": 1023377803,
+    "gcAllocs": 0
+  },
+  "tsfg-aot-avx2": {
+    "medianMs": 1.903,
+    "checksum": 1023377803,
+    "gcAllocs": 0
+  },
+  "tsfg-aot-avx2-fastmath": {
+    "medianMs": 1.7181,
+    "checksum": -73418614,
+    "gcAllocs": 0
+  },
+  "tsfg-vm-pgo": {
+    "medianMs": 81.1715,
+    "checksum": 1023377803,
+    "gcAllocs": 0
+  },
+  "cpp-o2-v2": {
+    "medianMs": 0.643,
+    "checksum": 1023377803
+  },
+  "cpp-o3-native": {
+    "medianMs": 0.4902,
+    "checksum": 1023377803
+  }
+}
