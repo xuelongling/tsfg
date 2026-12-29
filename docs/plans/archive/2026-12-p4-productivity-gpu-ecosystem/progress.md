@@ -4,14 +4,14 @@
 
 - **Master Plan**: [plan.md](plan.md)
 - **Active Branch**: `dev` (daily integration; `dev -> main` remains human-controlled)
-- **Last Updated**: `2026-12-28` (`Wave P4-5` + post-P4 `review&fix` integration complete; effort archived to `docs/plans/archive/2026-12-p4-productivity-gpu-ecosystem/`)
+- **Last Updated**: `2026-12-29` (`Wave P4-5`, post-P4 `review&fix`, and README/SDK sync complete; effort archived to `docs/plans/archive/2026-12-p4-productivity-gpu-ecosystem/`)
 
 ## 1. Repository Final OIDs (`dev`)
 
 | Repository | Branch | HEAD OID (pre-tracker) | Working Tree Status |
 | :--- | :--- | :--- | :--- |
-| `tcfg` | `dev` | `029b1964484fa94ffa956514cc6c1ab093d1f739` (+ post-P4 `review&fix` tracker commit) | Clean post-P4 `review&fix` integration (`ECP 2026-0020`: `3cfbabfd` -> `3a1d092b`, `0` `contracts/**` diff since `3a1d092b`) |
-| `typescript` | `dev` | `7b67e5ec5075b3d054a0738a3b9ca7fa8f334138` | Clean (`feat/rf-p4-comp` `7d10827a` merged onto `14aa32e2`) |
+| `tcfg` | `dev` | `bde6de4e12a27c3280b0213ad4e550572d239608` (+ README refresh & archive tracker commit) | Clean README refresh & `progress.md` update (`ECP 2026-0020`: `3cfbabfd` -> `3a1d092b`, `0` `contracts/**` diff since `3a1d092b`) |
+| `typescript` | `dev` | `52376e40a5ebcc8c62b2c5d8e45da836d9a75086` | Clean (`7b67e5ec` + `internal/tsfg/README.md` P4 sync `52376e40`) |
 | `.agents` | `dev` | `4606f02f801a267ad9051ac1959ba8fe70250aa1` | Clean |
 | `dong` (downstream validation) | `dev` | `562e731713f9c14fc9d20989361c73d763189111` | Clean except pre-existing untracked `dong/third_party/harfbuzz` untouched |
 
@@ -57,4 +57,8 @@
    - **Runtime & `include/extras/`**: `notifyColWrite` CoW snapshot preservation, `EcsP4BuiltinState` `detachWorld`/spinlock/256-slot worker isolation, `tsfg-profiler.zig` seqlock + `ns`-aligned `toChromeTraceJsonAlloc`, `spatial-builtins.zig` NaN/kind/zero-gen/packed-`Vec*f` fixes, `vulkan-backend-vtable.zig` in-place grow/overflow/push-const/fence-loss hardening, `ecs-gpu-bridge.zig`/`mirror-columns.zig` `MirrorColumnKey` + post-barrier commit, `spatial-grid.zig`/`static-bvh.zig` NaN/Inf/heap-stack hardening, and all 4 single-header GPU adapters + `tsfg_ue5_mass_bridge.hpp` safety fixes.
    - **Tooling & Docs**: `bindgen` (`c`/`cpp`/`rust`/`zig`), `time-travel.zig` DAP, `stage-topology-analyzer.js` (Tarjan SCC & `Accumulate<T>` conflict matrix), `lsp-client.js` (`typescriptreact` + semantic tokens/codeActions/callHierarchy), and SDK/architecture docs.
    - **Split SDK Refresh (`<sdk-root>` + `<aot-toolchain>`)**: `tsfg-frontend.exe` `30,426,112 B`, `tsfg-core-ir.exe` `58,868,224 B`, `tsfg_core_ir.dll` `58,808,832 B`, `tsfg-runtime.exe` `4,964,864 B`, `tsfg-vm.exe` `3,548,160 B`, `tsfg_runtime.dll` `4,358,144 B`, `tsfgc.exe` `8,382,976 B`, stripped `tsfg_runtime.lib` `5,915,264 B`, `tsfg_runtime.dll.lib` `68,612 B`, `sdkDigest` `sha256:6fd44c693ed0718f2f2c1d4bee117f77d244dce759b029d98309a0d5534cf7e5`.
-7. Exact host-local absolute paths for closures are recorded outside Git docs to preserve zero local-path hygiene under `docs/**`.
+7. README refresh, split SDK README sync & `dev` sync (`2026-12-29`):
+   - Refreshed `README.md`, `compiler/README.md`, `runtime/README.md`, `tooling/README.md`, `tooling/vscode-tsfg/README.md` (`tcfg`), and `tsc/internal/tsfg/README.md` (`typescript` `dev` `52376e40a5ebcc8c62b2c5d8e45da836d9a75086`) to reflect P4 APIs, GPU Compute v3 (`SPIR-V 1.5` / `MSL 3.0` / `WGSL 1.0` / `HLSL SM 6.6` with honest live vs offline verification), ECS v4, `Tile-SIMD 2.0`/opt-in `W^X` `--stencil`, `.tmeta 1.6.0`, `contracts/registry.json` versions, LSP/DOD hints, `@stage` wave topology, and time-travel DAP; `docs/benchmarks.md` Round 11 slice preserved byte-exact (`9,798 B`, SHA-256 `10559884f5eb31ea70e3b62ca59a125cde7765e3019953b4aabf4b5d946a795e`); `0` `contracts/**` edits.
+   - Re-packaged split Windows SDK `tsfg-sdk-windows-x64` (`fileCount: 82`, `totalBytes: 117,379,212 B`, `sdkDigest: sha256:4ccae6c88ba36b83bffbc30ab56bc5b804ff8a0bf2f1f86ac6397ac6eee8def6`), synced `tsfg-windows-x64-sdk` `tooling/vscode-tsfg/README.md` (matching SHA-256 `FF4564C3121E8059C30C540C80826515F14CC615B2BA88044A1DEEEFFA41BDCA`), `tsfgc audit` `status: "ok"` (`totalFiles: 84`, `totalBytes: 117,392,751 B`, `aotToolchainFiles: 3199`, `aotToolchainBytes: 464,358,926 B`, `violations: []`).
+   - Verification: UTF-8 no BOM, LF, SPDX headers, `0` local Windows drive paths, `0` broken relative links; `tests/devtools/vscode-extension-and-cli-dx.test.mjs` `5/5` pass; `tests/r00/workspace-policy-cli.test.mjs` `38/38` pass (`1` skipped).
+8. Exact host-local absolute paths for closures are recorded outside Git docs to preserve zero local-path hygiene under `docs/**`.

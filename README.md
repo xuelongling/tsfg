@@ -4,7 +4,7 @@
 
 **Static TypeScript for Games & Real-Time Engines.**
 
-`tsfg` compiles a strict, deterministic TypeScript 7.0.2 subset into **verified register bytecode (`.tbc`)**, **native AOT machine code** (`x86-64` & `ARM64`), **WebAssembly (`wasm32-web`)**, and **Vulkan 1.3 SPIR-V compute shaders** — all sharing a single pure-Zig embeddable runtime with bit-exact `VM === AOT` semantics and zero Node.js, Go, or LLVM runtime dependencies.
+`tsfg` compiles a strict, deterministic TypeScript 7.0.2 subset into **verified register bytecode (`.tbc`)**, **native AOT machine code** (`x86-64` & `ARM64`), **WebAssembly (`wasm32-web`)**, and cross-platform **GPU Compute v3** shaders (`SPIR-V 1.5`, `MSL 3.0`, `WGSL 1.0`, `HLSL SM 6.6`) — all sharing a single pure-Zig embeddable runtime with bit-exact `VM === AOT` semantics and zero Node.js, Go, or LLVM runtime dependencies. (Hardware/toolchain verification: Vulkan 1.3/Lavapipe, `spirv-val`, and `dxc -T cs_6_6` are live-verified; `MSL 3.0`/`WGSL 1.0` emission and the 4 header-only GPU adapters in `include/extras/` are offline/syntax-verified.)
 
 [Why tsfg](#why-tsfg) · [Platform Matrix](#platform-support) · [Benchmarks](#benchmarks) · [Quick Start](#quick-start) · [Architecture](#architecture) · [CLI](#cli-reference) · [Documentation](#documentation)
 
@@ -26,7 +26,7 @@
 
 | Platform | Target ID | Tier | Baseline & Compliance | Execution Modes | Distribution Artifact |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Windows x64** | `windows-x86_64-msvc` | Tier 1 | `x86-64-v2` + runtime `AVX2` (0-FMA) | `.tbc`, `exe`, `dll`, `hot-dll`, `static-obj`, `.tpak` | Windows SDK (`sdk:windows`) |
+| **Windows x64** | `windows-x86_64-msvc` | Tier 1 | `x86-64-v2` + runtime `AVX2` (0-FMA) | `.tbc`, `exe`, `dll`, `hot-dll`, `static-obj`, `.tpak` | `tsfg-sdk-windows-x64` + `tsfg-aot-toolchain-windows-x64` |
 | **Linux x64** | `linux-x86_64-gnu` | Tier 1 | `glibc 2.36`, `x86-64-v2` + `AVX2` (0-FMA) | `.tbc`, `exe`, `so`, `hot-so`, `static-obj`, `.tpak` | `tsfg-sdk-linux-x64.tar.gz` + `tsfg-aot-toolchain-linux-x64.tar.gz` |
 | **Linux ARM64** | `linux-aarch64-gnu` | Tier 1 | `glibc 2.36`, `ARMv8.0-A` + `NEON` (0-FMA) | `.tbc`, `exe`, `so`, `hot-so`, `static-obj`, `.tpak` | `tsfg-sdk-linux-arm64.tar.gz` + `tsfg-aot-toolchain-linux-arm64.tar.gz` |
 | **Web / Minigames** | `wasm32-web` | Tier 1 | Wasm32 + SIMD128 (`auto` / `single`, iOS 16.4+) | `.tbc`, `static-obj`, `wasm`, `hot-wasm`, `.tpak` | `tsfg-v*-wasm32-web-{auto,single}-release.tar.zst` |
@@ -64,23 +64,57 @@ Cross-language dual-baseline suite on single-core `AMD EPYC 9754` (Windows x64, 
 
 ## Quick Start
 
-Download a Binary SDK from GitHub Releases (`tsfg-sdk-linux-x64.tar.gz` or `tsfg-sdk-linux-arm64.tar.gz`, plus the matching `tsfg-aot-toolchain-*.tar.gz` for native/cross AOT linking) and add `bin/` to `PATH`:
+Download a Binary SDK from GitHub Releases (`tsfg-sdk-windows-x64` + `tsfg-aot-toolchain-windows-x64`, `tsfg-sdk-linux-x64.tar.gz` + `tsfg-aot-toolchain-linux-x64.tar.gz`, or `tsfg-sdk-linux-arm64.tar.gz` + `tsfg-aot-toolchain-linux-arm64.tar.gz`) and add `bin/` to `PATH`:
 
 ```sh
 # 1. Scaffold a project (templates: minimal | ecs-game | c-host)
 tsfgc init ./my-game --template ecs-game
 
-# 2. Build bytecode (.tbc), metadata (.tmeta), ABI (.tsfgabi), and package (.tpkg)
-tsfgc build ./my-game --out ./my-game/dist --timings
+# 2. Build bytecode (.tbc), metadata (.tmeta 1.6.0), ABI (.tsfgabi 1.4.0), GPU targets & .tpkg
+tsfgc build ./my-game --out ./my-game/dist --gpu-targets spirv,msl,wgsl,hlsl --timings
 
-# 3. Run immediately on the in-process Zig VM
+# 3. Run immediately on the in-process Zig VM or dual-tier test runner
 tsfgc run ./my-game/src/main.ts --entry main
+tsfgc test ./my-game --dual-tier
 
-# 4. Compile to native AOT (host or cross-target)
+# 4. Generate host/export bindings (C11, C++20, Zig, Rust)
+tsfgc bindgen --lang rust --input ./my-game/src/host.d.ts --output ./bindings/host.rs --exports --compartment
+
+# 5. Compile to native AOT (host or cross-target)
 tsfgc aot ./my-game/src/main.ts --entry main --mode exe --profile release --run
 tsfgc aot ./my-game/src/main.ts --target linux-arm64 --mode static-obj --static-module my_game --profile release-patchable
 tsfgc aot ./my-game/src/main.ts --target ios-arm64   --mode static-obj --static-module my_game --profile release-patchable
 tsfgc aot ./my-game/src/main.ts --target wasm32-web  --mode static-obj --static-module my_game --profile release-patchable
+```
+
+### P4 Productivity, ECS v4 & Cross-GPU v3
+
+Wave P4 adds ergonomic value-plane APIs, deterministic parallel ECS v4 primitives, structured Form B concurrency, and cross-platform GPU Compute v3 — all compiled with zero heap boxing and zero new disk opcodes (`0..195`):
+
+```ts
+// Chained Vec3f methods & swizzles, zero-closure `using` guards, value-plane containers & arena.format
+function frameScratch(arena: ScratchArena, dir: Vec3f): StringView {
+  using _zone = profilerZone("frameScratch");
+  using _mark = arena.scopeMark();
+  using writer = new ByteWriter(arena.allocSpan<u8>(64));
+  const fwd: Vec3f = dir.xyz.normalize().scale(2.0);
+  const hits = smallVec<u32, 8>();
+  const seen = fixedMap<u32, f32, 8>();
+  const flags = bitSet<64>();
+  hits.push(1);
+  seen.set(1, fwd.x);
+  flags.set(3);
+  return arena.format("x={}", fwd.x);
+}
+
+// Deterministic ECS v4 Accumulate<C>, SIMD CoW spatial indices, VersionedCodec<T>, and Form B race/all
+@system function impulseStep(vel: Accumulate<Vec3f>, grid: Res<SpatialGrid3D>, bvh: Res<StaticBVH>): void { /* ... */ }
+// VersionedCodec.encode / decode (TSFGVC01) supports V1 -> V2 -> V3 schema evolution with zero GC.
+// Inside @coroutine @component Form B generators: yield* race(a, b) / yield* all(a, b).
+
+// Cross-GPU v3 bindless buffers + indirect dispatch (SPIR-V 1.5, MSL 3.0, WGSL 1.0, HLSL SM 6.6)
+@gpu_kernel({ workgroupSize: [64, 1, 1] })
+function cullKernel(bufs: BindlessBuffers<f32>, args: IndirectDispatchArgs, idx: u32): void { /* ... */ }
 ```
 
 ### Example: Zero-GC Frame-Scratch Compute
@@ -141,7 +175,7 @@ Every SDK ships ready-to-use native integration descriptors:
 - **C / C++ / Zig / Rust**: [`include/tsfg_runtime.h`](include/tsfg_runtime.h), [`include/tsfg_val_helpers.h`](include/tsfg_val_helpers.h), `include/extras/` (Godot 4 `MultiMesh` / UE5 `Mass` bulk bridges + 4 header-only GPU adapters for D3D12, Metal, WebGPU, Godot `RenderingDevice`), `tsfgc bindgen --lang c|cpp|zig|rust`, `tsfgConfig.cmake` (`find_package(tsfg)` with `TSFG_RUNTIME_TARGETS_DIR`), and `tsfg.pc` (`pkg-config`).
 - **Zig**: `zig/tsfg_sdk.zig` (target-aware linking across the 9-target runtime matrix).
 - **Apple (iOS / macOS)**: `TsfgRuntime.xcframework` with `Headers/module.modulemap` (`@import TsfgRuntime;` / Swift Clang importer).
-- **VS Code IDE**: [`tooling/vscode-tsfg/`](tooling/vscode-tsfg/) (zero-dependency extension with LSP, inferred-effect CodeLens, DAP debugging, `.tbc`/`.tmeta` disassembly, and live tweak panel).
+- **VS Code IDE**: [`tooling/vscode-tsfg/`](tooling/vscode-tsfg/) (zero-dependency extension with LSP cross-file references, safe rename, call hierarchy, semantic tokens, real-time DOD layout Inlay Hints & field-reorder QuickFix, inferred-effect CodeLens, `@stage` parallel Wave & conflict-edge topology panel `tsfg.showStageTopology`, time-travel DAP reverse debugging `stepBack`/`reverseContinue`/`hotReloadAndReplay`/`.treplay`, `.tbc`/`.tmeta` disassembly, and live tweak panel).
 
 ---
 
@@ -153,10 +187,12 @@ Every SDK ships ready-to-use native integration descriptors:
 | `tsfgc check <file.ts>` | Static type, borrow, effect (`@no_alloc`/`@no_gc`/`@no_host_io`), and Core IR check |
 | `tsfgc run <file.ts\|.tbc> [--entry fn] [--args ...]` | Compile (if `.ts`), verify, and execute in the in-process Zig VM |
 | `tsfgc aot <file.ts> [--target ...] [--mode ...] [--profile ...]` | Emit native/Wasm AOT (`exe`, `dll`/`so`/`dylib`, `hot-*`, `static-obj`, `wasm`) |
-| `tsfgc build <project-dir> [--target ...] [--emit ...]` | Build multi-module project artifacts (`.tbc`, `.tmeta`, `.tsfgabi`, `.tpkg`, AOT) |
+| `tsfgc build <project-dir> [--target ...] [--emit ...] [--gpu-targets spirv,msl,wgsl,hlsl]` | Build multi-module project artifacts (`.tbc`, `.tmeta 1.6.0`, `.tsfgabi 1.4.0`, `.tpkg`, AOT, GPU shaders) |
+| `tsfgc test <dir\|file.ts> [--dual-tier]` | Run `@test`, `@test_dual_tier`, effect budgets, and deterministic `@property_test` fuzzing |
+| `tsfgc bindgen --lang c\|cpp\|zig\|rust --input <file.ts\|.tpkg\|.tmeta> --output <out> [--exports --compartment]` | Generate full value-domain C11, C++20, Zig, or Rust host/export and compartment bindings |
 | `tsfgc pkg verify <file.tpkg>` | Verify `.tpkg` integrity, contract schemas, and exported effect summaries |
 | `tsfgc service --watch <entry.ts> [--tier three_phase]` | Live file-watching hot-reload and `.tweak.json` ECS tuning server |
-| `tsfgc bench` / `tsfgc trace` / `tsfgc inspect` | Assert `VM === AOT` equivalence, export Chrome/Perfetto traces, inspect artifacts |
+| `tsfgc bench` / `tsfgc trace [--trace-perfetto <out.json>]` / `tsfgc inspect` | Assert `VM === AOT` equivalence, export Chrome/Perfetto traces, inspect artifacts |
 | `tsfgc lsp` / `tsfgc dap` / `tsfgc replay-diff` | Launch stdio Language Server (references, rename, call hierarchy, DOD hints), time-travel DAP (`stepBack`, `.treplay`), or binary replay bisector |
 | `tsfgc audit --sdk <dir> [--aot-toolchain <dir>]` | Audit SDKs and binaries (manifests, zero-Node, zero-symlink, GLIBC/ISA, Mach-O, 16 KB ELF) |
 
@@ -168,11 +204,11 @@ For production hosting without compiler binaries, use `tsfg-runtime` (`--info`, 
 
 | Directory | Responsibility |
 | :--- | :--- |
-| [`compiler/`](compiler/README.md) | `libtsfg_core_ir` C++20/MLIR/LLVM backend, bytecode/AOT/SPIR-V lowering, `stdlib/tsfg-prelude.d.ts` |
-| [`runtime/`](runtime/README.md) | Pure-Zig runtime (`build.zig`), bytecode verifier, predecoded VM, GenGC, hot-reload, `.tpak`, ECS, Vulkan 1.3 |
+| [`compiler/`](compiler/README.md) | `libtsfg_core_ir` C++20/MLIR/LLVM backend, bytecode/AOT lowering, GPU Compute v3 (`SPIR-V 1.5`/`MSL 3.0`/`WGSL 1.0`/`HLSL SM 6.6`), P4 value containers/`VersionedCodec`/`Accumulate`/Form B `race`/`all`, `stdlib/tsfg-prelude.d.ts` |
+| [`runtime/`](runtime/README.md) | Pure-Zig runtime (`build.zig`), bytecode verifier, 3-plane VM (`Tile-SIMD 2.0` + macro-fusion + opt-in `W^X` `--stencil`), GenGC, hot-reload, `.tpak`, ECS v4 (`Accumulate<C>`, SIMD CoW `SpatialGrid2D/3D`, `StaticBVH`, `ReplayRing`), 7-fn `TsfgComputeBackendDesc` GPU HAL + dynamic Vulkan 1.3 |
 | [`tooling/`](tooling/README.md) | Native Zig CLI (`tooling/tsfgc/`), VS Code extension (`tooling/vscode-tsfg/`), conformance/release auditors |
-| `include/` | Public C-ABI v1 headers (`tsfg_runtime.h`, `tsfg_val_helpers.h`, `tsfg_core_ir.h`) |
-| `contracts/` | Versioned cross-layer schemas (`1.3.0`), opcodes, diagnostics, traps, and `contracts/registry.json` |
+| `include/` | Public C-ABI v1 headers (`tsfg_runtime.h`, `tsfg_val_helpers.h`, `tsfg_core_ir.h`) and `include/extras/` (Godot 4 `MultiMesh` / UE5 `Mass` bulk bridges + 4 header-only GPU adapters for D3D12, Metal, WebGPU, Godot `RenderingDevice`) |
+| `contracts/` | Versioned cross-layer schemas (`tsfg.r05-bytecode 3.1.0`, `tsfg.tmeta 1.6.0`, `tsfg.abi 1.4.0`, `tsfg.hir 0.15.0`, `tsfg.package` `.tpkg 1.3.0`, `tsfg.patch-package` `.tpak 1.0.0`), opcodes, diagnostics, traps, and `contracts/registry.json` |
 | `examples/` | End-to-end sample projects including [`examples/flagship-swarm-sim/`](examples/flagship-swarm-sim/README.md) |
 | [`docs/`](docs/README.md) | SDK guides (`docs/sdk/`), platform guides, architecture specs, ADRs (`docs/adr/`), and ECPs (`docs/proposals/`) |
 | `tests/` | Compiler, ABI, VM/AOT differential, ARM64/Web platform, hot-reload, ECS, GPU, and acceptance suites |
